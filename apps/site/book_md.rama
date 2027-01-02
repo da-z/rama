@@ -466,6 +466,43 @@ fn bmd_emit_code_block(out: Vec<u8>, lang: str, code_body: str) -> i64 {
     return 0
 }
 
+// The parts of a question, which lines with only `---` separate
+fn bmd_question_parts(text: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    mut part: Vec<u8> = []
+    for line in text.split('\n') {
+        if line == "---" { parts.push(part.to_str()); part = [] } else { part.append(line).push('\n') }
+    }
+    parts.push(part.to_str())
+    return parts
+}
+
+// A program whose outcome the reader predicts before looking. The block `predict CODE` holds the question, an empty line, the
+// program, `---`, the answers, and after another `---` what the compiler says. An answer starts with `-`, the right one with
+// `+`, and the line after it says why. `run_doc_example_tests` checks that the program does what the block claims.
+fn bmd_emit_question(out: Vec<u8>, text: str, base_path: str, static_mode: bool) {
+    let parts = bmd_question_parts(text)
+    let program_at = parts[0].find("\n\n")
+    let (question, program) = (parts[0][..program_at], parts[0][program_at + 2..])
+    let answers: Vec<u8> = []
+    let lines = parts[1].split('\n')
+    for i in 0..lines.len() / 2 {
+        let (answer, why) = (lines[i * 2], lines[i * 2 + 1].trim())
+        let right = answer.starts_with("+")
+        let report = if right && parts.len() > 2 { html! { <pre><code>{parts[2].trim()}</code></pre> } } else { "" }
+        html_into!(answers) {
+            <details class={if right { "answer right" } else { "answer" }}>
+                <summary>{!bmd_inline_html(answer[2..], base_path, static_mode)}</summary>
+                <p>{!bmd_inline_html(why, base_path, static_mode)}</p>
+                {!report}
+            </details>
+        }
+    }
+    html_into!(out) { <div class="question"><p class="ask">{!bmd_inline_html(question, base_path, static_mode)}</p></div> }
+    bmd_emit_code_block(out, "rama", program)
+    html_into!(out) { <div class="answers">{!answers.to_str()}</div> }
+}
+
 /// Converts a GitHub-Flavored Markdown document to compile-time-validated HTML5 with
 /// unique heading anchors and optional static-site base-path URL rewriting.
 pub fn bmd_to_html_ex(md: str, id_prefix: str, base_path: str, static_mode: bool) -> str {
@@ -487,7 +524,7 @@ pub fn bmd_to_html_ex(md: str, id_prefix: str, base_path: str, static_mode: bool
 
         if in_code {
             if bmd_is_fence_close(line, fence_len) {
-                bmd_emit_code_block(out, code_lang, code_buf.to_str())
+                if code_lang == "predict" { bmd_emit_question(out, code_buf.to_str(), base_path, static_mode) } else { bmd_emit_code_block(out, code_lang, code_buf.to_str()) }
                 code_buf.clear()
                 in_code = false
                 fence_len = 0

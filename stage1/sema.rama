@@ -246,11 +246,21 @@ fn s1_sema_push_loc(s: S1Sema, nm: i64, ty: i64, fl: i64, rown: i64, bnn: i64, b
     return 0
 }
 
-fn s1_mark_moved(s: S1Sema, li: i64) {
-    vec_set(s.loc_moved, li, 1)
+fn s1_passed_twice(s: S1Sema, name: i64, callee: str) -> str {
+    return f"`{s1_sym_str(s.ast.pool, name)}` is passed to `{callee}` twice, and one of the parameters is `mut`: pass two different values"
+}
+
+fn s1_no_value(s: S1Sema, li: i64) -> str {
+    let name = s1_sym_str(s.ast.pool, s.loc_names[li])
+    return f"`{name}` has no value here: it was given away in line {s.loc_moved[li] & ((1 << LINE_BITS) - 1)}"
+}
+
+// The variable has no value from here on. `loc_moved` keeps the line that gave it away.
+fn s1_mark_moved(s: S1Sema, li: i64, line: i64) {
+    s.loc_moved[li] = max(line, 1)
     if (vec_get(s.loc_flags, li) & VAR1_FLAG_NARROWED) == 0 { return }
     for back in 1..li + 1 {
-        if vec_get(s.loc_names, li - back) == vec_get(s.loc_names, li) { s1_mark_moved(s, li - back); return } // also the variable with all its types
+        if vec_get(s.loc_names, li - back) == vec_get(s.loc_names, li) { s1_mark_moved(s, li - back, line); return } // also the variable with all its types
     }
 }
 
@@ -1268,7 +1278,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
             nd_set_ival(a, nd, vec_get(s.loc_ids, li))
             nd_set_sym2(a, nd, if ty != 0 { ty } else if s.loc_is_int[li] { s1_intern(a.pool, "i64") } else { 0 })
             if vec_get(s.loc_moved, li) != 0 {
-                s1_err(a, ln, "use_after_move", "use of moved linear/owned value")
+                s1_err(a, ln, "use_after_move", s1_no_value(s, li))
             }
             if is_ret != 0 && vec_get(s.loc_rown, li) != 0 && vec_get(s.loc_rdep, li) > 0 {
                 s1_err(a, ln, "region_escape", "region-allocated reference escapes region")
@@ -1315,7 +1325,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
             let li = s1_sema_find_loc(s, nd_sym(a, inner))
             if li >= 0 {
                 if vec_get(s.loc_moved, li) != 0 {
-                    s1_err(a, ln, "use_after_move", "double move of linear/owned value")
+                    s1_err(a, ln, "use_after_move", s1_no_value(s, li))
                 }
                 if is_ret != 0 && vec_get(s.loc_rown, li) != 0 && vec_get(s.loc_rdep, li) > 0 {
                     s1_err(a, ln, "region_escape", "region-allocated reference escapes region")
@@ -1323,7 +1333,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
                 if is_ret != 0 && vec_get(s.loc_slice_owner, li) != 0 && (s.cur_safe != 0 || s.reg_depth > 0) {
                     s1_err(a, ln, "slice_escape", "slice borrows local container and cannot escape")
                 }
-                s1_mark_moved(s, li)
+                s1_mark_moved(s, li, ln)
             }
         } else {
             s1_sema_expr(s, inner, is_ret)
@@ -2207,7 +2217,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
                     mut j = 0
                     while j < vec_len(all_seen) {
                         if vec_get(all_seen, j) == asym {
-                            s1_err(a, ln, "aliased_mut_borrow", "aliased mutable borrow in call")
+                            s1_err(a, ln, "aliased_mut_borrow", s1_passed_twice(s, asym, call_fn_name))
                         }
                         j += 1
                     }
@@ -2216,7 +2226,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
                     mut j = 0
                     while j < vec_len(mut_seen) {
                         if vec_get(mut_seen, j) == asym {
-                            s1_err(a, ln, "aliased_mut_borrow", "read conflicts with mutable borrow")
+                            s1_err(a, ln, "aliased_mut_borrow", s1_passed_twice(s, asym, call_fn_name))
                         }
                         j += 1
                     }
@@ -2228,7 +2238,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
                     if li >= 0 && arg != nd_a(a, nd) { // the value before the dot needs no `move`
                         s1_err(a, ln, "needs_move", f"`{call_fn_name}` takes `{s1_sym_str(a.pool, asym)}` for itself: write `move` before it")
                     }
-                    if li >= 0 { s1_mark_moved(s, li) }
+                    if li >= 0 { s1_mark_moved(s, li, ln) }
                 }
                 if p_mut != 0 {
                     s1_mark_escaped(s, arg)
@@ -2311,7 +2321,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
         mut m3 = 0
         while m3 < saved_n {
             if vec_get(after_t, m3) != 0 || vec_get(s.loc_moved, m3) != 0 {
-                vec_set(s.loc_moved, m3, 1)
+                s.loc_moved[m3] = max(after_t[m3], s.loc_moved[m3])
             }
             let keep_nn = if vec_get(then_nn, m3) != 0 && vec_get(s.loc_bnonneg, m3) != 0 { 1 } else { 0 }
             vec_set(s.loc_bnonneg, m3, keep_nn)
@@ -2431,7 +2441,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
             s1_sema_expr(s, nd_a(a, arm), is_ret)
             mut mk = 0
             while mk < saved_n {
-                if vec_get(s.loc_moved, mk) != 0 { vec_set(join_moved, mk, 1) }
+                if s.loc_moved[mk] != 0 { join_moved[mk] = s.loc_moved[mk] }
                 if vec_get(s.loc_bnonneg, mk) == 0 { vec_set(meet_nn, mk, 0) }
                 if vec_get(s.loc_bby, mk) != vec_get(meet_by, mk) { vec_set(meet_by, mk, 0) }
                 mk += 1
@@ -2548,7 +2558,7 @@ fn s1_sema_stmt(s: S1Sema, nd: i64) -> i64 {
                     s1_err(a, ln, "immutable_assign", "cannot assign to immutable binding")
                 }
                 if nd_op(a, nd) != TK_ASSIGN && vec_get(s.loc_moved, li) != 0 {
-                    s1_err(a, ln, "use_after_move", "use of moved linear/owned value")
+                    s1_err(a, ln, "use_after_move", s1_no_value(s, li))
                 }
                 if rhs_reg != 0 && s.reg_depth > vec_get(s.loc_rdep, li) {
                     s1_err(a, ln, "region_escape", "region-allocated reference assigned to outer binding escapes its data-stack region")

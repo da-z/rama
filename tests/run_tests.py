@@ -1346,7 +1346,7 @@ def run_doc_example_tests(s1_bin, td):
     files = [os.path.join("apps/site", f) for f in ("book_data.rama", "tutorials_data.rama")]
     for d, _, names in os.walk(os.path.join(RAMA_DIR, "ext")):
         files += [os.path.relpath(os.path.join(d, n), RAMA_DIR) for n in names if n == "ext.rama"]
-    checked = 0
+    checked = questions = 0
     for f in sorted(files):
         text = open(os.path.join(RAMA_DIR, f)).read()
         if f.startswith("ext"): text = "\n".join(re.sub(r"^//! ?", "", l) for l in text.split("\n") if l.startswith("//!"))
@@ -1362,7 +1362,18 @@ def run_doc_example_tests(s1_bin, td):
             if re.search(r"Rejected|rejected|[Ff]ails", code): assert r.returncode != 0, f"{name} should not compile\n{code}"
             else: assert r.returncode == 0 and "warning" not in r.stderr, f"{name}\n{r.stderr}\n{code}"
             checked += 1
-    assert checked > 45, checked
+        for want, program, rest in re.findall(r"^```predict (\w+)\n.*?\n\n(.*?\n)---\n(.*?)^```", text, re.S | re.M):
+            with open(os.path.join(td, "trip.rama"), "w") as out: out.write(program)
+            r = run([s1_bin, "test", "trip.rama"], cwd=td)
+            said = (r.stdout + r.stderr).strip()
+            assert (r.returncode == 0) == (want == "ok") and (want == "ok" or f"[{want}]" in said), f"{f}: not {want}\n{program}\n{said}"
+            answers, _, report = rest.partition("---\n")
+            assert report.strip() in said and (report or want == "ok"), f"{f}: the compiler says\n{said}\nnot\n{report}"
+            lines = answers.splitlines()
+            assert len(lines) % 2 == 0 and all(l[:2] in ("- ", "+ ") for l in lines[::2]) and sum(l[0] == "+" for l in lines[::2]) == 1, answers
+            questions += 1
+    assert checked > 45 and questions >= 5, (checked, questions)
+    ok(f"{questions} questions of the book have the answer that the compiler gives")
     ok(f"examples of all extensions and of the website: {checked} compile or are rejected as described, none in old style")
 
 

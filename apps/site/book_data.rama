@@ -289,7 +289,7 @@ The file holds a few constants:
 ```rama
 const NAME = "huts"
 const VERSION = "0.1.0"
-const RAMA = "0.1.0"
+const RAMA = "0.1.1"
 ```
 
 | Constant | Meaning |
@@ -764,13 +764,118 @@ test "three functions, one buffer" {
 }
 ```
 
-During a call, a value lent with `mut` belongs to one parameter only: `both(mut b, mut b)` and `both(mut b, b)` are errors. The compiler does not yet stop a function from changing a value that was lent without `mut`.
+During a call, a value lent with `mut` belongs to one parameter only: `both(mut b, mut b)` and `both(mut b, b)` are errors. Two checks are still missing: the compiler accepts a call that leaves out `mut`, and it does not stop a function from changing a value that was lent without `mut`.
 
 Reassigning a moved binding (`b = Vec<u8>.with_cap(32)`) restores it only after checking the right-hand side first, so self-assignment like `b = b` after `move b` is rejected.
 
 ## Control-flow precision
 
 Branching joins ownership conservatively across `if` / `else` and `match` arms: moving a variable in one arm does not leak into a sibling arm, and after the branch ends, the variable is considered moved if any reachable arm moved it.
+
+## Questions
+
+Select an answer to see whether it is right, and why.
+
+```predict use_after_move
+`pack` keeps the bag. What does Rama do with this program?
+
+fn pack(own bag: Vec<str>) -> i64 = bag.len()
+
+test "a trip" {
+    let bag = ["map", "rope"]
+    assert_eq(pack(move bag), 2)
+    assert_eq(bag.len(), 2)
+}
+---
+- The test passes, because both names mean the same list.
+  A value has one owner. After `move bag`, that is `pack`, and the name `bag` is left without a value.
+- The last line fails, because `bag` is empty.
+  An empty list would be a value too. `bag` has none, so the compiler stops before the test runs.
++ It rejects the last line.
+  A value that was given away cannot be read. The message names both lines.
+---
+trip.rama:6: error[use_after_move]: `bag` has no value here: it was given away in line 5
+```
+
+```predict use_after_move
+Here `sunny` is false, so `pack` is never called. What does Rama do?
+
+fn pack(own bag: Vec<str>) -> i64 = bag.len()
+
+test "maybe a trip" {
+    let bag = ["map", "rope"]
+    let sunny = bag.len() > 100
+    if sunny { pack(move bag) }
+    assert_eq(bag.len(), 2)
+}
+---
+- The test passes, because nothing was given away.
+  The compiler does not run the program, so it does not know that `sunny` is false.
+- It rejects the `if`, because a value must be given away on every path or on none.
+  Giving it away on one path is allowed. The error is in the line that reads it afterwards.
++ It rejects the last line, because on one path `bag` has no value.
+  One path is enough. Read `bag.len()` before the `if`, or leave with `return` after `pack(move bag)`.
+---
+trip.rama:7: error[use_after_move]: `bag` has no value here: it was given away in line 6
+```
+
+```predict ok
+`bag` is given away and then gets a new list. What does Rama do?
+
+fn pack(own bag: Vec<str>) -> i64 = bag.len()
+
+test "two trips" {
+    mut bag = ["map", "rope"]
+    pack(move bag)
+    bag = ["lamp"]
+    assert_eq(bag.len(), 1)
+}
+---
+- It rejects the program, because `bag` was given away.
+  Only reading `bag` is an error. Giving it a new value is not.
++ The test passes.
+  The name `bag` has a value again, a new list. `pack` still owns the first one.
+```
+
+```predict needs_move
+This call does not say `move`. What does Rama do?
+
+fn pack(own bag: Vec<str>) -> i64 = bag.len()
+
+test "a trip" {
+    let bag = ["map", "rope"]
+    assert_eq(pack(bag), 2)
+}
+---
+- The test passes, and `pack` gets a copy.
+  Rama never copies a list on its own, because a long one takes time and memory.
+- The test passes, and `bag` is gone afterwards.
+  The call would then not show that `bag` is given away.
++ It asks for `move`.
+  The call must show that `bag` cannot be used afterwards.
+---
+trip.rama:5: error[needs_move]: `pack` takes `bag` for itself: write `move` before it
+```
+
+```predict aliased_mut_borrow
+`pour` reads one bag and fills another. This test passes the same bag twice. What does Rama do?
+
+fn pour(from: Vec<str>, mut into: Vec<str>) { for x in from { into.push(x) } }
+
+test "one bag twice" {
+    mut bag = ["map"]
+    pour(bag, mut bag)
+}
+---
+- The bag ends up with two maps.
+  The loop would read the list while it grows, and never end.
+- It rejects `pour`, because `from` could be the same list as `into`.
+  `pour` is fine, and works with two different bags. The mistake is in the call.
++ It rejects the call.
+  A value that one parameter may change belongs to that parameter alone until the call ends.
+---
+trip.rama:5: error[aliased_mut_borrow]: `bag` is passed to `pour` twice, and one of the parameters is `mut`: pass two different values
+```
 "#
     ))
 

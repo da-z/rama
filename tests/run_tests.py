@@ -4850,6 +4850,10 @@ def run_safety_tests(s1_bin):
         else: assert set(codes) & {"leaves_lock", "enters_lock", "needs_with", "reserved_name", "unsafe_op"}, f"{body}: {r.stdout}{r.stderr}"
     ok(f"{len(CASES)} programs and {len(LOCKS)} uses of a lock: none of them reaches memory that is not its own")
     import collections
+    from fuzz_floats import check as check_floats
+    ran, bad = check_floats(s1_bin, 60, 1)
+    assert not bad and ran == 60, f"fractions: seed {bad[0][0]}: {bad[0][2]}\n{bad[0][1]}"
+    ok("60 random programs with fractions, calls of C, and vectors print the same at -O0 and -O2")
     from fuzz_safety import check as check_random
     counts = collections.Counter(codes=collections.Counter())
     with tempfile.TemporaryDirectory() as folder:

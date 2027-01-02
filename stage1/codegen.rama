@@ -8,6 +8,7 @@ use std/os/system
 use stage1/cache
 use stage1/compiler
 use stage1/ext
+use stage1/floats
 use stage1/gpu
 use stage1/ir
 use stage1/lex
@@ -81,11 +82,11 @@ pub trusted fn x1_mov_rr(cb: ptr, dst: i64, src: i64) -> i64 {
     return 0
 }
 
-trusted fn x1_push_rax(cb: ptr) -> i64 { return x1_push(cb, R_RAX) }
+pub trusted fn x1_push_rax(cb: ptr) -> i64 { return x1_push(cb, R_RAX) }
 
 // Always emit real `pop r`: never inspect raw trailing byte 0x50 (which also ends
 // displacement 80 = 0x50 in instructions like `mov [rcx + 0x50], rax`).
-trusted fn x1_pop_reg(cb: ptr, r: i64) -> i64 {
+pub trusted fn x1_pop_reg(cb: ptr, r: i64) -> i64 {
     return x1_pop(cb, r)
 }
 
@@ -207,7 +208,7 @@ trusted fn x1_ucomisd(cb: ptr, a: i64, b: i64) -> i64 {
     return 0
 }
 
-trusted fn x1_cvtsi2sd(cb: ptr, xmm: i64, r: i64) -> i64 {
+pub trusted fn x1_cvtsi2sd(cb: ptr, xmm: i64, r: i64) -> i64 {
     e4(cb, 0xF2, rex_b(1, xmm, 0, r), 0x0F, 0x2A)
     e1(cb, 0xC0 | ((xmm & 7) << 3) | (r & 7))
     return 0
@@ -395,6 +396,9 @@ struct S1Cg {
     bi_ids: ptr,
     const_box: ptr,
     sym_str_eq: i64,
+    sym_f64: i64,
+    no_names: Vec<i64>, // always empty
+    saves_xmm: i64, // around calls of C: 0 not known yet, 1 no function keeps variables in `xmm8` to `xmm15`, 2 some do
     ra_syms: ptr,
     ra_regs: ptr,
     ra_saves: ptr,
@@ -518,7 +522,7 @@ pub trusted fn cg1_const_value(g: S1Cg, sm: i64, out: ptr) -> bool {
     return false
 }
 
-trusted fn cg1_find_loc(g: S1Cg, sm: i64) -> i64 {
+pub trusted fn cg1_find_loc(g: S1Cg, sm: i64) -> i64 {
     mut i = vec_len(g.loc_syms) - 1
     while i >= g.loc_base {
         if vec_get(g.loc_syms, i) == sm { return i }
@@ -528,12 +532,18 @@ trusted fn cg1_find_loc(g: S1Cg, sm: i64) -> i64 {
 }
 
 trusted fn cg1_load_loc(cb: ptr, dst: i64, off: i64) -> i64 {
-    if off > 0 { return x1_mov_rr(cb, dst, off) }
+    if off > 0 {
+        if off >= XMM_PLACE { f_place_to_general(cb, dst, off); return 0 }
+        return x1_mov_rr(cb, dst, off)
+    }
     return x1_load64(cb, dst, R_RBP, off)
 }
 
 trusted fn cg1_store_loc(cb: ptr, off: i64, src: i64) -> i64 {
-    if off > 0 { return x1_mov_rr(cb, off, src) }
+    if off > 0 {
+        if off >= XMM_PLACE { f_general_to_place(cb, off, src); return 0 }
+        return x1_mov_rr(cb, off, src)
+    }
     return x1_store64(cb, R_RBP, off, src)
 }
 
@@ -578,7 +588,7 @@ trusted fn ra1_slot(syms: ptr, decls: ptr, scores: ptr, sm: i64) -> i64 {
     return idx
 }
 
-trusted fn ra1_scan(a: S1Ast, nd: i64, syms: ptr, decls: ptr, scores: ptr, w: i64) -> i64 {
+trusted fn ra1_scan(a: S1Ast, nd: i64, syms: ptr, decls: ptr, scores: ptr, w: i64, lets: Vec<i64>) -> i64 {
     if nd == 0 { return 0 }
     let k = nd_kind(a, nd)
     if k == ND1_IDENT {
@@ -592,7 +602,8 @@ trusted fn ra1_scan(a: S1Ast, nd: i64, syms: ptr, decls: ptr, scores: ptr, w: i6
             vec_set(decls, s, vec_get(decls, s) + 1)
             vec_set(scores, s, vec_get(scores, s) + w)
         }
-        ra1_scan(a, nd_a(a, nd), syms, decls, scores, w)
+        ra1_scan(a, nd_a(a, nd), syms, decls, scores, w, lets)
+        lets.push(nd)
         return 0
     }
     if k == ND1_FOR {
@@ -601,16 +612,16 @@ trusted fn ra1_scan(a: S1Ast, nd: i64, syms: ptr, decls: ptr, scores: ptr, w: i6
             vec_set(decls, s, vec_get(decls, s) + 1)
             vec_set(scores, s, vec_get(scores, s) + w)
         }
-        ra1_scan(a, nd_a(a, nd), syms, decls, scores, w)
-        ra1_scan(a, nd_b(a, nd), syms, decls, scores, w)
+        ra1_scan(a, nd_a(a, nd), syms, decls, scores, w, lets)
+        ra1_scan(a, nd_b(a, nd), syms, decls, scores, w, lets)
         let nw = if w < 512 { w * 8 } else { 4096 }
-        ra1_scan(a, nd_c(a, nd), syms, decls, scores, nw)
+        ra1_scan(a, nd_c(a, nd), syms, decls, scores, nw, lets)
         return 0
     }
     if k == ND1_WHILE || k == ND1_LOOP {
         let nw = if w < 512 { w * 8 } else { 4096 }
-        ra1_scan(a, nd_a(a, nd), syms, decls, scores, nw)
-        ra1_scan(a, nd_b(a, nd), syms, decls, scores, nw)
+        ra1_scan(a, nd_a(a, nd), syms, decls, scores, nw, lets)
+        ra1_scan(a, nd_b(a, nd), syms, decls, scores, nw, lets)
         return 0
     }
     if k == ND1_ARM {
@@ -621,33 +632,35 @@ trusted fn ra1_scan(a: S1Ast, nd: i64, syms: ptr, decls: ptr, scores: ptr, w: i6
             if s >= 0 { vec_set(decls, s, vec_get(decls, s) + 2) }
             i += 1
         }
-        ra1_scan(a, nd_a(a, nd), syms, decls, scores, w)
-        ra1_scan(a, nd_b(a, nd), syms, decls, scores, w)
-        ra1_scan(a, nd_c(a, nd), syms, decls, scores, w)
+        ra1_scan(a, nd_a(a, nd), syms, decls, scores, w, lets)
+        ra1_scan(a, nd_b(a, nd), syms, decls, scores, w, lets)
+        ra1_scan(a, nd_c(a, nd), syms, decls, scores, w, lets)
         return 0
     }
     if k == ND1_CALL {
-        if nd_op(a, nd) != 0 && nd_a(a, nd) != 0 { ra1_scan(a, nd_a(a, nd), syms, decls, scores, w) }
+        if nd_op(a, nd) != 0 && nd_a(a, nd) != 0 { ra1_scan(a, nd_a(a, nd), syms, decls, scores, w, lets) }
         mut i = 0
         while i < nd_klen(a, nd) {
             let kid = nd_kid(a, nd, i)
             if !(i == 0 && nd_op(a, nd) != 0 && kid == nd_a(a, nd)) {
-                ra1_scan(a, kid, syms, decls, scores, w)
+                ra1_scan(a, kid, syms, decls, scores, w, lets)
             }
             i += 1
         }
         return 0
     }
-    ra1_scan(a, nd_a(a, nd), syms, decls, scores, w)
-    ra1_scan(a, nd_b(a, nd), syms, decls, scores, w)
-    ra1_scan(a, nd_c(a, nd), syms, decls, scores, w)
+    ra1_scan(a, nd_a(a, nd), syms, decls, scores, w, lets)
+    ra1_scan(a, nd_b(a, nd), syms, decls, scores, w, lets)
+    ra1_scan(a, nd_c(a, nd), syms, decls, scores, w, lets)
     mut i = 0
     while i < nd_klen(a, nd) {
-        ra1_scan(a, nd_kid(a, nd, i), syms, decls, scores, w)
+        ra1_scan(a, nd_kid(a, nd, i), syms, decls, scores, w, lets)
         i += 1
     }
     return 0
 }
+
+const IS_FLOAT = 50 // in `decls`: declared once, as a fraction
 
 trusted fn cg1_plan_regalloc(g: S1Cg, fnd: i64) -> i64 {
     while vec_len(g.ra_syms) > 0 { vec_pop(g.ra_syms); vec_pop(g.ra_regs); vec_pop(g.ra_saves) }
@@ -656,6 +669,7 @@ trusted fn cg1_plan_regalloc(g: S1Cg, fnd: i64) -> i64 {
     let syms = vec_new()
     let decls = vec_new()
     let scores = vec_new()
+    let lets: Vec<i64> = []
     let sm_wild = s1_intern(a.pool, "_")
     let sm_res = s1_intern(a.pool, "result")
     mut p = 0
@@ -667,9 +681,26 @@ trusted fn cg1_plan_regalloc(g: S1Cg, fnd: i64) -> i64 {
         }
         p += 1
     }
-    ra1_scan(a, nd_a(a, fnd), syms, decls, scores, 1)
-    ra1_scan(a, nd_b(a, fnd), syms, decls, scores, 1)
-    ra1_scan(a, nd_c(a, fnd), syms, decls, scores, 1)
+    ra1_scan(a, nd_a(a, fnd), syms, decls, scores, 1, lets)
+    ra1_scan(a, nd_b(a, fnd), syms, decls, scores, 1, lets)
+    ra1_scan(a, nd_c(a, fnd), syms, decls, scores, 1, lets)
+    let floats: Vec<i64> = []
+    for i in 0..nd_klen(a, fnd) { if nd_sym2(a, nd_kid(a, fnd, i)) == g.sym_f64 { floats.push(nd_sym(a, nd_kid(a, fnd, i))) } }
+    for l in lets { if cg1_gives_float(g, l, floats) { floats.push(nd_sym(a, l)) } }
+    for i in 0..(if floats.len() > 0 { vec_len(syms) } else { 0 }) {
+        if vec_get(decls, i) != 1 { continue }
+        for f in floats { if f == vec_get(syms, i) { vec_set(decls, i, IS_FLOAT); break } }
+    }
+    for n in 0..(if floats.len() > 0 { 8 } else { 0 }) {
+        mut best = 0 - 1
+        mut best_sc = 3 // the register must be saved and brought back
+        for i in 0..vec_len(syms) { if vec_get(decls, i) == IS_FLOAT && vec_get(scores, i) > best_sc { best = i; best_sc = vec_get(scores, i) } }
+        if best < 0 { break }
+        vec_push(g.ra_syms, vec_get(syms, best))
+        vec_push(g.ra_regs, XMM_PLACE + 8 + n)
+        vec_push(g.ra_saves, 0)
+        vec_set(decls, best, 99)
+    }
     mut r = 0
     while r < 4 {
         mut best = 0 - 1
@@ -743,7 +774,8 @@ trusted fn cg1_emit_epilogue(g: S1Cg) -> i64 {
     let cb = g.code
     mut k = 0
     while k < vec_len(g.ra_regs) {
-        x1_load64(cb, vec_get(g.ra_regs, k), R_RBP, vec_get(g.ra_saves, k))
+        let reg = vec_get(g.ra_regs, k)
+        if reg >= XMM_PLACE { f_restore(cb, reg, vec_get(g.ra_saves, k)) } else { x1_load64(cb, reg, R_RBP, vec_get(g.ra_saves, k)) }
         k += 1
     }
     x1_mov_rr(cb, R_RSP, R_RBP); x1_pop(cb, R_RBP); e1(cb, 0xC3)
@@ -1676,7 +1708,7 @@ trusted fn cg1_emit_cmp(g: S1Cg, lhs: i64, rhs: i64) -> i64 {
                     let lli = cg1_find_loc(g, nd_sym(a, lhs))
                     if lli >= 0 {
                         let loff = vec_get(g.loc_offs, lli)
-                        if loff > 0 {
+                        if cg1_in_general(loff) {
                             if imm == 0 { x1_test_rr(cb, loff, loff) }
                             else { x1_alu_ri(cb, 7, loff, imm) }
                             return 0
@@ -1693,10 +1725,10 @@ trusted fn cg1_emit_cmp(g: S1Cg, lhs: i64, rhs: i64) -> i64 {
             let rli = cg1_find_loc(g, nd_sym(a, rhs))
             if rli >= 0 {
                 let roff = vec_get(g.loc_offs, rli)
-                if roff > 0 {
+                if cg1_in_general(roff) {
                     if nd_kind(a, lhs) == ND1_IDENT {
                         let lli = cg1_find_loc(g, nd_sym(a, lhs))
-                        if lli >= 0 && vec_get(g.loc_offs, lli) > 0 {
+                        if lli >= 0 && cg1_in_general(vec_get(g.loc_offs, lli)) {
                             x1_cmp_rr(cb, vec_get(g.loc_offs, lli), roff)
                             return 0
                         }
@@ -1729,6 +1761,15 @@ trusted fn cg1_jcc_false(g: S1Cg, cond: i64) -> i64 {
             cg1_expr(g, nd_a(a, cond))
             x1_test_rr(cb, R_RAX, R_RAX)
             return x1_jcc(cb, 0x85)
+        }
+        if k == ND1_BINOP && (nd_flags(a, cond) & 1) != 0 {
+            // a comparison with NaN is false, which these jumps take as well
+            let op = nd_op(a, cond)
+            if op == TK_LT || op == TK_LE || op == TK_GT || op == TK_GE {
+                cg1_float_then(g, nd_a(a, cond), nd_b(a, cond), 0, 0)
+                if op == TK_LT || op == TK_LE { f_compare(cb, 1, 0) } else { f_compare(cb, 0, 1) }
+                return x1_jcc(cb, if op == TK_LT || op == TK_GT { 0x86 } else { 0x82 })
+            }
         }
         if k == ND1_BINOP && (nd_flags(a, cond) & 1) == 0 {
             let op = nd_op(a, cond)
@@ -2946,7 +2987,7 @@ trusted fn cg1_try_builtin(g: S1Cg, nd: i64) -> i64 {
     return 0
 }
 
-trusted fn cg1_expr(g: S1Cg, nd: i64) -> i64 {
+pub trusted fn cg1_expr(g: S1Cg, nd: i64) -> i64 {
     let m = g.ast.marks
     if !m.on || nd == 0 { return cg1_expr_at(g, nd) }
     let before = m.now
@@ -2999,6 +3040,11 @@ trusted fn cg1_expr_at(g: S1Cg, nd: i64) -> i64 {
     }
     if k == ND1_MOVE || k == ND1_SPLICE { return cg1_expr(g, nd_a(a, nd)) }
     if k == ND1_QUOTE { return cg1_emit_code_node(g, nd_a(a, nd)) }
+    if g.opt_lvl >= 2 && (k == ND1_CALL && nd_klen(a, nd) == 1 && cg1_is_math_call(g, nd) || (k == ND1_UNOP || k == ND1_BINOP) && (nd_flags(a, nd) & 1) != 0 && cg1_is_float(g, nd, g.no_names)) {
+        cg1_float(g, nd, 0)
+        x1_movq_r_xmm(cb, R_RAX, 0)
+        return 0
+    }
     if k == ND1_UNOP {
         cg1_expr(g, nd_a(a, nd))
         if nd_op(a, nd) == TK_MINUS {
@@ -3015,15 +3061,12 @@ trusted fn cg1_expr_at(g: S1Cg, nd: i64) -> i64 {
     if k == ND1_BINOP {
         let op = nd_op(a, nd)
         if (nd_flags(a, nd) & 1) != 0 {
-            if g.opt_lvl >= 2 && cg1_is_simple(g, nd_b(a, nd)) != 0 {
-                cg1_expr(g, nd_a(a, nd))
-                cg1_emit_simple_to(g, nd_b(a, nd), R_RCX)
-            } else {
+            if g.opt_lvl >= 2 { cg1_float_then(g, nd_a(a, nd), nd_b(a, nd), 0, 0) } else {
                 cg1_expr(g, nd_a(a, nd)); x1_push_rax(cb)
                 cg1_expr(g, nd_b(a, nd)); x1_mov_rr(cb, R_RCX, R_RAX); x1_pop_reg(cb, R_RAX)
+                x1_movq_xmm_r(cb, 0, R_RAX)
+                x1_movq_xmm_r(cb, 1, R_RCX)
             }
-            x1_movq_xmm_r(cb, 0, R_RAX)
-            x1_movq_xmm_r(cb, 1, R_RCX)
             if op == TK_PLUS { x1_sd_rr(cb, 0x58, 0, 1); x1_movq_r_xmm(cb, R_RAX, 0); return 0 }
             if op == TK_MINUS { x1_sd_rr(cb, 0x5C, 0, 1); x1_movq_r_xmm(cb, R_RAX, 0); return 0 }
             if op == TK_STAR { x1_sd_rr(cb, 0x59, 0, 1); x1_movq_r_xmm(cb, R_RAX, 0); return 0 }
@@ -3294,6 +3337,8 @@ trusted fn cg1_expr_at(g: S1Cg, nd: i64) -> i64 {
                     }
                     ai += 1
                 }
+                let saves = cg1_saves_floats(g)
+                if saves { f_keep_all(cb, false) }
                 mut pi = 0
                 while pi < na {
                     cg1_expr(g, nd_kid(a, nd, pi))
@@ -3344,6 +3389,7 @@ trusted fn cg1_expr_at(g: S1Cg, nd: i64) -> i64 {
                 if nd_sym2(a, efn) == sym_f64 {
                     x1_movq_r_xmm(cb, R_RAX, 0)
                 }
+                if saves { f_keep_all(cb, true) }
                 return 0
             }
         }
@@ -3652,6 +3698,13 @@ trusted fn cg1_stmt_at(g: S1Cg, nd: i64) -> i64 {
                 vec_push(g.zero_syms, nsm)
             }
         }
+        if g.opt_lvl >= 2 && (ty == 0 || ty == g.sym_f64) && cg1_is_float(g, nd_a(a, nd), g.no_names) {
+            cg1_float(g, nd_a(a, nd), 0)
+            let off = cg1_alloc_loc(g, nd_sym(a, nd), g.sym_f64)
+            if g.inline_depth > 0 { cg1_env_push(g, nd_sym(a, nd), 0, 0) }
+            f_store_place(cb, off, 0)
+            return 0
+        }
         cg1_expr(g, nd_a(a, nd))
         let off = cg1_alloc_loc(g, nd_sym(a, nd), ty)
         if g.inline_depth > 0 { cg1_env_push(g, nd_sym(a, nd), 0, 0) }
@@ -3684,6 +3737,10 @@ trusted fn cg1_stmt_at(g: S1Cg, nd: i64) -> i64 {
                     return 0
                 }
             }
+            if g.opt_lvl >= 2 && (is_flt && op != TK_ASSIGN || op == TK_ASSIGN && cg1_is_float(g, nd_b(a, nd), g.no_names)) {
+                if op == TK_ASSIGN { cg1_float_set(g, nd_b(a, nd), off) } else { cg1_float_add(g, nd_b(a, nd), off, op == TK_PLUS_EQ) }
+                return 0
+            }
             cg1_expr(g, nd_b(a, nd))
             if op == TK_ASSIGN {
                 cg1_store_loc(cb, off, R_RAX)
@@ -3702,6 +3759,7 @@ trusted fn cg1_stmt_at(g: S1Cg, nd: i64) -> i64 {
                 cg1_store_loc(cb, off, R_RAX)
             }
         } else if nd_kind(a, lhs) == ND1_FIELD_GET {
+            if g.opt_lvl >= 2 && op == TK_ASSIGN && cg1_is_float(g, nd_b(a, nd), g.no_names) && cg1_float_to_field(g, lhs, nd_b(a, nd)) { return 0 }
             let th0 = nd_sym2(a, lhs)
             let th = if th0 != 0 { th0 } else { cg1_infer_expr_ty(g, nd_a(a, lhs)) }
             let fo = cg1_field_off(g, th, nd_sym(a, lhs), nd_line(a, lhs))
@@ -4665,7 +4723,8 @@ trusted fn cg1_emit_fn_code(g: S1Cg, fnd: i64) -> i64 {
     while rk < vec_len(g.ra_regs) {
         let soff = cg1_alloc_loc(g, 0, 0)
         vec_set(g.ra_saves, rk, soff)
-        x1_store64(cb, R_RBP, soff, vec_get(g.ra_regs, rk))
+        let reg = vec_get(g.ra_regs, rk)
+        if reg >= XMM_PLACE { f_save(cb, soff, reg) } else { x1_store64(cb, R_RBP, soff, reg) }
         rk += 1
     }
     let param_offs = Vec.zeros(6)
@@ -5114,6 +5173,9 @@ pub trusted fn s1_cg_new(ast: S1Ast, items: ptr, opt_lvl: i64, is_inc: i64) -> S
         bi_ids: bids,
         const_box: alloc(8),
         sym_str_eq: s1_intern(ast.pool, "str_eq"),
+        sym_f64: s1_intern(ast.pool, "f64"),
+        no_names: [],
+        saves_xmm: 0,
         ra_syms: vec_new(),
         ra_regs: vec_new(),
         ra_saves: vec_new(),

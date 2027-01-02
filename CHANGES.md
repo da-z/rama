@@ -2,6 +2,11 @@
 
 Rama is an alpha project: every version can change the language. Updates count up the last number: 0.1.1, 0.1.2, and so on. Each version below lists what is new and, under "Upgrade", what to change in your code. `rama --version` prints the version you have.
 
+## 0.1.16
+
+- **Faster floating-point code (`f64`):** at `-O2` on x86-64, the compiler now keeps up to the 8 most used `f64` variables of each function in floating-point registers (`xmm8` to `xmm15`), also across calls, and computes directly in `xmm0` to `xmm7`. Before, every step went through a general register or memory. These registers are saved around calls to C functions, which may overwrite them, and `@simd fn` saves the ones it uses. On this machine, n-body dropped from 457 ms to 105 ms (`gcc -O2` takes 98 ms), and multiplying two 300 by 300 matrices five times dropped from 302 ms to 107 ms (`gcc -O2` takes 24 ms, so a gap remains). Compiling the compiler itself still takes about 210 ms.
+- **Random tests for floating-point code:** a new generator (`tests/fuzz_floats.py`) ran about 900 random programs mixing `f64` arithmetic, loops, calls, C functions, and `@simd fn`, verifying that `-O0` and `-O2` produce the exact same bits. 60 of those programs are now a permanent part of the test suite.
+
 ## 0.1.15
 
 - **Whole programs compile to WebAssembly (`--target wasm32`):** `rama build --target wasm32 app.rama -o app.wasm` now compiles whole programs to a WebAssembly module with WASI preview 1 (exporting `memory` and `_start`), implemented in `stage1/wasm.rama`, `std/os/wasi.rama`, and `std/plain.rama`. Before, it compiled only straight-line integer code. Hello world is 2,280 bytes, and `-O0` keeps function names in the module. The test suite compares 91 programs (the 51 in `examples/verified` and 40 random ones) against x86-64 under Node's `node:wasi`; other WASI hosts such as `wasmtime` have not been tested yet. Tasks run one after the other when waited on (`ParPool` and `ThreadPool` use one worker, a full `Channel` grows instead of waiting, and a cycle of tasks waiting on each other stops with exit code 107). Out of memory exits with 105, and division by zero or endless recursion ends in a host trap. C libraries (including SQLite), `#gpu_code`, `fact`/`rule`/`query`, `@simd fn`, and quoted code are refused with `unsupported_on_target`.

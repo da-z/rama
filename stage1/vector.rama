@@ -17,6 +17,7 @@
 // Value types
 
 use stage1/codegen
+use stage1/floats
 use stage1/ir
 use stage1/lex
 use stage1/parse
@@ -868,6 +869,9 @@ fn vs_gpr(i: i64) -> i64 {
         8 => R_RBX, 9 => R_R12, 10 => R_R13, 11 => R_R14, _ => R_RBP }
 }
 
+/// The registers 8 to 15 come last, because other functions keep variables there.
+fn vs_vector(i: i64) -> i64 = if i < 8 { i } else if i < 24 { i + 8 } else { i - 16 }
+
 fn vs_allocate(v: S1Simd, fnd: i64) {
     let order: Vec<i64> = []
     for r in 0..v.vty.len() {
@@ -894,7 +898,7 @@ fn vs_allocate(v: S1Simd, fnd: i64) {
             return
         }
         busy[pick] = v.stop[r]
-        v.reg[r] = if v.vty[r] <= VT_F64 { vs_gpr(pick) } else { pick }
+        v.reg[r] = if v.vty[r] <= VT_F64 { vs_gpr(pick) } else { vs_vector(pick) }
     }
 }
 
@@ -960,15 +964,18 @@ trusted fn vs_generate(v: S1Simd) {
     mut uses_vec = false
     for i in 0..v.reg.len() {
         if v.reg[i] < 0 { continue }
-        if v.vty[i] > VT_F64 { uses_vec = true; continue }
-        let r = v.reg[i]
-        if r == R_RBX || r == R_RBP || (r >= R_R12 && r <= R_R14) {
+        let is_vec = v.vty[i] > VT_F64
+        if is_vec { uses_vec = true }
+        let r = if is_vec { XMM_PLACE + v.reg[i] } else { v.reg[i] }
+        if r >= XMM_PLACE + 8 && r < XMM_PLACE + 16 || r == R_RBX || r == R_RBP || (r >= R_R12 && r <= R_R14) {
             mut seen = false
             for s in saved { if s == r { seen = true } }
             if !seen { saved.push(r) }
         }
     }
-    for r in saved { x1_push(cb, r) }
+    for r in saved {
+        if r >= XMM_PLACE { f_place_to_general(cb, R_RAX, r); x1_push(cb, R_RAX) } else { x1_push(cb, r) }
+    }
     mut c = 0
     while c < v.consts.len() {
         let d = v.reg[v.consts[c + 1]]
@@ -1049,7 +1056,11 @@ trusted fn vs_generate(v: S1Simd) {
 trusted fn vs_epilogue(cb: ptr, saved: Vec<i64>, uses_vec: bool) {
     if uses_vec { e3(cb, 0xC5, 0xF8, 0x77) } // vzeroupper
     mut i = saved.len() - 1
-    while i >= 0 { x1_pop(cb, saved[i]); i -= 1 }
+    while i >= 0 {
+        let r = saved[i]
+        if r >= XMM_PLACE { x1_pop(cb, R_RCX); f_general_to_place(cb, r, R_RCX) } else { x1_pop(cb, r) }
+        i -= 1
+    }
     e1(cb, 0xC3)
 }
 

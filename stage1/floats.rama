@@ -1,0 +1,315 @@
+//! Fractions on x86-64: calculations stay in `xmm0` to `xmm7`, and the most used variables of a function live in `xmm8` to
+//! `xmm15`. A function of Rama gives `xmm8` to `xmm15` back as they were, unlike C, so a call of C saves them.
+//!
+//! The place of a variable is a number: below zero a slot of the stack, `XMM_PLACE + n` the register `xmm n`, and else a general
+//! register.
+
+use stage1/codegen
+use stage1/lex
+use stage1/parse
+
+pub const XMM_PLACE = 1000
+const TOO_MANY = 99
+const F_ADD = 0x58
+const F_MUL = 0x59
+const F_SUB = 0x5C
+const F_DIV = 0x5E
+const F_SQRT = 0x51
+const F_LOAD = 0x10
+const F_STORE = 0x11
+
+/// `op` with two registers, such as `addsd`
+trusted fn f_rr(cb: ptr, op: i64, to: i64, from: i64) {
+    e1(cb, 0xF2)
+    if to >= 8 || from >= 8 { e1(cb, rex_b(0, to, 0, from)) }
+    e3(cb, 0x0F, op, 0xC0 | ((to & 7) << 3) | (from & 7))
+}
+
+/// `op` with a register and 8 bytes of memory
+trusted fn f_mem(cb: ptr, op: i64, reg: i64, base: i64, at: i64) {
+    e1(cb, 0xF2)
+    if reg >= 8 || base >= 8 { e1(cb, rex_b(0, reg, 0, base)) }
+    e2(cb, 0x0F, op)
+    x1_mem(cb, reg & 7, base, at)
+}
+
+trusted fn f_copy(cb: ptr, to: i64, from: i64) {
+    if to == from { return }
+    if to >= 8 || from >= 8 { e1(cb, rex_b(0, to, 0, from)) }
+    e3(cb, 0x0F, 0x28, 0xC0 | ((to & 7) << 3) | (from & 7))
+}
+
+/// Compares `xmm a` with `xmm b` and sets the flags as for whole numbers without a sign
+pub trusted fn f_compare(cb: ptr, a: i64, b: i64) { e4(cb, 0x66, 0x0F, 0x2E, 0xC0 | (a << 3) | b) }
+
+trusted fn f_load_place(cb: ptr, to: i64, place: i64) {
+    if place >= XMM_PLACE { f_copy(cb, to, place - XMM_PLACE) }
+    else if place > 0 { x1_movq_xmm_r(cb, to, place) }
+    else { f_mem(cb, F_LOAD, to, R_RBP, place) }
+}
+
+pub trusted fn f_store_place(cb: ptr, place: i64, from: i64) {
+    if place >= XMM_PLACE { f_copy(cb, place - XMM_PLACE, from) }
+    else if place > 0 { x1_movq_r_xmm(cb, place, from) }
+    else { f_mem(cb, F_STORE, from, R_RBP, place) }
+}
+
+/// Saves `xmm8` to `xmm15` on the stack for a call of C, or brings them back
+pub trusted fn f_keep_all(cb: ptr, is_back: bool) {
+    if !is_back { x1_sub_ri(cb, R_RSP, 64) }
+    for i in 0..8 { f_mem(cb, if is_back { F_LOAD } else { F_STORE }, 8 + i, R_RSP, i * 8) }
+    if is_back { x1_add_ri(cb, R_RSP, 64) }
+}
+
+/// The number of the built-in function that this call stands for: `#sqrt(x)`, or `sqrt(x)`, whose body is only that; else 0
+trusted fn f_builtin(g: S1Cg, nd: i64) -> i64 {
+    let a = g.ast
+    if nd_op(a, nd) != 0 || nd_klen(a, nd) != 1 { return 0 }
+    let own = cg1_lookup_bi(g, nd_sym(a, nd))
+    if own != 0 { return own }
+    let id = cg1_find_fn(g, nd_sym(a, nd))
+    if id < 0 { return 0 }
+    let f = vec_get(g.fn_nodes, id)
+    if nd_klen(a, f) != 1 || nd_b(a, f) != 0 || nd_kind(a, nd_a(a, f)) != ND1_BLOCK || nd_klen(a, nd_a(a, f)) != 1 { return 0 }
+    let last = nd_kid(a, nd_a(a, f), 0)
+    if nd_kind(a, last) != ND1_RETURN { return 0 }
+    let call = nd_a(a, last)
+    if call == 0 || nd_kind(a, call) != ND1_CALL || nd_op(a, call) != 0 || nd_klen(a, call) != 1 { return 0 }
+    let given = nd_kid(a, call, 0)
+    if nd_kind(a, given) != ND1_IDENT || nd_sym(a, given) != nd_sym(a, nd_kid(a, f, 0)) { return 0 }
+    return cg1_lookup_bi(g, nd_sym(a, call))
+}
+
+fn f_is_math(op: i64) -> bool = op == TK_PLUS || op == TK_MINUS || op == TK_STAR || op == TK_SLASH
+
+/// Is the value of `nd` certainly a fraction? `known` are variables that are, beside those with a place.
+pub trusted fn cg1_is_float(g: S1Cg, nd: i64, known: Vec<i64>) -> bool {
+    if nd == 0 { return false }
+    let a = g.ast
+    let k = nd_kind(a, nd)
+    if k == ND1_FLOAT { return true }
+    if k == ND1_BINOP { return (nd_flags(a, nd) & 1) != 0 && f_is_math(nd_op(a, nd)) }
+    if k == ND1_UNOP { return (nd_flags(a, nd) & 1) != 0 && nd_op(a, nd) == TK_MINUS }
+    if k == ND1_IDENT && known.len() > 0 { for s in known { if s == nd_sym(a, nd) { return true } } }
+    if k == ND1_CALL {
+        let bid = f_builtin(g, nd)
+        if bid == 34 || bid == 36 || bid == 38 { return true }
+        if bid != 0 { return false }
+    }
+    if k != ND1_IDENT && k != ND1_CALL && k != ND1_FIELD_GET { return false }
+    return cg1_infer_expr_ty(g, nd) == g.sym_f64
+}
+
+/// Is there code for `nd` that uses only general registers and calls nothing?
+trusted fn f_is_whole(g: S1Cg, nd: i64) -> bool {
+    if nd == 0 { return false }
+    let a = g.ast
+    let k = nd_kind(a, nd)
+    if k == ND1_INT || k == ND1_BOOL { return true }
+    if k == ND1_IDENT { return cg1_find_loc(g, nd_sym(a, nd)) >= 0 }
+    if k == ND1_FIELD_GET { return f_is_whole(g, nd_a(a, nd)) }
+    if k == ND1_INDEX { return nd_op(a, nd) != 1 && f_is_whole(g, nd_a(a, nd)) && f_is_whole(g, nd_b(a, nd)) }
+    if k == ND1_BINOP && (nd_flags(a, nd) & 1) == 0 {
+        let op = nd_op(a, nd)
+        return (f_is_math(op) || op == TK_AMP || op == TK_SHL || op == TK_SHR) && f_is_whole(g, nd_a(a, nd)) && f_is_whole(g, nd_b(a, nd))
+    }
+    return k == ND1_CALL && nd_op(a, nd) == 0 && nd_klen(a, nd) == 2 && cg1_lookup_bi(g, nd_sym(a, nd)) == 6 && f_is_whole(g, nd_kid(a, nd, 0)) && f_is_whole(g, nd_kid(a, nd, 1))
+}
+
+/// How many registers the fraction `nd` needs, or `TOO_MANY` when it calls something
+trusted fn f_need(g: S1Cg, nd: i64) -> i64 {
+    if nd == 0 { return TOO_MANY }
+    let a = g.ast
+    let k = nd_kind(a, nd)
+    if k == ND1_FLOAT { return 1 }
+    if k == ND1_UNOP && (nd_flags(a, nd) & 1) != 0 && nd_op(a, nd) == TK_MINUS {
+        let n = f_need(g, nd_a(a, nd))
+        return if n < 2 { 2 } else { n }
+    }
+    if k == ND1_BINOP && (nd_flags(a, nd) & 1) != 0 && f_is_math(nd_op(a, nd)) {
+        let (l, r) = (f_need(g, nd_a(a, nd)), f_need(g, nd_b(a, nd)))
+        return if l > r { l } else if r == TOO_MANY { r } else { r + 1 }
+    }
+    if k == ND1_CALL {
+        let bid = f_builtin(g, nd)
+        if bid == 36 { return f_need(g, nd_kid(a, nd, 0)) }
+        if bid == 34 || bid == 38 { return if f_is_whole(g, nd_kid(a, nd, 0)) { 1 } else { TOO_MANY } }
+    }
+    return if f_is_whole(g, nd) { 1 } else { TOO_MANY }
+}
+
+/// Puts the fraction `nd` into `xmm to`. The registers below it keep their values, for which `f_need` must allow it.
+pub trusted fn cg1_float(g: S1Cg, nd: i64, to: i64) {
+    let cb = g.code
+    let a = g.ast
+    let k = if nd == 0 { 0 } else { nd_kind(a, nd) }
+    if (k == ND1_FLOAT || k == ND1_BINOP || k == ND1_UNOP) && cg1_eval_const_g(g, nd, 0, g.const_box) != 0 {
+        let value = #load64(g.const_box, 0)
+        if value == 0 { e3(cb, 0x0F, 0x57, 0xC0 | (to << 3) | to); return } // xorps
+        x1_mov_ri(cb, R_RAX, value)
+        x1_movq_xmm_r(cb, to, R_RAX)
+        return
+    }
+    if k == ND1_IDENT {
+        let i = cg1_find_loc(g, nd_sym(a, nd))
+        if i >= 0 { f_load_place(cb, to, vec_get(g.loc_offs, i)); return }
+    }
+    if k == ND1_FIELD_GET {
+        let (base, at) = f_field(g, nd)
+        f_mem(cb, F_LOAD, to, base, at)
+        return
+    }
+    if k == ND1_UNOP && (nd_flags(a, nd) & 1) != 0 && nd_op(a, nd) == TK_MINUS {
+        cg1_float(g, nd_a(a, nd), to)
+        x1_mov_ri(cb, R_RAX, 1 << 63)
+        x1_movq_xmm_r(cb, to + 1, R_RAX)
+        e3(cb, 0x0F, 0x57, 0xC0 | (to << 3) | (to + 1))
+        return
+    }
+    if k == ND1_BINOP && (nd_flags(a, nd) & 1) != 0 && f_is_math(nd_op(a, nd)) {
+        let op = match nd_op(a, nd) { TK_PLUS => F_ADD, TK_MINUS => F_SUB, TK_STAR => F_MUL, _ => F_DIV }
+        cg1_float_then(g, nd_a(a, nd), nd_b(a, nd), to, op)
+        return
+    }
+    if k == ND1_CALL {
+        let bid = f_builtin(g, nd)
+        if bid == 36 { cg1_float(g, nd_kid(a, nd, 0), to); f_rr(cb, F_SQRT, to, to); return }
+        if bid == 34 {
+            cg1_expr(g, nd_kid(a, nd, 0))
+            e3(cb, 0x0F, 0x57, 0xC0 | (to << 3) | to) // the processor would wait for the old value
+            x1_cvtsi2sd(cb, to, R_RAX)
+            return
+        }
+        if bid == 38 { cg1_expr(g, nd_kid(a, nd, 0)); x1_movq_xmm_r(cb, to, R_RAX); return }
+    }
+    cg1_expr(g, nd)
+    x1_movq_xmm_r(cb, to, R_RAX)
+}
+
+/// The register and the distance of a field. The register is `rax`, or the one of the variable.
+trusted fn f_field(g: S1Cg, nd: i64) -> (i64, i64) {
+    let a = g.ast
+    let of = nd_a(a, nd)
+    let hint = nd_sym2(a, nd)
+    let at = cg1_field_off(g, if hint != 0 { hint } else { cg1_infer_expr_ty(g, of) }, nd_sym(a, nd), nd_line(a, nd))
+    if nd_kind(a, of) == ND1_IDENT {
+        let i = cg1_find_loc(g, nd_sym(a, of))
+        if i >= 0 && cg1_in_general(vec_get(g.loc_offs, i)) { return (vec_get(g.loc_offs, i), at) }
+    }
+    cg1_expr(g, of)
+    return (R_RAX, at)
+}
+
+/// Puts `left` into `xmm to` and does `op` with `right`. With `op` 0, `right` ends in `xmm to + 1`.
+pub trusted fn cg1_float_then(g: S1Cg, left: i64, right: i64, to: i64, op: i64) {
+    let cb = g.code
+    let a = g.ast
+    let need = f_need(g, right)
+    if to + 1 + need <= 8 {
+        cg1_float(g, left, to)
+        if op != 0 && nd_kind(a, right) == ND1_IDENT {
+            let place = vec_get(g.loc_offs, cg1_find_loc(g, nd_sym(a, right)))
+            if place >= XMM_PLACE { f_rr(cb, op, to, place - XMM_PLACE); return }
+            if place < 0 { f_mem(cb, op, to, R_RBP, place); return }
+        }
+        if op != 0 && nd_kind(a, right) == ND1_FIELD_GET {
+            let (base, at) = f_field(g, right)
+            f_mem(cb, op, to, base, at)
+            return
+        }
+        cg1_float(g, right, to + 1)
+    } else {
+        cg1_float(g, left, to)
+        x1_movq_r_xmm(cb, R_RAX, to)
+        x1_push_rax(cb)
+        cg1_float(g, right, to)
+        f_copy(cb, to + 1, to)
+        x1_pop_reg(cb, R_RAX)
+        x1_movq_xmm_r(cb, to, R_RAX)
+    }
+    if op != 0 { f_rr(cb, op, to, to + 1) }
+}
+
+/// Does this call stand for a built-in function on fractions, such as `sqrt`?
+pub trusted fn cg1_is_math_call(g: S1Cg, nd: i64) -> bool {
+    let bid = f_builtin(g, nd)
+    return bid == 34 || bid == 36 || bid == 38
+}
+
+/// Must calls of C save `xmm8` to `xmm15`? Only when some function keeps variables there.
+pub trusted fn cg1_saves_floats(g: S1Cg) -> bool {
+    if g.opt_lvl < 2 { return false }
+    if g.saves_xmm == 0 {
+        g.saves_xmm = 1
+        let floats: Vec<i64> = []
+        for i in 0..vec_len(g.fn_nodes) {
+            let f = vec_get(g.fn_nodes, i)
+            for p in 0..nd_klen(g.ast, f) { if nd_sym2(g.ast, nd_kid(g.ast, f, p)) == g.sym_f64 { g.saves_xmm = 2 } }
+            cg1_find_floats(g, nd_a(g.ast, f), floats)
+            if floats.len() > 0 { g.saves_xmm = 2; break }
+        }
+    }
+    return g.saves_xmm == 2
+}
+
+/// `=` for a variable at `place`
+pub trusted fn cg1_float_set(g: S1Cg, value: i64, place: i64) {
+    cg1_float(g, value, 0)
+    f_store_place(g.code, place, 0)
+}
+
+/// `+=` and `-=` for a variable at `place`
+pub trusted fn cg1_float_add(g: S1Cg, value: i64, place: i64, is_plus: bool) {
+    let cb = g.code
+    let op = if is_plus { F_ADD } else { F_SUB }
+    cg1_float(g, value, 0)
+    if place >= XMM_PLACE { f_rr(cb, op, place - XMM_PLACE, 0); return }
+    f_load_place(cb, 1, place)
+    f_rr(cb, op, 1, 0)
+    f_store_place(cb, place, 1)
+}
+
+/// `p.x = value`. Returns false when `value` could change which struct `p` is.
+pub trusted fn cg1_float_to_field(g: S1Cg, field: i64, value: i64) -> bool {
+    let a = g.ast
+    let of = nd_a(a, field)
+    if !f_is_whole(g, of) || nd_kind(a, of) != ND1_IDENT && f_need(g, value) == TOO_MANY { return false }
+    cg1_float(g, value, 0)
+    let (base, at) = f_field(g, field)
+    f_mem(g.code, F_STORE, 0, base, at)
+    return true
+}
+
+/// Is this place a general register?
+pub fn cg1_in_general(place: i64) -> bool = place > 0 && place < XMM_PLACE
+
+/// Moves 64 bits between a place and a general register
+pub trusted fn f_place_to_general(cb: ptr, to: i64, place: i64) { x1_movq_r_xmm(cb, to, place - XMM_PLACE) }
+pub trusted fn f_general_to_place(cb: ptr, place: i64, from: i64) { x1_movq_xmm_r(cb, place - XMM_PLACE, from) }
+
+/// Keeps the old value of `xmm8` to `xmm15` at a slot of the stack, and brings it back at the end of the function
+pub trusted fn f_save(cb: ptr, slot: i64, place: i64) { f_mem(cb, F_STORE, place - XMM_PLACE, R_RBP, slot) }
+pub trusted fn f_restore(cb: ptr, place: i64, slot: i64) { f_mem(cb, F_LOAD, place - XMM_PLACE, R_RBP, slot) }
+
+/// Is the variable of this `let` a fraction?
+pub trusted fn cg1_gives_float(g: S1Cg, nd: i64, known: Vec<i64>) -> bool {
+    let ty = nd_sym2(g.ast, nd)
+    return ty == g.sym_f64 || ty == 0 && cg1_is_float(g, nd_a(g.ast, nd), known)
+}
+
+/// The variables in `nd` that are fractions wherever they occur, in the order of their `let`
+pub trusted fn cg1_find_floats(g: S1Cg, nd: i64, known: Vec<i64>) {
+    if nd == 0 { return }
+    let a = g.ast
+    let k = nd_kind(a, nd)
+    if k == ND1_LAMBDA || k == ND1_QUOTE { return }
+    if k == ND1_LET {
+        cg1_find_floats(g, nd_a(a, nd), known)
+        if cg1_gives_float(g, nd, known) { known.push(nd_sym(a, nd)) }
+        return
+    }
+    cg1_find_floats(g, nd_a(a, nd), known)
+    cg1_find_floats(g, nd_b(a, nd), known)
+    cg1_find_floats(g, nd_c(a, nd), known)
+    for i in 0..nd_klen(a, nd) { if i > 0 || nd_kid(a, nd, 0) != nd_a(a, nd) { cg1_find_floats(g, nd_kid(a, nd, i), known) } }
+}

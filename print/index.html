@@ -16,7 +16,7 @@
                     h.classList.remove("sidebar-visible");
                 }
             })();
-            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.8</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
+            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.9</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
 <li class="chapter-item"><a href="/rama/whats-new/">What is new</a></li>
 <li class="chapter-item"><a href="/rama/book/ch00-00-introduction/">Introduction</a></li>
 <li class="chapter-item"><a href="/rama/tutorials/">Tutorials</a></li>
@@ -117,6 +117,22 @@ mkdir -p ~/.local/bin &amp;&amp; ln -s ~/.rama/stage1/rama ~/.local/bin/rama</co
 <hr>
 <h1 id="whats-new-what-is-new"><a class="header" href="#whats-new-what-is-new">What is new</a></h1>
 <p>Rama is an alpha project: every version can change the language. Updates count up the last number: 0.1.1, 0.1.2, and so on. Each version below lists what is new and, under &quot;Upgrade&quot;, what to change in your code. <code>rama --version</code> prints the version you have.</p>
+<h2 id="whats-new-0-1-9"><a class="header" href="#whats-new-0-1-9">0.1.9</a></h2>
+<ul><li><strong><code>@noheap</code>:</strong> a function with this annotation takes no memory, and neither does anything that it calls. The error shows the way: &quot;it calls <code>report</code>, which calls <code>table</code>, which has a new list&quot;. It replaces the extension <code>ext/noheap</code>, which read only the text of a function and missed most cases.</li>
+<li><strong><code>println</code>, <code>clock_ns</code>, and <code>unix_time_sec</code> take no memory:</strong> each call kept 16 bytes for good. <code>@noheap</code> found it. The smallest program went from 2,088 to 2,008 bytes.</li>
+<li><strong>A <code>match</code> covers every value:</strong> <code>match n { 0 =&gt; 1, 1 =&gt; 5 }</code> is an error (<code>non_exhaustive_match</code>) until it has a last arm such as <code>_ =&gt; 0</code>. Before, every other number silently gave 0. Texts and truth values follow the same rule, and so do enums with more than 64 variants.</li>
+<li><strong>A value that you use is always there:</strong> a function with a result has to <code>return</code> on every way (<code>missing_return</code>), an <code>if</code> whose value is used needs an <code>else</code>, a function without a result cannot be used as a value (<code>no_value</code>), and <code>fn f(..) = value</code> needs its type (<code>missing_type</code>). Before, such places gave 0, a null pointer, or whatever a register held.</li>
+<li><strong>A <code>total fn</code> gives at run time what its proofs say:</strong> <code>total fn next(a: i64) -&gt; i64 { let b = a; b + 1 }</code> was proved correctly but returned 0 when the program called it.</li>
+<li><strong><code>ml!</code> is OCaml, and it tells you what it does not know:</strong> the old version dropped type hints, gave 0 for a missing case, and turned words that it did not know into 0. The new one has <code>type</code> (a Rama enum or struct), cases with values and <code>when</code>, records, groups, <code>float</code> with <code>+.</code>, texts with <code>^</code>, <code>List.map</code>, <code>List.filter</code>, <code>List.fold_left</code>, and colors in editors.</li>
+<li><strong><code>x.to_f64()</code> and <code>x.to_i64()</code></strong> work on every number. <code>to_f64</code> of a value that is an <code>f64</code> already is an error; it used to read the bits as a whole number.</li>
+<li>Messages of extensions no longer start with <code>ERR:</code>.</li>
+</ul>
+<h3 id="whats-new-upgrade"><a class="header" href="#whats-new-upgrade">Upgrade</a></h3>
+<ul><li>A <code>match</code> on numbers, texts, or truth values needs a last arm <code>_ =&gt; ..</code>.</li>
+<li>Write <code>return</code> before the last value of a function, or <code>fn name(..) -&gt; T = value</code> when it is the only one. <code>main</code> can still end without <code>return 0</code>.</li>
+<li><code>ml!</code>: comments are <code>(* .. *)</code>, not <code>--</code>. Compare with <code>=</code>, not <code>==</code>. Call a function with <code>f a b</code>, not <code>f(a, b)</code>. <code>let limit = 30</code> is a constant, and a function without parameters is <code>let limit () = 30</code>.</li>
+<li><code>ext/noheap</code> is gone: delete its <code>use</code> line and write <code>@noheap</code> above the function. <code>@checkfree</code> keeps its own meaning, which is that every index is proved.</li>
+</ul>
 <h2 id="whats-new-0-1-8"><a class="header" href="#whats-new-0-1-8">0.1.8</a></h2>
 <ul><li><strong>Conditions are a <code>bool</code>:</strong> <code>if n</code> with a number, <code>if text</code>, and <code>if list</code> do not compile any more, and the error says what to write. Before, <code>0</code> was false, but <code>&quot;&quot;</code> and <code>[]</code> were true, and <code>-0.0</code> was true although it equals <code>0.0</code>. The same holds in <code>match</code> arms with <code>if</code>, in <code>requires</code>, and in <code>ensures</code>. The rule also finds <code>a &amp; b == 0</code>, which compared first. It found such a mistake in <code>std/process</code>: a program that crashed by dividing by zero was reported as finished without an error.</li>
 <li><strong>Is there a value?</strong> <code>if hut { println(hut.name) }</code> works for <code>hut: Hut | Missing</code>, and so do <code>!hut</code>, <code>hut &amp;&amp; hut.price &lt; 30</code>, and <code>if !hut { return }</code>. In both blocks, on the right of <code>&amp;&amp;</code> and <code>||</code>, and after leaving early, the compiler knows what <code>hut</code> is.</li>
@@ -124,7 +140,7 @@ mkdir -p ~/.local/bin &amp;&amp; ln -s ~/.rama/stage1/rama ~/.local/bin/rama</co
 <li><strong>An <code>impl</code> keeps the promise of its <code>proto</code>:</strong> when a method of a <code>proto</code> says <code>needs { Clock }</code>, an <code>impl</code> that also uses the network is an error, even if only its code shows it.</li>
 <li><strong><code>clj!</code>:</strong> in conditions, <code>0</code> and <code>&quot;&quot;</code> are true, as in Clojure. Only <code>false</code> and a missing value are not.</li>
 </ul>
-<h3 id="whats-new-upgrade"><a class="header" href="#whats-new-upgrade">Upgrade</a></h3>
+<h3 id="whats-new-upgrade-2"><a class="header" href="#whats-new-upgrade-2">Upgrade</a></h3>
 <ul><li><code>ext/blood_traits</code> is gone: delete its <code>use</code> line. The compiler checks the same: a missing method is <code>missing_method</code>, and needing more than the <code>proto</code> allows is <code>extra_need</code>.</li>
 <li><code>n += 1.5</code> for a whole number <code>n</code>, and <code>x += 1</code> for a fraction <code>x</code>, are errors. Before, they gave wrong numbers. Write <code>x += 1.0</code>.</li>
 <li>Conditions: write <code>n != 0</code> for <code>n</code>, <code>!text.is_empty()</code> for <code>text</code>, <code>list.len() &gt; 0</code> for <code>list</code>, and <code>(a &amp; b) == 0</code> for <code>a &amp; b == 0</code>.</li>
@@ -136,7 +152,7 @@ mkdir -p ~/.local/bin &amp;&amp; ln -s ~/.rama/stage1/rama ~/.local/bin/rama</co
 <li><strong><code>std/deflate</code>:</strong> <code>deflate</code> and <code>inflate</code>, the compression of gzip, zlib, and PNG, written in Rama. Packing runs at about 75 MB/s, unpacking at 400 MB/s.</li>
 <li><strong>Book:</strong> code in headings has the font and size of the heading, and only its own color.</li>
 </ul>
-<h3 id="whats-new-upgrade-2"><a class="header" href="#whats-new-upgrade-2">Upgrade</a></h3>
+<h3 id="whats-new-upgrade-3"><a class="header" href="#whats-new-upgrade-3">Upgrade</a></h3>
 <ul><li><code>#gpu_code()</code> gives a <code>PackedFile</code> instead of a text. <code>gpu.load(#gpu_code())</code> stays as it is. To see the text, add <code>use std/deflate</code> and write <code>#gpu_code().text()</code>.</li>
 </ul>
 <h2 id="whats-new-0-1-6"><a class="header" href="#whats-new-0-1-6">0.1.6</a></h2>
@@ -632,7 +648,7 @@ rama run
 <p>The file holds a few constants:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">const</span> <span class="tok-ty">NAME</span> = <span class="tok-str">&quot;huts&quot;</span>
 <span class="tok-kw">const</span> <span class="tok-ty">VERSION</span> = <span class="tok-str">&quot;0.1.0&quot;</span>
-<span class="tok-kw">const</span> <span class="tok-ty">RAMA</span> = <span class="tok-str">&quot;0.1.8&quot;</span>
+<span class="tok-kw">const</span> <span class="tok-ty">RAMA</span> = <span class="tok-str">&quot;0.1.9&quot;</span>
 </code></pre></div>
 <div class="table-wrapper"><table><thead><tr><th>Constant</th><th>Meaning</th></tr></thead><tbody><tr><td><code>NAME</code></td><td>The name of the program in <code>build/</code>. Without it, the name of the folder</td></tr>
 <tr><td><code>VERSION</code></td><td>The version of your program</td></tr>
@@ -1062,8 +1078,23 @@ count += <span class="tok-num">1</span>
 <span class="guide"> </span>   <span class="tok-kw">return</span> sum
 }
 </code></pre></div>
-<h2 id="ch03-03-regions-zero-heap-discipline-with-ext-noheap0-1-0"><a class="header" href="#ch03-03-regions-zero-heap-discipline-with-ext-noheap0-1-0">Zero-heap discipline with <code>ext/noheap@0.1.0</code></a></h2>
-<p>When writing real-time loops or hot kernels that must never touch the heap, import <code>use ext/noheap@0.1.0</code> and mark functions <code>checkfree fn</code>. The extension verifies at compile time that no heap allocation, such as <code>#alloc</code>, <code>[]</code>, or <code>[]</code>, appears inside the function body. See the <a href="/rama/extensions/noheap/">ext/noheap@0.1.0 live documentation</a> for examples and formal proofs.</p>
+<h2 id="ch03-03-regions-functions-that-take-no-memory"><a class="header" href="#ch03-03-regions-functions-that-take-no-memory">Functions that take no memory</a></h2>
+<p>In a loop that has to answer on time, taking memory can cost more than the work itself. <code>@noheap</code> promises that a function takes none:</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-attr">@noheap</span>
+<span class="tok-kw">fn</span> mix(out: <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">f64</span>&gt;, voice: <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">f64</span>&gt;, volume: <span class="tok-ty">f64</span>) {
+<span class="guide"> </span>   <span class="tok-kw">for</span> i <span class="tok-kw">in</span> <span class="tok-num">0</span>..min(out.len(), voice.len()) { out[i] = out[i] + voice[i] * volume }
+}
+
+<span class="tok-kw">test</span> <span class="tok-str">&quot;mix&quot;</span> {
+<span class="guide"> </span>   <span class="tok-kw">let</span> out = [<span class="tok-num">0.5</span>, <span class="tok-num">0.25</span>]
+<span class="guide"> </span>   mix(out, [<span class="tok-num">1.0</span>, <span class="tok-num">1.0</span>], <span class="tok-num">0.5</span>)
+<span class="guide"> </span>   assert_eq(out, [<span class="tok-num">1.0</span>, <span class="tok-num">0.75</span>])
+}
+</code></pre></div>
+<p>The compiler follows every call, also into functions of extensions. The message shows the way to the place:</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">text</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-text">error[takes_memory]: `mix` promises `@noheap`, but it calls `report`, which calls `table`, which has a new list
+</code></pre></div>
+<p>New lists, texts, structs, and values of several types take memory, and so does <code>push</code>, because a list can get longer. C code and functions in variables are refused, since the compiler cannot look into them. Pass lists that have room already, as <code>mix</code> does.</p>
 <hr>
 <h1 id="ch03-04-borrow-checker-compared-with-the-borrow-checker-of-rust"><a class="header" href="#ch03-04-borrow-checker-compared-with-the-borrow-checker-of-rust">Compared with the borrow checker of Rust</a></h1>
 <p>Rust proves at compile time that no reference outlives its data and that two threads never change the same value by accident. The price is annotations. Rama has no borrow checker of this kind and no lifetime annotations. Its code is shorter, and today it also checks less.</p>
@@ -1684,8 +1715,7 @@ rama build --target spirv kernel.rama -o kernel.spv
 <tr><td><a href="/rama/extensions/xml/"><code>ext/xml@0.1.0</code></a></td><td><code>xml!</code> / <code>xml_str!</code> / <code>xml_query!</code></td><td>Quasi-quoted XML DSL with <code>{expr}</code> auto-escaping, fragments, DOM, and XPath-like queries</td></tr>
 <tr><td><a href="/rama/extensions/json/"><code>ext/json@0.1.0</code></a></td><td><code>json!</code> / <code>jq!</code></td><td>JSON for your own types, and JSON built and queried with Rama expressions</td></tr>
 <tr><td><a href="/rama/extensions/clj/"><code>ext/clj@0.1.0</code></a></td><td><code>clj!</code></td><td>Clojure functions in a Rama file: <code>defn</code>, <code>let</code>, <code>loop</code>, <code>-&gt;&gt;</code>, <code>map</code>, <code>filter</code>, <code>reduce</code></td></tr>
-<tr><td><a href="/rama/extensions/ml/"><code>ext/ml@0.1.0</code></a></td><td><code>ml!</code></td><td>OCaml / Haskell functional dialect (<code>let rec</code>, <code>match ... with</code>, `</td><td>&gt;`)</td></tr>
-<tr><td><a href="/rama/extensions/noheap/"><code>ext/noheap@0.1.0</code></a></td><td><code>ext_check</code></td><td>Zero-heap discipline inside <code>checkfree fn</code></td></tr>
+<tr><td><a href="/rama/extensions/ml/"><code>ext/ml@0.1.0</code></a></td><td><code>ml!</code></td><td>OCaml: functions, types with cases, records, <code>match</code>, and `</td><td>&gt;`</td></tr>
 </tbody></table></div>
 <hr>
 <h1 id="ext-flow-ext-flow0-1-0-data-streams-in-one-loop-in-parallel-and-event-logs"><a class="header" href="#ext-flow-ext-flow0-1-0-data-streams-in-one-loop-in-parallel-and-event-logs"><code>ext/flow@0.1.0</code> — data streams in one loop, in parallel, and event logs</a></h1>
@@ -2587,8 +2617,7 @@ rama build --static huts.rama -o huts
 <ul><li><a href="/rama/extensions/xml/">ext/xml@0.1.0: Quasi-quoted XML DSL, auto-escaping <code>xml_str!</code>, and <code>xml_query!</code></a></li>
 <li><a href="/rama/extensions/json/">ext/json@0.1.0: JSON for your own types, <code>json!</code>, and <code>jq!</code></a></li>
 <li><a href="/rama/extensions/clj/">ext/clj@0.1.0: Clojure in Rama</a></li>
-<li><a href="/rama/extensions/ml/">ext/ml@0.1.0: OCaml and Haskell ML dialect</a></li>
-<li><a href="/rama/extensions/noheap/">ext/noheap@0.1.0: Zero-heap <code>checkfree fn</code> verifier</a></li>
+<li><a href="/rama/extensions/ml/">ext/ml@0.1.0: OCaml in Rama</a></li>
 </ul>
 <h2 id="ch07-06-data-and-languages-polyglot-single-file-interop"><a class="header" href="#ch07-06-data-and-languages-polyglot-single-file-interop">Polyglot single-file interop</a></h2>
 <p>Extensions can be imported together inside one <code>.rama</code> source file:</p>
@@ -2670,7 +2699,7 @@ rama build --static huts.rama -o huts
 <div class="table-wrapper"><table><thead><tr><th>Directory</th><th>Contents</th></tr></thead><tbody><tr><td><code>stage0/</code></td><td>Small C compiler that only builds <code>stage1/</code></td></tr>
 <tr><td><code>stage1/</code></td><td>Self-hosted pure-Rama compiler, formatter, profiler, LSP, and <code>rama doc</code></td></tr>
 <tr><td><code>std/</code></td><td>Zero-libc standard library (<code>prelude</code>, <code>sys</code>, <code>encoding</code>, <code>math</code>, <code>linalg</code>, <code>sync</code>, <code>stm</code>, <code>pds</code>, <code>gpu</code>, <code>cli</code>, <code>clock</code>)</td></tr>
-<tr><td><code>ext/</code></td><td>17 self-documenting versioned pure-Rama extensions (<code>flow</code>, <code>atelier</code>, <code>prover</code>, <code>sql</code>, <code>html</code>, <code>haml</code>, <code>pug</code>, <code>xml</code>, <code>json</code>, <code>clj</code>, <code>ml</code>, <code>noheap</code>)</td></tr>
+<tr><td><code>ext/</code></td><td>16 self-documenting versioned pure-Rama extensions (<code>flow</code>, <code>atelier</code>, <code>prover</code>, <code>sql</code>, <code>html</code>, <code>haml</code>, <code>pug</code>, <code>xml</code>, <code>json</code>, <code>clj</code>, <code>ml</code>)</td></tr>
 <tr><td><code>tools/</code></td><td>Independent <code>rama_core.rama</code> proof rechecker, <code>spec_fuzz.rama</code> mutation auditor, and <code>syntax_gen.rama</code> editor grammar generator</td></tr>
 <tr><td><code>spec/</code> &amp; <code>spec-self/</code></td><td>Literate language specification, canonical proofs, and 109-theorem self-hosted QTT metatheory</td></tr>
 <tr><td><code>examples/tutorials/</code></td><td>Runnable companion programs for the Tutorials section (<code>database_access</code>, <code>web_service</code>)</td></tr>
@@ -2743,6 +2772,7 @@ rama build --static huts.rama -o huts
 <div class="table-wrapper"><table><thead><tr><th>Annotation</th><th>What it promises or changes</th></tr></thead><tbody><tr><td><code>@safe</code></td><td>Slices cannot outlive their vector or survive a resize. See <a href="/rama/book/ch03-02-safe-and-trusted/">Safe slices</a></td></tr>
 <tr><td><code>@pure</code></td><td>The function has no side effects, needs no capabilities, and calls no C code</td></tr>
 <tr><td><code>@checkfree</code></td><td>Every array access is proved in bounds at compile time, so no runtime checks are needed</td></tr>
+<tr><td><code>@noheap</code></td><td>The function takes no memory, and neither does anything it calls. See <a href="/rama/book/ch03-03-regions/">Without new memory</a></td></tr>
 <tr><td><code>@abortfree</code></td><td>The function cannot stop the program through a failed assertion, contract, or division</td></tr>
 <tr><td><code>@simd</code></td><td>The function works on vectors (<code>f32x16</code>, <code>i32x16</code>, <code>u8x64</code>, <code>i8x64</code>) and keeps every value in a register; AVX-512 on x86-64</td></tr>
 <tr><td><code>@opaque</code></td><td>Proofs do not look inside the function unless they unfold it by name</td></tr>

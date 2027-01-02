@@ -67,11 +67,12 @@
 <li class="chapter-item"><a href="/rama/extensions/atelier/"><strong>7.2.</strong> ext/atelier@0.1.0: Vector graphics</a></li>
 <li class="chapter-item"><a href="/rama/extensions/sql/"><strong>7.3.</strong> ext/sql@0.1.0: SQL for any database</a></li>
 <li class="chapter-item"><a href="/rama/extensions/sqlite/"><strong>7.4.</strong> ext/sqlite@0.1.0: SQLite</a></li>
-<li class="chapter-item"><a href="/rama/extensions/html/"><strong>7.5.</strong> ext/html@0.1.0: HTML5 DSL (on xml!)</a></li>
-<li class="chapter-item"><a href="/rama/extensions/haml/"><strong>7.6.</strong> ext/haml@0.1.0: HTML as an outline (Haml)</a></li>
-<li class="chapter-item"><a href="/rama/extensions/pug/"><strong>7.7.</strong> ext/pug@0.1.0: HTML as an outline (Pug)</a></li>
-<li class="chapter-item"><a href="/rama/extensions/prover/"><strong>7.8.</strong> ext/prover@0.1.0: Cubical prover</a></li>
-<li class="chapter-item"><a href="/rama/book/ch07-06-data-and-languages/"><strong>7.9.</strong> XML, JSON, Clojure, ML &amp; checkers</a></li>
+<li class="chapter-item"><a href="/rama/extensions/postgres/"><strong>7.5.</strong> ext/postgres@0.1.0: PostgreSQL</a></li>
+<li class="chapter-item"><a href="/rama/extensions/html/"><strong>7.6.</strong> ext/html@0.1.0: HTML5 DSL (on xml!)</a></li>
+<li class="chapter-item"><a href="/rama/extensions/haml/"><strong>7.7.</strong> ext/haml@0.1.0: HTML as an outline (Haml)</a></li>
+<li class="chapter-item"><a href="/rama/extensions/pug/"><strong>7.8.</strong> ext/pug@0.1.0: HTML as an outline (Pug)</a></li>
+<li class="chapter-item"><a href="/rama/extensions/prover/"><strong>7.9.</strong> ext/prover@0.1.0: Cubical prover</a></li>
+<li class="chapter-item"><a href="/rama/book/ch07-06-data-and-languages/"><strong>7.10.</strong> XML, JSON, Clojure, ML &amp; checkers</a></li>
 </ol></li>
 <li class="chapter-item"><a href="/rama/book/ch08-00-rama-web/"><strong>8.</strong> Building web services with rama-web</a></li>
 <li class="part-title">Appendices</li>
@@ -147,6 +148,8 @@
 <li><strong><code>rama-git</code></strong> reads branches from <code>packed-refs</code>, stages a deleted file with <code>add</code>, and refuses a commit without changes and files behind a linked folder.</li>
 <li><strong>Names are checked:</strong> calling a function that does not exist, calling a function of another file that is not <code>pub</code>, and defining the same name twice in one file are errors in <code>rama check</code>.</li>
 <li><strong>SQL for any database:</strong> <code>ext/sql</code> checks the SQL, and each database has its own extension with a dialect and a driver, <code>ext/sqlite</code> first. <code>sql!</code> now knows joins, subqueries, <code>WITH</code>, <code>CASE</code>, <code>GROUP BY</code>, window functions, <code>ON CONFLICT</code>, and <code>RETURNING</code>, and <code>$price</code> takes its type from the column.</li>
+<li><strong>PostgreSQL:</strong> <code>use ext/postgres@0.1.0</code> and <code>postgres_open(&quot;postgres://user:password@localhost/huts&quot;)</code>. The driver is written in Rama and needs no library.</li>
+<li><strong><code>std/hash</code>:</strong> SHA-256, HMAC, and PBKDF2.</li>
 <li><strong>Several requirements for a type:</strong> <code>fn both&lt;T: Show + Size&gt;(x: T)</code>.</li>
 <li><strong>Unused names</strong> are reported, unless they start with <code>_</code>.</li>
 </ul>
@@ -155,6 +158,8 @@
 <tr><td><code>&quot;\d&quot;</code></td><td><code>&quot;\\d&quot;</code>, or <code>r&quot;\d&quot;</code></td></tr>
 <tr><td><code>fn helper()</code> used in another file</td><td><code>pub fn helper()</code></td></tr>
 <tr><td><code>$n + 1:INT</code> in <code>sql!</code></td><td><code>$(n + 1)</code></td></tr>
+<tr><td>The ID of a new row as the result of <code>sql!(db) { INSERT .. }</code></td><td><code>RETURNING id</code> in the <code>INSERT</code>, and <code>rows[0].col(0)</code>. The result of a block is now always how many rows changed</td></tr>
+<tr><td><code>use apps/web/jwt</code> for <code>sha256</code> and <code>hmac_sha256</code></td><td><code>use std/hash</code></td></tr>
 <tr><td><code>Vec.new()</code></td><td><code>[]</code>, with a type where the compiler asks for one</td></tr>
 <tr><td><code>Vec.new(100)</code></td><td><code>Vec&lt;i64&gt;.with_cap(100)</code></td></tr>
 <tr><td><code>Bytes</code></td><td><code>Vec&lt;u8&gt;</code></td></tr>
@@ -317,11 +322,11 @@ file ./hello
 <span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-mac">sql!</span>(db) {
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">CREATE</span> <span class="tok-kw">TABLE</span> hut (
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   id <span class="tok-ty">INTEGER</span> <span class="tok-kw">PRIMARY</span> <span class="tok-kw">KEY</span> <span class="tok-kw">AUTOINCREMENT</span>,
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   name <span class="tok-ty">TEXT</span> <span class="tok-kw">NOT</span> <span class="tok-kw">NULL</span>,
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span> <span class="tok-kw">NOT</span> <span class="tok-kw">NULL</span>,
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   area <span class="tok-ty">TEXT</span> <span class="tok-kw">NOT</span> <span class="tok-kw">NULL</span>,
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   price <span class="tok-ty">REAL</span> <span class="tok-kw">NOT</span> <span class="tok-kw">NULL</span>
 <span class="guide"> </span>   <span class="guide"> </span>   );
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">INSERT</span> <span class="tok-kw">INTO</span> hut (name, area, price) <span class="tok-kw">VALUES</span>
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">INSERT</span> <span class="tok-kw">INTO</span> hut (<span class="tok-ty">name</span>, area, price) <span class="tok-kw">VALUES</span>
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   (<span class="tok-str">&#39;Falcon Hut&#39;</span>, <span class="tok-str">&#39;North Ridge&#39;</span>, <span class="tok-num">34.5</span>),
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   (<span class="tok-str">&#39;Cloud Hut&#39;</span>, <span class="tok-str">&#39;North Ridge&#39;</span>, <span class="tok-num">41.0</span>),
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   (<span class="tok-str">&#39;Reed Hut&#39;</span>, <span class="tok-str">&#39;Lake Valley&#39;</span>, <span class="tok-num">28.0</span>),
@@ -335,8 +340,8 @@ file ./hello
 <h2 id="tutorial-database-access-find-the-huts-of-an-area"><a class="header" href="#tutorial-database-access-find-the-huts-of-an-area">Find the huts of an area</a></h2>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">fn</span> huts_in(db: <span class="tok-ty">SqliteDb</span>, area: <span class="tok-ty">str</span>) -&gt; <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">Hut</span>&gt; {
 <span class="guide"> </span>   <span class="tok-kw">let</span> rows = <span class="tok-mac">sql!</span>(db) {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, name <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> id, name, area, price <span class="tok-kw">FROM</span> hut
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> id, <span class="tok-ty">name</span>, area, price <span class="tok-kw">FROM</span> hut
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">WHERE</span> area = <span class="tok-attr">$area</span>
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">ORDER</span> <span class="tok-kw">BY</span> price;
 <span class="guide"> </span>   }
@@ -350,31 +355,32 @@ file ./hello
 <h2 id="tutorial-database-access-find-one-hut"><a class="header" href="#tutorial-database-access-find-one-hut">Find one hut</a></h2>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">fn</span> find_hut(db: <span class="tok-ty">SqliteDb</span>, id: <span class="tok-ty">i64</span>) -&gt; <span class="tok-ty">HutLookup</span> {
 <span class="guide"> </span>   <span class="tok-kw">let</span> rows = <span class="tok-mac">sql!</span>(db) {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, name <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> id, name, area, price <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> id = <span class="tok-attr">$id</span>;
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> id, <span class="tok-ty">name</span>, area, price <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> id = <span class="tok-attr">$id</span>;
 <span class="guide"> </span>   }
 <span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-kw">if</span> rows.len() == <span class="tok-num">0</span> { <span class="tok-ty">NotFound</span> } <span class="tok-kw">else</span> { <span class="tok-ty">Found</span>(<span class="tok-ty">Hut</span>.from_row(rows[<span class="tok-num">0</span>])) }
 }
 </code></pre></div>
 <h2 id="tutorial-database-access-add-a-hut"><a class="header" href="#tutorial-database-access-add-a-hut">Add a hut</a></h2>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">fn</span> add_hut(db: <span class="tok-ty">SqliteDb</span>, name: <span class="tok-ty">str</span>, area: <span class="tok-ty">str</span>, price: <span class="tok-ty">f64</span>) -&gt; <span class="tok-ty">i64</span> {
-<span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-mac">sql!</span>(db) {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, name <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">INSERT</span> <span class="tok-kw">INTO</span> hut (name, area, price) <span class="tok-kw">VALUES</span> (<span class="tok-attr">$name</span>, <span class="tok-attr">$area</span>, <span class="tok-attr">$price</span>);
+<span class="guide"> </span>   <span class="tok-kw">let</span> rows = <span class="tok-mac">sql!</span>(db) {
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">INSERT</span> <span class="tok-kw">INTO</span> hut (<span class="tok-ty">name</span>, area, price) <span class="tok-kw">VALUES</span> (<span class="tok-attr">$name</span>, <span class="tok-attr">$area</span>, <span class="tok-attr">$price</span>) <span class="tok-kw">RETURNING</span> id;
 <span class="guide"> </span>   }
+<span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-kw">if</span> rows.len() == <span class="tok-num">0</span> { -<span class="tok-num">1</span> } <span class="tok-kw">else</span> { rows[<span class="tok-num">0</span>].col(<span class="tok-num">0</span>).to_int() }
 }
 </code></pre></div>
-<p>A block that ends in <code>INSERT</code> returns the number of the new row. After <code>UPDATE</code> and <code>DELETE</code> it returns how many rows changed.</p>
+<p><code>RETURNING id</code> makes the <code>INSERT</code> return the number that the database chose for the new row. Without it, a block that ends in <code>INSERT</code>, <code>UPDATE</code>, or <code>DELETE</code> returns how many rows changed.</p>
 <h2 id="tutorial-database-access-save-several-changes-together"><a class="header" href="#tutorial-database-access-save-several-changes-together">Save several changes together</a></h2>
 <p>A new area should appear with all of its huts or not at all. <code>db.begin()</code> starts a transaction that can hold many blocks and any Rama code between them:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">fn</span> open_area(db: <span class="tok-ty">SqliteDb</span>, area: <span class="tok-ty">str</span>, names: <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">str</span>&gt;) -&gt; <span class="tok-ty">i64</span> {
 <span class="guide"> </span>   <span class="tok-kw">with</span> db.begin() <span class="tok-kw">as</span> tx {
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">for</span> name <span class="tok-kw">in</span> names {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> id = <span class="tok-mac">sql!</span>(tx) {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, name <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">INSERT</span> <span class="tok-kw">INTO</span> hut (name, area, price) <span class="tok-kw">VALUES</span> (<span class="tok-attr">$name</span>, <span class="tok-attr">$area</span>, <span class="tok-num">25.0</span>);
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> added = <span class="tok-mac">sql!</span>(tx) {
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">INSERT</span> <span class="tok-kw">INTO</span> hut (<span class="tok-ty">name</span>, area, price) <span class="tok-kw">VALUES</span> (<span class="tok-attr">$name</span>, <span class="tok-attr">$area</span>, <span class="tok-num">25.0</span>);
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   }
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">if</span> id &lt; <span class="tok-num">0</span> { <span class="tok-kw">return</span> id } <span class="tok-com">// nothing is saved</span>
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">if</span> added &lt; <span class="tok-num">0</span> { <span class="tok-kw">return</span> added } <span class="tok-com">// nothing is saved</span>
 <span class="guide"> </span>   <span class="guide"> </span>   }
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">return</span> tx.commit()
 <span class="guide"> </span>   }
@@ -427,8 +433,8 @@ The injection attempt found 0 huts
 <h2 id="tutorial-database-access-make-a-mistake"><a class="header" href="#tutorial-database-access-make-a-mistake">Make a mistake</a></h2>
 <p>Compare the number of a hut with its area:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">let</span> rows = <span class="tok-mac">sql!</span>(db) {
-<span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, name <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
-<span class="guide"> </span>   <span class="tok-kw">SELECT</span> name <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> id = area;
+<span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
+<span class="guide"> </span>   <span class="tok-kw">SELECT</span> <span class="tok-ty">name</span> <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> id = area;
 }
 </code></pre></div>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">text</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-text">error[dsl_error]: sql!: `id` is INT, and `area` is TEXT: they cannot be compared
@@ -437,8 +443,8 @@ The injection attempt found 0 huts
 <h2 id="tutorial-database-access-keep-a-query-for-later"><a class="header" href="#tutorial-database-access-keep-a-query-for-later">Keep a query for later</a></h2>
 <p><code>sql!(db)</code> runs its block at once. Without a database, <code>sql!</code> returns the checked query as a value:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">let</span> cheap = <span class="tok-mac">sql!</span> {
-<span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, name <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
-<span class="guide"> </span>   <span class="tok-kw">SELECT</span> name <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> price &lt; <span class="tok-attr">$limit</span>;
+<span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
+<span class="guide"> </span>   <span class="tok-kw">SELECT</span> <span class="tok-ty">name</span> <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> price &lt; <span class="tok-attr">$limit</span>;
 }
 println(cheap.to_str())    <span class="tok-com">// SELECT name FROM hut WHERE price &lt; ?1</span>
 <span class="tok-kw">let</span> rows = db.query(cheap)
@@ -1539,6 +1545,7 @@ rama build --target spirv kernel.rama -o kernel.spv
 <tr><td><a href="/rama/extensions/prover/"><code>ext/prover@0.1.0</code></a></td><td><code>cubical!</code></td><td>De Morgan interval lattice, <code>PathEq</code>, algebraic path normalizer, zero-trust theorem elaborator</td></tr>
 <tr><td><a href="/rama/extensions/sql/"><code>ext/sql@0.1.0</code></a></td><td><code>sql!(db)</code> / <code>sql!</code></td><td>SQL that the compiler checks, for code that works with any database</td></tr>
 <tr><td><a href="/rama/extensions/sqlite/"><code>ext/sqlite@0.1.0</code></a></td><td><code>sql!(db)</code> / <code>sql!</code></td><td>The same with the dialect and the driver of SQLite, and <code>with db.begin() as tx</code> transactions</td></tr>
+<tr><td><a href="/rama/extensions/postgres/"><code>ext/postgres@0.1.0</code></a></td><td><code>sql!(db)</code> / <code>sql!</code></td><td>PostgreSQL: its dialect, and a driver in Rama that needs no library</td></tr>
 <tr><td><a href="/rama/extensions/html/"><code>ext/html@0.1.0</code></a></td><td><code>html!</code> / <code>html_into!</code></td><td>HTML with checked tags, automatic escaping, and <code>for</code>, <code>if</code>, and <code>match</code> inside of the markup</td></tr>
 <tr><td><a href="/rama/extensions/haml/"><code>ext/haml@0.1.0</code></a></td><td><code>haml!</code> / <code>haml_into!</code></td><td>The same checks for templates in the style of Ruby's Haml</td></tr>
 <tr><td><a href="/rama/extensions/pug/"><code>ext/pug@0.1.0</code></a></td><td><code>pug!</code> / <code>pug_into!</code></td><td>The same checks for templates in the style of Pug</td></tr>
@@ -1846,6 +1853,7 @@ rama build --target spirv kernel.rama -o kernel.spv
 <p><code>sql!(db) { .. }</code> is SQL inside of Rama. The compiler knows the tables and columns, finds mistakes before the program exists, and passes values separately from the text, so input from outside never becomes SQL.</p>
 <p>Each database has an extension of its own, with its dialect and its driver:</p>
 <div class="table-wrapper"><table><thead><tr><th>Extension</th><th>Database</th><th>Opens with</th></tr></thead><tbody><tr><td><code>ext/sqlite@0.1.0</code></td><td>SQLite</td><td><code>sqlite_open(&quot;huts.db&quot;)</code></td></tr>
+<tr><td><code>ext/postgres@0.1.0</code></td><td>PostgreSQL</td><td><code>postgres_open(&quot;postgres://user:password@localhost/huts&quot;)</code></td></tr>
 </tbody></table></div>
 <p>Import the one of your database, and <code>sql!</code> knows its types, functions, and statements. This extension, <code>ext/sql</code>, is for code that runs on any of them: it accepts only what all databases know and lets each driver write it in its own way.</p>
 <h2 id="ext-sql-writing-sql"><a class="header" href="#ext-sql-writing-sql">Writing SQL</a></h2>
@@ -1856,7 +1864,7 @@ rama build --target spirv kernel.rama -o kernel.spv
 <tr><td><code>$(price + 1)</code></td><td>The value of any Rama expression</td></tr>
 <tr><td><code>$price:REAL</code></td><td>The same with a type, where its place does not show one</td></tr>
 </tbody></table></div>
-<p>A block that ends in a <code>SELECT</code>, or in a statement with <code>RETURNING</code>, gives a <code>Vec&lt;SqlRow&gt;</code>. Any other block gives a whole number: the ID of a new row, or how many rows changed. A negative number is an error, and <code>db.error()</code> tells what happened.</p>
+<p>A block that ends in a <code>SELECT</code>, or in a statement with <code>RETURNING</code>, gives a <code>Vec&lt;SqlRow&gt;</code>. Any other block gives a whole number: how many rows its last statement changed. A negative number is an error, and <code>db.error()</code> tells what happened.</p>
 <p>The compiler checks the names of tables and columns, also through joins, subqueries, and <code>WITH</code>; the types of all values and comparisons; the number of values in an <code>INSERT</code>, and that no <code>NOT NULL</code> column is missing; and the names of functions and types.</p>
 <h2 id="ext-sql-examples"><a class="header" href="#ext-sql-examples">Examples</a></h2>
 <h3 id="ext-sql-code-for-any-database"><a class="header" href="#ext-sql-code-for-any-database">Code for Any Database</a></h3>
@@ -1865,8 +1873,8 @@ rama build --target spirv kernel.rama -o kernel.spv
 
 <span class="tok-kw">fn</span> cheapest&lt;<span class="tok-ty">D</span>: <span class="tok-ty">SqlDb</span>&gt;(db: <span class="tok-ty">D</span>, area: <span class="tok-ty">str</span>, count: <span class="tok-ty">i64</span>) -&gt; <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">str</span>&gt; {
 <span class="guide"> </span>   <span class="tok-kw">let</span> rows = <span class="tok-mac">sql!</span>(db) {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, name <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> name <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> area = <span class="tok-attr">$area</span> <span class="tok-kw">ORDER</span> <span class="tok-kw">BY</span> price <span class="tok-kw">LIMIT</span> <span class="tok-attr">$count</span>;
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> <span class="tok-ty">name</span> <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> area = <span class="tok-attr">$area</span> <span class="tok-kw">ORDER</span> <span class="tok-kw">BY</span> price <span class="tok-kw">LIMIT</span> <span class="tok-attr">$count</span>;
 <span class="guide"> </span>   }
 <span class="guide"> </span>   <span class="tok-kw">return</span> rows.map(|row| row.col(<span class="tok-num">0</span>))
 }
@@ -1876,8 +1884,8 @@ rama build --target spirv kernel.rama -o kernel.spv
 
 <span class="tok-kw">fn</span> by_area(area: <span class="tok-ty">str</span>) -&gt; <span class="tok-ty">SqlQuery</span> {
 <span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-mac">sql!</span> {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, name <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>);
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> name <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> area = <span class="tok-attr">$area</span>;
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>);
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> <span class="tok-ty">name</span> <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> area = <span class="tok-attr">$area</span>;
 <span class="guide"> </span>   }
 }
 
@@ -1891,8 +1899,8 @@ rama build --target spirv kernel.rama -o kernel.spv
 
 <span class="tok-kw">fn</span> rejected&lt;<span class="tok-ty">D</span>: <span class="tok-ty">SqlDb</span>&gt;(db: <span class="tok-ty">D</span>, name: <span class="tok-ty">str</span>) -&gt; <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">SqlRow</span>&gt; {
 <span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-mac">sql!</span>(db) {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, name <span class="tok-ty">TEXT</span>);
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> name <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> id = <span class="tok-attr">$name:TEXT</span>;
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span>);
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> <span class="tok-ty">name</span> <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> id = <span class="tok-attr">$name:TEXT</span>;
 <span class="guide"> </span>   }
 }
 </code></pre></div>
@@ -1915,6 +1923,7 @@ rama build --target spirv kernel.rama -o kernel.spv
 <p><code>sql!(db) { .. }</code> with the dialect of SQLite, and a driver on top of <code>libsqlite3.so.0</code>. See <code>ext/sql</code> for how to write SQL in Rama; this page shows what belongs to SQLite.</p>
 <ul><li><strong>Opening:</strong> <code>sqlite_open(&quot;huts.db&quot;)</code> opens a file, and <code>sqlite_open(&quot;:memory:&quot;)</code> a database that lives as long as the program. After a failure, <code>db.error()</code> is not empty.</li>
 <li><strong>All or nothing:</strong> a block runs completely or changes nothing, and <code>with db.begin() as tx { .. }</code> does the same for several blocks.</li>
+<li><strong>New IDs:</strong> <code>INSERT .. RETURNING id</code> gives the ID of a new row; <code>db.exec</code> returns how many rows changed.</li>
 <li><strong>Types:</strong> <code>INT</code> and its relatives are whole numbers, <code>REAL</code> has fractions, <code>TEXT</code> is text, and <code>BOOLEAN</code> is the whole number 0 or 1. Any other word is accepted as a type, as SQLite does.</li>
 <li><strong>Only in SQLite:</strong> <code>RETURNING</code>, <code>ON CONFLICT .. DO UPDATE</code>, <code>INSERT OR IGNORE</code>, <code>REPLACE INTO</code>, <code>||</code>, <code>PRAGMA</code>, and functions such as <code>GROUP_CONCAT</code> and <code>JSON_EXTRACT</code>.</li>
 </ul>
@@ -1925,14 +1934,14 @@ rama build --target spirv kernel.rama -o kernel.spv
 <span class="tok-kw">fn</span> demo() -&gt; <span class="tok-ty">str</span> {
 <span class="guide"> </span>   <span class="tok-kw">with</span> sqlite_open(<span class="tok-str">&quot;:memory:&quot;</span>) <span class="tok-kw">as</span> db {
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> added = <span class="tok-mac">sql!</span>(db) {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">CREATE</span> <span class="tok-kw">TABLE</span> hut (id <span class="tok-ty">INTEGER</span> <span class="tok-kw">PRIMARY</span> <span class="tok-kw">KEY</span>, name <span class="tok-ty">TEXT</span> <span class="tok-kw">NOT</span> <span class="tok-kw">NULL</span>, price <span class="tok-ty">REAL</span> <span class="tok-kw">NOT</span> <span class="tok-kw">NULL</span>);
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">INSERT</span> <span class="tok-kw">INTO</span> hut (name, price) <span class="tok-kw">VALUES</span> (<span class="tok-str">&#39;Falcon Hut&#39;</span>, <span class="tok-num">34.5</span>), (<span class="tok-str">&#39;Reed Hut&#39;</span>, <span class="tok-num">28.0</span>);
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">CREATE</span> <span class="tok-kw">TABLE</span> hut (id <span class="tok-ty">INTEGER</span> <span class="tok-kw">PRIMARY</span> <span class="tok-kw">KEY</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span> <span class="tok-kw">NOT</span> <span class="tok-kw">NULL</span>, price <span class="tok-ty">REAL</span> <span class="tok-kw">NOT</span> <span class="tok-kw">NULL</span>);
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">INSERT</span> <span class="tok-kw">INTO</span> hut (<span class="tok-ty">name</span>, price) <span class="tok-kw">VALUES</span> (<span class="tok-str">&#39;Falcon Hut&#39;</span>, <span class="tok-num">34.5</span>), (<span class="tok-str">&#39;Reed Hut&#39;</span>, <span class="tok-num">28.0</span>);
 <span class="guide"> </span>   <span class="guide"> </span>   }
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">if</span> added &lt; <span class="tok-num">0</span> { <span class="tok-kw">return</span> db.error() }
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> limit = <span class="tok-num">20.0</span>
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> rows = <span class="tok-mac">sql!</span>(db) {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, name <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> name <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> price &lt; <span class="tok-attr">$limit</span>;
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> <span class="tok-ty">name</span> <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> price &lt; <span class="tok-attr">$limit</span>;
 <span class="guide"> </span>   <span class="guide"> </span>   }
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">return</span> rows[<span class="tok-num">0</span>].col(<span class="tok-num">0</span>)
 <span class="guide"> </span>   }
@@ -1963,11 +1972,11 @@ rama build --target spirv kernel.rama -o kernel.spv
 
 <span class="tok-kw">fn</span> guests_per_hut(db: <span class="tok-ty">SqliteDb</span>, least: <span class="tok-ty">i64</span>) -&gt; <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">SqlRow</span>&gt; {
 <span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-mac">sql!</span>(db) {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, name <span class="tok-ty">TEXT</span>);
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span>);
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> stay (hut_id <span class="tok-ty">INT</span>, guest <span class="tok-ty">TEXT</span>, nights <span class="tok-ty">INT</span>);
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> hut.name, COUNT(*) <span class="tok-kw">AS</span> guests, SUM(nights) <span class="tok-kw">AS</span> nights
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> hut.<span class="tok-ty">name</span>, COUNT(*) <span class="tok-kw">AS</span> guests, SUM(nights) <span class="tok-kw">AS</span> nights
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">FROM</span> hut <span class="tok-kw">LEFT</span> <span class="tok-kw">JOIN</span> stay <span class="tok-kw">ON</span> stay.hut_id = hut.id
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">GROUP</span> <span class="tok-kw">BY</span> hut.name
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">GROUP</span> <span class="tok-kw">BY</span> hut.<span class="tok-ty">name</span>
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">HAVING</span> COUNT(*) &gt;= <span class="tok-attr">$least</span>
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">ORDER</span> <span class="tok-kw">BY</span> nights <span class="tok-kw">DESC</span>;
 <span class="guide"> </span>   }
@@ -2008,7 +2017,7 @@ rama build --target spirv kernel.rama -o kernel.spv
 <h3 id="ext-sqlite-fn-sqlite-rundb-sqlitedb-q-sqlquery-rows-vecsqlrow-i64"><a class="header" href="#ext-sqlite-fn-sqlite-rundb-sqlitedb-q-sqlquery-rows-vecsqlrow-i64"><code>fn sqlite_run(db: SqliteDb, q: SqlQuery, rows: Vec&lt;SqlRow&gt;) -&gt; i64</code></a></h3>
 <p>Runs a script so that it either completes or changes nothing. A savepoint makes this work both on its own and inside an open transaction. A single statement is already atomic.</p>
 <h3 id="ext-sqlite-fn-execself-q-sqlquery-i64-sqlite-runself-q"><a class="header" href="#ext-sqlite-fn-execself-q-sqlquery-i64-sqlite-runself-q"><code>fn exec(self, q: SqlQuery) -&gt; i64 = sqlite_run(self, q, [])</code></a></h3>
-<p>Runs a script atomically. Returns the last statement's result, or a negative error code.</p>
+<p>Runs a script atomically. Returns how many rows its last statement changed, or a negative error code.</p>
 <h3 id="ext-sqlite-fn-queryself-q-sqlquery-vecsqlrow"><a class="header" href="#ext-sqlite-fn-queryself-q-sqlquery-vecsqlrow"><code>fn query(self, q: SqlQuery) -&gt; Vec&lt;SqlRow&gt;</code></a></h3>
 <p>Runs a script atomically and returns the rows of its <code>SELECT</code>. On failure the result is empty and <code>error()</code> is not.</p>
 <h3 id="ext-sqlite-fn-errorself-str"><a class="header" href="#ext-sqlite-fn-errorself-str"><code>fn error(self) -&gt; str</code></a></h3>
@@ -2029,6 +2038,95 @@ rama build --target spirv kernel.rama -o kernel.spv
 <p>Saves the transaction. Returns <code>0</code>, or a negative error code after rolling back.</p>
 <h3 id="ext-sqlite-pub-fn-closeself-i64-2"><a class="header" href="#ext-sqlite-pub-fn-closeself-i64-2"><code>pub fn close(self) -&gt; i64</code></a></h3>
 <p>Rolls back unless <code>commit()</code> succeeded. <code>with</code> calls this on every exit.</p>
+<hr>
+<h1 id="ext-postgres-ext-postgres0-1-0-postgresql"><a class="header" href="#ext-postgres-ext-postgres0-1-0-postgresql">ext/postgres@0.1.0: PostgreSQL</a></h1>
+<p><code>sql!(db) { .. }</code> with the dialect of PostgreSQL, and a driver that speaks its network protocol directly. It needs no library on the system. See <code>ext/sql</code> for how to write SQL in Rama; this page shows what belongs to PostgreSQL.</p>
+<ul><li><strong>Opening:</strong> <code>postgres_open(&quot;postgres://user:password@localhost:5432/huts&quot;)</code>. After a failure, <code>db.error()</code> is not empty. A password is sent only as proof that both sides know it (SCRAM-SHA-256).</li>
+<li><strong>All or nothing:</strong> a block travels to the server in one message and runs completely or changes nothing. <code>with db.begin() as tx { .. }</code> does the same for several blocks.</li>
+<li><strong>Results:</strong> <code>db.exec</code> returns how many rows changed; <code>RETURNING id</code> gives the ID of a new row. A truth value reads as <code>1</code> or <code>0</code>, as with other databases.</li>
+<li><strong>Failures:</strong> <code>db.error()</code> is the message for people, and <code>db.code</code> is the code of PostgreSQL for programs, such as <code>23505</code> for a value that exists already.</li>
+<li><strong>Only in PostgreSQL:</strong> <code>ILIKE</code>, <code>x::INT</code>, <code>DISTINCT ON</code>, <code>FILTER</code>, the JSON operators <code>-&gt;</code>, <code>-&gt;&gt;</code>, and <code>@&gt;</code>, <code>generate_series(..)</code> in <code>FROM</code>, and functions such as <code>DATE_TRUNC</code>, <code>STRING_AGG</code>, and <code>TO_CHAR</code>.</li>
+</ul>
+<p>The connection is not encrypted yet. Use it on the same machine, in a private network, or through a tunnel. An address that asks for encryption, as with <code>?sslmode=require</code>, is refused.</p>
+<h2 id="ext-postgres-examples"><a class="header" href="#ext-postgres-examples">Examples</a></h2>
+<h3 id="ext-postgres-open-add-a-row-and-read-it"><a class="header" href="#ext-postgres-open-add-a-row-and-read-it">Open, Add a Row, and Read It</a></h3>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">use</span> ext/postgres@<span class="tok-num">0.1.0</span>
+
+<span class="tok-kw">fn</span> add_hut(db: <span class="tok-ty">PostgresDb</span>, name: <span class="tok-ty">str</span>, price: <span class="tok-ty">f64</span>) -&gt; <span class="tok-ty">i64</span> {
+<span class="guide"> </span>   <span class="tok-kw">let</span> rows = <span class="tok-mac">sql!</span>(db) {
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">CREATE</span> <span class="tok-kw">TABLE</span> <span class="tok-kw">IF</span> <span class="tok-kw">NOT</span> <span class="tok-kw">EXISTS</span> hut (id <span class="tok-kw">SERIAL</span> <span class="tok-kw">PRIMARY</span> <span class="tok-kw">KEY</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span> <span class="tok-kw">NOT</span> <span class="tok-kw">NULL</span>, price <span class="tok-ty">NUMERIC</span>);
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">INSERT</span> <span class="tok-kw">INTO</span> hut (<span class="tok-ty">name</span>, price) <span class="tok-kw">VALUES</span> (<span class="tok-attr">$name</span>, <span class="tok-attr">$price</span>) <span class="tok-kw">RETURNING</span> id;
+<span class="guide"> </span>   }
+<span class="guide"> </span>   <span class="tok-kw">if</span> db.error() != <span class="tok-str">&quot;&quot;</span> { <span class="tok-kw">return</span> -<span class="tok-num">1</span> }
+<span class="guide"> </span>   <span class="tok-kw">return</span> rows[<span class="tok-num">0</span>].col(<span class="tok-num">0</span>).to_int()
+}
+
+<span class="tok-kw">fn</span> main() {
+<span class="guide"> </span>   <span class="tok-kw">with</span> postgres_open(<span class="tok-str">&quot;postgres://guide:secret@localhost/huts&quot;</span>) <span class="tok-kw">as</span> db {
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> id = add_hut(db, <span class="tok-str">&quot;Falcon Hut&quot;</span>, <span class="tok-num">34.5</span>)
+<span class="guide"> </span>   <span class="guide"> </span>   println(<span class="tok-kw">if</span> db.error() != <span class="tok-str">&quot;&quot;</span> { db.error() } <span class="tok-kw">else</span> { <span class="tok-str">f&quot;The new hut has the number {id}&quot;</span> })
+<span class="guide"> </span>   }
+}
+</code></pre></div>
+<h3 id="ext-postgres-several-blocks-in-one-transaction"><a class="header" href="#ext-postgres-several-blocks-in-one-transaction">Several Blocks in One Transaction</a></h3>
+<p>Without <code>tx.commit()</code>, everything in the <code>with</code> block is undone, also after an early <code>return</code>.</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">use</span> ext/postgres@<span class="tok-num">0.1.0</span>
+
+<span class="tok-kw">fn</span> move_guests(db: <span class="tok-ty">PostgresDb</span>, from: <span class="tok-ty">i64</span>, to: <span class="tok-ty">i64</span>, count: <span class="tok-ty">i64</span>) -&gt; <span class="tok-ty">i64</span> {
+<span class="guide"> </span>   <span class="tok-kw">with</span> db.begin() <span class="tok-kw">as</span> tx {
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> free = <span class="tok-mac">sql!</span>(tx) {
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, beds <span class="tok-ty">INT</span>);
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">UPDATE</span> hut <span class="tok-kw">SET</span> beds = beds - <span class="tok-attr">$count</span> <span class="tok-kw">WHERE</span> id = <span class="tok-attr">$to</span> <span class="tok-kw">AND</span> beds &gt;= <span class="tok-attr">$count</span>;
+<span class="guide"> </span>   <span class="guide"> </span>   }
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">if</span> free != <span class="tok-num">1</span> { <span class="tok-kw">return</span> -<span class="tok-num">1</span> }
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-mac">sql!</span>(tx) { <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, beds <span class="tok-ty">INT</span>); <span class="tok-kw">UPDATE</span> hut <span class="tok-kw">SET</span> beds = beds + <span class="tok-attr">$count</span> <span class="tok-kw">WHERE</span> id = <span class="tok-attr">$from</span>; }
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">return</span> tx.commit()
+<span class="guide"> </span>   }
+}
+</code></pre></div>
+<h3 id="ext-postgres-json-and-groups"><a class="header" href="#ext-postgres-json-and-groups">JSON and Groups</a></h3>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">use</span> ext/postgres@<span class="tok-num">0.1.0</span>
+
+<span class="tok-kw">fn</span> by_color(db: <span class="tok-ty">PostgresDb</span>, since: <span class="tok-ty">str</span>) -&gt; <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">SqlRow</span>&gt; {
+<span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-mac">sql!</span>(db) {
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (<span class="tok-ty">name</span> <span class="tok-ty">TEXT</span>, details <span class="tok-ty">JSONB</span>, opened <span class="tok-ty">DATE</span>);
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> details -&gt;&gt; <span class="tok-str">&#39;color&#39;</span> <span class="tok-kw">AS</span> color, COUNT(*) <span class="tok-kw">AS</span> huts, STRING_AGG(<span class="tok-ty">name</span>, <span class="tok-str">&#39;, &#39;</span> <span class="tok-kw">ORDER</span> <span class="tok-kw">BY</span> <span class="tok-ty">name</span>) <span class="tok-kw">AS</span> names
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">FROM</span> hut
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">WHERE</span> opened &gt;= <span class="tok-attr">$since</span>
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">GROUP</span> <span class="tok-kw">BY</span> details -&gt;&gt; <span class="tok-str">&#39;color&#39;</span>
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">ORDER</span> <span class="tok-kw">BY</span> huts <span class="tok-kw">DESC</span>;
+<span class="guide"> </span>   }
+}
+</code></pre></div>
+<h3 id="ext-postgres-pub-proto-postgressql"><a class="header" href="#ext-postgres-pub-proto-postgressql"><code>pub proto PostgresSql { }</code></a></h3>
+<p>Marks the types that understand the SQL of PostgreSQL. <code>sql!</code> of this extension runs only on them.</p>
+<h2 id="ext-postgres-the-driver"><a class="header" href="#ext-postgres-the-driver">The Driver</a></h2>
+<h3 id="ext-postgres-pub-struct-postgresdb"><a class="header" href="#ext-postgres-pub-struct-postgresdb"><code>pub struct PostgresDb</code></a></h3>
+<p>An open connection to PostgreSQL. <code>fd</code> is <code>-1</code> when opening failed, after <code>close()</code>, and when the connection is lost.</p>
+<h3 id="ext-postgres-pub-struct-postgrestx-pub-db-postgresdb-pub-active-bool"><a class="header" href="#ext-postgres-pub-struct-postgrestx-pub-db-postgresdb-pub-active-bool"><code>pub struct PostgresTx { pub db: PostgresDb, pub active: bool }</code></a></h3>
+<p>An open transaction. Closing it undoes everything unless <code>commit()</code> succeeded.</p>
+<h3 id="ext-postgres-pub-fn-postgres-openurl-str-postgresdb"><a class="header" href="#ext-postgres-pub-fn-postgres-openurl-str-postgresdb"><code>pub fn postgres_open(url: str) -&gt; PostgresDb</code></a></h3>
+<p>Connects to the server at <code>url</code>, as in <code>postgres://user:password@localhost:5432/database</code>.</p>
+<h3 id="ext-postgres-fn-execself-q-sqlquery-i64-run-scriptself-q"><a class="header" href="#ext-postgres-fn-execself-q-sqlquery-i64-run-scriptself-q"><code>fn exec(self, q: SqlQuery) -&gt; i64 = run_script(self, q, [])</code></a></h3>
+<p>Runs a script completely or not at all. Returns how many rows its last statement changed, or a negative number.</p>
+<h3 id="ext-postgres-fn-queryself-q-sqlquery-vecsqlrow"><a class="header" href="#ext-postgres-fn-queryself-q-sqlquery-vecsqlrow"><code>fn query(self, q: SqlQuery) -&gt; Vec&lt;SqlRow&gt;</code></a></h3>
+<p>Runs a script completely or not at all and returns the rows of its <code>SELECT</code>. On failure the result is empty and <code>error()</code> is not.</p>
+<h3 id="ext-postgres-fn-errorself-str"><a class="header" href="#ext-postgres-fn-errorself-str"><code>fn error(self) -&gt; str</code></a></h3>
+<p>Returns the message of the last failed operation, or <code>&quot;&quot;</code> after a success.</p>
+<h3 id="ext-postgres-pub-fn-beginself-postgrestx"><a class="header" href="#ext-postgres-pub-fn-beginself-postgrestx"><code>pub fn begin(self) -&gt; PostgresTx</code></a></h3>
+<p>Starts a transaction for use with <code>with db.begin() as tx { ... }</code>. Transactions do not nest: a second <code>begin()</code> returns an inactive transaction whose operations all fail.</p>
+<h3 id="ext-postgres-pub-fn-closeself-i64"><a class="header" href="#ext-postgres-pub-fn-closeself-i64"><code>pub fn close(self) -&gt; i64</code></a></h3>
+<p>Closes the connection, undoing any open transaction. Closing twice is harmless.</p>
+<h3 id="ext-postgres-fn-execself-q-sqlquery-i64"><a class="header" href="#ext-postgres-fn-execself-q-sqlquery-i64"><code>fn exec(self, q: SqlQuery) -&gt; i64</code></a></h3>
+<p>Runs a script inside this transaction. A failed script is undone; earlier ones are kept.</p>
+<h3 id="ext-postgres-fn-queryself-q-sqlquery-vecsqlrow-2"><a class="header" href="#ext-postgres-fn-queryself-q-sqlquery-vecsqlrow-2"><code>fn query(self, q: SqlQuery) -&gt; Vec&lt;SqlRow&gt;</code></a></h3>
+<p>Runs a script inside this transaction and returns the rows of its <code>SELECT</code>.</p>
+<h3 id="ext-postgres-fn-errorself-str-self-db-error"><a class="header" href="#ext-postgres-fn-errorself-str-self-db-error"><code>fn error(self) -&gt; str = self.db.error()</code></a></h3>
+<p>Returns the message of the last failed operation.</p>
+<h3 id="ext-postgres-pub-fn-commitself-i64"><a class="header" href="#ext-postgres-pub-fn-commitself-i64"><code>pub fn commit(self) -&gt; i64</code></a></h3>
+<p>Saves the transaction. Returns <code>0</code>, or a negative number when nothing was saved.</p>
+<h3 id="ext-postgres-pub-fn-closeself-i64-2"><a class="header" href="#ext-postgres-pub-fn-closeself-i64-2"><code>pub fn close(self) -&gt; i64</code></a></h3>
+<p>Undoes everything unless <code>commit()</code> succeeded. <code>with</code> calls this on every exit.</p>
 <hr>
 <h1 id="ext-html-ext-html0-1-0-compile-time-validated-auto-escaped-html5-dsl-built-on-ext-xml0-1-0"><a class="header" href="#ext-html-ext-html0-1-0-compile-time-validated-auto-escaped-html5-dsl-built-on-ext-xml0-1-0">ext/html@0.1.0 — Compile-time validated, auto-escaped HTML5 DSL built on <code>ext/xml@0.1.0</code></a></h1>
 <p><code>ext/html@0.1.0</code> adds JSX-style HTML5 authoring on top of the shared quasi-quotation engine in <code>ext/xml/0.1.0/xml_core.rama</code>. Every <code>html! { ... }</code> and <code>html_into!(buf) { ... }</code> block is checked for tag balance, attribute uniqueness, and HTML5 void-element rules at compile time, auto-escapes <code>{expr}</code> splices, guards URL attributes against <code>javascript:</code> and <code>data:</code> schemes, and lowers directly to <code>Vec&lt;u8&gt;</code> streaming calls (or a single constant string when static).</p>

@@ -67,11 +67,12 @@
 <li class="chapter-item"><a href="/rama/extensions/atelier/"><strong>7.2.</strong> ext/atelier@0.1.0: Vector graphics</a></li>
 <li class="chapter-item"><a href="/rama/extensions/sql/" class="active" aria-current="page"><strong>7.3.</strong> ext/sql@0.1.0: SQL for any database</a></li>
 <li class="chapter-item"><a href="/rama/extensions/sqlite/"><strong>7.4.</strong> ext/sqlite@0.1.0: SQLite</a></li>
-<li class="chapter-item"><a href="/rama/extensions/html/"><strong>7.5.</strong> ext/html@0.1.0: HTML5 DSL (on xml!)</a></li>
-<li class="chapter-item"><a href="/rama/extensions/haml/"><strong>7.6.</strong> ext/haml@0.1.0: HTML as an outline (Haml)</a></li>
-<li class="chapter-item"><a href="/rama/extensions/pug/"><strong>7.7.</strong> ext/pug@0.1.0: HTML as an outline (Pug)</a></li>
-<li class="chapter-item"><a href="/rama/extensions/prover/"><strong>7.8.</strong> ext/prover@0.1.0: Cubical prover</a></li>
-<li class="chapter-item"><a href="/rama/book/ch07-06-data-and-languages/"><strong>7.9.</strong> XML, JSON, Clojure, ML &amp; checkers</a></li>
+<li class="chapter-item"><a href="/rama/extensions/postgres/"><strong>7.5.</strong> ext/postgres@0.1.0: PostgreSQL</a></li>
+<li class="chapter-item"><a href="/rama/extensions/html/"><strong>7.6.</strong> ext/html@0.1.0: HTML5 DSL (on xml!)</a></li>
+<li class="chapter-item"><a href="/rama/extensions/haml/"><strong>7.7.</strong> ext/haml@0.1.0: HTML as an outline (Haml)</a></li>
+<li class="chapter-item"><a href="/rama/extensions/pug/"><strong>7.8.</strong> ext/pug@0.1.0: HTML as an outline (Pug)</a></li>
+<li class="chapter-item"><a href="/rama/extensions/prover/"><strong>7.9.</strong> ext/prover@0.1.0: Cubical prover</a></li>
+<li class="chapter-item"><a href="/rama/book/ch07-06-data-and-languages/"><strong>7.10.</strong> XML, JSON, Clojure, ML &amp; checkers</a></li>
 </ol></li>
 <li class="chapter-item"><a href="/rama/book/ch08-00-rama-web/"><strong>8.</strong> Building web services with rama-web</a></li>
 <li class="part-title">Appendices</li>
@@ -82,6 +83,7 @@
 <p><code>sql!(db) { .. }</code> is SQL inside of Rama. The compiler knows the tables and columns, finds mistakes before the program exists, and passes values separately from the text, so input from outside never becomes SQL.</p>
 <p>Each database has an extension of its own, with its dialect and its driver:</p>
 <div class="table-wrapper"><table><thead><tr><th>Extension</th><th>Database</th><th>Opens with</th></tr></thead><tbody><tr><td><code>ext/sqlite@0.1.0</code></td><td>SQLite</td><td><code>sqlite_open(&quot;huts.db&quot;)</code></td></tr>
+<tr><td><code>ext/postgres@0.1.0</code></td><td>PostgreSQL</td><td><code>postgres_open(&quot;postgres://user:password@localhost/huts&quot;)</code></td></tr>
 </tbody></table></div>
 <p>Import the one of your database, and <code>sql!</code> knows its types, functions, and statements. This extension, <code>ext/sql</code>, is for code that runs on any of them: it accepts only what all databases know and lets each driver write it in its own way.</p>
 <h2 id="writing-sql"><a class="header" href="#writing-sql">Writing SQL</a></h2>
@@ -92,7 +94,7 @@
 <tr><td><code>$(price + 1)</code></td><td>The value of any Rama expression</td></tr>
 <tr><td><code>$price:REAL</code></td><td>The same with a type, where its place does not show one</td></tr>
 </tbody></table></div>
-<p>A block that ends in a <code>SELECT</code>, or in a statement with <code>RETURNING</code>, gives a <code>Vec&lt;SqlRow&gt;</code>. Any other block gives a whole number: the ID of a new row, or how many rows changed. A negative number is an error, and <code>db.error()</code> tells what happened.</p>
+<p>A block that ends in a <code>SELECT</code>, or in a statement with <code>RETURNING</code>, gives a <code>Vec&lt;SqlRow&gt;</code>. Any other block gives a whole number: how many rows its last statement changed. A negative number is an error, and <code>db.error()</code> tells what happened.</p>
 <p>The compiler checks the names of tables and columns, also through joins, subqueries, and <code>WITH</code>; the types of all values and comparisons; the number of values in an <code>INSERT</code>, and that no <code>NOT NULL</code> column is missing; and the names of functions and types.</p>
 <h2 id="examples"><a class="header" href="#examples">Examples</a></h2>
 <h3 id="code-for-any-database"><a class="header" href="#code-for-any-database">Code for Any Database</a></h3>
@@ -101,8 +103,8 @@
 
 <span class="tok-kw">fn</span> cheapest&lt;<span class="tok-ty">D</span>: <span class="tok-ty">SqlDb</span>&gt;(db: <span class="tok-ty">D</span>, area: <span class="tok-ty">str</span>, count: <span class="tok-ty">i64</span>) -&gt; <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">str</span>&gt; {
 <span class="guide"> </span>   <span class="tok-kw">let</span> rows = <span class="tok-mac">sql!</span>(db) {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, name <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> name <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> area = <span class="tok-attr">$area</span> <span class="tok-kw">ORDER</span> <span class="tok-kw">BY</span> price <span class="tok-kw">LIMIT</span> <span class="tok-attr">$count</span>;
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> <span class="tok-ty">name</span> <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> area = <span class="tok-attr">$area</span> <span class="tok-kw">ORDER</span> <span class="tok-kw">BY</span> price <span class="tok-kw">LIMIT</span> <span class="tok-attr">$count</span>;
 <span class="guide"> </span>   }
 <span class="guide"> </span>   <span class="tok-kw">return</span> rows.map(|row| row.col(<span class="tok-num">0</span>))
 }
@@ -112,8 +114,8 @@
 
 <span class="tok-kw">fn</span> by_area(area: <span class="tok-ty">str</span>) -&gt; <span class="tok-ty">SqlQuery</span> {
 <span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-mac">sql!</span> {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, name <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>);
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> name <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> area = <span class="tok-attr">$area</span>;
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>);
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> <span class="tok-ty">name</span> <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> area = <span class="tok-attr">$area</span>;
 <span class="guide"> </span>   }
 }
 
@@ -127,8 +129,8 @@
 
 <span class="tok-kw">fn</span> rejected&lt;<span class="tok-ty">D</span>: <span class="tok-ty">SqlDb</span>&gt;(db: <span class="tok-ty">D</span>, name: <span class="tok-ty">str</span>) -&gt; <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">SqlRow</span>&gt; {
 <span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-mac">sql!</span>(db) {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, name <span class="tok-ty">TEXT</span>);
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> name <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> id = <span class="tok-attr">$name:TEXT</span>;
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span>);
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> <span class="tok-ty">name</span> <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> id = <span class="tok-attr">$name:TEXT</span>;
 <span class="guide"> </span>   }
 }
 </code></pre></div>

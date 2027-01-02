@@ -16,7 +16,7 @@
                     h.classList.remove("sidebar-visible");
                 }
             })();
-            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.10</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
+            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.11</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
 <li class="chapter-item"><a href="/rama/whats-new/">What is new</a></li>
 <li class="chapter-item"><a href="/rama/book/ch00-00-introduction/">Introduction</a></li>
 <li class="chapter-item"><a href="/rama/tutorials/">Tutorials</a></li>
@@ -85,6 +85,7 @@
 <li><strong>All or nothing:</strong> a block runs completely or changes nothing, and <code>with db.begin() as tx { .. }</code> does the same for several blocks.</li>
 <li><strong>New IDs:</strong> <code>INSERT .. RETURNING id</code> gives the ID of a new row; <code>db.exec</code> returns how many rows changed.</li>
 <li><strong>Types:</strong> <code>INT</code> and its relatives are whole numbers, <code>REAL</code> has fractions, <code>TEXT</code> is text, and <code>BOOLEAN</code> is the whole number 0 or 1. Any other word is accepted as a type, as SQLite does.</li>
+<li><strong>Tables:</strong> mark structs with <code>@sql.Table</code> (the prefix stays <code>@sql.</code>, even with <code>use ext/sqlite@0.1.0 as db</code>, because <code>ext/sql</code> declares it). In SQLite, <code>id INT PRIMARY KEY</code> can still hold <code>NULL</code>; only <code>INTEGER PRIMARY KEY</code> cannot.</li>
 <li><strong>Only in SQLite:</strong> <code>RETURNING</code>, <code>ON CONFLICT .. DO UPDATE</code>, <code>INSERT OR IGNORE</code>, <code>REPLACE INTO</code>, <code>||</code>, <code>PRAGMA</code>, and functions such as <code>GROUP_CONCAT</code> and <code>JSON_EXTRACT</code>.</li>
 </ul>
 <h2 id="sqlite-inside-the-program"><a class="header" href="#sqlite-inside-the-program">SQLite Inside the Program</a></h2>
@@ -97,6 +98,9 @@ rama build --static huts.rama -o huts
 <h3 id="create-fill-and-query-a-table"><a class="header" href="#create-fill-and-query-a-table">Create, Fill, and Query a Table</a></h3>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">use</span> ext/sqlite@<span class="tok-num">0.1.0</span>
 
+<span class="tok-attr">@sql.Table</span>
+<span class="tok-kw">struct</span> <span class="tok-ty">Hut</span> { id: <span class="tok-ty">i64</span>, name: <span class="tok-ty">str</span>, price: <span class="tok-ty">f64</span> }
+
 <span class="tok-kw">fn</span> demo() -&gt; <span class="tok-ty">str</span> {
 <span class="guide"> </span>   <span class="tok-kw">with</span> sqlite_open(<span class="tok-str">&quot;:memory:&quot;</span>) <span class="tok-kw">as</span> db {
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> added = <span class="tok-mac">sql!</span>(db) {
@@ -104,12 +108,11 @@ rama build --static huts.rama -o huts
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">INSERT</span> <span class="tok-kw">INTO</span> hut (<span class="tok-ty">name</span>, price) <span class="tok-kw">VALUES</span> (<span class="tok-str">&#39;Falcon Hut&#39;</span>, <span class="tok-num">34.5</span>), (<span class="tok-str">&#39;Reed Hut&#39;</span>, <span class="tok-num">28.0</span>);
 <span class="guide"> </span>   <span class="guide"> </span>   }
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">if</span> added &lt; <span class="tok-num">0</span> { <span class="tok-kw">return</span> db.error() }
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> limit = <span class="tok-num">20.0</span>
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> rows = <span class="tok-mac">sql!</span>(db) {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> <span class="tok-ty">name</span> <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> price &lt; <span class="tok-attr">$limit</span>;
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> limit = <span class="tok-num">30.0</span>
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> huts = <span class="tok-mac">sql!</span>(db) {
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> * <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> price &lt; <span class="tok-attr">$limit</span>;
 <span class="guide"> </span>   <span class="guide"> </span>   }
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">return</span> rows[<span class="tok-num">0</span>].col(<span class="tok-num">0</span>)
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">return</span> huts[<span class="tok-num">0</span>].name
 <span class="guide"> </span>   }
 }
 </code></pre></div>
@@ -117,15 +120,16 @@ rama build --static huts.rama -o huts
 <p>Every early <code>return</code> rolls back, because <code>tx</code> closes before <code>commit()</code> ran.</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">use</span> ext/sqlite@<span class="tok-num">0.1.0</span>
 
+<span class="tok-attr">@sql.Table</span>
+<span class="tok-kw">struct</span> <span class="tok-ty">Account</span> { id: <span class="tok-ty">i64</span>, balance: <span class="tok-ty">i64</span> }
+
 <span class="tok-kw">fn</span> transfer(db: <span class="tok-ty">SqliteDb</span>, from: <span class="tok-ty">i64</span>, to: <span class="tok-ty">i64</span>, amount: <span class="tok-ty">i64</span>) -&gt; <span class="tok-ty">i64</span> {
 <span class="guide"> </span>   <span class="tok-kw">with</span> db.begin() <span class="tok-kw">as</span> tx {
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> taken = <span class="tok-mac">sql!</span>(tx) {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> account (id <span class="tok-ty">INT</span>, balance <span class="tok-ty">INT</span>);
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">UPDATE</span> account <span class="tok-kw">SET</span> balance = balance - <span class="tok-attr">$amount</span> <span class="tok-kw">WHERE</span> id = <span class="tok-attr">$from</span>;
 <span class="guide"> </span>   <span class="guide"> </span>   }
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">if</span> taken != <span class="tok-num">1</span> { <span class="tok-kw">return</span> -<span class="tok-num">1</span> }
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> added = <span class="tok-mac">sql!</span>(tx) {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> account (id <span class="tok-ty">INT</span>, balance <span class="tok-ty">INT</span>);
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">UPDATE</span> account <span class="tok-kw">SET</span> balance = balance + <span class="tok-attr">$amount</span> <span class="tok-kw">WHERE</span> id = <span class="tok-attr">$to</span>;
 <span class="guide"> </span>   <span class="guide"> </span>   }
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">if</span> added != <span class="tok-num">1</span> { <span class="tok-kw">return</span> -<span class="tok-num">1</span> }
@@ -136,10 +140,14 @@ rama build --static huts.rama -o huts
 <h3 id="join-two-tables"><a class="header" href="#join-two-tables">Join Two Tables</a></h3>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">use</span> ext/sqlite@<span class="tok-num">0.1.0</span>
 
+<span class="tok-attr">@sql.Table</span>
+<span class="tok-kw">struct</span> <span class="tok-ty">Hut</span> { id: <span class="tok-ty">i64</span>, name: <span class="tok-ty">str</span> }
+
+<span class="tok-attr">@sql.Table</span>
+<span class="tok-kw">struct</span> <span class="tok-ty">Stay</span> { hut_id: <span class="tok-ty">i64</span>, guest: <span class="tok-ty">str</span>, nights: <span class="tok-ty">i64</span> }
+
 <span class="tok-kw">fn</span> guests_per_hut(db: <span class="tok-ty">SqliteDb</span>, least: <span class="tok-ty">i64</span>) -&gt; <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">SqlRow</span>&gt; {
 <span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-mac">sql!</span>(db) {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span>);
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> stay (hut_id <span class="tok-ty">INT</span>, guest <span class="tok-ty">TEXT</span>, nights <span class="tok-ty">INT</span>);
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> hut.<span class="tok-ty">name</span>, COUNT(*) <span class="tok-kw">AS</span> guests, SUM(nights) <span class="tok-kw">AS</span> nights
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">FROM</span> hut <span class="tok-kw">LEFT</span> <span class="tok-kw">JOIN</span> stay <span class="tok-kw">ON</span> stay.hut_id = hut.id
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">GROUP</span> <span class="tok-kw">BY</span> hut.<span class="tok-ty">name</span>
@@ -151,9 +159,11 @@ rama build --static huts.rama -o huts
 <h3 id="add-a-row-or-change-it"><a class="header" href="#add-a-row-or-change-it">Add a Row or Change It</a></h3>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">use</span> ext/sqlite@<span class="tok-num">0.1.0</span>
 
+<span class="tok-attr">@sql.Table</span>(<span class="tok-str">&quot;visits&quot;</span>)
+<span class="tok-kw">struct</span> <span class="tok-ty">Visit</span> { page: <span class="tok-ty">str</span>, <span class="tok-kw">total</span>: <span class="tok-ty">i64</span> }
+
 <span class="tok-kw">fn</span> count_visit(db: <span class="tok-ty">SqliteDb</span>, page: <span class="tok-ty">str</span>) -&gt; <span class="tok-ty">i64</span> {
 <span class="guide"> </span>   <span class="tok-kw">let</span> rows = <span class="tok-mac">sql!</span>(db) {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> visits (page <span class="tok-ty">TEXT</span>, total <span class="tok-ty">INT</span>);
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">INSERT</span> <span class="tok-kw">INTO</span> visits (page, total) <span class="tok-kw">VALUES</span> (<span class="tok-attr">$page</span>, <span class="tok-num">1</span>)
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">ON</span> <span class="tok-kw">CONFLICT</span> (page) <span class="tok-kw">DO</span> <span class="tok-kw">UPDATE</span> <span class="tok-kw">SET</span> total = total + <span class="tok-num">1</span>
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">RETURNING</span> total;

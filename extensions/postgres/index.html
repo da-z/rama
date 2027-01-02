@@ -16,7 +16,7 @@
                     h.classList.remove("sidebar-visible");
                 }
             })();
-            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.10</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
+            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.11</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
 <li class="chapter-item"><a href="/rama/whats-new/">What is new</a></li>
 <li class="chapter-item"><a href="/rama/book/ch00-00-introduction/">Introduction</a></li>
 <li class="chapter-item"><a href="/rama/tutorials/">Tutorials</a></li>
@@ -85,6 +85,7 @@
 <li><strong>All or nothing:</strong> a block travels to the server in one message and runs completely or changes nothing. <code>with db.begin() as tx { .. }</code> does the same for several blocks.</li>
 <li><strong>Results:</strong> <code>db.exec</code> returns how many rows changed; <code>RETURNING id</code> gives the ID of a new row. A truth value reads as <code>1</code> or <code>0</code>, as with other databases.</li>
 <li><strong>Failures:</strong> <code>db.error()</code> is the message for people, and <code>db.code</code> is the code of PostgreSQL for programs, such as <code>23505</code> for a value that exists already.</li>
+<li><strong>Tables:</strong> mark structs with <code>@sql.Table</code> (the prefix stays <code>@sql.</code>, even with <code>use ext/postgres@0.1.0 as db</code>, because <code>ext/sql</code> declares it). Because PostgreSQL tells capitals apart inside quotes, <code>*</code> quotes names from <code>@sql.Column(&quot;PRICE_EUR&quot;)</code> so their case stays exact.</li>
 <li><strong>Only in PostgreSQL:</strong> <code>ILIKE</code>, <code>x::INT</code>, <code>DISTINCT ON</code>, <code>FILTER</code>, the JSON operators <code>-&gt;</code>, <code>-&gt;&gt;</code>, and <code>@&gt;</code>, <code>generate_series(..)</code> in <code>FROM</code>, and functions such as <code>DATE_TRUNC</code>, <code>STRING_AGG</code>, and <code>TO_CHAR</code>.</li>
 </ul>
 <p>The connection is not encrypted yet. Use it on the same machine, in a private network, or through a tunnel. An address that asks for encryption, as with <code>?sslmode=require</code>, is refused.</p>
@@ -112,24 +113,29 @@
 <p>Without <code>tx.commit()</code>, everything in the <code>with</code> block is undone, also after an early <code>return</code>.</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">use</span> ext/postgres@<span class="tok-num">0.1.0</span>
 
+<span class="tok-attr">@sql.Table</span>
+<span class="tok-kw">struct</span> <span class="tok-ty">Hut</span> { id: <span class="tok-ty">i64</span>, beds: <span class="tok-ty">i64</span> }
+
 <span class="tok-kw">fn</span> move_guests(db: <span class="tok-ty">PostgresDb</span>, from: <span class="tok-ty">i64</span>, to: <span class="tok-ty">i64</span>, count: <span class="tok-ty">i64</span>) -&gt; <span class="tok-ty">i64</span> {
 <span class="guide"> </span>   <span class="tok-kw">with</span> db.begin() <span class="tok-kw">as</span> tx {
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> free = <span class="tok-mac">sql!</span>(tx) {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, beds <span class="tok-ty">INT</span>);
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">UPDATE</span> hut <span class="tok-kw">SET</span> beds = beds - <span class="tok-attr">$count</span> <span class="tok-kw">WHERE</span> id = <span class="tok-attr">$to</span> <span class="tok-kw">AND</span> beds &gt;= <span class="tok-attr">$count</span>;
 <span class="guide"> </span>   <span class="guide"> </span>   }
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">if</span> free != <span class="tok-num">1</span> { <span class="tok-kw">return</span> -<span class="tok-num">1</span> }
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-mac">sql!</span>(tx) { <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, beds <span class="tok-ty">INT</span>); <span class="tok-kw">UPDATE</span> hut <span class="tok-kw">SET</span> beds = beds + <span class="tok-attr">$count</span> <span class="tok-kw">WHERE</span> id = <span class="tok-attr">$from</span>; }
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-mac">sql!</span>(tx) { <span class="tok-kw">UPDATE</span> hut <span class="tok-kw">SET</span> beds = beds + <span class="tok-attr">$count</span> <span class="tok-kw">WHERE</span> id = <span class="tok-attr">$from</span>; }
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">return</span> tx.commit()
 <span class="guide"> </span>   }
 }
 </code></pre></div>
 <h3 id="json-and-groups"><a class="header" href="#json-and-groups">JSON and Groups</a></h3>
+<p><code>JSONB</code> and <code>DATE</code> columns are read as text, so their fields have the type <code>str</code>.</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">use</span> ext/postgres@<span class="tok-num">0.1.0</span>
+
+<span class="tok-attr">@sql.Table</span>
+<span class="tok-kw">struct</span> <span class="tok-ty">Hut</span> { name: <span class="tok-ty">str</span>, details: <span class="tok-ty">str</span>, opened: <span class="tok-ty">str</span> }
 
 <span class="tok-kw">fn</span> by_color(db: <span class="tok-ty">PostgresDb</span>, since: <span class="tok-ty">str</span>) -&gt; <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">SqlRow</span>&gt; {
 <span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-mac">sql!</span>(db) {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (<span class="tok-ty">name</span> <span class="tok-ty">TEXT</span>, details <span class="tok-ty">JSONB</span>, opened <span class="tok-ty">DATE</span>);
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> details -&gt;&gt; <span class="tok-str">&#39;color&#39;</span> <span class="tok-kw">AS</span> color, COUNT(*) <span class="tok-kw">AS</span> huts, STRING_AGG(<span class="tok-ty">name</span>, <span class="tok-str">&#39;, &#39;</span> <span class="tok-kw">ORDER</span> <span class="tok-kw">BY</span> <span class="tok-ty">name</span>) <span class="tok-kw">AS</span> names
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">FROM</span> hut
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">WHERE</span> opened &gt;= <span class="tok-attr">$since</span>

@@ -16,7 +16,7 @@
                     h.classList.remove("sidebar-visible");
                 }
             })();
-            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.10</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
+            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.11</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
 <li class="chapter-item"><a href="/rama/whats-new/">What is new</a></li>
 <li class="chapter-item"><a href="/rama/book/ch00-00-introduction/">Introduction</a></li>
 <li class="chapter-item"><a href="/rama/tutorials/">Tutorials</a></li>
@@ -90,11 +90,12 @@
 <p>Start a file <code>main.rama</code>. It imports the extension and describes what the program works with:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">use</span> ext/sqlite@<span class="tok-num">0.1.0</span>
 
+<span class="tok-attr">@sql.Table</span>
 <span class="tok-kw">struct</span> <span class="tok-ty">Hut</span> {
 <span class="guide"> </span>   id: <span class="tok-ty">i64</span>,
 <span class="guide"> </span>   name: <span class="tok-ty">str</span>,
 <span class="guide"> </span>   area: <span class="tok-ty">str</span>,
-<span class="guide"> </span>   price: <span class="tok-ty">str</span>
+<span class="guide"> </span>   price: <span class="tok-ty">f64</span>
 }
 
 <span class="tok-kw">enum</span> <span class="tok-ty">HutLookup</span> {
@@ -103,16 +104,12 @@
 }
 
 <span class="tok-kw">impl</span> <span class="tok-ty">Hut</span> {
-<span class="guide"> </span>   <span class="tok-kw">fn</span> from_row(row: <span class="tok-ty">SqlRow</span>) -&gt; <span class="tok-ty">Hut</span> {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-ty">Hut</span> { id: row.col(<span class="tok-num">0</span>).to_int(), name: row.col(<span class="tok-num">1</span>), area: row.col(<span class="tok-num">2</span>), price: row.col(<span class="tok-num">3</span>) }
-<span class="guide"> </span>   }
-<span class="blank guide"></span>
-<span class="guide"> </span>   <span class="tok-kw">fn</span> describe(self) -&gt; <span class="tok-ty">str</span> = <span class="tok-str">f&quot;#{self.id} {self.name}, {self.area}: {self.price} per night&quot;</span>
+<span class="guide"> </span>   <span class="tok-kw">fn</span> describe(self) -&gt; <span class="tok-ty">str</span> = <span class="tok-str">f&quot;#{self.id} {self.name}, {self.area}: {self.price:.2} per night&quot;</span>
 }
 </code></pre></div>
-<ul><li>Every hut has a number, a name, an area, and a price for one night.</li>
-<li>A search for one hut may find nothing. <code>HutLookup</code> says so in its type, and callers have to handle both cases.</li>
-<li><code>Hut.from_row</code> turns a row of the database into a <code>Hut</code>.</li>
+<ul><li><code>@sql.Table</code> tells the compiler that <code>Hut</code> describes the table <code>hut</code>, with columns <code>id</code>, <code>name</code>, <code>area</code>, and <code>price</code>. Every <code>sql!</code> block in this file now knows the table without repeating its columns. The prefix stays <code>@sql.</code> because <code>ext/sql</code> declares the annotation and <code>ext/sqlite</code> brings it along, even if you write <code>use ext/sqlite@0.1.0 as db</code>.</li>
+<li>Every hut has a number, a name, an area, and a price for one night.</li>
+<li>A search for one hut may find nothing. <code>HutLookup</code> expresses both outcomes in its type, so callers have to handle both cases.</li>
 </ul>
 <h2 id="create-the-table"><a class="header" href="#create-the-table">Create the table</a></h2>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">fn</span> create_huts(db: <span class="tok-ty">SqliteDb</span>) -&gt; <span class="tok-ty">i64</span> {
@@ -132,49 +129,42 @@
 }
 </code></pre></div>
 <p>The block runs both statements on <code>db</code> and returns the number of the last new row. It is <strong>atomic</strong>: when one statement fails, SQLite undoes all of them, and the block returns a negative number. <code>db.error()</code> then says why.</p>
-<p>While compiling, the extension notes the columns of <code>hut</code> and checks the <code>INSERT</code> against them: all three columns exist, and every row has a text, a text, and a number.</p>
+<p>While compiling, the extension checks <code>CREATE TABLE hut</code> against <code>Hut</code> (so a missing column, another type, or a missing <code>NOT NULL</code> stops the build) and checks the <code>INSERT</code> against those columns: all three columns exist, and every row has a text, a text, and a number.</p>
 <p>Nothing in the block names SQLite. It works with every type that has the methods <code>exec</code> and <code>query</code>.</p>
 <h2 id="find-the-huts-of-an-area"><a class="header" href="#find-the-huts-of-an-area">Find the huts of an area</a></h2>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">fn</span> huts_in(db: <span class="tok-ty">SqliteDb</span>, area: <span class="tok-ty">str</span>) -&gt; <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">Hut</span>&gt; {
-<span class="guide"> </span>   <span class="tok-kw">let</span> rows = <span class="tok-mac">sql!</span>(db) {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> id, <span class="tok-ty">name</span>, area, price <span class="tok-kw">FROM</span> hut
+<span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-mac">sql!</span>(db) {
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> * <span class="tok-kw">FROM</span> hut
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">WHERE</span> area = <span class="tok-attr">$area</span>
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">ORDER</span> <span class="tok-kw">BY</span> price;
 <span class="guide"> </span>   }
-<span class="guide"> </span>   <span class="tok-kw">return</span> rows.map(<span class="tok-ty">Hut</span>.from_row)
 }
 </code></pre></div>
-<ul><li>This function has no <code>CREATE TABLE</code>, so <code>schema hut (..)</code> tells the compiler which columns there are. The line is only for checking and is not sent to the database.</li>
+<ul><li>The block already knows <code>hut</code> from <code>@sql.Table</code> on <code>Hut</code>.</li>
 <li><code>$area</code> stands for the parameter <code>area</code>. SQLite gets <code>WHERE area = ?1</code> and the value next to it.</li>
-<li>A block that ends in <code>SELECT</code> returns rows, and <code>map</code> turns each of them into a <code>Hut</code>.</li>
+<li>Because the query selects <code>*</code> from <code>hut</code>, the block returns a <code>Vec&lt;Hut&gt;</code> directly. The compiler sends <code>*</code> as the column names of <code>Hut</code>, so column order in the database does not matter.</li>
 </ul>
 <h2 id="find-one-hut"><a class="header" href="#find-one-hut">Find one hut</a></h2>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">fn</span> find_hut(db: <span class="tok-ty">SqliteDb</span>, id: <span class="tok-ty">i64</span>) -&gt; <span class="tok-ty">HutLookup</span> {
-<span class="guide"> </span>   <span class="tok-kw">let</span> rows = <span class="tok-mac">sql!</span>(db) {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">SELECT</span> id, <span class="tok-ty">name</span>, area, price <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> id = <span class="tok-attr">$id</span>;
-<span class="guide"> </span>   }
-<span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-kw">if</span> rows.len() == <span class="tok-num">0</span> { <span class="tok-ty">NotFound</span> } <span class="tok-kw">else</span> { <span class="tok-ty">Found</span>(<span class="tok-ty">Hut</span>.from_row(rows[<span class="tok-num">0</span>])) }
+<span class="guide"> </span>   <span class="tok-kw">let</span> huts = <span class="tok-mac">sql!</span>(db) { <span class="tok-kw">SELECT</span> * <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> id = <span class="tok-attr">$id</span>; }
+<span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-kw">if</span> huts.len() == <span class="tok-num">0</span> { <span class="tok-ty">NotFound</span> } <span class="tok-kw">else</span> { <span class="tok-ty">Found</span>(huts[<span class="tok-num">0</span>]) }
 }
 </code></pre></div>
 <h2 id="add-a-hut"><a class="header" href="#add-a-hut">Add a hut</a></h2>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">fn</span> add_hut(db: <span class="tok-ty">SqliteDb</span>, name: <span class="tok-ty">str</span>, area: <span class="tok-ty">str</span>, price: <span class="tok-ty">f64</span>) -&gt; <span class="tok-ty">i64</span> {
 <span class="guide"> </span>   <span class="tok-kw">let</span> rows = <span class="tok-mac">sql!</span>(db) {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">INSERT</span> <span class="tok-kw">INTO</span> hut (<span class="tok-ty">name</span>, area, price) <span class="tok-kw">VALUES</span> (<span class="tok-attr">$name</span>, <span class="tok-attr">$area</span>, <span class="tok-attr">$price</span>) <span class="tok-kw">RETURNING</span> id;
 <span class="guide"> </span>   }
 <span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-kw">if</span> rows.len() == <span class="tok-num">0</span> { -<span class="tok-num">1</span> } <span class="tok-kw">else</span> { rows[<span class="tok-num">0</span>].col(<span class="tok-num">0</span>).to_int() }
 }
 </code></pre></div>
-<p><code>RETURNING id</code> makes the <code>INSERT</code> return the number that the database chose for the new row. Without it, a block that ends in <code>INSERT</code>, <code>UPDATE</code>, or <code>DELETE</code> returns how many rows changed.</p>
+<p><code>RETURNING id</code> makes the <code>INSERT</code> return the number that the database chose for the new row. Because it asks for one column instead of <code>*</code>, the block gives a <code>Vec&lt;SqlRow&gt;</code>, read with <code>row.col(0)</code>. Without <code>RETURNING</code>, a block that ends in <code>INSERT</code>, <code>UPDATE</code>, or <code>DELETE</code> returns how many rows changed.</p>
 <h2 id="save-several-changes-together"><a class="header" href="#save-several-changes-together">Save several changes together</a></h2>
 <p>A new area should appear with all of its huts or not at all. <code>db.begin()</code> starts a transaction that can hold many blocks and any Rama code between them:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">fn</span> open_area(db: <span class="tok-ty">SqliteDb</span>, area: <span class="tok-ty">str</span>, names: <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">str</span>&gt;) -&gt; <span class="tok-ty">i64</span> {
 <span class="guide"> </span>   <span class="tok-kw">with</span> db.begin() <span class="tok-kw">as</span> tx {
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">for</span> name <span class="tok-kw">in</span> names {
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> added = <span class="tok-mac">sql!</span>(tx) {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">INSERT</span> <span class="tok-kw">INTO</span> hut (<span class="tok-ty">name</span>, area, price) <span class="tok-kw">VALUES</span> (<span class="tok-attr">$name</span>, <span class="tok-attr">$area</span>, <span class="tok-num">25.0</span>);
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   }
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">if</span> added &lt; <span class="tok-num">0</span> { <span class="tok-kw">return</span> added } <span class="tok-com">// nothing is saved</span>
@@ -219,8 +209,8 @@ rama build -O2 examples/tutorials/database_access/main.rama -o huts
 ./huts
 </code></pre></div>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">text</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-text">North Ridge:
-  #1 Falcon Hut, North Ridge: 34.5 per night
-  #2 Cloud Hut, North Ridge: 41.0 per night
+  #1 Falcon Hut, North Ridge: 34.50 per night
+  #2 Cloud Hut, North Ridge: 41.00 per night
 Hut 3 is Reed Hut
 Juniper Hut got the number 5
 Glacier Basin has 2 huts
@@ -230,7 +220,6 @@ The injection attempt found 0 huts
 <h2 id="make-a-mistake"><a class="header" href="#make-a-mistake">Make a mistake</a></h2>
 <p>Compare the number of a hut with its area:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">let</span> rows = <span class="tok-mac">sql!</span>(db) {
-<span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
 <span class="guide"> </span>   <span class="tok-kw">SELECT</span> <span class="tok-ty">name</span> <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> id = area;
 }
 </code></pre></div>
@@ -240,13 +229,12 @@ The injection attempt found 0 huts
 <h2 id="keep-a-query-for-later"><a class="header" href="#keep-a-query-for-later">Keep a query for later</a></h2>
 <p><code>sql!(db)</code> runs its block at once. Without a database, <code>sql!</code> returns the checked query as a value:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">let</span> cheap = <span class="tok-mac">sql!</span> {
-<span class="guide"> </span>   <span class="tok-kw">schema</span> hut (id <span class="tok-ty">INT</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span>, area <span class="tok-ty">TEXT</span>, price <span class="tok-ty">REAL</span>);
-<span class="guide"> </span>   <span class="tok-kw">SELECT</span> <span class="tok-ty">name</span> <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> price &lt; <span class="tok-attr">$limit</span>;
+<span class="guide"> </span>   <span class="tok-kw">SELECT</span> * <span class="tok-kw">FROM</span> hut <span class="tok-kw">WHERE</span> price &lt; <span class="tok-attr">$limit</span>;
 }
-println(cheap.to_str())    <span class="tok-com">// SELECT name FROM hut WHERE price &lt; ?1</span>
-<span class="tok-kw">let</span> rows = db.query(cheap)
+println(cheap.to_str())    <span class="tok-com">// SELECT id, name, area, price FROM hut WHERE price &lt; ?1</span>
+<span class="tok-kw">let</span> huts = <span class="tok-ty">Hut</span>.from_rows(db.query(cheap))
 </code></pre></div>
-<p>Use <code>db.query</code> for a <code>SELECT</code> and <code>db.exec</code> for everything else. The text shows <code>?1</code> instead of the value, so it is safe to write into a log.</p>
+<p>Use <code>db.query</code> for a <code>SELECT</code> (and <code>Hut.from_rows</code> when you select <code>*</code>) and <code>db.exec</code> for everything else. The text shows <code>?1</code> instead of the value, so it is safe to write into a log.</p>
 <h2 id="next-steps"><a class="header" href="#next-steps">Next steps</a></h2>
 <ul><li><a href="/rama/extensions/sql/"><code>ext/sql@0.1.0</code></a> describes everything that <code>sql!</code> checks, and how one function can work with any database.</li>
 <li><a href="/rama/extensions/sqlite/"><code>ext/sqlite@0.1.0</code></a> shows joins, <code>RETURNING</code>, and what else SQLite offers.</li>

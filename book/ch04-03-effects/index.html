@@ -16,7 +16,7 @@
                     h.classList.remove("sidebar-visible");
                 }
             })();
-            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.10</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
+            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.11</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
 <li class="chapter-item"><a href="/rama/whats-new/">What is new</a></li>
 <li class="chapter-item"><a href="/rama/book/ch00-00-introduction/">Introduction</a></li>
 <li class="chapter-item"><a href="/rama/tutorials/">Tutorials</a></li>
@@ -142,7 +142,28 @@
 <span class="guide"> </span>   }
 }
 </code></pre></div>
-<p>A field with a default value may be missing in the JSON. Write the two functions yourself when the data should look different from the type.</p>
+<p>A field with a default value may be missing in the JSON, and a field such as <code>guide: str | Missing</code> (with your own <code>struct Missing</code>) is written as <code>null</code> and reads <code>null</code> or a missing field as <code>Missing</code>.</p>
+<p>When the data uses other names or rules than your type, add <code>@data</code> annotations from <code>std/data</code> to the struct, enum, fields, or variants. They apply to every format and need no extra <code>use</code> line beside <code>ext/json</code>:</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">use</span> ext/json@<span class="tok-num">0.1.0</span> <span class="tok-kw">as</span> json
+
+<span class="tok-kw">struct</span> <span class="tok-ty">Missing</span>
+
+<span class="tok-attr">@data.Names</span>(<span class="tok-str">&quot;camelCase&quot;</span>)
+<span class="tok-kw">struct</span> <span class="tok-ty">Hut</span> {
+<span class="guide"> </span>   hut_name: <span class="tok-ty">str</span>,
+<span class="guide"> </span>   <span class="tok-attr">@data.OmitEmpty</span> tags: <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">str</span>&gt;,
+<span class="guide"> </span>   <span class="tok-attr">@data.Skip</span> password: <span class="tok-ty">str</span>,
+<span class="guide"> </span>   guide: <span class="tok-ty">str</span> | <span class="tok-ty">Missing</span>
+}
+
+<span class="tok-kw">impl</span> json.<span class="tok-ty">Data</span> <span class="tok-kw">for</span> <span class="tok-ty">Hut</span>
+
+<span class="tok-kw">test</span> <span class="tok-str">&quot;annotated hut&quot;</span> {
+<span class="guide"> </span>   <span class="tok-kw">let</span> hut = <span class="tok-ty">Hut</span> { hut_name: <span class="tok-str">&quot;Reed&quot;</span>, tags: [], password: <span class="tok-str">&quot;secret&quot;</span>, guide: <span class="tok-ty">Missing</span> }
+<span class="guide"> </span>   assert_eq(json.write(hut), <span class="tok-str">r#&quot;{&quot;hutName&quot;:&quot;Reed&quot;,&quot;guide&quot;:null}&quot;#</span>)
+}
+</code></pre></div>
+<p><a href="/rama/extensions/json/"><code>ext/json@0.1.0</code></a> lists all <code>@data</code> annotations, including <code>@data.Name</code>, <code>@data.Alias</code>, <code>@data.Flatten</code>, <code>@data.Convert</code>, <code>@data.Strict</code>, and <code>@data.Tag</code>. Write <code>to_data</code> and <code>from_data</code> yourself only when those are not enough.</p>
 <h2 id="asking-for-a-type"><a class="header" href="#asking-for-a-type">Asking for a type</a></h2>
 <p>Inside a generic function, <code>is_a</code> asks whether a value has a certain type or an <code>impl</code> of a proto, and <code>is_not_a</code> asks the opposite:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">proto</span> <span class="tok-ty">Show</span> {

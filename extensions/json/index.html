@@ -16,7 +16,7 @@
                     h.classList.remove("sidebar-visible");
                 }
             })();
-            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.10</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
+            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.11</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
 <li class="chapter-item"><a href="/rama/whats-new/">What is new</a></li>
 <li class="chapter-item"><a href="/rama/book/ch00-00-introduction/">Introduction</a></li>
 <li class="chapter-item"><a href="/rama/tutorials/">Tutorials</a></li>
@@ -89,6 +89,64 @@
 <tr><td><code>json.read&lt;Hut&gt;(text)</code></td><td>A <code>Hut</code>, or a <code>json.DataError</code> that names the field. <code>json.read&lt;Vec&lt;Hut&gt;&gt;(text)</code> reads a list</td></tr>
 </tbody></table></div>
 <p>Mistakes inside of <code>json!</code> and <code>jq!</code> are compile errors. Text from your program is always escaped, so no name can break the JSON or add a field to it.</p>
+<h2 id="annotations-for-data"><a class="header" href="#annotations-for-data">Annotations for data</a></h2>
+<p>A type with <code>impl json.Data for T</code> (without a body) can carry <code>@data</code> annotations from <code>std/data</code> on the struct, enum, fields, or variants. They apply to every format, not only JSON, and need no extra <code>use</code> line beside <code>ext/json</code>. Even without an annotation, a field such as <code>guide: str | Missing</code> (with your own <code>struct Missing</code>) is written as <code>null</code>, and <code>null</code> or a missing field reads back as <code>Missing</code>. On <code>stars: i64 | Missing = 3</code>, <code>null</code> still reads as <code>Missing</code> and only an absent field gets <code>3</code> (without <code>Missing</code>, both <code>null</code> and an absent field get the default).</p>
+<div class="table-wrapper"><table><thead><tr><th>Annotation</th><th>On</th><th>Effect</th></tr></thead><tbody><tr><td><code>@data.Name(&quot;PRICE_EUR&quot;)</code></td><td>field, variant</td><td>Sets its name in the data</td></tr>
+<tr><td><code>@data.Names(&quot;camelCase&quot;)</code></td><td>struct, enum</td><td>Sets the style of all names; <code>@data.Name</code> wins</td></tr>
+<tr><td><code>@data.Alias(&quot;title&quot;)</code></td><td>field, variant</td><td>Reading also accepts this name</td></tr>
+<tr><td><code>@data.OmitEmpty</code></td><td>field, struct</td><td>Omits empty values when writing, and reads missing ones as empty</td></tr>
+<tr><td><code>@data.Skip</code></td><td>field</td><td>Neither written nor read; reading gives the default or empty value</td></tr>
+<tr><td><code>@data.Flatten</code></td><td>field</td><td>Places the fields of that struct directly in the outer record</td></tr>
+<tr><td><code>@data.Convert(to_s, from_s)</code></td><td>field</td><td>Converts on write and read; a read error becomes a <code>json.DataError</code></td></tr>
+<tr><td><code>@data.Strict</code></td><td>struct</td><td>Reading refuses unknown names</td></tr>
+<tr><td><code>@data.Tag(&quot;type&quot;)</code></td><td>enum</td><td>Tags variants in the record; <code>@data.Tag(&quot;type&quot;, &quot;value&quot;)</code> wraps any values</td></tr>
+</tbody></table></div>
+<p><code>@data.Names</code> accepts <code>camelCase</code>, <code>PascalCase</code>, <code>snake_case</code>, <code>SCREAMING_SNAKE_CASE</code>, and <code>kebab-case</code>. For <code>@data.OmitEmpty</code>, empty means <code>&quot;&quot;</code>, <code>0</code>, <code>0.0</code>, <code>false</code>, <code>[]</code>, <code>Missing</code>, or the default value of the field when it has one; on a struct it covers every field that can be empty.</p>
+<p><code>@data.Convert(to_eur, from_eur)</code> takes two functions (also from other files, such as <code>money.to_eur</code>). The first returns any type with <code>Data</code>, and the second may return an error (such as <code>-&gt; i64 | PriceError</code>), which becomes a <code>json.DataError</code> naming the field. Both functions may take and return <code>i64 | Missing</code> themselves; otherwise <code>Missing</code> stays <code>null</code> and never reaches them.</p>
+<p><code>@data.Tag(&quot;type&quot;)</code> writes <code>Circle(c)</code> as <code>{&quot;type&quot;:&quot;Circle&quot;,&quot;r&quot;:1.5}</code> for variants with no value or one struct. <code>@data.Tag(&quot;type&quot;, &quot;value&quot;)</code> writes <code>Moved(1, 2)</code> as <code>{&quot;type&quot;:&quot;Moved&quot;,&quot;value&quot;:[1,2]}</code> and works for any variant values. Both <code>@data.Flatten</code> and <code>@data.Tag(&quot;type&quot;)</code> need structs that have their own <code>impl json.Data for ..</code> without a body, and a flattened field with a default value gets it when none of its names appear in the data.</p>
+<p>Mistakes stop the build with their line number: two fields with the same data name, an annotation in a place where it has no meaning, converters whose types do not fit, <code>@data.Skip</code> on a field without an empty value, or an annotation on a type without <code>impl json.Data for ..</code>.</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">use</span> ext/json@<span class="tok-num">0.1.0</span> <span class="tok-kw">as</span> json
+
+<span class="tok-kw">struct</span> <span class="tok-ty">Missing</span>
+<span class="tok-kw">struct</span> <span class="tok-ty">PriceError</span> { text: <span class="tok-ty">str</span> }
+<span class="tok-kw">impl</span> <span class="tok-ty">Error</span> <span class="tok-kw">for</span> <span class="tok-ty">PriceError</span> { <span class="tok-kw">fn</span> message(self) -&gt; <span class="tok-ty">str</span> = <span class="tok-str">f&quot;`{self.text}` is not a price&quot;</span> }
+
+<span class="tok-kw">fn</span> to_eur(cents: <span class="tok-ty">i64</span>) -&gt; <span class="tok-ty">str</span> = <span class="tok-str">f&quot;{cents / 100}.{cents % 100 / 10}{cents % 10} EUR&quot;</span>
+
+<span class="tok-kw">fn</span> from_eur(text: <span class="tok-ty">str</span>) -&gt; <span class="tok-ty">i64</span> | <span class="tok-ty">PriceError</span> {
+<span class="guide"> </span>   <span class="tok-kw">if</span> !text.ends_with(<span class="tok-str">&quot; EUR&quot;</span>) { <span class="tok-kw">return</span> <span class="tok-ty">PriceError</span> { text } }
+<span class="guide"> </span>   <span class="tok-kw">return</span> text.replace(<span class="tok-str">&quot;.&quot;</span>, <span class="tok-str">&quot;&quot;</span>).to_int()
+}
+
+<span class="tok-kw">struct</span> <span class="tok-ty">Place</span> { lat: <span class="tok-ty">f64</span>, <span class="tok-attr">@data.Name</span>(<span class="tok-str">&quot;long&quot;</span>) lon: <span class="tok-ty">f64</span> }
+<span class="tok-kw">impl</span> json.<span class="tok-ty">Data</span> <span class="tok-kw">for</span> <span class="tok-ty">Place</span>
+
+<span class="tok-attr">@data.Names</span>(<span class="tok-str">&quot;camelCase&quot;</span>)
+<span class="tok-kw">struct</span> <span class="tok-ty">Hut</span> {
+<span class="guide"> </span>   <span class="tok-attr">@data.Alias</span>(<span class="tok-str">&quot;title&quot;</span>) hut_name: <span class="tok-ty">str</span>,
+<span class="guide"> </span>   <span class="tok-attr">@data.Name</span>(<span class="tok-str">&quot;PRICE_EUR&quot;</span>) <span class="tok-attr">@data.Convert</span>(to_eur, from_eur) price: <span class="tok-ty">i64</span>,
+<span class="guide"> </span>   <span class="tok-attr">@data.OmitEmpty</span> tags: <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">str</span>&gt;,
+<span class="guide"> </span>   <span class="tok-attr">@data.Skip</span> password: <span class="tok-ty">str</span>,
+<span class="guide"> </span>   <span class="tok-attr">@data.Flatten</span> place: <span class="tok-ty">Place</span>,
+<span class="guide"> </span>   guide: <span class="tok-ty">str</span> | <span class="tok-ty">Missing</span>
+}
+<span class="tok-kw">impl</span> json.<span class="tok-ty">Data</span> <span class="tok-kw">for</span> <span class="tok-ty">Hut</span>
+
+<span class="tok-kw">test</span> <span class="tok-str">&quot;a hut with annotations&quot;</span> {
+<span class="guide"> </span>   <span class="tok-kw">let</span> hut = <span class="tok-ty">Hut</span> {
+<span class="guide"> </span>   <span class="guide"> </span>   hut_name: <span class="tok-str">&quot;Falcon&quot;</span>,
+<span class="guide"> </span>   <span class="guide"> </span>   price: <span class="tok-num">3450</span>,
+<span class="guide"> </span>   <span class="guide"> </span>   tags: [],
+<span class="guide"> </span>   <span class="guide"> </span>   password: <span class="tok-str">&quot;secret&quot;</span>,
+<span class="guide"> </span>   <span class="guide"> </span>   place: <span class="tok-ty">Place</span> { lat: <span class="tok-num">47.5</span>, lon: <span class="tok-num">11.0</span> },
+<span class="guide"> </span>   <span class="guide"> </span>   guide: <span class="tok-ty">Missing</span>
+<span class="guide"> </span>   }
+<span class="guide"> </span>   <span class="tok-kw">let</span> text = json.write(hut)
+<span class="guide"> </span>   assert_eq(text, <span class="tok-str">r#&quot;{&quot;hutName&quot;:&quot;Falcon&quot;,&quot;PRICE_EUR&quot;:&quot;34.50 EUR&quot;,&quot;lat&quot;:47.5,&quot;long&quot;:11.0,&quot;guide&quot;:null}&quot;#</span>)
+<span class="guide"> </span>   <span class="tok-kw">let</span> read = json.read&lt;<span class="tok-ty">Hut</span>&gt;(<span class="tok-str">r#&quot;{&quot;title&quot;:&quot;Reed&quot;,&quot;PRICE_EUR&quot;:&quot;28.00 EUR&quot;,&quot;lat&quot;:47.5,&quot;long&quot;:11.0}&quot;#</span>)
+<span class="guide"> </span>   assert(read <span class="tok-kw">is_a</span> <span class="tok-ty">Hut</span>)
+}
+</code></pre></div>
 <h2 id="examples"><a class="header" href="#examples">Examples</a></h2>
 <p>Your own types. One line is enough, and the compiler writes both directions. A field with a default value may be missing in the text, and unknown fields are ignored:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">use</span> ext/json@<span class="tok-num">0.1.0</span> <span class="tok-kw">as</span> json

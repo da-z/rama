@@ -34,6 +34,8 @@ pub struct Syntax {
     pub keyword_list: str,
     pub type_list: str,
     pub comment_start: str,
+    pub block_start: str,
+    pub block_end: str,
     pub quote_chars: str,
     pub param_char: str,
     pub operator_chars: str,
@@ -76,6 +78,8 @@ impl Syntax {
             keyword_list: "",
             type_list: "",
             comment_start: "//",
+            block_start: "",
+            block_end: "",
             quote_chars: "\"",
             param_char: "",
             operator_chars: "",
@@ -102,6 +106,14 @@ impl Syntax {
     /// Sets the text that starts a line comment.
     pub fn comment(self, start: str) -> Syntax { self.comment_start = start; return self }
 
+    /// Sets the texts around a comment that can go over several lines, such as `(*` and `*)`, in place of the line comment.
+    pub fn block_comment(self, start: str, end: str) -> Syntax {
+        self.comment_start = ""
+        self.block_start = start
+        self.block_end = end
+        return self
+    }
+
     /// Sets the characters that open and close a string.
     pub fn quotes(self, chars: str) -> Syntax { self.quote_chars = chars; return self }
 
@@ -125,6 +137,7 @@ impl Syntax {
         let out: Vec<u8> = []
         let n = body.len()
         let comment_byte = if self.comment_start.len() > 0 { self.comment_start[0] } else { -1 }
+        let block_byte = if self.block_start.len() > 0 { self.block_start[0] } else { -1 }
         let param_byte = if self.param_char.len() > 0 { self.param_char[0] } else { -1 }
         mut line = first_line
         mut line_start = -first_column
@@ -137,6 +150,22 @@ impl Syntax {
             if c == comment_byte && str_starts_with(body[i..], self.comment_start) {
                 while i < n && body[i] != '\n' { i += 1 }
                 kind = SYN_COMMENT
+            } else if c == block_byte && str_starts_with(body[i..], self.block_start) {
+                // Comments can hold comments. Each line gets its own token.
+                mut depth = 0
+                mut start = i
+                while i < n {
+                    if str_starts_with(body[i..], self.block_start) { depth += 1; i += self.block_start.len(); continue }
+                    if str_starts_with(body[i..], self.block_end) { depth -= 1; i += self.block_end.len(); if depth == 0 { break }; continue }
+                    if body[i] == '\n' {
+                        if i > start { out.append(f"{line} {start - line_start} {i - start} {SYN_COMMENT}\n") }
+                        line += 1
+                        line_start = i + 1
+                        start = i + 1
+                    }
+                    i += 1
+                }
+                if i > start { out.append(f"{line} {start - line_start} {i - start} {SYN_COMMENT}\n") }
             } else if self.quote_chars.find_byte(c) >= 0 {
                 i += 1
                 while i < n && body[i] != c && body[i] != '\n' { i += 1 }

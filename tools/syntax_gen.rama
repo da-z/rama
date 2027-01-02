@@ -430,6 +430,13 @@ fn sg_char_class(chars: str) -> str {
     return out.to_str()
 }
 
+// `text` as a regular expression that finds exactly this text
+fn sg_regex_text(text: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..text.len() { out.append("\\").append(text[i..i + 1]) }
+    return out.to_str()
+}
+
 fn sg_tm_rule(name: str, regex: str) -> str {
     return f"            {{ \"name\": \"{name}\", \"match\": {syntax_json_str(regex)} }}"
 }
@@ -443,6 +450,10 @@ fn sg_emit_ext_syntax_tm(s: Syntax) -> str {
     let plain = s.embedded_scope.len() == 0
     if !plain { rules.push(f"            {{ \"include\": \"{s.embedded_scope}\" }}") }
     if plain && s.comment_start.len() > 0 { rules.push(sg_tm_rule(f"comment.line.{lang}.rama", f"{s.comment_start}.*$")) }
+    if s.block_start.len() > 0 {
+        let (first, last) = (sg_regex_text(s.block_start), sg_regex_text(s.block_end))
+        rules.push(f"            {{ \"name\": \"comment.block.{lang}.rama\", \"begin\": {syntax_json_str(first)}, \"end\": {syntax_json_str(last)} }}")
+    }
     if plain && s.quote_chars.len() > 0 {
         let q = sg_char_class(s.quote_chars)
         rules.push(sg_tm_rule(f"string.quoted.{lang}.rama", f"({q}).*?(\\1|$)"))

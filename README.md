@@ -73,7 +73,7 @@ python3 tests/run_tests.py
 | `stage0/` | Small C compiler that only builds `stage1/` |
 | `stage1/` | Self-hosted pure-Rama compiler, formatter, profiler, LSP, and `rama doc` |
 | `std/` | Zero-libc standard library (`prelude`, `sys`, `encoding`, `math`, `linalg`, `df`, `sync`, `stm`, `pds`, `gpu`, `cli`, `clock`) |
-| `ext/` | Versioned pure-Rama extensions (`flow`, `sql`, `html`, `xml`, `json`, `prover`, `atelier`, `clj`, `ml`, `noheap`, `quantum`, `accel`) |
+| `ext/` | Versioned pure-Rama extensions (`flow`, `sql`, `html`, `xml`, `json`, `prover`, `atelier`, `clj`, `ml`, `quantum`, `accel`) |
 | `spec/`, `spec-self/` | Literate specification, canonical proofs, AnTT spec, and 109-theorem QTT metatheory |
 | `tools/` | Independent `rama_core.rama` certificate rechecker, `spec_fuzz.rama` mutation auditor, and `syntax_gen.rama` editor generator |
 | `apps/` | `web` (`rama-web`), `site` (Rama Book and tutorials), `git`, `forge`, `pkg`, `notebook`, `rune`, `sql` |

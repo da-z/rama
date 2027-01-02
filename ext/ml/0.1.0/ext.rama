@@ -1,524 +1,1059 @@
-//! # ext/ml@0.1.0 — OCaml and Haskell ML Dialect DSL
+//! # ext/ml@0.1.0: OCaml in Rama
 //!
-//! `ext/ml@0.1.0` adds the `ml! { ... }` compile-time macro to Rama so a `.rama` file
-//! can use ML-style functional syntax without extending the core parser. The extension is
-//! pure Rama: `ext_dsl_name` registers `"ml"`, and `ext_dsl` lexes and lowers the body to
-//! ordinary Rama code that the host compiler type-checks and compiles with the rest of the
-//! file. Files that do not import `ext/ml@0.1.0` pay no tokenizer, parser, or proof cost,
-//! so the extension stays out of the core language.
+//! `ml! { .. }` holds code in the style of OCaml. It becomes ordinary Rama functions, enums, and structs before the
+//! compiler checks the program, so it is as fast as Rama, and both languages can call each other.
 //!
-//! The module covers top-level `let` and `let rec` function definitions, local
-//! `let ... in ...` expressions, `if ... then ... else ...`, `match ... with` arms,
-//! left-to-right `|>` pipes, juxtaposition application, and the operator precedence
-//! levels listed below. A small formal kernel models the fragment with `MlExpr`,
-//! total evaluation `ml_eval`, and proofs for pipe equivalence, integer identity, and
-//! zero addition.
+//! | You write | You get |
+//! | --- | --- |
+//! | `let area w h = w * h` | A function. `let rec` and `and` work too |
+//! | `let scale (x : float) : float = x *. 2.0` | Types are hints. Without a hint a parameter or a result is an `int` |
+//! | `let limit = 30` | A constant |
+//! | `let greet () = print_endline "Hi"` | A function without parameters. It is called with `greet ()` |
+//! | `let x = 1 in x + 1`, `let (a, b) = pair in a` | Names for values |
+//! | `if c then a else b`, `a; b` | Decisions, and steps in a row |
+//! | `match n with 0 -> "no" \| x when x > 9 -> "many" \| _ -> "some"` | The first case that fits. Every value needs a case |
+//! | `type shape = Circle of float \| Box of float * float \| Dot` | The Rama enum `Shape` |
+//! | `type hut = { name : string; beds : int }` | The Rama struct `Hut` |
+//! | `{ name = "Alma"; beds = 12 }`, `hut.beds` | A new struct, and a field |
+//! | `xs \|> List.filter (fun x -> x > 2) \|> List.map double` | Steps from left to right |
+//! | `[1; 2; 3]`, `(1, "a")`, `"text"`, `'a'`, `true` | Lists, groups, texts, characters, and truth values |
 //!
-//! ## Grammar Summary
+//! | Types | In Rama |
+//! | --- | --- |
+//! | `int`, `float`, `string`, `bool`, `char`, `unit` | `i64`, `f64`, `str`, `bool`, `i64`, no result |
+//! | `int list`, `int * string`, `int -> bool` | `Vec<i64>`, `(i64, str)`, `Fn<i64, bool>` |
+//! | `shape`, `mountain_hut` | `Shape`, `MountainHut` |
 //!
-//! | Construct | Syntax | Compile-Time Behavior |
-//! | --- | --- | --- |
-//! | Top-level function | `let f x y = expr` or `let rec f n = expr` | Emits `pub fn f(x: i64, y: i64) -> i64 { return expr }`; optional `;;` separator. |
-//! | Parameter forms | `x`, `(x)`, or `(x: type)` | Parameter names are kept, type annotations are parsed and discarded, and every emitted parameter is `i64`. |
-//! | Local binding | `let x = e in body` or `let rec x = e in body` | Emits a block expression with `let x = e` followed by `body`; `rec` is accepted and has no runtime effect. |
-//! | Conditional | `if c then t else e` | Emits `if (c) { t } else { e }`. |
-//! | Match | `match e with \| p -> a \| _ -> d` | Binds a fresh `__ml_m<N>`, compares patterns with `==`, uses `_` as the default arm, and emits `0` if no default is present. |
-//! | Pipe | `lhs \|> f` or `lhs \|> f a` | Emits `f(lhs)` or `f(a, lhs)`; extra atom arguments are placed before the piped value and chains associate left to right. |
-//! | Application | `f a b` or `f(a, b)` | Emits `f(a, b)`; `true` and `false` are treated as atoms and never applied. |
-//! | Unary minus | `- e` | Emits `(-e)`. |
-//! | Multiplication | `a * b`, `a / b`, `a mod b` | Emits parenthesized `*`, `/`, and `%` expressions, left associative. |
-//! | Addition | `a + b`, `a - b` | Emits parenthesized `+` and `-` expressions, left associative. |
-//! | Comparison | `=`, `==`, `<>`, `!=`, `<=`, `>=`, `<`, `>` | Emits `==`, `!=`, `<=`, `>=`, `<`, or `>` expressions, left associative. |
-//! | Boolean logic | `&&`, `||` | Emits `&&` and `||` expressions at lower precedence than comparisons. |
-//! | Comments | `(* ... *)` and `-- ...` | Skipped by the lexer. |
-//! | Atoms | integer, string, identifier, `( expr )` | Emitted directly; an unexpected token emits `0`. |
+//! These functions are always there: `print_endline print_string string_of_int string_of_float string_of_bool
+//! float_of_int int_of_float not succ pred ignore List.length List.map List.filter List.fold_left List.iter List.nth
+//! String.length String.trim`. Every function of your Rama program can be called as well.
+//!
+//! Operators are those of OCaml: `+ - * / mod` for whole numbers, `+. -. *. /.` for fractions, `^` to join texts, `=` and
+//! `<>` to compare, `&&`, `||`, `|>`, and `@@`. The block tells you when it meets something that it does not know, such as
+//! `ref`, `::`, or patterns inside of patterns.
 //!
 //! ## Examples
 //!
-//! ### Example 1 — Recursive `let rec`, `if`, and `match ... with`
+//! Functions for your Rama program:
 //!
 //! ```rama
 //! use ext/ml@0.1.0
 //!
 //! ml! {
-//!     let rec ml_fact n =
-//!         if n <= 1 then 1 else n * ml_fact (n - 1)
+//!     let rec factorial n =
+//!         if n <= 1 then 1 else n * factorial (n - 1)
 //!
-//!     let ml_kind n =
+//!     let size n : string =
 //!         match n with
-//!         | 0 -> 10
-//!         | 1 -> 20
-//!         | _ -> n
+//!         | 0 -> "none"
+//!         | 1 | 2 -> "a few"
+//!         | n when n < 0 -> "not a size"
+//!         | _ -> "many"
 //! }
 //!
-//! fn main() -> i64 {
-//!     // ml_fact(5) = 120, ml_kind(0) = 10, ml_kind(3) = 3, so the result is 0.
-//!     return ml_fact(5) + ml_kind(0) + ml_kind(3) - 133
+//! test "called from Rama" {
+//!     assert_eq(factorial(5), 120)
+//!     assert_eq(size(2), "a few")
+//!     assert_eq(size(40), "many")
 //! }
 //! ```
 //!
-//! ### Example 2 — `|>` pipelines and an inline local `let`
+//! A type and its cases. When you add a case to `shape`, the compiler shows every `match` that needs it:
 //!
 //! ```rama
 //! use ext/ml@0.1.0
 //!
 //! ml! {
-//!     let ml_inc x = x + 1
-//!     let ml_square v = v * v
-//!     let ml_shifted z = z |> ml_inc |> ml_square
+//!     type shape =
+//!         | Circle of float
+//!         | Box of float * float
+//!         | Dot
+//!
+//!     let area (s : shape) : float =
+//!         match s with
+//!         | Circle r -> 3.14 *. r *. r
+//!         | Box (w, h) -> w *. h
+//!         | Dot -> 0.0
 //! }
 //!
-//! fn main() -> i64 {
-//!     let value = ml! {
-//!         let base = 4 in
-//!         base |> ml_shifted
-//!     }
-//!     // value = (4 + 1)^2 = 25, ml_shifted(2) = 9, so the result is 0.
-//!     return value + ml_shifted(2) - 34
+//! test "a shape from Rama" {
+//!     assert_eq(area(Box(2.0, 3.0)), 6.0)
+//!     assert_eq(area(Dot), 0.0)
 //! }
 //! ```
 //!
-//! ### Example 3 — Juxtaposition application and modulo in match arms
+//! Lists, step by step, and a block inside of a Rama function. It sees the variables around it:
 //!
 //! ```rama
 //! use ext/ml@0.1.0
 //!
 //! ml! {
-//!     let rec ml_pow2 n =
-//!         if n <= 0 then 1 else 2 * ml_pow2 (n - 1)
+//!     let double x = x * 2
 //!
-//!     let ml_bucket n =
-//!         match n with
-//!         | 0 -> ml_pow2 0
-//!         | 1 -> ml_pow2 2
-//!         | _ -> n mod 5
+//!     let total (xs : int list) =
+//!         xs
+//!         |> List.filter (fun x -> x mod 2 = 0)
+//!         |> List.map double
+//!         |> List.fold_left (+) 0
 //! }
 //!
-//! fn main() -> i64 {
-//!     // ml_bucket(0) = 1, ml_bucket(1) = 4, ml_bucket(12) = 2, ml_pow2(4) = 16.
-//!     return ml_bucket(0) + ml_bucket(1) + ml_bucket(12) + ml_pow2(4) - 23
+//! test "lists" {
+//!     let prices = [1, 2, 3, 4]
+//!     assert_eq(total(prices), 12)
+//!     let text = ml! { "sum: " ^ string_of_int (total prices) }
+//!     assert_eq(text, "sum: 12")
 //! }
 //! ```
-//!
-//! ## Section 1 — Formal ML Elaboration Soundness Proofs
-//!
-//! `MlExpr` is a small expression calculus with integer literals, addition, and a pipe
-//! constructor `MlPipe(arg, fn_id)` whose second field is the constant offset contributed
-//! by the lowered function call. `ml_eval` is total and folds those constructors into
-//! `i64`. The proofs establish that a pipe node evaluates exactly like adding its offset,
-//! that an integer literal evaluates to itself, and that adding zero leaves a value
-//! unchanged. All three close with zero axioms and zero holes; the lexer and parser in
-//! later sections are total pure-Rama functions that implement the corresponding surface
-//! syntax.
 
-/// Inductive expression model for the ML fragment used in the soundness proofs.
-inductive MlExpr {
-    MlInt(v: i64),
-    MlAdd(a: MlExpr, b: MlExpr),
-    MlPipe(arg: MlExpr, fn_id: i64)
+use std/syntax
+use ext/ml/0.1.0/syntax
+
+pub comptime fn ext_version() -> str = "0.1.0"
+
+pub comptime fn ext_dsl_name() -> str = "ml"
+
+pub comptime fn ext_highlight(body: str) -> str = ml_syntax().highlight(body)
+
+enum TokenKind { Word, Upper, Whole, Fraction, Quoted, Letter, Sign, End }
+
+struct Token { kind: TokenKind, text: str, from: i64 }
+
+enum Kind {
+    Name, // a variable, or a function such as `List.map`
+    Make, // a case of an enum
+    Number, Decimal, Text, Char, Empty, Items, Group, Record, Get,
+    Call, // a function, then its values
+    Op, // an operator of OCaml and two values
+    Minus, Typed,
+    Let, // a pattern, a value, and the code that sees the names
+    If, Match,
+    Arm, // a body, a condition or `Empty`, then the patterns
+    Fun, // parameters, then the body
+    Steps
 }
 
-/// Total evaluator for `MlExpr` nodes.
-total fn ml_eval(e: MlExpr) -> i64 {
-    match e {
-        MlInt(v) => v,
-        MlAdd(a, b) => ml_eval(a) + ml_eval(b),
-        MlPipe(x, k) => ml_eval(x) + k
+// One piece of code
+struct Node { kind: Kind, text: str = "", items: Vec<Node> = [], from: i64 = 0 }
+
+// A record of the block: its Rama name and its fields in order, as in `beds name`
+struct RecordType { name: str, fields: str }
+
+struct Reader {
+    text: str,
+    tokens: Vec<Token>,
+    at: i64 = 0,
+    problem: str = "", // the first mistake
+    names: i64 = 0, // how many helper names exist
+    locals: Vec<str> = [], // visible names, each followed by its Rama code and its type or ""
+    records: Vec<RecordType> = [],
+    own: Vec<str> = [], // functions of the block
+    silent: Vec<str> = [] // functions of the block without a result
+}
+
+/// Turns the OCaml code of a block into Rama.
+pub comptime fn ext_dsl(_name: str, body: str) -> str {
+    mut r = Reader { text: body, tokens: [] }
+    read_tokens(mut r)
+    let out = Vec<u8>.with_cap(body.len() * 2)
+    mut has_def = false
+    while r.problem.len() == 0 && !is_end(r) {
+        if next(r) == ";;" { r.at += 1; continue }
+        if next(r) == "type" { out.append(type_definition(mut r)); has_def = true; continue }
+        if next(r) == "let" && !is_value_let(r) { out.append(definition(mut r)); has_def = true; continue }
+        if has_def { unexpected(mut r, "expected `let` or `type`"); break }
+        let n = read_steps(mut r)
+        out.append(if is_silent(r, n) { step(mut r, n) } else { value(mut r, n) })
+        if next(r) == ";;" { r.at += 1 }
+        if r.problem.len() == 0 && !is_end(r) { unexpected(mut r, "the value of this block ends before this") }
     }
+    return if r.problem.len() > 0 { f"ERR:ml!: {r.problem}\n" } else { out.to_str() }
 }
 
-/// A pipe node evaluates the same as adding its constant offset to the piped argument.
-proof ml_pipe_equiv(x: MlExpr, k: i64) : Eq(ml_eval(MlPipe(x, k)), ml_eval(MlAdd(x, MlInt(k)))) {
-    refl
-}
-
-/// An integer literal evaluates to its own value.
-proof ml_int_id(v: i64) : Eq(ml_eval(MlInt(v)), v) {
-    refl
-}
-
-/// Adding zero to a value returns the value unchanged.
-proof ml_let_zero_id(v: i64) : Eq(v + 0, v) {
-    omega
-}
-
-//! ## Section 2 — Version and DSL Registration
-//!
-//! When a file declares `use ext/ml@0.1.0`, the loader reads the semver string from
-//! `ext_version` and the macro name from `ext_dsl_name`. The returned name `"ml"` enables
-//! only `ml! { ... }`; no other syntax in the importing file changes.
-
-/// Semver version reported to the extension loader (`0.1.0`).
-pub comptime fn ext_version() -> str {
-    return "0.1.0"
-}
-
-/// DSL macro name registered by this extension; the compiler expands `ml! { ... }`.
-pub comptime fn ext_dsl_name() -> str {
-    return "ml"
-}
-
-//! ## Section 3 — ML Lexer and Token Stream
-//!
-//! The lexer converts the macro body into parallel kind and text vectors and returns a
-//! five-slot state vector: slot `0` holds the kind vector, `1` the text vector, `2` the
-//! current token index, `3` the token count, and `4` a counter used to allocate unique
-//! temporaries for `match` expressions. Token kinds are `0` for end of input, `1` for
-//! integer literals, `2` for strings, `3` for identifiers, and `4` for punctuation and
-//! operators. The lexer skips whitespace, `(* ... *)` comments, and `--` line comments,
-//! and recognizes the two-character operators `|>`, `->`, `<=`, `>=`, `<>`, `!=`, `==`,
-//! `&&`, `||`, and `;;` before falling back to one-character tokens. The helper functions
-//! inspect the current token, advance the cursor, and test for keyword matches.
-
-/// Tokenizes ML source into a five-slot lexer state vector.
-fn ml_tokenize(src: str) -> ptr {
-    let kinds = vec_new()
-    let texts = vec_new()
-    let n = str_len(src)
-    mut i = 0
-    while i < n {
-        let c = str_byte(src, i)
-        if is_ws(c) { i += 1; continue }
-        if c == '(' && i + 1 < n && str_byte(src, i + 1) == '*' {
-            i += 2
-            while i + 1 < n && !(str_byte(src, i) == '*' && str_byte(src, i + 1) == ')') { i += 1 }
-            i += 2
-            continue
-        }
-        if c == '-' && i + 1 < n && str_byte(src, i + 1) == '-' {
-            while i < n && str_byte(src, i) != '\n' { i += 1 }
-            continue
-        }
-        if c == '"' {
-            let end = str_skip_quoted(src, i)
-            vec_push(kinds, 2)
-            vec_push(texts, str_slice(src, i + 1, end - i - 2))
-            i = end
-            continue
-        }
-        if is_digit(c) {
-            let st = i
-            while i < n && is_digit(str_byte(src, i)) { i += 1 }
-            vec_push(kinds, 1)
-            vec_push(texts, str_slice(src, st, i - st))
-            continue
-        }
-        if is_ident_start(c) {
-            let id = str_read_ident(src, i)
-            vec_push(kinds, 3)
-            vec_push(texts, id)
-            i += str_len(id)
-            continue
-        }
-        if i + 1 < n {
-            let two = str_slice(src, i, 2)
-            if str_eq(two, "|>") || str_eq(two, "->") || str_eq(two, "<=") || str_eq(two, ">=") ||
-            str_eq(two, "<>") || str_eq(two, "!=") || str_eq(two, "==") || str_eq(two, "&&") ||
-            str_eq(two, "||") || str_eq(two, ";;") {
-                vec_push(kinds, 4)
-                vec_push(texts, two)
-                i += 2
-                continue
-            }
-        }
-        vec_push(kinds, 4)
-        vec_push(texts, str_slice(src, i, 1))
-        i += 1
-    }
-    vec_push(kinds, 0)
-    vec_push(texts, "")
-
-    let st = vec_new()
-    vec_push(st, kinds)
-    vec_push(st, texts)
-    vec_push(st, 0)
-    vec_push(st, vec_len(kinds))
-    vec_push(st, 0)
-    return st
-}
-
-/// Returns the kind of the current token (`0` at end of input).
-fn ml_k(st: ptr) -> i64 { return vec_get(vec_get(st, 0), vec_get(st, 2)) }
-
-/// Returns the text of the current token.
-fn ml_t(st: ptr) -> str { return vec_get(vec_get(st, 1), vec_get(st, 2)) }
-
-/// Advances the cursor by one token and returns the previous token index.
-fn ml_adv(st: ptr) -> i64 {
-    let p = vec_get(st, 2)
-    if p + 1 < vec_get(st, 3) { vec_set(st, 2, p + 1) }
-    return p
-}
-
-/// Tests whether the current token is non-EOF and has the given text.
-fn ml_is(st: ptr, s: str) -> bool { return ml_k(st) != 0 && str_eq(ml_t(st), s) }
-
-/// Consumes the current token when its text equals `s` and returns true on a match.
-fn ml_match(st: ptr, s: str) -> bool {
-    if ml_is(st, s) { ml_adv(st); return true }
-    return false
-}
-
-/// Returns true for reserved ML keywords that cannot start a juxtaposition argument.
-fn ml_is_kw(s: str) -> bool {
-    return str_eq(s, "let") || str_eq(s, "rec") || str_eq(s, "in") || str_eq(s, "if") ||
-    str_eq(s, "then") || str_eq(s, "else") || str_eq(s, "match") || str_eq(s, "with") ||
-    str_eq(s, "mod") || str_eq(s, "and") || str_eq(s, "or")
-}
-
-/// Returns true when the current token can begin an argument to an application or pipe.
-fn ml_can_start_arg(st: ptr) -> bool {
-    let k = ml_k(st)
-    return k == 1 || k == 2 || ml_is(st, "(") || (k == 3 && !ml_is_kw(ml_t(st)))
-}
-
-//! ## Section 4 — Recursive-Descent Parser and Source Lowering
-//!
-//! Parsing follows ML precedence from tightest to loosest: atoms, juxtaposition
-//! application, multiplicative operators, additive operators, comparisons, boolean
-//! operators, pipes, and finally control forms. Each parser returns a string containing
-//! lower-precedence-preserving parentheses where needed. Atoms include numbers, strings,
-//! parenthesized expressions, identifiers, and direct calls written as `f(a, b)`. A bare
-//! identifier followed by a valid argument start becomes a juxtaposition call
-//! `f(a, b, ...)`. `|>` expects the next token to be a function name and places any
-//! following atom arguments before the piped left-hand side. `if`, `let`, and `match` are
-//! handled in `ml_parse_expr`, which lowers `match` to a fresh temporary binding and a
-//! chain of `if` comparisons with an optional `_` default.
-
-/// Parses an atomic expression: literal, string, parenthesized expression, identifier, or call.
-fn ml_parse_atom(st: ptr) -> str {
-    let k = ml_k(st)
-    let t = ml_t(st)
-    if k == 1 { ml_adv(st); return t }
-    if k == 2 { ml_adv(st); return f"\"{t}\"" }
-    if ml_match(st, "(") {
-        let e = ml_parse_expr(st)
-        ml_match(st, ")")
-        return f"({e})"
-    }
-    if k == 3 {
-        ml_adv(st)
-        if ml_match(st, "(") {
-            let b = bytes_new(64)
-            bytes_push_str(b, f"{t}(")
-            mut first = true
-            while ml_k(st) != 0 && !ml_is(st, ")") {
-                if !first { bytes_push_str(b, ", ") }
-                first = false
-                bytes_push_str(b, ml_parse_expr(st))
-                ml_match(st, ",")
-            }
-            ml_match(st, ")")
-            bytes_push(b, ')')
-            return bytes_to_str(b)
-        }
-        return t
-    }
-    if k != 0 { ml_adv(st) }
+fn fail(mut r: Reader, from: i64, problem: str) -> str {
+    if r.problem.len() > 0 { return "0" }
+    mut to = from
+    while to < r.text.len() && to < from + 40 && r.text[to] != '\n' { to += 1 }
+    let place = r.text[min(from, to)..to].trim()
+    r.problem = if place.len() > 0 { f"{problem}, at `{place}`" } else { f"{problem}, at the end of the block" }
     return "0"
 }
 
-/// Parses juxtaposition application and unary minus on top of atomic expressions.
-fn ml_parse_app(st: ptr) -> str {
-    if ml_match(st, "-") { return f"(-{ml_parse_app(st)})" }
-    let fn_s = ml_parse_atom(st)
-    let is_bare = str_len(fn_s) > 0 && is_ident_start(str_byte(fn_s, 0)) && !str_contains(fn_s, "(")
-    if is_bare && !str_eq(fn_s, "true") && !str_eq(fn_s, "false") && ml_can_start_arg(st) {
-        let b = bytes_new(64)
-        bytes_push_str(b, f"{fn_s}(")
-        mut first = true
-        while ml_can_start_arg(st) {
-            if !first { bytes_push_str(b, ", ") }
-            first = false
-            bytes_push_str(b, ml_parse_atom(st))
-        }
-        bytes_push(b, ')')
-        return bytes_to_str(b)
-    }
-    return fn_s
+// Reports the next token, with a better message for what OCaml has and `ml!` does not.
+fn unexpected(mut r: Reader, problem: str) -> str {
+    let text = next(r)
+    if text == "==" { return fail(mut r, here(r), "write `=` to compare") }
+    return fail(mut r, here(r), if syntax_has_word(ML_LATER, text, false) { f"there is no `{text}` in `ml!` yet" } else { problem })
 }
 
-/// Parses left-associative multiplicative operators (`*`, `/`, and `mod` to `%`).
-fn ml_parse_mul(st: ptr) -> str {
-    mut lhs = ml_parse_app(st)
-    loop {
-        if ml_match(st, "*") { lhs = f"({lhs} * {ml_parse_app(st)})" }
-        else if ml_match(st, "/") { lhs = f"({lhs} / {ml_parse_app(st)})" }
-        else if ml_match(st, "mod") { lhs = f"({lhs} % {ml_parse_app(st)})" }
-        else { break }
-    }
-    return lhs
-}
+// --- Tokens ---
 
-/// Parses left-associative additive operators (`+` and `-`).
-fn ml_parse_add(st: ptr) -> str {
-    mut lhs = ml_parse_mul(st)
-    loop {
-        if ml_match(st, "+") { lhs = f"({lhs} + {ml_parse_mul(st)})" }
-        else if ml_match(st, "-") { lhs = f"({lhs} - {ml_parse_mul(st)})" }
-        else { break }
-    }
-    return lhs
-}
-
-/// Parses left-associative comparisons and normalizes `=` and `<>` to `==` and `!=`.
-fn ml_parse_cmp(st: ptr) -> str {
-    mut lhs = ml_parse_add(st)
-    loop {
-        if ml_match(st, "=") || ml_match(st, "==") { lhs = f"({lhs} == {ml_parse_add(st)})" }
-        else if ml_match(st, "<>") || ml_match(st, "!=") { lhs = f"({lhs} != {ml_parse_add(st)})" }
-        else if ml_match(st, "<=") { lhs = f"({lhs} <= {ml_parse_add(st)})" }
-        else if ml_match(st, ">=") { lhs = f"({lhs} >= {ml_parse_add(st)})" }
-        else if ml_match(st, "<") { lhs = f"({lhs} < {ml_parse_add(st)})" }
-        else if ml_match(st, ">") { lhs = f"({lhs} > {ml_parse_add(st)})" }
-        else { break }
-    }
-    return lhs
-}
-
-/// Parses left-associative boolean operators (`&&` and `||`).
-fn ml_parse_logic(st: ptr) -> str {
-    mut lhs = ml_parse_cmp(st)
-    loop {
-        if ml_match(st, "&&") { lhs = f"({lhs} && {ml_parse_cmp(st)})" }
-        else if ml_match(st, "||") { lhs = f"({lhs} || {ml_parse_cmp(st)})" }
-        else { break }
-    }
-    return lhs
-}
-
-/// Parses a chain of `|>` pipes, placing extra atom arguments before the piped value.
-fn ml_parse_pipe(st: ptr) -> str {
-    mut lhs = ml_parse_logic(st)
-    while ml_match(st, "|>") {
-        let f = ml_t(st)
-        ml_adv(st)
-        let b = bytes_new(64)
-        bytes_push_str(b, f"{f}(")
-        mut has_extra = false
-        while ml_can_start_arg(st) {
-            if has_extra { bytes_push_str(b, ", ") }
-            has_extra = true
-            bytes_push_str(b, ml_parse_atom(st))
-        }
-        if has_extra { bytes_push_str(b, ", ") }
-        bytes_push_str(b, f"{lhs})")
-        lhs = bytes_to_str(b)
-    }
-    return lhs
-}
-
-/// Parses control forms (`if`, `let ... in`, and `match ... with`) before falling back to pipes.
-fn ml_parse_expr(st: ptr) -> str {
-    if ml_match(st, "if") {
-        let c = ml_parse_expr(st)
-        ml_match(st, "then")
-        let t = ml_parse_expr(st)
-        ml_match(st, "else")
-        let e = ml_parse_expr(st)
-        return f"if ({c}) {{ {t} }} else {{ {e} }}"
-    }
-    if ml_match(st, "let") {
-        let _ = ml_match(st, "rec")
-        let vname = ml_t(st)
-        ml_adv(st)
-        ml_match(st, "=")
-        let rhs = ml_parse_expr(st)
-        ml_match(st, "in")
-        let body = ml_parse_expr(st)
-        return f"{{\n    let {vname} = {rhs}\n    {body}\n}}"
-    }
-    if ml_match(st, "match") {
-        let scr = ml_parse_expr(st)
-        ml_match(st, "with")
-        let tid = vec_get(st, 4)
-        vec_set(st, 4, tid + 1)
-        let mvar = f"__ml_m{tid}"
-        let b = bytes_new(256)
-        bytes_push_str(b, f"{{\n    let {mvar} = {scr}\n    ")
-        mut opened = 0
-        mut has_default = false
-        while ml_match(st, "|") {
-            let pat = ml_t(st)
-            ml_adv(st)
-            ml_match(st, "->")
-            let arm = ml_parse_expr(st)
-            if str_eq(pat, "_") {
-                bytes_push_str(b, arm)
-                has_default = true
-                break
-            } else {
-                bytes_push_str(b, f"if ({mvar} == {pat}) {{ {arm} }} else {{ ")
-                opened += 1
+fn read_tokens(mut r: Reader) {
+    let (text, n) = (r.text, r.text.len())
+    mut i = 0
+    while i < n && r.problem.len() == 0 {
+        let (c, from) = (text[i], i)
+        if is_ws(c) { i += 1; continue }
+        if text[i..min(i + 2, n)] == "(*" { i = comment_end(text, i); if i < 0 { fail(mut r, from, "this comment never ends") }; continue }
+        mut kind = Sign
+        if c == '"' {
+            i = str_skip_quoted(text, i)
+            kind = Quoted
+        } else if c == '\'' {
+            i += if i + 1 < n && text[i + 1] == '\\' { 4 } else { 3 }
+            kind = Letter
+            if i > n || text[i - 1] != '\'' { fail(mut r, from, "expected a character such as `'a'`; types such as `'a` are not there yet"); break }
+        } else if is_digit(c) {
+            while i < n && (is_digit(text[i]) || text[i] == '_') { i += 1 }
+            kind = Whole
+            if i < n && text[i] == '.' && !(i + 1 < n && text[i + 1] == '.') {
+                kind = Fraction
+                i += 1
+                while i < n && is_digit(text[i]) { i += 1 }
             }
+            if i < n && is_ident_char(text[i]) { fail(mut r, from, "this number has a form that `ml!` does not know"); break }
+        } else if is_ident_start(c) {
+            while i < n && (is_ident_char(text[i]) || text[i] == '\'') { i += 1 }
+            kind = if c >= 'A' && c <= 'Z' { Upper } else { Word }
+        } else {
+            i += if i + 1 < n && syntax_has_word(ML_SIGNS, text[i..i + 2], false) { 2 } else { 1 }
+            if !syntax_has_word(ML_SIGNS, text[from..i], false) { fail(mut r, from, "`ml!` does not know this sign") }
         }
-        if !has_default { bytes_push(b, '0') }
-        mut k = 0
-        while k < opened { bytes_push_str(b, " }"); k += 1 }
-        bytes_push_str(b, "\n}")
-        return bytes_to_str(b)
+        r.tokens.push(Token { kind, text: text[from..i], from })
     }
-    return ml_parse_pipe(st)
+    r.tokens.push(Token { kind: End, text: "", from: n })
 }
 
-//! ## Section 5 — Top-Level Lowering and Extension Entry Hook
-//!
-//! The entry hook loops over top-level tokens. A leading `let` is treated as a function
-//! definition after consuming an optional `rec` token, reading the function name, and
-//! collecting parameter names until `=`. Parameter forms may be bare names or parenthesized
-//! names with an optional type annotation after a colon. When the right-hand side is
-//! followed by `in` and the function has no parameters, the hook rewinds and emits the form
-//! as a local `let` block expression. Otherwise it emits a public `i64` function whose body
-//! returns the parsed expression. Any token sequence that is not a function definition is
-//! lowered as a top-level expression, and optional `;;` separators are consumed between
-//! forms.
-
-/// Lowers an `ml! { ... }` body into Rama source; `name` is the registered macro name.
-pub comptime fn ext_dsl(_name: str, body: str) -> str {
-    let st = ml_tokenize(body)
-    let out = bytes_new(512)
-    while ml_k(st) != 0 {
-        if ml_is(st, "let") {
-            let save = vec_get(st, 2)
-            ml_adv(st)
-            let _ = ml_match(st, "rec")
-            let fname = ml_t(st)
-            ml_adv(st)
-            let params = vec_new()
-            while ml_k(st) != 0 && !ml_is(st, "=") {
-                if ml_match(st, "(") {
-                    vec_push(params, ml_t(st))
-                    ml_adv(st)
-                    if ml_match(st, ":") { ml_adv(st) }
-                    ml_match(st, ")")
-                } else {
-                    vec_push(params, ml_t(st))
-                    ml_adv(st)
-                }
-            }
-            if ml_match(st, "=") {
-                let expr = ml_parse_expr(st)
-                if ml_is(st, "in") && vec_len(params) == 0 {
-                    vec_set(st, 2, save)
-                    bytes_push_str(out, f"{ml_parse_expr(st)}\n")
-                    continue
-                }
-                bytes_push_str(out, f"pub fn {fname}(")
-                mut i = 0
-                while i < vec_len(params) {
-                    if i > 0 { bytes_push_str(out, ", ") }
-                    let pname: str = vec_get(params, i)
-                    bytes_push_str(out, f"{pname}: i64")
-                    i += 1
-                }
-                bytes_push_str(out, f") -> i64 {{\n    return {expr}\n}}\n")
-                let _ = ml_match(st, ";;")
-                continue
-            }
-            vec_set(st, 2, save)
-        }
-        bytes_push_str(out, f"{ml_parse_expr(st)}\n")
-        let _ = ml_match(st, ";;")
+// The place after the comment at `from`, or -1. Comments can hold comments.
+fn comment_end(text: str, from: i64) -> i64 {
+    mut i = from
+    mut depth = 0
+    while i + 1 < text.len() {
+        let two = text[i..i + 2]
+        if two == "(*" { depth += 1; i += 2 }
+        else if two == "*)" { depth -= 1; i += 2; if depth == 0 { return i } }
+        else { i += 1 }
     }
-    return bytes_to_str(out)
+    return -1
+}
+
+fn token(r: Reader) -> Token = r.tokens[min(r.at, r.tokens.len() - 1)]
+
+// The text of the next token. A quoted text keeps its quotes, so it never looks like a word.
+fn next(r: Reader) -> str = token(r).text
+
+fn here(r: Reader) -> i64 = token(r).from
+
+fn is_end(r: Reader) -> bool = token(r).kind == End
+
+fn take(mut r: Reader, text: str) -> bool {
+    if next(r) != text || is_end(r) { return false }
+    r.at += 1
+    return true
+}
+
+fn need(mut r: Reader, text: str) { if !take(mut r, text) { unexpected(mut r, f"expected `{text}`") } }
+
+// A name that starts with a small letter
+fn read_name(mut r: Reader, what: str) -> str {
+    let t = token(r)
+    if t.kind != Word || syntax_has_word(ML_WORDS, t.text, false) { return fail(mut r, t.from, f"expected {what}") }
+    r.at += 1
+    return t.text
+}
+
+// The Rama name: `x'` is `x_prime`.
+fn rama_name(name: str) -> str = name.replace("'", "_prime")
+
+// The Rama name of a type: `mountain_hut` is `MountainHut`.
+fn type_name(name: str) -> str {
+    let out = Vec<u8>.with_cap(name.len())
+    for part in name.split('_') { if part.len() > 0 { out.append(part[0..1].to_upper()).append(part[1..]) } }
+    return out.to_str()
+}
+
+// Whether the `let` here has an `in`, so that it is a value and no definition
+fn is_value_let(r: Reader) -> bool {
+    mut depth = 0
+    for i in r.at..r.tokens.len() {
+        let text = r.tokens[i].text
+        if text == "let" { depth += 1 }
+        if text == "in" { depth -= 1; if depth == 0 { return true } }
+    }
+    return false
+}
+
+// --- Types ---
+
+fn read_type(mut r: Reader) -> str {
+    let parts = [read_listed_type(mut r)]
+    while take(mut r, "*") { parts.push(read_listed_type(mut r)) }
+    let all = if parts.len() == 1 { parts[0] } else { f"({join(parts, ", ")})" }
+    return if take(mut r, "->") { f"Fn<{all}, {read_type(mut r)}>" } else { all }
+}
+
+fn read_listed_type(mut r: Reader) -> str {
+    let t = token(r)
+    mut out = ""
+    if take(mut r, "(") { out = read_type(mut r); need(mut r, ")") }
+    else if t.kind == Upper { r.at += 1; out = t.text }
+    else {
+        let name = read_name(mut r, "a type")
+        out = match name {
+            "int" | "char" => "i64",
+            "float" => "f64",
+            "string" => "str",
+            "unit" => "",
+            "list" | "array" | "option" | "ref" => fail(mut r, t.from, f"write a type before `{name}`, as in `int list`"),
+            "bool" | "str" | "i64" | "i32" | "i16" | "i8" | "u64" | "u32" | "u16" | "u8" | "f64" | "f32" => name,
+            _ => type_name(name)
+        }
+    }
+    while next(r) == "list" || next(r) == "array" { r.at += 1; out = f"Vec<{out}>" }
+    if next(r) == "option" || next(r) == "ref" { fail(mut r, here(r), f"there is no `{next(r)}` in `ml!` yet") }
+    return out
+}
+
+fn join(parts: Vec<str>, between: str) -> str {
+    let out = Vec<u8>.with_cap(32)
+    for i in 0..parts.len() { out.append(if i > 0 { between } else { "" }).append(parts[i]) }
+    return out.to_str()
+}
+
+// `type shape = Circle of float | Dot` and `type hut = { name : string }`
+fn type_definition(mut r: Reader) -> str {
+    r.at += 1
+    let name = type_name(read_name(mut r, "the name of the type"))
+    need(mut r, "=")
+    let parts: Vec<str> = []
+    if take(mut r, "{") {
+        let fields: Vec<str> = []
+        while r.problem.len() == 0 && !take(mut r, "}") {
+            let field = rama_name(read_name(mut r, "the name of a field"))
+            need(mut r, ":")
+            fields.push(field)
+            parts.push(f"{field}: {read_type(mut r)}")
+            if next(r) != "}" { need(mut r, ";") }
+        }
+        r.records.push(RecordType { name, fields: sorted(fields) })
+        return f"pub struct {name} {{ {join(parts, ", ")} }}\n"
+    }
+    take(mut r, "|")
+    if token(r).kind != Upper { return fail(mut r, here(r), "a type is a list of cases, as in `Circle of float | Dot`, or a record in braces") }
+    loop {
+        let case = token(r)
+        if case.kind != Upper { return fail(mut r, case.from, "expected a case that starts with a capital letter") }
+        r.at += 1
+        if take(mut r, "of") {
+            let values: Vec<str> = []
+            loop {
+                values.push(f"v{values.len() + 1}: {read_listed_type(mut r)}")
+                if !take(mut r, "*") { break }
+            }
+            parts.push(f"{case.text}({join(values, ", ")})")
+        } else { parts.push(case.text) }
+        if !take(mut r, "|") { break }
+    }
+    return f"pub enum {name} {{ {join(parts, ", ")} }}\n"
+}
+
+// The names with a space between them, always in the same order
+fn sorted(names: Vec<str>) -> str {
+    let all = names.map(|n| n)
+    for i in 1..all.len() {
+        mut k = i
+        while k > 0 && str_cmp(all[k], all[k - 1]) < 0 {
+            let smaller = all[k]
+            all[k] = all[k - 1]
+            all[k - 1] = smaller
+            k -= 1
+        }
+    }
+    return join(all, " ")
+}
+
+fn has_name(names: Vec<str>, name: str) -> bool {
+    for n in names { if n == name { return true } }
+    return false
+}
+
+// --- Reading ---
+
+fn node(kind: Kind, items: Vec<Node>, from: i64) -> Node = Node { kind, items, from }
+
+// `a; b; c`, or one value
+fn read_steps(mut r: Reader) -> Node {
+    let from = here(r)
+    let steps = [read_value(mut r)]
+    while next(r) == ";" {
+        r.at += 1
+        if ends_steps(r) { break } // a last `;`
+        steps.push(read_value(mut r))
+    }
+    return if steps.len() == 1 { steps[0] } else { node(Steps, steps, from) }
+}
+
+fn ends_steps(r: Reader) -> bool = is_end(r) || syntax_has_word(") end ;; | in then else", next(r), false)
+
+fn read_value(mut r: Reader) -> Node {
+    let from = here(r)
+    if r.problem.len() > 0 { return node(Empty, [], from) }
+    if take(mut r, "let") {
+        take(mut r, "rec")
+        let to = read_pattern_group(mut r)
+        if next(r) != "=" && next(r) != ":" { fail(mut r, from, "a function inside of a function is not there yet; write it as its own `let` outside") }
+        mut found = if take(mut r, ":") { node(Typed, [], here(r)) } else { node(Empty, [], from) }
+        if found.kind == Typed { found.text = read_type(mut r) }
+        need(mut r, "=")
+        let code = read_steps(mut r)
+        if found.kind == Typed { found.items = [code] } else { found = code }
+        need(mut r, "in")
+        return node(Let, [to, found, read_steps(mut r)], from)
+    }
+    if take(mut r, "if") {
+        let test = read_value(mut r)
+        need(mut r, "then")
+        let items = [test, read_value(mut r)]
+        if take(mut r, "else") { items.push(read_value(mut r)) }
+        return node(If, items, from)
+    }
+    if take(mut r, "match") {
+        let items = [read_steps(mut r)]
+        need(mut r, "with")
+        take(mut r, "|")
+        loop {
+            let (start, patterns) = (here(r), [read_pattern_group(mut r)])
+            while take(mut r, "|") { patterns.push(read_pattern_group(mut r)) }
+            let test = if take(mut r, "when") { read_value(mut r) } else { node(Empty, [], start) }
+            need(mut r, "->")
+            let arm = [read_steps(mut r), test]
+            for p in patterns { arm.push(p) }
+            items.push(node(Arm, arm, start))
+            if r.problem.len() > 0 || !take(mut r, "|") { break }
+        }
+        return node(Match, items, from)
+    }
+    if take(mut r, "fun") {
+        let items: Vec<Node> = []
+        while r.problem.len() == 0 && next(r) != "->" { items.push(read_pattern(mut r)) }
+        need(mut r, "->")
+        items.push(read_steps(mut r))
+        return node(Fun, items, from)
+    }
+    let first = read_operators(mut r, 0)
+    return first
+}
+
+// Operators from the loosest to the tightest
+fn level_signs(level: i64) -> str = match level {
+    0 => "||",
+    1 => "&&",
+    2 => "= <> < > <= >= |>",
+    3 => "^ @@",
+    4 => "+ - +. -.",
+    _ => "* / mod *. /."
+}
+
+fn read_operators(mut r: Reader, level: i64) -> Node {
+    if level > 5 { return read_call(mut r) }
+    mut left = read_operators(mut r, level + 1)
+    while r.problem.len() == 0 && syntax_has_word(level_signs(level), next(r), false) {
+        let (op, from) = (next(r), here(r))
+        r.at += 1
+        // `^` and `@@` start from the right, and their right side can be a `fun`, an `if`, or a `match`.
+        let right = if starts_form(r) { read_value(mut r) } else { read_operators(mut r, if level == 3 { 3 } else { level + 1 }) }
+        left = if op == "|>" { piped(left, right, from) }
+        else if op == "@@" { piped(right, left, from) }
+        else { Node { kind: Op, text: op, items: [left, right], from: left.from } }
+    }
+    return left
+}
+
+fn starts_form(r: Reader) -> bool = syntax_has_word("let if match fun", next(r), false)
+
+// `x |> f a` is `f a x`.
+fn piped(last: Node, f: Node, from: i64) -> Node {
+    let items = if f.kind == Call { f.items.map(|n| n) } else { [f] }
+    items.push(last)
+    return node(Call, items, if f.from > 0 { f.from } else { from })
+}
+
+fn read_call(mut r: Reader) -> Node {
+    let from = here(r)
+    if take(mut r, "-") || take(mut r, "-.") { return node(Minus, [read_call(mut r)], from) }
+    let items = [read_part(mut r)]
+    while r.problem.len() == 0 && starts_part(r) { items.push(read_part(mut r)) }
+    return if items.len() == 1 { items[0] } else { node(Call, items, from) }
+}
+
+fn starts_part(r: Reader) -> bool {
+    let t = token(r)
+    return match t.kind {
+        Word => t.text == "begin" || t.text == "true" || t.text == "false" || !syntax_has_word(ML_WORDS, t.text, false),
+        Sign => t.text == "(" || t.text == "[" || t.text == "{",
+        End => false,
+        _ => true
+    }
+}
+
+fn read_part(mut r: Reader) -> Node {
+    mut n = read_atom(mut r)
+    while r.problem.len() == 0 && take(mut r, ".") {
+        let from = here(r)
+        if next(r) == "(" || next(r) == "[" { fail(mut r, from, "write `List.nth xs i` for an item of a list"); break }
+        let is_case = token(r).kind == Upper
+        let name = if is_case { next(r) } else { rama_name(read_name(mut r, "a field or a function")) }
+        if is_case { r.at += 1 }
+        let is_path = n.kind == Make || (n.kind == Name && n.text.contains("."))
+        n = if is_path { Node { kind: if is_case { Make } else { Name }, text: f"{n.text}.{name}", from: n.from } }
+        else { Node { kind: Get, text: name, items: [n], from: n.from } }
+    }
+    return n
+}
+
+fn read_atom(mut r: Reader) -> Node {
+    let t = token(r)
+    let from = t.from
+    if take(mut r, "(") {
+        if take(mut r, ")") { return node(Empty, [], from) }
+        if r.at + 1 < r.tokens.len() && r.tokens[r.at + 1].text == ")" && is_operator(next(r)) {
+            r.at += 2
+            return Node { kind: Name, text: r.tokens[r.at - 2].text, from }
+        }
+        let items = [read_steps(mut r)]
+        while take(mut r, ",") { items.push(read_value(mut r)) }
+        if take(mut r, ":") { items[items.len() - 1] = Node { kind: Typed, text: read_type(mut r), items: [items[items.len() - 1]], from } }
+        need(mut r, ")")
+        return if items.len() == 1 { items[0] } else { node(Group, items, from) }
+    }
+    if take(mut r, "begin") {
+        let n = read_steps(mut r)
+        need(mut r, "end")
+        return n
+    }
+    if take(mut r, "[") {
+        let items: Vec<Node> = []
+        while r.problem.len() == 0 && !take(mut r, "]") {
+            items.push(read_value(mut r))
+            if next(r) != "]" { need(mut r, ";") }
+        }
+        return node(Items, items, from)
+    }
+    if take(mut r, "{") {
+        let items: Vec<Node> = []
+        while r.problem.len() == 0 && !take(mut r, "}") {
+            let field = Node { kind: Get, text: rama_name(read_name(mut r, "the name of a field")), from: here(r) }
+            if next(r) == "with" { fail(mut r, from, "a copy of a record with changes is not there yet; write all fields") }
+            if take(mut r, "=") { field.items.push(read_value(mut r)) } else { field.items.push(Node { kind: Name, text: field.text, from: field.from }) }
+            items.push(field)
+            if next(r) != "}" { need(mut r, ";") }
+        }
+        return node(Record, items, from)
+    }
+    r.at += 1
+    return match t.kind {
+        Whole => Node { kind: Number, text: t.text, from },
+        Fraction => Node { kind: Decimal, text: if t.text.ends_with(".") { f"{t.text}0" } else { t.text }, from },
+        Quoted => Node { kind: Text, text: t.text[1..t.text.len() - 1], from },
+        Letter => Node { kind: Char, text: t.text, from },
+        Upper => Node { kind: Make, text: t.text, from },
+        Word => word_node(mut r, t),
+        _ => no_value(mut r, t)
+    }
+}
+
+fn is_operator(sign: str) -> bool {
+    for level in 0..6 { if syntax_has_word(level_signs(level), sign, false) { return sign != "|>" && sign != "@@" } }
+    return false
+}
+
+fn word_node(mut r: Reader, t: Token) -> Node {
+    if !syntax_has_word(ML_WORDS, t.text, false) || t.text == "true" || t.text == "false" { return Node { kind: Name, text: t.text, from: t.from } }
+    return no_value(mut r, t)
+}
+
+fn no_value(mut r: Reader, t: Token) -> Node {
+    r.at -= 1
+    unexpected(mut r, "expected a value")
+    return node(Empty, [], t.from)
+}
+
+// `a, b` without brackets, or one pattern
+fn read_pattern_group(mut r: Reader) -> Node {
+    let first = read_pattern(mut r)
+    if next(r) != "," { return first }
+    let items = [first]
+    while take(mut r, ",") { items.push(read_pattern(mut r)) }
+    return node(Group, items, first.from)
+}
+
+// A pattern, or a parameter such as `x`, `(x : int)`, or `()`
+fn read_pattern(mut r: Reader) -> Node {
+    let t = token(r)
+    if take(mut r, "(") {
+        if take(mut r, ")") { return node(Empty, [], t.from) }
+        let inner = read_pattern_group(mut r)
+        let out = if take(mut r, ":") { Node { kind: Typed, text: read_type(mut r), items: [inner], from: t.from } } else { inner }
+        need(mut r, ")")
+        return out
+    }
+    if t.kind == Upper {
+        mut made = read_part(mut r)
+        if made.kind != Make { fail(mut r, t.from, "expected a case") }
+        let starts = token(r).kind == Word && !syntax_has_word(ML_WORDS, next(r), false)
+        if starts || next(r) == "(" || next(r) == "_" {
+            let inner = read_pattern(mut r)
+            made = Node { kind: Make, text: made.text, items: if inner.kind == Group { inner.items } else { [inner] }, from: t.from }
+        }
+        return made
+    }
+    if t.text == "-" { r.at += 1; return Node { kind: Minus, items: [read_atom(mut r)], from: t.from } }
+    if t.text == "[" || t.text == "{" { fail(mut r, t.from, "patterns for lists and records are not there yet"); return node(Empty, [], t.from) }
+    return read_atom(mut r)
+}
+
+// --- Names ---
+
+fn add_local(mut r: Reader, name: str, code: str, ty: str) { r.locals.push(name); r.locals.push(code); r.locals.push(ty) }
+
+// The place of `name` among the visible names, or -1
+fn local_at(r: Reader, name: str) -> i64 {
+    mut i = r.locals.len() - 3
+    while i >= 0 { if r.locals[i] == name { return i }; i -= 3 }
+    return -1
+}
+
+// Forgets the names after the first `count` entries
+fn forget(mut r: Reader, count: i64) { while r.locals.len() > count { r.locals.pop() } }
+
+fn helper(mut r: Reader, name: str) -> str { r.names += 1; return f"{name}{r.names}" }
+
+// Whether `name` is the one that OCaml brings along, and not one of the block
+fn is_builtin(r: Reader, name: str) -> bool {
+    return local_at(r, name) < 0 && syntax_has_word(ML_CORE, name, false) && !has_name(r.own, name)
+}
+
+// --- Definitions ---
+
+// `let f x y = ..`, and every `and g x = ..` after it
+fn definition(mut r: Reader) -> str {
+    let out = Vec<u8>.with_cap(64)
+    r.at += 1
+    take(mut r, "rec")
+    loop {
+        out.append(one_definition(mut r))
+        if r.problem.len() > 0 || !take(mut r, "and") { break }
+    }
+    return out.to_str()
+}
+
+fn one_definition(mut r: Reader) -> str {
+    let name = read_name(mut r, "the name of a function")
+    let (params, made, from) = (Vec<u8>.with_cap(32), rama_name(name), here(r))
+    mut count = 0
+    while r.problem.len() == 0 && next(r) != "=" && next(r) != ":" {
+        let p = read_pattern(mut r)
+        count += 1
+        if p.kind == Empty { continue }
+        let (inner, ty) = if p.kind == Typed { (p.items[0], p.text) } else { (p, "i64") }
+        if inner.kind != Name || inner.text == "true" || inner.text == "false" { fail(mut r, p.from, "a parameter is a name, such as `x` or `(x : int)`"); break }
+        if ty == "" { fail(mut r, p.from, "write `()` for no parameter"); break }
+        let text = if inner.text == "_" { helper(mut r, "_unused") } else { rama_name(inner.text) }
+        params.append(if params.len() > 0 { ", " } else { "" }).append(f"{text}: {ty}")
+        add_local(mut r, inner.text, text, ty)
+    }
+    let has_type = take(mut r, ":")
+    let result = if has_type { read_type(mut r) } else { "i64" }
+    need(mut r, "=")
+    r.own.push(name)
+    let body = read_steps(mut r)
+    if count == 0 {
+        if body.kind == Fun { fail(mut r, from, f"write `let {name} x = ..` for a function") }
+        return f"pub const {made}{if has_type { f": {result}" } else { "" }} = {value(mut r, body)}\n"
+    }
+    let silent = if has_type { result == "" } else { is_silent(r, body) }
+    if silent { r.silent.push(name) }
+    let code = if silent { step(mut r, body) } else { tail(mut r, body) }
+    forget(mut r, 0)
+    return f"pub fn {made}({params.to_str()}){if silent { "" } else { f" -> {result}" }} {{ {code} }}\n"
+}
+
+// Whether code has no value, as `print_endline` and an `if` without `else`
+fn is_silent(r: Reader, n: Node) -> bool = match n.kind {
+    Empty => true,
+    If => n.items.len() == 2 || is_silent(r, n.items[1]),
+    Let | Steps => is_silent(r, n.items[n.items.len() - 1]),
+    Match => is_silent(r, n.items[1].items[0]),
+    Call => n.items[0].kind == Name && (has_name(r.silent, n.items[0].text) ||
+    (is_builtin(r, n.items[0].text) && syntax_has_word("print_endline print_string ignore List.iter", n.items[0].text, false))),
+    _ => false
+}
+
+// --- Steps: code whose value nobody uses ---
+
+fn step(mut r: Reader, n: Node) -> str {
+    let visible = r.locals.len()
+    if n.kind == If && n.items.len() == 2 && known_type(r, n.items[1]) != "" { return fail(mut r, n.from, "this `if` has a value, so it needs an `else`") }
+    let out = match n.kind {
+        Empty => "",
+        Steps => all_steps(mut r, n.items, n.items.len()),
+        Let => f"if true {{ {binding(mut r, n)}{step(mut r, n.items[2])} }}",
+        If => if n.items.len() == 2 { f"if {value(mut r, n.items[0])} {{ {step(mut r, n.items[1])} }}" }
+        else { f"if {value(mut r, n.items[0])} {{ {step(mut r, n.items[1])} }} else {{ {step(mut r, n.items[2])} }}" },
+        Match => match_code(mut r, n, true),
+        _ => if is_silent(r, n) { call_code(mut r, n) } else { value(mut r, n) }
+    }
+    forget(mut r, visible)
+    return out
+}
+
+fn all_steps(mut r: Reader, items: Vec<Node>, to: i64) -> str {
+    let out = Vec<u8>.with_cap(64)
+    for i in 0..to { out.append(step(mut r, items[i])).append("; ") }
+    return out.to_str()
+}
+
+// --- Tails: code whose value is the result of the function ---
+
+fn tail(mut r: Reader, n: Node) -> str {
+    let visible = r.locals.len()
+    let last = n.items.len() - 1
+    let out = match n.kind {
+        Steps => f"{all_steps(mut r, n.items, last)}{tail(mut r, n.items[last])}",
+        Let => f"{binding(mut r, n)}{tail(mut r, n.items[2])}",
+        If => if last == 1 { value(mut r, n) }
+        else { f"if {value(mut r, n.items[0])} {{ {tail(mut r, n.items[1])} }} else {{ {tail(mut r, n.items[2])} }}" },
+        _ => f"return {value(mut r, n)}"
+    }
+    forget(mut r, visible)
+    return out
+}
+
+// `let name = value; `, which makes the names visible
+fn binding(mut r: Reader, n: Node) -> str {
+    let (to, from) = (n.items[0], n.items[1])
+    let code = value(mut r, from)
+    let (inner, ty) = if to.kind == Typed { (to.items[0], to.text) } else { (to, "") }
+    if inner.kind == Empty { return f"{code}; " }
+    let found = if ty.len() > 0 { ty } else { known_type(r, from) }
+    if inner.kind == Group {
+        let names: Vec<str> = []
+        for item in inner.items { names.push(new_local(mut r, item, "")) }
+        return f"let ({join(names, ", ")}) = {code}; "
+    }
+    return f"let {new_local(mut r, inner, found)}{if ty.len() > 0 { f": {ty}" } else { "" }} = {code}; "
+}
+
+fn new_local(mut r: Reader, n: Node, ty: str) -> str {
+    if n.kind != Name || n.text == "true" || n.text == "false" { return fail(mut r, n.from, "expected a name here; use `match` for other patterns") }
+    if n.text == "_" { return "_" }
+    let text = rama_name(n.text)
+    add_local(mut r, n.text, text, ty)
+    return text
+}
+
+// --- Values ---
+
+fn value(mut r: Reader, n: Node) -> str {
+    if r.problem.len() > 0 { return "0" }
+    let visible = r.locals.len()
+    let out = match n.kind {
+        Number | Decimal => n.text.replace("_", ""),
+        Text => f"\"{one_line(n.text)}\"",
+        Char => n.text,
+        Empty => fail(mut r, n.from, "`()` has no value that could be used here"),
+        Name => name_code(mut r, n),
+        Make => n.text,
+        Items => f"[{values(mut r, n.items, 0)}]",
+        Group => f"({values(mut r, n.items, 0)})",
+        Record => record_code(mut r, n, ""),
+        Get => f"{value(mut r, n.items[0])}.{n.text}",
+        Minus => f"(-{value(mut r, n.items[0])})",
+        Typed => typed_code(mut r, n),
+        Op => op_code(mut r, n),
+        Call => if is_silent(r, n) { fail(mut r, n.from, "this has no value that could be used here") } else { call_code(mut r, n) },
+        Let => f"({{ {binding(mut r, n)}{value(mut r, n.items[2])} }})",
+        Steps => f"({{ {all_steps(mut r, n.items, n.items.len() - 1)}{value(mut r, n.items[n.items.len() - 1])} }})",
+        If => if n.items.len() == 2 { fail(mut r, n.from, "this `if` needs an `else`, because its value is used") }
+        else { f"(if {value(mut r, n.items[0])} {{ {value(mut r, n.items[1])} }} else {{ {value(mut r, n.items[2])} }})" },
+        Match => match_code(mut r, n, false),
+        Fun => fail(mut r, n.from, "a `fun` can only be given to another function"),
+        Arm => "0"
+    }
+    forget(mut r, visible)
+    return out
+}
+
+fn values(mut r: Reader, items: Vec<Node>, from: i64) -> str {
+    let out = Vec<u8>.with_cap(64)
+    for i in from..items.len() { out.append(if i > from { ", " } else { "" }).append(value(mut r, items[i])) }
+    return out.to_str()
+}
+
+// A text over several lines, as the inside of a Rama text
+fn one_line(text: str) -> str = text.replace("\n", "\\n")
+
+fn name_code(mut r: Reader, n: Node) -> str {
+    let at = local_at(r, n.text)
+    if at >= 0 { return r.locals[at + 1] }
+    if n.text == "_" { return fail(mut r, n.from, "`_` has no value") }
+    if is_operator(n.text) || is_builtin(r, n.text) { return fail(mut r, n.from, f"`{n.text}` needs its values here") }
+    return unknown_library(mut r, n, rama_name(n.text))
+}
+
+// `code`, or a mistake when `n` is a function that OCaml has and `ml!` does not
+fn unknown_library(mut r: Reader, n: Node, code: str) -> str {
+    let dot = n.text.find_byte('.')
+    if dot > 0 && syntax_has_word(ML_MODULES, n.text[0..dot], false) && !is_builtin(r, n.text) {
+        return fail(mut r, n.from, f"there is no `{n.text}` in `ml!` yet")
+    }
+    return code
+}
+
+fn typed_code(mut r: Reader, n: Node) -> str {
+    if n.items[0].kind == Record { return record_code(mut r, n.items[0], n.text) }
+    let name = helper(mut r, "typed")
+    return f"({{ let {name}: {n.text} = {value(mut r, n.items[0])}; {name} }})"
+}
+
+fn record_code(mut r: Reader, n: Node, wanted: str) -> str {
+    let fields = sorted(n.items.map(|f| f.text))
+    mut name = wanted
+    if name == "" { for known in r.records { if known.fields == fields { name = known.name } } }
+    if name == "" { return fail(mut r, n.from, "no type of this block has exactly these fields; name the type, as in `({ beds = 3 } : hut)`") }
+    let out = Vec<u8>.with_cap(64)
+    for f in n.items { out.append(if out.len() > 0 { ", " } else { "" }).append(f"{f.text}: {value(mut r, f.items[0])}") }
+    return f"{name} {{ {out.to_str()} }}"
+}
+
+// The Rama type of a value when its code shows it, or ""
+fn known_type(r: Reader, n: Node) -> str = match n.kind {
+    Decimal => "f64",
+    Number => "i64",
+    Text => "str",
+    Typed => n.text,
+    Name => if local_at(r, n.text) >= 0 { r.locals[local_at(r, n.text) + 2] } else { "" },
+    Minus => known_type(r, n.items[0]),
+    Op => match n.text {
+        "+." | "-." | "*." | "/." => "f64",
+        "^" => "str",
+        "+" | "-" | "*" | "/" | "mod" => "i64",
+        _ => "bool"
+    },
+    Call => if n.items[0].text == "float_of_int" && is_builtin(r, "float_of_int") { "f64" } else { "" },
+    _ => ""
+}
+
+fn op_code(mut r: Reader, n: Node) -> str {
+    let (a, b) = (n.items[0], n.items[1])
+    if n.text == "^" { return text_code(mut r, n) }
+    let (left, right) = (known_type(r, a), known_type(r, b))
+    if "+ - * / mod +. -. *. /.".contains(n.text) {
+        let is_fraction = n.text.ends_with(".")
+        let (wanted, other) = if is_fraction { ("f64", "i64") } else { ("i64", "f64") }
+        if left == other || right == other {
+            return fail(mut r, n.from, if is_fraction { f"`{n.text}` is for fractions; write `1.0` or `float_of_int n`" }
+            else if n.text == "mod" { "`mod` is for whole numbers" } else { f"`{n.text}` is for whole numbers; write `{n.text}.` for fractions" })
+        }
+        let op = if n.text == "mod" { "%" } else if is_fraction { n.text[0..1] } else { n.text }
+        if left == wanted || right == wanted { return f"({value(mut r, a)} {op} {value(mut r, b)})" } // the compiler checks the other one
+        let name = helper(mut r, "left")
+        return f"({{ let {name}: {wanted} = {value(mut r, a)}; {name} {op} {value(mut r, b)} }})"
+    }
+    let op = if n.text == "=" { "==" } else if n.text == "<>" { "!=" } else { n.text }
+    return f"({value(mut r, a)} {op} {value(mut r, b)})"
+}
+
+// `a ^ b ^ c` as one text
+fn text_code(mut r: Reader, n: Node) -> str {
+    let parts: Vec<Node> = []
+    mut rest = n
+    while rest.kind == Op && rest.text == "^" { parts.push(rest.items[0]); rest = rest.items[1] }
+    parts.push(rest)
+    let (before, text) = (Vec<u8>.with_cap(64), Vec<u8>.with_cap(64))
+    for part in parts {
+        if part.kind == Text { text.append(one_line(part.text).replace("{", "{{").replace("}", "}}")); continue }
+        let name = helper(mut r, "text")
+        before.append(f"let {name}: str = {value(mut r, part)}; ")
+        text.append(f"{{{name}}}")
+    }
+    return if before.len() == 0 { f"f\"{text.to_str()}\"" } else { f"({{ {before.to_str()}f\"{text.to_str()}\" }})" }
+}
+
+// --- Calls ---
+
+fn call_code(mut r: Reader, n: Node) -> str {
+    let (f, given) = (n.items[0], n.items.len() - 1)
+    if f.kind == Make {
+        let parts = if given == 1 && n.items[1].kind == Group { n.items[1].items } else { n.items[1..].map(|i| i) }
+        if given != 1 { return fail(mut r, n.from, f"write the values of a case in brackets: `{f.text} (a, b)`") }
+        return f"{f.text}({values(mut r, parts, 0)})"
+    }
+    if f.kind == Call { // `(f a) b`
+        let all = f.items.map(|i| i)
+        for i in 1..n.items.len() { all.push(n.items[i]) }
+        return call_code(mut r, node(Call, all, n.from))
+    }
+    if f.kind == Name && (is_builtin(r, f.text) || is_operator(f.text)) { return builtin_code(mut r, n) }
+    if f.kind != Name && f.kind != Get { return fail(mut r, n.from, "only a function can be given values") }
+    let code = if f.kind == Get { value(mut r, f) } else { name_code(mut r, f) }
+    if given == 1 && n.items[1].kind == Empty { return f"{code}()" }
+    let out = Vec<u8>.with_cap(64)
+    for i in 1..n.items.len() {
+        let item = n.items[i]
+        out.append(if i > 1 { ", " } else { "" }).append(if item.kind == Fun { function(mut r, item, item.items.len() - 1) } else { value(mut r, item) })
+    }
+    return f"{code}({out.to_str()})"
+}
+
+fn builtin_code(mut r: Reader, n: Node) -> str {
+    let (name, given) = (n.items[0].text, n.items.len() - 1)
+    let wanted = match name {
+        "List.fold_left" => 3,
+        "List.map" | "List.filter" | "List.iter" | "List.nth" => 2,
+        _ => if is_operator(name) { 2 } else { 1 }
+    }
+    if given != wanted {
+        return fail(mut r, n.from, f"`{name}` needs {wanted} {if wanted == 1 { "value" } else { "values" }} here and got {given}")
+    }
+    let first = n.items[1]
+    if is_operator(name) { return op_code(mut r, Node { kind: Op, text: name, items: [first, n.items[2]], from: n.from }) }
+    return match name {
+        "print_endline" => f"println({typed_value(mut r, first, "str")})",
+        "print_string" => f"print({typed_value(mut r, first, "str")})",
+        "string_of_int" => shown(mut r, first, "i64"),
+        "string_of_float" => shown(mut r, first, "f64"),
+        "string_of_bool" => shown(mut r, first, "bool"),
+        "float_of_int" => turned(mut r, first, "i64", "to_f64"),
+        "int_of_float" => turned(mut r, first, "f64", "to_i64"),
+        "not" => f"!({value(mut r, first)})",
+        "succ" => f"({value(mut r, first)} + 1)",
+        "pred" => f"({value(mut r, first)} - 1)",
+        "ignore" => if is_silent(r, first) { step(mut r, first) } else { f"let _ = {value(mut r, first)}" },
+        "List.length" | "String.length" => f"{value(mut r, first)}.len()",
+        "String.trim" => f"{value(mut r, first)}.trim()",
+        "List.nth" => f"{value(mut r, first)}[{value(mut r, n.items[2])}]",
+        "List.map" => f"{value(mut r, n.items[2])}.map({function(mut r, first, 1)})",
+        "List.filter" => f"{value(mut r, n.items[2])}.filter({function(mut r, first, 1)})",
+        "List.fold_left" => f"{value(mut r, n.items[3])}.fold({value(mut r, n.items[2])}, {function(mut r, first, 2)})",
+        "List.iter" => each_code(mut r, n),
+        _ => fail(mut r, n.from, f"there is no `{name}` in `ml!` yet")
+    }
+}
+
+// The value as a name or in brackets, checked to be a `ty`
+fn typed_value(mut r: Reader, n: Node, ty: str) -> str {
+    return if known_type(r, n) == ty { value(mut r, n) } else { typed_code(mut r, Node { kind: Typed, text: ty, items: [n], from: n.from }) }
+}
+
+fn turned(mut r: Reader, n: Node, ty: str, method: str) -> str {
+    let name = helper(mut r, "typed")
+    return f"({{ let {name}: {ty} = {value(mut r, n)}; {name}.{method}() }})"
+}
+
+fn shown(mut r: Reader, n: Node, ty: str) -> str {
+    let name = helper(mut r, "shown")
+    return f"({{ let {name}: {ty} = {value(mut r, n)}; f\"{{{name}}}\" }})"
+}
+
+fn each_code(mut r: Reader, n: Node) -> str {
+    let (f, item, visible, list) = (n.items[1], helper(mut r, "item"), r.locals.len(), value(mut r, n.items[2]))
+    if f.kind == Fun {
+        if f.items.len() != 2 { return fail(mut r, f.from, "this function needs one parameter") }
+        let name = new_local(mut r, f.items[0], "")
+        let code = step(mut r, f.items[1])
+        forget(mut r, visible)
+        return f"for {name} in {list} {{ {code} }}"
+    }
+    add_local(mut r, item, item, "")
+    let code = step(mut r, piped(Node { kind: Name, text: item, from: f.from }, f, f.from))
+    forget(mut r, visible)
+    return f"for {item} in {list} {{ {code} }}"
+}
+
+// A function with `n` parameters: `(fun x -> ..)`, `double`, `(add 3)`, or `(+)`
+fn function(mut r: Reader, f: Node, n: i64) -> str {
+    let (visible, names) = (r.locals.len(), Vec<str>.with_cap(2))
+    mut body = f
+    if f.kind == Fun {
+        if f.items.len() - 1 != n { return fail(mut r, f.from, if n == 1 { "this function needs one parameter" } else { f"this function needs {n} parameters" }) }
+        for i in 0..n { names.push(new_local(mut r, f.items[i], "")) }
+        body = f.items[n]
+    } else {
+        for _ in 0..n {
+            let name = helper(mut r, "item")
+            names.push(name)
+            add_local(mut r, name, name, "")
+            body = piped(Node { kind: Name, text: name, from: f.from }, body, f.from)
+        }
+    }
+    let code = value(mut r, body)
+    forget(mut r, visible)
+    return f"|{join(names, ", ")}| {code}"
+}
+
+// --- Cases ---
+
+fn match_code(mut r: Reader, n: Node, is_step: bool) -> str {
+    let visible = r.locals.len()
+    let over = n.items[0]
+    let code = value(mut r, over)
+    let is_name = over.kind == Name && local_at(r, over.text) >= 0
+    let name = if is_name { code } else { helper(mut r, "over") }
+    let (ty, out) = (known_type(r, over), Vec<u8>.with_cap(128))
+    mut has_rest = false
+    mut has_case = false // the compiler knows the cases of an enum
+    mut seen = ""
+    for i in 1..n.items.len() {
+        let (arm, patterns, before) = (n.items[i], Vec<u8>.with_cap(16), r.locals.len())
+        if has_rest { return fail(mut r, arm.from, "no value reaches this case, because the one before takes them all") }
+        let has_test = arm.items[1].kind != Empty
+        for k in 2..arm.items.len() {
+            let p = arm.items[k]
+            patterns.append(if k > 2 { " | " } else { "" }).append(pattern_code(mut r, p, name, ty))
+            if p.kind == Make { has_case = true }
+            if p.kind == Name && !has_test {
+                if p.text == "true" || p.text == "false" { seen = f"{seen} {p.text}" } else { has_rest = true }
+            }
+            if arm.items.len() > 3 && is_rest(p) { return fail(mut r, p.from, "this pattern fits every value, so it stands alone") }
+        }
+        let test = if has_test { f" if {value(mut r, arm.items[1])}" } else { "" }
+        let body = if is_step { f"{{ {step(mut r, arm.items[0])} }}" } else { value(mut r, arm.items[0]) }
+        out.append(if i > 1 { ", " } else { "" }).append(f"{patterns.to_str()}{test} => {body}")
+        forget(mut r, before)
+    }
+    if !has_rest && !has_case && !(seen.contains("true") && seen.contains("false")) {
+        return fail(mut r, n.from, "this `match` does not cover every value; add a last case such as `| _ -> ..`")
+    }
+    forget(mut r, visible)
+    if is_step { return if is_name { f"match {name} {{ {out.to_str()} }}" } else { f"if true {{ let {name} = {code}; match {name} {{ {out.to_str()} }} }}" } }
+    return if is_name { f"(match {name} {{ {out.to_str()} }})" } else { f"({{ let {name} = {code}; match {name} {{ {out.to_str()} }} }})" }
+}
+
+fn is_rest(p: Node) -> bool = p.kind == Name && p.text != "true" && p.text != "false"
+
+// A pattern in Rama. A name that fits everything is another name for the value `over`.
+fn pattern_code(mut r: Reader, p: Node, over: str, ty: str) -> str {
+    return match p.kind {
+        Number | Char => p.text.replace("_", ""),
+        Text => f"\"{one_line(p.text)}\"",
+        Minus => if p.items[0].kind == Number { f"-{p.items[0].text}" } else { fail(mut r, p.from, "expected a whole number") },
+        Name => {
+            if p.text == "true" || p.text == "false" { return p.text }
+            if p.text != "_" { add_local(mut r, p.text, over, ty) }
+            return "_"
+        },
+        Make => case_code(mut r, p),
+        Decimal => fail(mut r, p.from, "compare fractions with `if`, not with a pattern"),
+        _ => fail(mut r, p.from, "`ml!` does not know this pattern yet")
+    }
+}
+
+fn case_code(mut r: Reader, p: Node) -> str {
+    if p.items.len() == 0 { return p.text }
+    let names: Vec<str> = []
+    for item in p.items {
+        if item.kind != Name || item.text == "true" || item.text == "false" { return fail(mut r, item.from, "a pattern inside of a pattern is not there yet; use a name and a second `match`") }
+        names.push(new_local(mut r, item, ""))
+    }
+    return f"{p.text}({join(names, ", ")})"
 }

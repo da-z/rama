@@ -193,8 +193,8 @@ fn main() -> i64 {
     assert rrune.returncode == 0 and "50 theorem(s) proved, 0 axiom(s), 0 hole(s)" in rrune.stdout, f"rune spec failed ({comp}): {rrune.stdout} {rrune.stderr}"
     ok(f"[{os.path.basename(comp)}] apps/rune/spec.rama (50 Rune UI proofs: layout, springs, color, ARIA, idle, hit-index, clip, scroll, caret)")
     check_negative("goose_checkfree_rejects_fstr",
-        'use ext/noheap@0.1.0\ncheckfree fn bad(x: i64) -> str { return f"v={x}" }\nfn main() -> i64 { return 0 }',
-        "heap_allocation", compiler=comp)
+        '@noheap\nfn bad(x: i64) -> str { return f"v={x}" }\nfn main() -> i64 { return 0 }',
+        "takes_memory", compiler=comp)
     build_and_run("impl_may_need_less", """
 proto A { fn fa() -> i64 }
 proto B { fn fb() -> i64 }
@@ -591,17 +591,17 @@ def run_lsp_tests(b2, td):
         lsp_send({"jsonrpc": "2.0", "method": "textDocument/didClose", "params": {"textDocument": {"uri": poly_u}}})
         assert lsp_recv()["params"]["diagnostics"] == []
 
-        # 3. File-scoped extension isolation: noheap in file A must NOT leak into file B
+        # 3. File-scoped extension isolation: `clj!` in file A must not leak into file B
         ga_u = "file://" + os.path.join(td, "iso_a.rama")
         gb_u = "file://" + os.path.join(td, "iso_b.rama")
         lsp_send({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
-            "textDocument": {"uri": ga_u, "languageId": "rama", "version": 1, "text": "use ext/noheap@0.1.0\ncheckfree fn f() -> i64 { return 0 }\nfn main() -> i64 { return f() }\n"}
+            "textDocument": {"uri": ga_u, "languageId": "rama", "version": 1, "text": "use ext/clj@0.1.0\n\nclj! { (defn f [n] n) }\n\nfn main() -> i64 {\n    return f(0)\n}\n"}
         }})
         assert lsp_recv()["params"]["diagnostics"] == []
         lsp_send({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
-            "textDocument": {"uri": gb_u, "languageId": "rama", "version": 1, "text": "checkfree trusted fn g() -> ptr { return alloc(8) }\nfn main() -> i64 { return 0 }\n"}
+            "textDocument": {"uri": gb_u, "languageId": "rama", "version": 1, "text": "clj! { (defn g [n] n) }\n\nfn main() -> i64 {\n    return g(0)\n}\n"}
         }})
-        assert lsp_recv()["params"]["diagnostics"] == [], "noheap leaked across LSP buffers!"
+        assert lsp_recv()["params"]["diagnostics"] != [], "`clj!` leaked across LSP buffers!"
 
         # 4. Module prefixes: names after `json.` come from that module
         for name, text in MODULE_FILES.items():
@@ -739,8 +739,6 @@ def run_str_ops_and_match_tests(s1_bin, td):
             "        _ => 0\n"
             "    }\n"
             "    if w1 != 5 || w2 != 6 { return 39 }\n"
-            "    let em = match 42 {}\n"
-            "    if em != 0 { return 40 }\n"
             "    let g = match 7 {\n"
             "        1 | 2 | 3 => 10\n"
             "        _ if 7 > 5 => 42\n"
@@ -1353,8 +1351,7 @@ def run_doc_example_tests(s1_bin, td):
         if f.startswith("ext"): text = "\n".join(re.sub(r"^//! ?", "", l) for l in text.split("\n") if l.startswith("//!"))
         for code in re.findall(r"^```rama\n(.*?)^```", text, re.S | re.M):
             name = f"{f}: {code.strip().splitlines()[0]} .."
-            if "noheap" not in f:
-                for pattern, why in STALE: assert not re.search(pattern, code), f"old style in {name}\n{why}\n{code}"
+            for pattern, why in STALE: assert not re.search(pattern, code), f"old style in {name}\n{why}\n{code}"
             if not code.startswith("use ") or all(l.startswith("use ") for l in code.split("\n") if l): continue
             link_apps(td)
             path = os.path.join(td, "doc_example.rama")
@@ -3239,6 +3236,241 @@ fn nothing() { }
             r = run([s1_bin, "check", "--allow-unformatted", path], cwd=tmp)
             assert r.returncode == 1 and want in r.stdout + r.stderr, f"{code}: {r.stdout}{r.stderr}"
     ok(f"conditions: {len(cases)} mistakes are reported, and a missing value is one")
+
+
+ML_PROGRAM = r'''use ext/ml@0.1.0
+
+struct Missing
+
+enum Level { Low, High(by: i64) }
+
+fn twice(x: i64) -> i64 = x * 2
+
+ml! {
+    (* a comment (* inside of one *) *)
+    type shape = Circle of float | Box of float * float | Dot
+    type mountain_hut = { name : string; beds : int }
+
+    let limit = 30
+    let rec fact n = if n <= 1 then 1 else n * fact (n - 1)
+    let rec is_even n : bool = if n = 0 then true else is_odd (n - 1)
+    and is_odd n : bool = if n = 0 then false else is_even (n - 1)
+    let area (s : shape) : float =
+        match s with
+        | Circle r when r > 100.0 -> 1.0
+        | Circle r -> 3.0 *. r *. r
+        | Box (w, h) -> w *. h
+        | Dot -> 0.0
+    let size n : string = match n with 0 -> "none" | 1 | 2 -> "few" | -3 -> "minus" | x when x > limit -> "many" ^ string_of_int x | _ -> "some"
+    let by (l : Level) = match l with Low -> 0 | High n -> n
+    let hut (n : string) : mountain_hut = { name = n; beds = 12 }
+    let grow (h : mountain_hut) = h.beds + 1
+    let steps x = let y = x + 1 in let y' = y * 2 in y' - 1
+    let hi (n : string) = print_endline ("hi " ^ n); print_endline "{bye}"
+    let twist (p : int * string) : string = let (a, b) = p in b ^ string_of_int a
+    let add a b = a + b
+    let total (xs : int list) = xs |> List.filter (fun x -> x mod 2 = 0) |> List.map (add 3) |> List.fold_left (+) 0
+    let show (xs : int list) = List.iter (fun x -> print_endline (string_of_int x)) xs
+    let mean (a : float) (b : float) : float = (a +. b) /. 2.0
+    let ratio a b : float = float_of_int a /. float_of_int b
+    let host x = twice x + twice (-x) + (twice @@ x + 1)
+    let greet () = print_endline "greet"
+    let flag (b : bool) = match b with true -> 1 | false -> 2
+    let shadow n = match n with 0 -> n | n when n > 5 -> n * 2 | m -> m + n
+    let apply (f : int -> int) x = List.nth (List.map f [x; 2]) 0
+    let letter c = match c with 'a' -> 1 | _ -> 0
+}
+
+fn main() {
+    println(f"{fact(5)} {is_even(7)} {is_odd(7)} {area(Box(2.0, 3.0))} {area(Circle(2.0))} {area(Dot)}")
+    println(f"{size(0)} {size(2)} {size(-3)} {size(31)} {size(9)} {by(High(4))} {by(Low)} {grow(hut("x"))} {hut("q").name} {steps(3)}")
+    hi("you")
+    println(f"{twist((3, "b"))} {total([1, 2, 3, 4])} {mean(1.0, 2.0)} {ratio(1, 2)} {host(3)} {flag(true)} {flag(false)}")
+    show([7, 8])
+    greet()
+    let base = 4
+    let inline = ml! { let b = base + 1 in b |> twice }
+    println(f"{inline} {shadow(0)} {shadow(6)} {shadow(2)} {letter('a')} {ml! { limit - 1 }}")
+}
+'''
+
+ML_OUTPUT = '''120 false true 6.0 12.0 0.0
+none few minus many31 some 4 0 13 q 7
+hi you
+{bye}
+b3 12 1.5 0.5 8 1 2
+7
+8
+greet
+10 0 12 4 1 29
+'''
+
+ML_MISTAKES = [
+    ('let f x = match x with 0 -> 1 | 1 -> 2', 'does not cover every value'),
+    ('let f (x : float) = x *. 2.0', 'the result is `i64`, not `f64`'),
+    ('let f x = x +. 1.0', '`+.` is for fractions'),
+    ('let f (x : float) : float = x + 1.5', '`+` is for whole numbers'),
+    ('let f x = x ? 2', 'does not know this sign'),
+    ('let f x = if x > 1 then 2', 'needs an `else`'),
+    ('let f x = x :: []', 'there is no `::` in `ml!` yet'),
+    ('let f x = let g y = y + 1 in g x', 'a function inside of a function is not there yet'),
+    ('let f x = (x', 'expected `)`'),
+    ('let f x = "a" ^ x', 'is `str`, not `i64`'),
+    ('let f x = nope x', 'there is no function `nope` here'),
+    ('let f x = List.sort x', 'there is no `List.sort` in `ml!` yet'),
+    ('let f x = match x with _ -> 1 | 0 -> 2', 'no value reaches this case'),
+    ('let f x = match x with [] -> 1 | _ -> 2', 'patterns for lists and records'),
+    ('let f x = 1 2', 'only a function can be given values'),
+    ('let f x = x == 1', 'write `=` to compare'),
+    ('let f x = (* open', 'this comment never ends'),
+    ('let f x = { beds = 3 }', 'exactly these fields'),
+    ('type shape = Circle of float | Dot let f (s : shape) = match s with Circle r -> 1', "missing variant 'Dot'"),
+    ('let f x = ref x', 'there is no `ref` in `ml!` yet'),
+    ('let f x y = x let g x = f x', '`f` takes 2 values, not 1'),
+    ('let f x = float_of_int "a"', 'is `i64`, not `str`'),
+    ('let f (x : bool) = match x with true -> 1', 'does not cover every value'),
+    ('let f x = List.fold_left (+) 0', 'needs 3 values here and got 2'),
+]
+
+EVERY_VALUE = [
+    ('let x = match n { 0 => 1, 1 => 5, _ => 2 }', 1),
+    ('let x = match n > 2 { true => 1, false => 5 }', 1),
+    ('let x = match n { 0 => 1, 1 => 5 }', 0),
+    ('let x = match n > 2 { true => 1 }', 0),
+    ('let x = match n > 2 { true => 1, false if n > 1 => 5 }', 0),
+    ('let x = match f"{n}" { "a" => 1 }', 0),
+    ('let x = match n { 0 => 1, _ if n > 3 => 5 }', 0),
+]
+
+
+def run_ml_tests(s1_bin):
+    """`ml!` is OCaml: the forms that it knows give the right values, and it refuses the others."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "main.rama")
+        with open(path, "w") as f: f.write(ML_PROGRAM)
+        for args in ([], ["-O2"]):
+            r = run([s1_bin, "run", *args, "--allow-unformatted", path], cwd=tmp)
+            assert r.stdout == ML_OUTPUT, r.stdout + r.stderr
+        for code, want in ML_MISTAKES:
+            with open(path, "w") as f: f.write(f"use ext/ml@0.1.0\n\nml! {{\n{code}\n}}\n\nfn main() {{ }}\n")
+            r = run([s1_bin, "check", "--allow-unformatted", path], cwd=tmp)
+            out = r.stdout + r.stderr
+            assert r.returncode == 1 and want in out and "ERR:" not in out, f"{code}: {out}"
+    ok(f"ml!: {len(ML_MISTAKES)} mistakes are refused, and types, cases, records, lists, and pipes give the right values")
+
+
+def run_every_value_tests(s1_bin):
+    """A `match` covers every value, and `x.to_f64()` is a method of numbers."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "main.rama")
+        for code, good in EVERY_VALUE:
+            with open(path, "w") as f: f.write(f"fn f(n: i64) -> i64 {{ {code}; return x }}\nfn main() {{ println(f\"{{f(1)}}\") }}\n")
+            r = run([s1_bin, "check", "--allow-unformatted", path], cwd=tmp)
+            assert r.returncode == 1 - good and (good or "error[non_exhaustive_match]" in r.stdout + r.stderr), f"{code}: {r.stdout}{r.stderr}"
+        # More than 64 variants: the last ones count as well
+        names = [f"V{i}" for i in range(70)]
+        for arms, good in ((names, 1), (names[:-1], 0)):
+            with open(path, "w") as f: f.write(f"enum Many {{ {', '.join(names)} }}\nfn f(m: Many) -> i64 = match m {{ {', '.join(f'{n} => {n[1:]}' for n in arms)} }}\nfn main() {{ println(f\"{{f(V68)}}\") }}\n")
+            r = run([s1_bin, "run", "--allow-unformatted", path], cwd=tmp)
+            assert (r.stdout == "68\n") if good else "missing variant 'V69'" in r.stdout + r.stderr, r.stdout + r.stderr
+        with open(path, "w") as f: f.write("struct P { x: i64, y: f64 }\nfn f(p: P, v: Vec<f64>, b: Vec<u8>) -> f64 = p.x.to_f64() / 2.0 + p.y.to_i64().to_f64() + (p.x - 8).to_f64() + v[0].to_i64().to_f64() + b[0].to_f64() + 7.to_f64()\nfn main() { println(f\"{f(P { x: 3, y: 2.9 }, [4.7], [5])} {(-2.9).to_i64()}\") }\n")
+        r = run([s1_bin, "run", "--allow-unformatted", path], cwd=tmp)
+        assert r.stdout == "14.5 -2\n", r.stdout + r.stderr
+        for code, want in (("1.5.to_f64()", "this value is `f64` already"), ("to_f64(1.5)", "this value is `f64` already"), ("to_i64(3)", "this value is `i64` already"), ("{ let n = 4; to_i64(n * 2) }", "this value is `i64` already"), ('"a".to_f64()', "`str` has no method `to_f64`")):
+            with open(path, "w") as f: f.write(f"fn main() {{ let x = {code}; println(f\"{{x}}\") }}\n")
+            r = run([s1_bin, "check", "--allow-unformatted", path], cwd=tmp)
+            assert r.returncode == 1 and want in r.stdout + r.stderr, f"{code}: {r.stdout}{r.stderr}"
+    ok("match: numbers, texts, and truth values need an arm for every value, as enums do; `x.to_f64()` works on every number")
+
+
+NO_VALUE = [
+    ("fn f(n: i64) -> i64 { let b = n; b + 1 }", "`f` can end without a `return` of `i64`: write `return` before the last value"),
+    ("fn f(n: i64) -> i64 { if n > 5 { return 1 } }", "`f` can end without a `return` of `i64`\n"),
+    ("fn f(n: i64) -> str { while n > 3 { return \"a\" } }", "`f` can end without a `return` of `str`\n"),
+    ("struct P { x: i64 }\nimpl P { fn size(self) -> i64 { let _ = self.x } }\nfn f(p: P) -> i64 = p.size()", "`P.size` can end without"),
+    ("fn f(n: i64) -> i64 = if n > 5 { 1 }", "the value of this `if` is used, so it needs an `else`"),
+    ("fn f(n: i64) -> i64 { let x = if n > 5 { 1 }; return x }", "the value of this `if` is used, so it needs an `else`"),
+    ("fn g(n: i64) { println(f\"{n}\") }\nfn f(n: i64) -> i64 { let x = g(n); return x }", "`g` has no result that could be used here"),
+    ("fn f(n: i64) = n * 2", "`f` gives a value, so write its type before the `=`"),
+    ("fn f(n: i64) -> i64 = match n { }", "does not cover every value"),
+    ("fn f(n: i64) -> i64 { let x = { let y = n }; return x }", "the value of this block is used, so its last line has to be a value"),
+]
+
+HAS_VALUE = """inductive Nat { Z, S(n: Nat) }
+enum Bit { A, B }
+total fn next(a: i64) -> i64 { let b = a; b + 1 }
+total fn len(n: Nat) -> i64 { match n { Z => 0, S(k) => 1 + len(k) } }
+total fn other(n: Bit) -> Bit { match n { A => B, B => A } }
+proof twice(n: Bit) : Eq(other(other(n)), n) { match n { A => refl, B => refl } }
+proof nexts(a: i64) : Eq(next(a), a + 1) { bv_decide }
+inductive Never { }
+total fn nothing(v: Never) -> i64 { match v { } }
+fn forever(n: i64) -> i64 { mut i = n; loop { i += 1; if i > 9 { return i } } }
+fn ways(n: i64) -> str { match n { 1 => { return "one" }, _ => { if n > 5 { return "big" } else { return "small" } } } }
+fn quit(n: i64) -> i64 { if n > 0 { return n }; exit_proc(3) }
+fn say(n: i64) { if n > 1 { println("a") } }
+fn main() -> i64 { say(2); println(f"{next(4)} {len(S(S(Z)))} {match other(A) { A => 1, B => 2 }} {forever(3)} {ways(1)} {ways(7)} {quit(8)}") }
+"""
+
+
+def run_no_value_tests(s1_bin):
+    """A value that is used is always there, and a `total fn` gives at run time what its proofs say."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "main.rama")
+        for code, want in NO_VALUE:
+            with open(path, "w") as f: f.write(f"{code}\nfn main() {{ }}\n")
+            r = run([s1_bin, "check", "--allow-unformatted", path], cwd=tmp)
+            assert r.returncode == 1 and want in r.stdout + r.stderr, f"{code}: {r.stdout}{r.stderr}"
+        with open(path, "w") as f: f.write(HAS_VALUE)
+        for args in ([], ["-O2"]):
+            r = run([s1_bin, "run", *args, "--allow-unformatted", path], cwd=tmp)
+            assert r.returncode == 0 and r.stdout == "a\n5 2 2 10 one big 8\n", r.stdout + r.stderr
+        r = run([s1_bin, "prove", "--allow-unformatted", path], cwd=tmp)
+        assert "2 theorem(s) proved" in r.stdout, r.stdout + r.stderr
+    ok(f"values: {len(NO_VALUE)} places without a value are errors, and a `total fn` gives its last value at run time as in proofs")
+
+
+def run_noheap_tests(s1_bin):
+    """`@noheap` finds what takes memory in the function and in everything that it calls."""
+    top = """struct P { x: i64 }
+enum Dot { Red, Blue }
+struct Missing
+proto Area { fn area(self) -> i64 }
+impl Area for P { fn area(self) -> i64 = deep(self.x) }
+fn numbers(n: i64) -> Vec<i64> { let v: Vec<i64> = []; for i in 0..n { v.push(i) }; return v }
+fn deep(n: i64) -> i64 = numbers(n).len()
+fn clean(n: i64) -> i64 = if n > 1 { clean(n - 1) + n } else { n }
+"""
+    good = ["fn f(v: Vec<i64>, s: str) -> i64 { mut t = 0; for x in v { t += x }; for i in 0..v.len() { v[i] = v[i] + clean(i) }; if s == \"hi\" || s.starts_with(\"a\") { t += s.len() }; assert(t > 0); return t }",
+            "fn f(v: Vec<f64>, p: P) -> f64 { mut t = 0.0; for x in v { t += sqrt(x) * p.x.to_f64() }; p.x = max(3, 4); return t }",
+            "trusted fn f(p: ptr) -> i64 { #store64(p, 0, 4); return #load64(p, 0) }", "fn f(s: str) { println(s); eprintln(s) }", "fn f() -> i64 = clock_ns() + unix_time_sec()"]
+    bad = [("fn f(n: i64) -> i64 { let v = numbers(n); return v.len() }", "it calls `numbers`, which has a new list"),
+           ("fn f(n: i64) -> i64 = deep(n)", "it calls `deep`, which calls `numbers`, which has a new list"),
+           ("fn f(p: P) -> i64 = p.area()", "it calls `P.area`, which calls `deep`, which calls `numbers`, which has a new list"),
+           ("fn f(n: i64) -> i64 { let v = [n, 2]; return v.len() }", "it has a new list"), ("fn f(n: i64) -> i64 = f\"{n}\".len()", "it has a new text"),
+           ("fn f(n: i64) -> P = P { x: n }", "it has a new `P`"), ("fn f() -> Dot = Blue", "it has a new `Blue`"),
+           ("fn f(v: Vec<i64>) { v.push(1) }", "it has `push`, which can make a list longer"), ("fn f(v: Vec<i64>) -> i64 = v.map(|x| x + 1).len()", "it has a new list"),
+           ("fn f(n: i64) -> i64 | Missing { if n > 0 { return n }; return Missing }", "it has a new group, or a value of several types"),
+           ("fn f(s: str) -> str = s[1..]", "it has a new text"), ("trusted fn f() -> ptr = #alloc(8)", "it has `#alloc`"),
+           ("fn f(g: Fn<i64, i64>) -> i64 = g(2)", "it has a call of `g`, and it is not known here which function that is"),
+           ("fn f(n: i64) -> i64 = labs(n)\nextern \"libc.so.6\" { fn labs(n: i64) -> i64 }", "it calls `labs`, which has C code, which the compiler cannot look into")]
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "main.rama")
+        for code, want in [(c, "") for c in good] + bad:
+            with open(path, "w") as f: f.write(f"{top}@noheap\n{code}\nfn main() {{ }}\n")
+            r = run([s1_bin, "check", "--allow-unformatted", path], cwd=tmp)
+            out = r.stdout + r.stderr
+            assert (r.returncode == 0) == (want == "") and (want == "" or f"error[takes_memory]: `f` promises `@noheap`, but {want}\n" in out + "\n"), f"{code}: {out}"
+        with open(path, "w") as f: f.write(top + "@noheap\nfn f<T: Area>(p: T) -> i64 = p.area()\nfn main() { println(f\"{f(P { x: 1 })}\") }\n")
+        r = run([s1_bin, "check", "--allow-unformatted", path], cwd=tmp)
+        assert r.returncode == 1 and "takes_memory" in r.stdout + r.stderr, r.stdout + r.stderr
+        with open(path, "w") as f: f.write("fn ds_mark(a: str) -> str = a\nfn ds_reset(a: i64, b: i64) -> i64 = a + b\nfn ds_alloc() -> i64 = 1\nfn main() { println(f\"{ds_mark(\"x\")} {ds_reset(1, 2)} {ds_alloc()} {clock_ns() > 0}\") }\n")
+        r = run([s1_bin, "run", "--allow-unformatted", path], cwd=tmp)
+        assert r.stdout == "x 3 1 true\n", r.stdout + r.stderr
+        with open(path, "w") as f: f.write("total fn ds_reset(a: i64, b: i64) -> i64 = a + b\nproof p(a: i64) : Eq(ds_reset(a, 0), a) { omega }\nfn main() { }\n")
+        r = run([s1_bin, "prove", "--allow-unformatted", path], cwd=tmp)
+        assert r.returncode == 0 and "1 theorem(s) proved" in r.stdout, r.stdout + r.stderr
+    ok(f"@noheap: {len(bad) + 1} functions that take memory are refused, also through calls, and {len(good)} others are not")
 
 
 def run_unicode_tests(s1_bin):
@@ -5741,8 +5973,6 @@ def main():
     check_negative("aliased_mut_borrow", "fn swap(mut a: i64, mut b: i64) -> i64 { return a + b }\nfn main() -> i64 { mut x = 1; return swap(mut x, mut x) }", "aliased_mut_borrow")
     check_negative("region_escape", "trusted fn bad() -> ptr { region r { let p = ds_alloc(16); return p } }\nfn main() -> i64 { return 0 }", "region_escape")
     check_negative("checkfree_unproven_index", "checkfree fn bad(xs: ptr, k: i64) -> i64 { return xs[k] }\nfn main() -> i64 { return 0 }", "checkfree_violation")
-    check_negative("ext_noheap_heap_in_checkfree", "use ext/noheap@0.1.0\ncheckfree trusted fn bad() -> ptr { return alloc(16) }\nfn main() -> i64 { return 0 }", "heap_allocation")
-    check_negative("ext_noheap_struct_lit_in_checkfree", "use ext/noheap@0.1.0\nstruct S { x: i64 }\ncheckfree fn bad() -> S { return S { x: 1 } }\nfn main() -> i64 { return 0 }", "heap_allocation")
     check_negative("missing_provider", "proto Clock { fn now() -> i64 }\nfn f() -> i64 needs { Clock } { return 1 }\nfn main() -> i64 { return f() }", "missing_provider")
     check_negative("impl_missing_method", "proto T { fn a(x: i64) -> i64; fn b(x: i64) -> i64 }\nstruct S { v: i64 }\nimpl T for S { fn a(x: i64) -> i64 { return x } }\nfn main() -> i64 { return 0 }", "missing_method")
     check_negative("impl_needs_more", "proto A { fn fa() -> i64 }\nproto B { fn fb() -> i64 }\nproto T { fn m(x: i64) -> i64 needs { A } }\nstruct S { v: i64 }\nimpl T for S { fn m(x: i64) -> i64 needs { B } { return x } }\nfn main() -> i64 { return 0 }", "extra_need")
@@ -5787,7 +6017,6 @@ def main():
             "apps/rune/spec.rama",
             "apps/sql/spec.rama",
             "ext/atelier/0.1.0/ext.rama",
-            "ext/noheap/0.1.0/ext.rama",
             "ext/ml/0.1.0/ext.rama",
             "ext/prover/0.1.0/ext.rama",
             "ext/sql/0.1.0/ext.rama",
@@ -6265,8 +6494,8 @@ def main():
         assert open(uf).read() == once, "fmt is not idempotent"
         assert run([s1_bin, "check", uf], cwd=RAMA_DIR).returncode == 0
         with open(uf, "w") as f:
-            f.write("//! Top\n\nuse src/b\nuse std/web as w\n\nuse apps/x\nuse ext/sql\nuse src/b\npub use std/sync\n\n// apart\nuse std/math\nuse std/io\n\n/// Doc\nfn f() = 1\n")
-        sorted_text = "//! Top\n\npub use std/sync\nuse std/web as w\nuse ext/sql\nuse apps/x\nuse src/b\n\n// apart\nuse std/io\nuse std/math\n\n/// Doc\nfn f() = 1\n"
+            f.write("//! Top\n\nuse src/b\nuse std/web as w\n\nuse apps/x\nuse ext/sql\nuse src/b\npub use std/sync\n\n// apart\nuse std/math\nuse std/io\n\n/// Doc\nfn f() -> i64 = 1\n")
+        sorted_text = "//! Top\n\npub use std/sync\nuse std/web as w\nuse ext/sql\nuse apps/x\nuse src/b\n\n// apart\nuse std/io\nuse std/math\n\n/// Doc\nfn f() -> i64 = 1\n"
         for _ in range(2):
             assert run([s1_bin, "fmt", uf], cwd=RAMA_DIR).returncode == 0
             assert open(uf).read() == sorted_text, f"imports not sorted:\n{open(uf).read()}"
@@ -6331,6 +6560,10 @@ def main():
         run_fraction_tests(s1_bin, td)
         run_process_tests(s1_bin)
         run_condition_tests(s1_bin)
+        run_noheap_tests(s1_bin)
+        run_ml_tests(s1_bin)
+        run_every_value_tests(s1_bin)
+        run_no_value_tests(s1_bin)
         run_unicode_tests(s1_bin)
         run_long_text_tests(s1_bin)
         run_deflate_tests(s1_bin, td)
@@ -9445,7 +9678,7 @@ fn main() {
         # 46g. Literate self-documenting extensions (`rama doc ext/*` for all versioned extensions) & ext/sql SQLite tutorials
         ext_specs = [
             "ext/flow", "ext/atelier", "ext/prover",
-            "ext/sql", "ext/sql@0.1.0", "ext/sqlite", "ext/postgres", "ext/json", "ext/xml", "ext/clj", "ext/ml", "ext/noheap",
+            "ext/sql", "ext/sql@0.1.0", "ext/sqlite", "ext/postgres", "ext/json", "ext/xml", "ext/clj", "ext/ml",
         ]
         for esp in ext_specs:
             rd = run([s1_bin, "doc", esp], cwd=RAMA_DIR)
@@ -9510,7 +9743,7 @@ fn main() {
         at_names = re.findall(r'fnm == "#?(\w+)"', s1_fn)
         assert len(at_names) == 43, at_names
         attr_names = re.findall(r'if an == "(\w+)"', open(os.path.join(RAMA_DIR, "stage1/parse.rama")).read())
-        assert len(attr_names) == 7, attr_names
+        assert len(attr_names) == 8, attr_names
         at_missing = [n for n in at_names + attr_names
                       if not re.search(rf"[@#]{n}\b", at_page) and not re.fullmatch(r"syscall[1-5]", n)]
         assert not at_missing, f"missing from Appendix C: {at_missing}"

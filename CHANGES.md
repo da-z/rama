@@ -2,6 +2,24 @@
 
 Rama is an alpha project: every version can change the language. Updates count up the last number: 0.1.1, 0.1.2, and so on. Each version below lists what is new and, under "Upgrade", what to change in your code. `rama --version` prints the version you have.
 
+## 0.1.9
+
+- **`@noheap`:** a function with this annotation takes no memory, and neither does anything that it calls. The error shows the way: "it calls `report`, which calls `table`, which has a new list". It replaces the extension `ext/noheap`, which read only the text of a function and missed most cases.
+- **`println`, `clock_ns`, and `unix_time_sec` take no memory:** each call kept 16 bytes for good. `@noheap` found it. The smallest program went from 2,088 to 2,008 bytes.
+- **A `match` covers every value:** `match n { 0 => 1, 1 => 5 }` is an error (`non_exhaustive_match`) until it has a last arm such as `_ => 0`. Before, every other number silently gave 0. Texts and truth values follow the same rule, and so do enums with more than 64 variants.
+- **A value that you use is always there:** a function with a result has to `return` on every way (`missing_return`), an `if` whose value is used needs an `else`, a function without a result cannot be used as a value (`no_value`), and `fn f(..) = value` needs its type (`missing_type`). Before, such places gave 0, a null pointer, or whatever a register held.
+- **A `total fn` gives at run time what its proofs say:** `total fn next(a: i64) -> i64 { let b = a; b + 1 }` was proved correctly but returned 0 when the program called it.
+- **`ml!` is OCaml, and it tells you what it does not know:** the old version dropped type hints, gave 0 for a missing case, and turned words that it did not know into 0. The new one has `type` (a Rama enum or struct), cases with values and `when`, records, groups, `float` with `+.`, texts with `^`, `List.map`, `List.filter`, `List.fold_left`, and colors in editors.
+- **`x.to_f64()` and `x.to_i64()`** work on every number. `to_f64` of a value that is an `f64` already is an error; it used to read the bits as a whole number.
+- Messages of extensions no longer start with `ERR:`.
+
+### Upgrade
+
+- A `match` on numbers, texts, or truth values needs a last arm `_ => ..`.
+- Write `return` before the last value of a function, or `fn name(..) -> T = value` when it is the only one. `main` can still end without `return 0`.
+- `ml!`: comments are `(* .. *)`, not `--`. Compare with `=`, not `==`. Call a function with `f a b`, not `f(a, b)`. `let limit = 30` is a constant, and a function without parameters is `let limit () = 30`.
+- `ext/noheap` is gone: delete its `use` line and write `@noheap` above the function. `@checkfree` keeps its own meaning, which is that every index is proved.
+
 ## 0.1.8
 
 - **Conditions are a `bool`:** `if n` with a number, `if text`, and `if list` do not compile any more, and the error says what to write. Before, `0` was false, but `""` and `[]` were true, and `-0.0` was true although it equals `0.0`. The same holds in `match` arms with `if`, in `requires`, and in `ensures`. The rule also finds `a & b == 0`, which compared first. It found such a mistake in `std/process`: a program that crashed by dividing by zero was reported as finished without an error.

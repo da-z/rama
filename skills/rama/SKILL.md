@@ -1,9 +1,9 @@
 ---
 name: rama
-description: Idiomatic Rama programming language reference (0.1.8), compiler CLI and targets, memory safety and effects, standard library modules, OpenCode oc-2 web UI shell, AVX2+FMA SIMD and Blackwell f32 PTX builtins, 51-package verified scientific suite, versioned extensions, dependent proofs, and testing workflow. Use whenever writing, reviewing, proving, testing, or formatting `.rama` files.
+description: Idiomatic Rama programming language reference (0.1.9), compiler CLI and targets, memory safety and effects, standard library modules, OpenCode oc-2 web UI shell, AVX2+FMA SIMD and Blackwell f32 PTX builtins, 51-package verified scientific suite, versioned extensions, dependent proofs, and testing workflow. Use whenever writing, reviewing, proving, testing, or formatting `.rama` files.
 ---
 
-# Rama language skill (0.1.8)
+# Rama language skill (0.1.9)
 
 Rama is a minimal-core, self-hosting, memory-safe, formally verified systems and scientific programming language. It compiles directly to native machine code without an external assembler, linker, or C compiler in the build loop. Keep this skill updated in lockstep whenever syntax, compiler flags, targets, standard library modules, or extensions change.
 
@@ -150,6 +150,7 @@ Rama enforces memory safety and side-effect boundaries without a garbage collect
 - **Function safety attributes**:
   - `@pure`: forbids side effects, capabilities, and FFI.
   - `@checkfree`: proves array accesses stay within bounds with static bounds-check elimination (BCE).
+  - `@noheap`: the function takes no memory, nor does anything that it calls (`takes_memory` shows the way there). Lists, texts, structs, tuples, `push`, C code, and `Fn` values are refused.
   - `@abortfree`: forbids panics, assertions, division traps, and contracts that can abort.
   - `trusted fn`: the only place for raw operations (`#alloc`, `#ds_alloc`, `#load8`..`#load64`, `#store8`..`#store64`, `#syscall0`..`#syscall6`, `#bss_get`, atomics, the `simd_*` functions on pointers, and `f32x16.load(p, ..)` or `v.store(p, ..)` in a `@simd trusted fn`); elsewhere they are an `unsafe_op` error. Keep it small, and give callers a safe function.
   - `@safe fn`: also rejects slices that leave the function (`slice_escape`) and changes to a container while a slice of it is in use (`slice_invalidation`).
@@ -280,7 +281,7 @@ fn main() {
 Write unit tests, parameterized tables, and shrinking property fuzzers directly in `.rama` files:
 
 ```rama
-fn clamp(x: i64, lo: i64, hi: i64) = max(lo, min(x, hi))
+fn clamp(x: i64, lo: i64, hi: i64) -> i64 = max(lo, min(x, hi))
 
 test "clamp stays within bounds" {
     assert_eq(clamp(15, 0, 10), 10)
@@ -326,8 +327,7 @@ use ext/pug@0.1.0           // the same in the style of Pug: pug! { .. }
 use ext/sqlite@0.1.0        // typed, atomic sql!(db) { ... } blocks for SQLite, with joins, subqueries, `WITH`, `RETURNING`; `$name`, `$a.b[0]`, `$(expr)` take their type from the column (`$x:INT` where no column shows it); `with db.begin() as tx { ...; return tx.commit() }` rolls back otherwise; `sql! { ... }` without a database returns a `SqlQuery` to run later with `db.query(q)` / `db.exec(q)` or print with `q.to_str()`. `use ext/sql@0.1.0` instead for `fn f<D: SqlDb>(db: D)` that runs on any database
 use ext/postgres@0.1.0      // the same for PostgreSQL: `with postgres_open("postgres://user:password@host:5432/db") as db { .. }`; `= ANY($ids)` takes a `Vec`, `db.code` is the SQLSTATE; TLS and DNS are missing
 use ext/clj@0.1.0          // Clojure: clj! { (defn f ^str [^str name n] ..) }, let, cond, loop/recur, ->>, map/filter/reduce, (:field x), (.method x); (ns shop.prices (:require [shop.shapes :as s])) is `impl shop_prices { .. }`
-use ext/ml@0.1.0            // tensor shape checking and ml! DSL
-use ext/noheap@0.1.0        // rejects heap allocation in `checkfree fn`
+use ext/ml@0.1.0            // OCaml in `ml! { .. }`: `let`, `type`, `match .. with`, `|>`; types are hints, without one a value is `int`
 ```
 
 Additional domain modules live under `ext/quantum/` (quantum circuit simulator, OpenQASM 3.0, 7 proofs) and `ext/accel/` (`tt_metal.rama`, `csl.rama`, `dgx_nccl.rama`).

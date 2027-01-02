@@ -1,0 +1,74 @@
+//! Finds places that use a value which is not there: an `if` without `else`, or a function without a result.
+
+use stage1/modules
+use stage1/parse
+use stage1/sema
+
+/// Checks every function, after the types are known and the calls are resolved.
+pub fn s1_check_values(s: S1Sema, items: Vec<i64>) {
+    let a = s.ast
+    for nd in items {
+        let k = nd_kind(a, nd)
+        if k == ND1_FN && (nd_flags(a, nd) & (FN1_FLAG_GENERIC | FN1_FLAG_EXTERN | FN1_FLAG_AXIOM)) == 0 {
+            s1_walk_value(s, nd_a(a, nd), false, nd_sym2(a, nd) != 0)
+        }
+        if k == ND1_TEST { s1_walk_value(s, nd_a(a, nd), false, false) }
+    }
+}
+
+// `used`: something needs the value of `nd`. `gives`: the function has a result, so `return` needs a value.
+fn s1_walk_value(s: S1Sema, nd: i64, used: bool, gives: bool) {
+    if nd == 0 { return }
+    let a = s.ast
+    let k = nd_kind(a, nd)
+    if k == ND1_EXPR_STMT || k == ND1_REGION || k == ND1_PROVIDE || k == ND1_DEFER { s1_walk_value(s, nd_a(a, nd), used, gives); return }
+    if k == ND1_RETURN { s1_walk_value(s, nd_a(a, nd), gives, gives); return }
+    if k == ND1_BLOCK {
+        let n = nd_klen(a, nd)
+        for i in 0..n { s1_walk_value(s, nd_kid(a, nd, i), used && i == n - 1 && nd_sym2(a, nd) == 0, gives) }
+        if !used || nd_sym2(a, nd) != 0 { return }
+        let last = if n > 0 { nd_kind(a, nd_kid(a, nd, n - 1)) } else { ND1_LET }
+        if last == ND1_LET || last == ND1_LET_TUPLE || last == ND1_ASSIGN || last == ND1_WHILE || last == ND1_FOR {
+            s1_err(a, nd_line(a, nd), "no_value", "the value of this block is used, so its last line has to be a value")
+        }
+        return
+    }
+    if k == ND1_IF {
+        s1_walk_value(s, nd_a(a, nd), true, gives)
+        s1_walk_value(s, nd_b(a, nd), used, gives)
+        s1_walk_value(s, nd_c(a, nd), used, gives)
+        let always = nd_kind(a, nd_a(a, nd)) == ND1_BOOL && nd_ival(a, nd_a(a, nd)) != 0
+        if used && !always && nd_c(a, nd) == 0 && !s1_diverges(s, nd_b(a, nd)) {
+            s1_err(a, nd_line(a, nd), "no_value", "the value of this `if` is used, so it needs an `else`")
+        }
+        return
+    }
+    if k == ND1_MATCH {
+        s1_walk_value(s, nd_a(a, nd), true, gives)
+        for i in 0..nd_klen(a, nd) {
+            s1_walk_value(s, nd_b(a, nd_kid(a, nd, i)), true, gives)
+            s1_walk_value(s, nd_a(a, nd_kid(a, nd, i)), used, gives)
+        }
+        return
+    }
+    if k == ND1_WHILE || k == ND1_LOOP || k == ND1_FOR {
+        let body = if k == ND1_LOOP { nd_a(a, nd) } else if k == ND1_WHILE { nd_b(a, nd) } else { nd_c(a, nd) }
+        s1_walk_value(s, nd_a(a, nd), nd_a(a, nd) != body, gives)
+        s1_walk_value(s, nd_b(a, nd), nd_b(a, nd) != body, gives)
+        s1_walk_value(s, nd_c(a, nd), nd_c(a, nd) != body, gives)
+        return
+    }
+    if k == ND1_LAMBDA { s1_walk_value(s, nd_a(a, nd), false, true); return }
+    if k == ND1_CALL && used {
+        let fi = s1_called_fn(s, nd)
+        let f = if fi >= 0 { vec_get(s.fn_nodes, fi) } else { 0 }
+        let shown = s1_shown_name(s1_sym_str(a.pool, nd_sym(a, nd)), f != 0 && (nd_flags(a, f) & FN1_FLAG_METHOD) != 0)
+        if f != 0 && nd_sym2(a, f) == 0 && (nd_flags(a, f) & FN1_FLAG_EXTERN) == 0 {
+            s1_err(a, nd_line(a, nd), "no_value", f"`{shown}` has no result that could be used here")
+        }
+    }
+    s1_walk_value(s, nd_a(a, nd), true, gives)
+    s1_walk_value(s, nd_b(a, nd), true, gives)
+    s1_walk_value(s, nd_c(a, nd), true, gives)
+    for i in 0..nd_klen(a, nd) { s1_walk_value(s, nd_kid(a, nd, i), true, gives) }
+}

@@ -289,7 +289,7 @@ The file holds a few constants:
 ```rama
 const NAME = "huts"
 const VERSION = "0.1.0"
-const RAMA = "0.1.8"
+const RAMA = "0.1.9"
 ```
 
 | Constant | Meaning |
@@ -990,9 +990,30 @@ trusted fn scratch_sum(n: i64) -> i64 {
 }
 ```
 
-## Zero-heap discipline with `ext/noheap@0.1.0`
+## Functions that take no memory
 
-When writing real-time loops or hot kernels that must never touch the heap, import `use ext/noheap@0.1.0` and mark functions `checkfree fn`. The extension verifies at compile time that no heap allocation, such as `#alloc`, `[]`, or `[]`, appears inside the function body. See the [ext/noheap@0.1.0 live documentation](/extensions/noheap) for examples and formal proofs.
+In a loop that has to answer on time, taking memory can cost more than the work itself. `@noheap` promises that a function takes none:
+
+```rama
+@noheap
+fn mix(out: Vec<f64>, voice: Vec<f64>, volume: f64) {
+    for i in 0..min(out.len(), voice.len()) { out[i] = out[i] + voice[i] * volume }
+}
+
+test "mix" {
+    let out = [0.5, 0.25]
+    mix(out, [1.0, 1.0], 0.5)
+    assert_eq(out, [1.0, 0.75])
+}
+```
+
+The compiler follows every call, also into functions of extensions. The message shows the way to the place:
+
+```text
+error[takes_memory]: `mix` promises `@noheap`, but it calls `report`, which calls `table`, which has a new list
+```
+
+New lists, texts, structs, and values of several types take memory, and so does `push`, because a list can get longer. C code and functions in variables are refused, since the compiler cannot look into them. Pass lists that have room already, as `mix` does.
 "#
     ))
 
@@ -1817,8 +1838,7 @@ pub comptime fn ext_highlight(body: str) -> str {
 | [`ext/xml@0.1.0`](/extensions/xml) | `xml!` / `xml_str!` / `xml_query!` | Quasi-quoted XML DSL with `{expr}` auto-escaping, fragments, DOM, and XPath-like queries |
 | [`ext/json@0.1.0`](/extensions/json) | `json!` / `jq!` | JSON for your own types, and JSON built and queried with Rama expressions |
 | [`ext/clj@0.1.0`](/extensions/clj) | `clj!` | Clojure functions in a Rama file: `defn`, `let`, `loop`, `->>`, `map`, `filter`, `reduce` |
-| [`ext/ml@0.1.0`](/extensions/ml) | `ml!` | OCaml / Haskell functional dialect (`let rec`, `match ... with`, `|>`) |
-| [`ext/noheap@0.1.0`](/extensions/noheap) | `ext_check` | Zero-heap discipline inside `checkfree fn` |
+| [`ext/ml@0.1.0`](/extensions/ml) | `ml!` | OCaml: functions, types with cases, records, `match`, and `|>` |
 "#
     ))
 
@@ -1867,8 +1887,7 @@ Beyond `flow!`, `atelier!`, `sql!`, `html!`, and `cubical!`, Rama ships addition
 - [ext/xml@0.1.0: Quasi-quoted XML DSL, auto-escaping `xml_str!`, and `xml_query!`](/extensions/xml)
 - [ext/json@0.1.0: JSON for your own types, `json!`, and `jq!`](/extensions/json)
 - [ext/clj@0.1.0: Clojure in Rama](/extensions/clj)
-- [ext/ml@0.1.0: OCaml and Haskell ML dialect](/extensions/ml)
-- [ext/noheap@0.1.0: Zero-heap `checkfree fn` verifier](/extensions/noheap)
+- [ext/ml@0.1.0: OCaml in Rama](/extensions/ml)
 
 ## Polyglot single-file interop
 
@@ -1988,7 +2007,7 @@ Reproduce locally with `python3 benchmarks/bench_qsort.py --check`:
 | `stage0/` | Small C compiler that only builds `stage1/` |
 | `stage1/` | Self-hosted pure-Rama compiler, formatter, profiler, LSP, and `rama doc` |
 | `std/` | Zero-libc standard library (`prelude`, `sys`, `encoding`, `math`, `linalg`, `sync`, `stm`, `pds`, `gpu`, `cli`, `clock`) |
-| `ext/` | 17 self-documenting versioned pure-Rama extensions (`flow`, `atelier`, `prover`, `sql`, `html`, `haml`, `pug`, `xml`, `json`, `clj`, `ml`, `noheap`) |
+| `ext/` | 16 self-documenting versioned pure-Rama extensions (`flow`, `atelier`, `prover`, `sql`, `html`, `haml`, `pug`, `xml`, `json`, `clj`, `ml`) |
 | `tools/` | Independent `rama_core.rama` proof rechecker, `spec_fuzz.rama` mutation auditor, and `syntax_gen.rama` editor grammar generator |
 | `spec/` & `spec-self/` | Literate language specification, canonical proofs, and 109-theorem self-hosted QTT metatheory |
 | `examples/tutorials/` | Runnable companion programs for the Tutorials section (`database_access`, `web_service`) |
@@ -2099,6 +2118,7 @@ Write annotations on their own line above the function.
 | `@safe` | Slices cannot outlive their vector or survive a resize. See [Safe slices](/book/ch03-02-safe-and-trusted) |
 | `@pure` | The function has no side effects, needs no capabilities, and calls no C code |
 | `@checkfree` | Every array access is proved in bounds at compile time, so no runtime checks are needed |
+| `@noheap` | The function takes no memory, and neither does anything it calls. See [Without new memory](/book/ch03-03-regions) |
 | `@abortfree` | The function cannot stop the program through a failed assertion, contract, or division |
 | `@simd` | The function works on vectors (`f32x16`, `i32x16`, `u8x64`, `i8x64`) and keeps every value in a register; AVX-512 on x86-64 |
 | `@opaque` | Proofs do not look inside the function unless they unfold it by name |

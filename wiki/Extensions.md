@@ -33,9 +33,8 @@ Code returned by `ext_dsl` is placed in the file of the caller, which may have f
 | Extension | Import | Role |
 | --- | --- | --- |
 | Prover | `use ext/prover@0.1.0` | `cubical! { ... }` paths and theorems, checked by the kernel of the compiler |
-| No heap | `use ext/noheap@0.1.0` | Proved region invariants and zero-heap check inside `checkfree fn` |
 | Clojure | `use ext/clj@0.1.0` | `clj! { ... }` with `defn`, `let`, `loop`, `->>`, `map`, `filter`, and `reduce` |
-| OCaml / Haskell | `use ext/ml@0.1.0` | Proved ML let/pipe soundness and `ml! { ... }` functional DSL |
+| OCaml | `use ext/ml@0.1.0` | Functions, types with cases, records, `match`, and `\|>` in `ml! { .. }` |
 | JSON and jq | `use ext/json@0.1.0 as json` | `json!` with Rama expressions as values, `jq!(value) { ... }` queries, `json.read<T>` and `json.write` for types with `impl json.Data` |
 | HTML | `use ext/html@0.1.0` | `html! { ... }` with escaped values, checked URLs, and Rama code between tags |
 | Haml | `use ext/haml@0.1.0` | `haml! { ... }` templates written as an outline, like Ruby's Haml |

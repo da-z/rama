@@ -8,9 +8,11 @@
 use stage1/ext
 use stage1/lex
 use stage1/modules
+use stage1/noheap
 use stage1/parse
+use stage1/values
 
-struct S1Sema {
+pub struct S1Sema {
     ast: S1Ast,
     lists: Vec<i64>, // list literals that have not yet got the type their place asks for
     fn_names: ptr,
@@ -158,7 +160,7 @@ trusted fn s1_sema_reg_fn(s: S1Sema, nm: i64, needs_v: i64, nd: i64) -> i64 {
     return id
 }
 
-trusted fn s1_sema_find_fn(s: S1Sema, nm: i64) -> i64 {
+pub trusted fn s1_sema_find_fn(s: S1Sema, nm: i64) -> i64 {
     mut hi = (nm * 2654435761) & s.fn_hmask
     loop {
         let cur = load64(s.fn_ht, hi * 8)
@@ -177,6 +179,12 @@ fn s1_sema_find_loc(s: S1Sema, nm: i64) -> i64 {
         i -= 1
     }
     return 0 - 1
+}
+
+// The number of the function that the call `nd` names, or -1. `#name` is always a primitive, also when the program has a
+// function of that name.
+pub fn s1_called_fn(s: S1Sema, nd: i64) -> i64 {
+    return if (nd_flags(s.ast, nd) & CALL1_FLAG_INTRINSIC) != 0 { -1 } else { s1_sema_find_fn(s, nd_sym(s.ast, nd)) }
 }
 
 // Reports a call of a function that nothing defines.
@@ -623,7 +631,7 @@ fn is_value_name(s: S1Sema, name: i64, method: i64, given: i64) -> bool {
 }
 
 // The enum of the variant `name`, or 0
-fn s1_variant_ty(s: S1Sema, name: i64) -> i64 {
+pub fn s1_variant_ty(s: S1Sema, name: i64) -> i64 {
     let e = s1_find_enum_by_var(s, name)
     return if e != 0 { nd_sym(s.ast, e) } else { 0 }
 }
@@ -690,7 +698,7 @@ fn s1_infer_ty(s: S1Sema, nd: i64) -> i64 {
         if cn == "vec_get" || cn == "vec_pop" || cn == "Vec__pop" {
             return if nd_klen(a, nd) > 0 { s1_vec_elem_ty(a.pool, s1_infer_ty(s, nd_kid(a, nd, 0))) } else { 0 }
         }
-        let fi = s1_sema_find_fn(s, nd_sym(a, nd))
+        let fi = s1_called_fn(s, nd)
         if fi >= 0 { return nd_sym2(a, vec_get(s.fn_nodes, fi)) }
         return s1_variant_ty(s, nd_sym(a, nd))
     }
@@ -929,7 +937,7 @@ fn s1_sema_invalidate_container(s: S1Sema, sm: i64, single_mut: i64) -> i64 {
 // Operations on memory by address, and system calls. Only a `trusted fn` may use them.
 const RAW_OPS = "argc argv alloc ds_alloc ds_mark ds_reset free mmap munmap load8 load16 load32 load64 load_f32 store8 store16 store32 store64 store_f32 simd_f64_sum simd_f64_axpy simd_f64_dot simd_f64_bcast_vv simd_f64_bcast_vs simd_f32_dot simd_f32_axpy simd_f32_sum simd_i32_sum simd_i64_sum bss_get bss_set atomic_load atomic_store atomic_add atomic_cas fn_call1 probe rt_spawn wait_change vec_add4 syscall0 syscall1 syscall2 syscall3 syscall4 syscall5 syscall6"
 
-fn s1_sema_is_intrinsic_name(fnm: str) -> bool {
+pub fn s1_sema_is_intrinsic_name(fnm: str) -> bool {
     return fnm == "#same" ||
     fnm == "load8" || fnm == "store8" ||
     fnm == "load16" || fnm == "store16" ||
@@ -1057,6 +1065,17 @@ trusted fn s1_sema_propagate_bounds(s: S1Sema, cond: i64) -> i64 {
         }
     }
     return 0
+}
+
+fn s1_has_no_cases(s: S1Sema, ty: i64) -> bool {
+    let en = if ty != 0 { s1_find_enum_by_name(s, ty) } else { 0 }
+    return en != 0 && nd_klen(s.ast, en) == 0
+}
+
+// Notes that the arms of a `match` take variant `i`.
+fn s1_cover(covered: Vec<bool>, i: i64) {
+    while covered.len() <= i { covered.push(false) }
+    covered[i] = true
 }
 
 // A pattern that names a `const` becomes its value; any other name must be a variant.
@@ -2090,7 +2109,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
             }
         }
         let op_now = nd_op(a, nd)
-        mut fi = if op_now == 3 { 0 - 1 } else { s1_sema_find_fn(s, nd_sym(a, nd)) }
+        mut fi = if op_now == 3 { 0 - 1 } else { s1_called_fn(s, nd) }
         if fi >= 0 {
             let gnd = vec_get(s.fn_nodes, fi)
             if (nd_flags(a, gnd) & 1024) != 0 {
@@ -2138,6 +2157,12 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
         let call_fn_name = if nd_sym(a, nd) != 0 { s1_sym_str(a.pool, nd_sym(a, nd)) } else { "" }
         let class = s1_name_class(a.pool, nd_sym(a, nd))
         if fi < 0 && op_now != 3 { s1_check_called(s, nd, call_fn_name) }
+        if fi < 0 && op_now == 0 && (call_fn_name == "to_f64" || call_fn_name == "to_i64") && nd_klen(a, nd) == 1 {
+            let ty = s1_value_ty(s, nd_kid(a, nd, 0))
+            let shown = if ty != 0 { s1_sym_str(a.pool, ty) } else { "" }
+            // The bits of a fraction would be read as a whole number, and the other way around.
+            if shown == call_fn_name[3..] { s1_err(a, ln, "type_mismatch", f"this value is `{shown}` already, so leave `{call_fn_name}` out") }
+        }
         if fi >= 0 { s1_check_private(s, nd, vec_get(s.fn_nodes, fi), call_fn_name) }
         s1_check_arg_count(s, nd, call_fn_name)
         if (nd_flags(a, nd) & 128) != 0 && !s1_sema_is_intrinsic_name(call_fn_name) {
@@ -2350,9 +2375,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
         if s1_is_alts(a.pool, scrut_ty) { s1_match_alts(s, nd, scrut_ty, is_ret); return 0 }
         mut matched_en = 0
         mut has_wild = 0
-        let cov = vec_new()
-        mut ci = 0
-        while ci < 64 { vec_push(cov, 0); ci += 1 }
+        let covered: Vec<bool> = [] // by variant, or by `false` and `true`
         let saved_n = vec_len(s.loc_bnonneg)
         let pre_moved = vec_new()
         let join_moved = vec_new()
@@ -2382,6 +2405,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
                     return 0
                 }
                 s1_sema_const_pat(s, pat)
+                if nd_op(a, pat) == 1 && (nd_flags(a, pat) & ARM1_FLAG_BOOL) != 0 && nd_b(a, arm) == 0 { s1_cover(covered, nd_ival(a, pat)) }
                 if nd_op(a, pat) == 2 && s1_sema_find_fn(s, sym_str_eq) < 0 {
                     s1_err(a, nd_line(a, pat), "undefined_fn", "string match pattern requires 'str_eq' from std/prelude.rama")
                 }
@@ -2410,7 +2434,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
                                 s1_err(a, nd_line(a, pat), "unknown_variant", f"match arm references enum '{s1_sym_str(a.pool, nd_sym(a, en))}' in match on '{s1_sym_str(a.pool, nd_sym(a, matched_en))}'")
                             } else {
                                 if matched_en == 0 { matched_en = en }
-                                if nd_b(a, arm) == 0 && vidx < 64 { vec_set(cov, vidx, 1) }
+                                if nd_b(a, arm) == 0 { s1_cover(covered, vidx) }
                             }
                         }
                     } else {
@@ -2422,8 +2446,8 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
                                 if matched_en == 0 { matched_en = en }
                                 if nd_b(a, arm) == 0 {
                                     mut v = 0
-                                    while v < nd_klen(a, en) && v < 64 {
-                                        if nd_sym(a, nd_kid(a, en, v)) == nd_sym(a, pat) { vec_set(cov, v, 1) }
+                                    while v < nd_klen(a, en) {
+                                        if nd_sym(a, nd_kid(a, en, v)) == nd_sym(a, pat) { s1_cover(covered, v) }
                                         v += 1
                                     }
                                 }
@@ -2472,10 +2496,15 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
             vec_set(s.loc_bby, fk, vec_get(meet_by, fk))
             fk += 1
         }
+        // A type without cases has no value, so a proof by `match v { }` covers them all.
+        let no_cases = nd_klen(a, nd) == 0 && s1_has_no_cases(s, scrut_ty)
+        if matched_en == 0 && has_wild == 0 && !no_cases && !(covered.len() == 2 && covered[0] && covered[1]) {
+            s1_err(a, ln, "non_exhaustive_match", "this `match` does not cover every value; add a last arm such as `_ => ..`")
+        }
         if matched_en != 0 && has_wild == 0 {
             mut v = 0
-            while v < nd_klen(a, matched_en) && v < 64 {
-                if vec_get(cov, v) == 0 {
+            while v < nd_klen(a, matched_en) {
+                if v >= covered.len() || !covered[v] {
                     s1_err(a, ln, "non_exhaustive_match", f"non-exhaustive match on '{s1_sym_str(a.pool, nd_sym(a, matched_en))}': missing variant '{s1_sym_str(a.pool, nd_sym(a, nd_kid(a, matched_en, v)))}'")
                 }
                 v += 1
@@ -2811,7 +2840,7 @@ pub fn s1_shown_name(name: str, is_method: bool) -> str {
 fn s1_call_target(s: S1Sema, nd: i64) -> i64 {
     let a = s.ast
     let (op, name) = (nd_op(a, nd), nd_sym(a, nd))
-    let fi = if op == 3 || name == 0 { -1 } else { s1_sema_find_fn(s, name) }
+    let fi = if op == 3 || name == 0 { -1 } else { s1_called_fn(s, nd) }
     if fi >= 0 { return vec_get(s.fn_nodes, fi) }
     mut list = 0
     if op == 3 && nd_kind(a, nd_a(a, nd)) == ND1_IDENT { list = s1_proto_node(a, s.items, nd_sym(a, nd_a(a, nd))) }
@@ -3705,14 +3734,17 @@ fn s1_match_is_total(s: S1Sema, m: i64) -> bool {
 }
 
 // Does the program never go on after `nd`?
-fn s1_diverges(s: S1Sema, nd: i64) -> bool {
+pub fn s1_diverges(s: S1Sema, nd: i64) -> bool {
     let a = s.ast
     if nd == 0 { return false }
     let k = nd_kind(a, nd)
     if k == ND1_RETURN || k == ND1_BREAK || k == ND1_CONTINUE { return true }
     if k == ND1_LOOP { return !s1_has_break(a, nd_a(a, nd)) }
     if k == ND1_EXPR_STMT || k == ND1_REGION || k == ND1_PROVIDE { return s1_diverges(s, nd_a(a, nd)) }
-    if k == ND1_IF { return s1_diverges(s, nd_b(a, nd)) && s1_diverges(s, nd_c(a, nd)) }
+    if k == ND1_IF {
+        let always = nd_kind(a, nd_a(a, nd)) == ND1_BOOL && nd_ival(a, nd_a(a, nd)) != 0 // `if true { .. }`
+        return s1_diverges(s, nd_b(a, nd)) && (always || s1_diverges(s, nd_c(a, nd)))
+    }
     if k == ND1_BLOCK { return nd_klen(a, nd) > 0 && s1_diverges(s, nd_kid(a, nd, nd_klen(a, nd) - 1)) }
     if k == ND1_MATCH {
         if !s1_match_is_total(s, nd) { return false }
@@ -3748,6 +3780,26 @@ fn s1_check_alts_fn(s: S1Sema, nd: i64) {
     for i in 0..nd_klen(a, body) { stmts.push(nd_kid(a, body, i)) }
     stmts.push(s1_nd_new(a, ND1_RETURN, nd_line(a, nd)))
     nd_set_kids(a, body, stmts)
+}
+
+// A function with a result returns on every way. Only `main` can leave out `return 0`. In a `total fn` the last value is the
+// result: proofs read it like that, so the program has to give the same.
+fn s1_check_returns(s: S1Sema, nd: i64) {
+    let a = s.ast
+    let body = nd_a(a, nd)
+    if s.cur_ret_ty == 0 || nd_kind(a, body) != ND1_BLOCK || s1_diverges(s, body) { return }
+    let (ty, name) = (s1_sym_str(a.pool, s.cur_ret_ty), s1_sym_str(a.pool, nd_sym(a, nd)))
+    if ty == "unit" || s1_is_root_fn_name(name) { return } // the compiler writes the functions of `test` blocks
+    let n = nd_klen(a, body)
+    let last = if n > 0 && nd_kind(a, nd_kid(a, body, n - 1)) == ND1_EXPR_STMT { nd_a(a, nd_kid(a, body, n - 1)) } else { 0 }
+    let is_value = last != 0 && (nd_kind(a, last) != ND1_IF || nd_c(a, last) != 0)
+    if is_value && (nd_flags(a, nd) & FN1_FLAG_TOTAL) != 0 {
+        nd_set_kind(a, nd_kid(a, body, n - 1), ND1_RETURN)
+        return
+    }
+    let shown = s1_shown_name(name, (nd_flags(a, nd) & FN1_FLAG_METHOD) != 0)
+    let hint = if is_value { ": write `return` before the last value" } else { "" }
+    s1_err(a, nd_line(a, nd), "missing_return", f"`{shown}` can end without a `return` of `{ty}`{hint}")
 }
 
 fn s1_is_type_word(head: str) -> bool {
@@ -4336,6 +4388,10 @@ fn s1_check_data_call(s: S1Sema, nd: i64) {
     else { s1_err(a, nd_line(a, nd), "missing_impl", f"a value becomes data here, and `{s1_sym_str(a.pool, ty)}` has no `impl Data`") }
 }
 
+fn s1_is_number_name(ty: str) -> bool {
+    return match ty { "i64" | "i32" | "i16" | "i8" | "u64" | "u32" | "u16" | "u8" | "f64" | "f32" => true, _ => false }
+}
+
 fn s1_call_free_fn(s: S1Sema, nd: i64) {
     let a = s.ast
     let sm = s1_free_fn_sym(a, nd)
@@ -4343,7 +4399,15 @@ fn s1_call_free_fn(s: S1Sema, nd: i64) {
         let text: str = a.mods.late[0 - nd_ival(a, nd) - 1]
         let (code, msg) = text.split_at(str_find_byte(text, 0, ':'))
         s1_err(a, nd_line(a, nd), code, msg[1..])
-    } else if s1_sema_find_fn(s, sm) < 0 { s1_check_data_call(s, nd); return }
+    } else if s1_sema_find_fn(s, sm) < 0 {
+        let name = s1_sym_str(a.pool, sm)
+        if (name != "to_f64" && name != "to_i64") || nd_klen(a, nd) != 1 { s1_check_data_call(s, nd); return }
+        let ty = s1_infer_ty(s, nd_a(a, nd))
+        if ty != 0 && !s1_is_number_name(s1_sym_str(a.pool, ty)) {
+            s1_err(a, nd_line(a, nd), "undefined_fn", f"`{s1_sym_str(a.pool, ty)}` has no method `{name}`")
+            return
+        }
+    }
     nd_set_ival(a, nd, 0)
     nd_set_sym(a, nd, sm)
     nd_set_op(a, nd, 0)
@@ -4375,7 +4439,7 @@ fn s1_infer_expr_ty_p15(s: S1Sema, nd: i64, lnms: ptr, ltys: ptr, depth: i64) ->
                 cfi = s1_sema_find_fn(s, s1_intern(a.pool, mg))
             }
         } else if nd_sym(a, nd) != 0 {
-            cfi = s1_sema_find_fn(s, nd_sym(a, nd))
+            cfi = s1_called_fn(s, nd)
         }
         if cfi < 0 && nd_op(a, nd) == 1 && s1_sym_str(a.pool, nd_sym(a, nd)) == "pop" { return s1_vec_elem_ty(a.pool, s1_infer_expr_ty_p15(s, nd_a(a, nd), lnms, ltys, depth + 1)) }
         return if cfi >= 0 { nd_sym2(a, vec_get(s.fn_nodes, cfi)) } else { 0 }
@@ -4471,7 +4535,7 @@ trusted fn s1_infer_call_needs_p15(s: S1Sema, fn_nv: ptr, nd: i64, pvs: ptr, pvi
             if cfi < 0 { cfi = s1_sema_find_fn(s, s1_free_fn_sym(a, nd)) }
         }
     } else if nd_sym(a, nd) != 0 {
-        cfi = s1_sema_find_fn(s, nd_sym(a, nd))
+        cfi = s1_called_fn(s, nd)
     }
     s1_add_callee_needs_p15(s, fn_nv, cfi, pvs, pvi, ch_box)
     return 0
@@ -4990,7 +5054,7 @@ pub trusted fn s1_sema_run(ast: S1Ast, items: ptr) -> i64 {
                 fi_k += 1
             }
             s.cur_ret_ty = nd_sym2(ast, nd)
-            if s1_is_alts(ast.pool, s.cur_ret_ty) { s1_check_alts_fn(s, nd) }
+            if s1_is_alts(ast.pool, s.cur_ret_ty) { s1_check_alts_fn(s, nd) } else { s1_check_returns(s, nd) }
             s.cur_needs = if cur_fi >= 0 { vec_get(s.fn_needs, cur_fi) } else { 0 }
             s.cur_checkfree = if (nd_flags(ast, nd) & 2) != 0 { 1 } else { 0 }
             s.cur_abortfree = if (nd_flags(ast, nd) & 256) != 0 { 1 } else { 0 }
@@ -5023,5 +5087,6 @@ pub trusted fn s1_sema_run(ast: S1Ast, items: ptr) -> i64 {
         j += 1
     }
     s1_settle_rest(s)
+    if ast.had_err == 0 { s1_check_noheap(s, items); s1_check_values(s, items) }
     return if ast.had_err == 0 { 1 } else { 0 }
 }

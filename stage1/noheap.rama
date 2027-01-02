@@ -1,0 +1,120 @@
+//! `@noheap`: a function that takes no memory, and calls nothing that does.
+//!
+//! Runs after all types are known, when every call names the function it goes to.
+
+use stage1/modules
+use stage1/parse
+use stage1/sema
+
+// One function that can be reached: how it was reached, and from which line
+struct Step { fnd: i64, from: i64, line: i64 }
+
+// What takes memory in a function: the words for it and its line
+struct Taken { what: str, line: i64 }
+
+/// Reports every function with `@noheap` that can take memory, and the way to the place where it happens.
+pub fn s1_check_noheap(s: S1Sema, items: Vec<i64>) {
+    let a = s.ast
+    for nd in items {
+        if nd_kind(a, nd) == ND1_FN && (nd_flags(a, nd) & FN1_FLAG_NOHEAP) != 0 { s1_check_noheap_fn(s, nd) }
+        if nd_kind(a, nd) != ND1_IMPL { continue }
+        for i in 0..nd_klen(a, nd) {
+            let m = nd_kid(a, nd, i)
+            if nd_kind(a, m) == ND1_FN && (nd_flags(a, m) & FN1_FLAG_NOHEAP) != 0 { s1_check_noheap_fn(s, m) }
+        }
+    }
+}
+
+// Visits the functions in the order of their distance, so that the way in the message is the shortest one.
+fn s1_check_noheap_fn(s: S1Sema, root: i64) {
+    let a = s.ast
+    if (nd_flags(a, root) & FN1_FLAG_GENERIC) != 0 { return } // its copies for real types are checked
+    let steps: Vec<Step> = [Step { fnd: root, from: -1, line: nd_line(a, root) }]
+    mut at = 0
+    while at < steps.len() {
+        let fnd = steps[at].fnd
+        let found: Vec<Taken> = []
+        if (nd_flags(a, fnd) & FN1_FLAG_EXTERN) != 0 { found.push(Taken { what: "C code, which the compiler cannot look into", line: steps[at].line }) }
+        else { s1_noheap_walk(s, nd_a(a, fnd), at, steps, found) }
+        if found.len() > 0 { s1_noheap_report(s, root, steps, at, found[0]); return }
+        at += 1
+    }
+}
+
+fn s1_noheap_report(s: S1Sema, root: i64, steps: Vec<Step>, last: i64, taken: Taken) {
+    let a = s.ast
+    let name = s1_shown_name(s1_sym_str(a.pool, nd_sym(a, root)), true)
+    mut way = ""
+    mut at = last
+    mut line = taken.line
+    while steps[at].from >= 0 {
+        let called = s1_shown_name(s1_sym_str(a.pool, nd_sym(a, steps[at].fnd)), true)
+        way = if way == "" { f"`{called}`" } else { f"`{called}`, which calls {way}" }
+        line = steps[at].line
+        at = steps[at].from
+    }
+    let what = if way == "" { f"it has {taken.what}" } else { f"it calls {way}, which has {taken.what}" }
+    s1_err(a, line, "takes_memory", f"`{name}` promises `@noheap`, but {what}")
+}
+
+// What a function of the prelude, which the compiler calls for a literal or an operator, makes; or ""
+fn s1_noheap_helper(name: str) -> str {
+    if name == "vec_room" || name == "vec_new" || name == "bytes_new" { return "a new list" }
+    if name == "vec_push" || name == "Vec__push" || name == "bytes_push" || name == "Bytes__push" { return "`push`, which can make a list longer" }
+    if name == "int_to_str" || name == "str_concat" || name == "str_slice" || name == "str_view" { return "a new text" }
+    if name == "gpu_code" || name == "#embed" { return "a new `PackedFile`" }
+    return if name == "map_new" { "a new map" } else { "" }
+}
+
+fn s1_is_builtin_name(name: str) -> bool {
+    if s1_sema_is_intrinsic_name(name) { return true }
+    for line in nm_builtin_names() { for word in line.split(' ') { if word == name { return true } } }
+    return false
+}
+
+// Adds what takes memory in `nd` to `found`, and the functions that it calls to `steps`.
+fn s1_noheap_walk(s: S1Sema, nd: i64, at: i64, steps: Vec<Step>, found: Vec<Taken>) {
+    if nd == 0 || found.len() > 0 { return }
+    let a = s.ast
+    let k = nd_kind(a, nd)
+    let ln = nd_line(a, nd)
+    let sm = nd_sym(a, nd)
+    let what = match k {
+        ND1_STRUCT_LIT => f"a new `{s1_shown_name(s1_sym_str(a.pool, sm), false)}`"
+        ND1_VEC_LIT => "a new list"
+        ND1_MAP_LIT => "a new map"
+        ND1_TUPLE_LIT => "a new group of values"
+        ND1_FSTR => "a new text"
+        ND1_QUOTE => "a quote"
+        _ => ""
+    }
+    if what != "" { found.push(Taken { what, line: ln }); return }
+    if k == ND1_CALL && sm != 0 {
+        let fi = s1_sema_find_fn(s, sm)
+        let name = s1_sym_str(a.pool, sm)
+        let known = s1_noheap_helper(name)
+        if known != "" { found.push(Taken { what: known, line: ln }); return }
+        if fi >= 0 { s1_noheap_call(vec_get(s.fn_nodes, fi), at, ln, steps) }
+        else if name == "alloc" {
+            let written = (nd_flags(a, nd) & CALL1_FLAG_INTRINSIC) != 0
+            found.push(Taken { what: if written { "`#alloc`" } else { "a new group, or a value of several types" }, line: ln })
+            return
+        }
+        else if name == "rt_spawn" { found.push(Taken { what: "the start of a thread", line: ln }); return }
+        else if s1_variant_ty(s, sm) != 0 { found.push(Taken { what: f"a new `{name}`", line: ln }); return }
+        else if !s1_is_builtin_name(name) {
+            found.push(Taken { what: f"a call of `{name}`, and it is not known here which function that is", line: ln })
+            return
+        }
+    }
+    if k == ND1_IDENT && s1_variant_ty(s, sm) != 0 { found.push(Taken { what: f"a new `{s1_sym_str(a.pool, sm)}`", line: ln }); return }
+    s1_noheap_walk(s, nd_a(a, nd), at, steps, found)
+    s1_noheap_walk(s, nd_b(a, nd), at, steps, found)
+    s1_noheap_walk(s, nd_c(a, nd), at, steps, found)
+    for i in 0..nd_klen(a, nd) { s1_noheap_walk(s, nd_kid(a, nd, i), at, steps, found) }
+}
+
+fn s1_noheap_call(fnd: i64, at: i64, line: i64, steps: Vec<Step>) {
+    for step in steps { if step.fnd == fnd { return } }
+    steps.push(Step { fnd, from: at, line })
+}

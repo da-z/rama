@@ -111,6 +111,7 @@ const FN1_FLAG_SAFE = 4096
 const FN1_FLAG_OPAQUE = 8192
 const FN1_FLAG_SIMD = 16384
 const IMPL1_NO_BODY = 1 // `op` of an `impl` that the compiler completes
+const FN1_FLAG_NOHEAP = 65536 // takes no memory, and calls nothing that does
 const FN1_FLAG_KEPT = 32768 // a private function of an extension that the program calls through a public one
 const EXPR1_FLAG_MUT_ARG = 8192
 const ARM1_FLAG_BOOL = 1
@@ -1911,6 +1912,7 @@ fn p_fn_decl(p: S1Parser, flags: i64) -> i64 {
     mut body = 0
     if p_kind(p) == TK_LBRACE { body = p_block(p) }
     else if p_match(p, TK_ASSIGN) {
+        if rty == 0 && recv == 0 { s1_err(p.ast, ln, "missing_type", f"`{s1_sym_str(p.ast.pool, nm)}` gives a value, so write its type before the `=`: `-> i64 = ..`") }
         let expr = p_expr(p, 0)
         let ret = s1_nd_new(p.ast, ND1_RETURN, ln)
         nd_set_a(p.ast, ret, expr)
@@ -1964,6 +1966,7 @@ fn p_fn_modifiers(p: S1Parser) -> i64 {
                 else if an == "gpu" { fl = fl | FN1_FLAG_GPU }
                 else if an == "abortfree" { fl = fl | 256 }
                 else if an == "pure" { fl = fl | 512 }
+                else if an == "noheap" { fl = fl | FN1_FLAG_NOHEAP }
                 else if an == "safe" { fl = fl | 4096 }
                 else if an == "opaque" { fl = fl | FN1_FLAG_OPAQUE }
                 else if an == "simd" { fl = fl | FN1_FLAG_SIMD }

@@ -1,5 +1,4 @@
 // Comprehensive test: Functional + Imperative + Declarative + Extensions + Proofs!
-use ext/noheap
 
 // 1. Functional: Algebraic data types, pattern matching, pipes, pure recursion
 enum Expr {
@@ -9,7 +8,7 @@ enum Expr {
 }
 
 fn eval_expr(e: Expr) -> i64 {
-    match e {
+    return match e {
         Lit(v) => v,
         Add(a, b) => eval_expr(a) + eval_expr(b),
         Mul(a, b) => eval_expr(a) * eval_expr(b)
@@ -58,8 +57,10 @@ fn read_time() -> i64 needs { Clock } {
     return Clock.now()
 }
 
-// 4. Data Stacks & checkfree BCE (verified by ext/noheap!)
-checkfree fn sum_stack(xs: ptr) -> i64 {
+// 4. Data Stacks & checkfree BCE
+@noheap
+@checkfree
+fn sum_stack(xs: ptr) -> i64 {
     mut acc = 0
     for i in 0..stack_vec_len(xs) {
         acc += xs[i]
@@ -130,7 +131,7 @@ trusted fn main() -> i64 {
         ssum = sum_stack(sv)
     }
     let m1 = ds_mark()
-    if ssum != 60 || m0 != m1 { println("FAIL noheap"); return 4 }
+    if ssum != 60 || m0 != m1 { println("FAIL data stack"); return 4 }
 
     // Test 5: `with` closes in reverse order, and move ownership
     let log = Log { digits: 0 }

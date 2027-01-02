@@ -1,15 +1,14 @@
 //! # Polyglot Paradigm & Versioned Pure-Rama Extension Interoperability Test
 //!
-//! Demonstrates Clojure (`clj!`), OCaml/Haskell (`ml!`), native JSON & jq (`json!`, `jq!`),
+//! Demonstrates Clojure (`clj!`), OCaml (`ml!`), native JSON & jq (`json!`, `jq!`),
 //! native XML (`xml!`, `xml_query!`), compile-time typed SQL (`sql!`), Goose region memory
-//! (`ext/noheap@0.1.0`), protos, imperative `region`/`mut`
+//! (`@noheap`), protos, imperative `region`/`mut`
 //! loops, declarative Datalog (`fact`/`rule`/`query`), and dependent `proof`s interoperating
 //! inside a single `.rama` file.
 
 use ext/clj@0.1.0
 use ext/json@0.1.0 as json
 use ext/ml@0.1.0
-use ext/noheap@0.1.0
 use ext/sqlite@0.1.0
 use ext/xml@0.1.0
 
@@ -32,7 +31,9 @@ impl Scorer for i64 {
 }
 
 // 3. Goose-checked checkfree imperative region function
-checkfree fn imperative_sum(n: i64) -> i64 {
+@noheap
+@checkfree
+fn imperative_sum(n: i64) -> i64 {
     region scratch {
         let v = stack_vec_new(16)
         mut i = 1
@@ -55,7 +56,7 @@ clj! {
             (+ s f)))
 }
 
-// 5. OCaml / Haskell ML functions calling Lisp AND Core-Rama
+// 5. OCaml functions calling Lisp AND Core-Rama
 ml! {
     let rec ml_fact n =
         if n <= 1 then 1 else n * ml_fact (n - 1)

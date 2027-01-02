@@ -1,11 +1,8 @@
-// =============================================================================
-// Rama Self-Hosted Language Server (`stage1/lsp.rama` -> `rama lsp`)
-// Pure Rama, zero libc, stdio JSON-RPC 2.0 (positionEncoding: utf-8):
-// - Live compiler + proof diagnostics (`textDocument/publishDiagnostics`)
-// - File-scoped dynamic extension syntax highlighting (`textDocument/semanticTokens/full`)
-//   via optional `pub comptime fn ext_highlight(body: str) -> str`
-// - Hover (`///` docs + signatures), Go-to-Definition, Document Symbols, Formatting
-// =============================================================================
+//! The language server: `rama lsp` speaks the Language Server Protocol over its input and output.
+//!
+//! The server itself only keeps the text of the open files. For every check and every question it makes a copy of itself
+//! (`fork`), which reads, checks, and answers, and then ends. So its memory goes back at once, and code that stops the
+//! compiler does not stop the server.
 
 use std/source
 use stage1/compiler
@@ -13,8 +10,10 @@ use stage1/ext
 use stage1/fmt
 use stage1/lex
 use stage1/lint
+use stage1/lsp_code
 use stage1/modules
 use stage1/parse
+use stage1/projects
 use stage1/proof
 use stage1/sema
 
@@ -31,83 +30,217 @@ trusted fn lsp_write_all(s: str) -> i64 {
 }
 
 fn lsp_send_msg(json_body: str) -> i64 {
-    let hdr = f"Content-Length: {str_len(json_body)}\r\n\r\n"
-    lsp_write_all(hdr)
+    lsp_write_all(f"Content-Length: {str_len(json_body)}\r\n\r\n")
     lsp_write_all(json_body)
     return 0
 }
 
-trusted fn lsp_read_line_stdin(buf: ptr, cap: i64) -> i64 {
-    mut n = 0
-    let ch = alloc(4)
-    loop {
-        let r = syscall3(0, 0, ch, 1)
-        if r == -4 { continue }
-        if r <= 0 {
-            if n == 0 { return -1 }
-            break
-        }
-        let b = load8(ch, 0)
-        if n < cap - 1 {
-            store8(buf, n, b)
-            n += 1
-        }
-        if b == '\n' { break }
+/// Memory that goes back to the system when the next one takes its place. Texts of files live in it.
+pub struct Room { at: ptr, size: i64, n: i64 }
+
+impl Room {
+    pub fn new() -> Room = Room { at: 0, size: 0, n: 0 }
+
+    pub trusted fn need(self, bytes: i64) {
+        if bytes < self.size && (self.size < 1 << 20 || bytes > self.size / 4) { return }
+        self.close()
+        self.size = (bytes + 65536) & -4096
+        self.at = #syscall6(9, 0, self.size, 3, 0x22, -1, 0) // MAP_PRIVATE and MAP_ANONYMOUS
     }
-    store8(buf, n, 0)
-    return n
+
+    pub trusted fn close(self) {
+        if self.size > 0 { #syscall2(11, self.at, self.size) }
+        self.size = 0
+        self.n = 0
+    }
+
+    pub trusted fn push(self, b: i64) { #store8(self.at, self.n, b); self.n = self.n + 1 }
+
+    pub trusted fn text(self) -> str { #store8(self.at, self.n, 0); return self.at }
+
+    /// Holds only the text at `v` of a message.
+    fn fill(self, j: Json, v: i64) -> str {
+        self.need(j.end(v) - v + 1)
+        self.n = 0
+        j.read(v, self)
+        return self.text()
+    }
+
+    /// Holds only the value at `v` as it is written in a message.
+    fn copy(self, j: Json, v: i64) -> str {
+        self.n = 0
+        let to = if v < 0 { v } else { j.end(v) }
+        self.need(to - v + 1)
+        for i in v..to { self.push(j.at(i)) }
+        return self.text()
+    }
+
+    /// Turns an address into the path of a file: `file:///a%20b` is `/a b`.
+    trusted fn to_path(self) -> str {
+        mut i = if self.text().starts_with("file://") { 7 } else { 0 }
+        let n = self.n
+        self.n = 0
+        while i < n {
+            let high = if #load8(self.at, i) == '%' && i + 2 < n { lsp_hex_val(#load8(self.at, i + 1)) } else { -1 }
+            let low = if high >= 0 { lsp_hex_val(#load8(self.at, i + 2)) } else { -1 }
+            self.push(if low >= 0 { high * 16 + low } else { #load8(self.at, i) })
+            i += if low >= 0 { 3 } else { 1 }
+        }
+        return self.text()
+    }
 }
 
-fn lsp_parse_content_len(vs: str) -> i64 {
-    let n = str_len(vs)
-    if n == 0 || n > 8 { return -1 }
-    mut acc = 0
-    mut i = 0
-    while i < n {
-        let d = str_byte(vs, i) - '0'
-        if d < 0 || d > 9 { return -1 }
-        acc = acc * 10 + d
-        i += 1
-    }
-    if acc < 0 || acc > 33554432 { return -1 }
-    return acc
-}
-
-/// Read one framed JSON-RPC message; returns `"__EOF__"` on EOF, `""` on empty body.
-trusted fn lsp_read_msg() -> str {
-    let lbuf = alloc(1024)
-    mut clen = -1
-    loop {
-        let n = lsp_read_line_stdin(lbuf, 1024)
-        if n < 0 { return "__EOF__" }
-        let ln = str_trim(str_slice(lbuf, 0, n))
-        if str_len(ln) == 0 {
-            if clen >= 0 { break }
-            continue
-        }
-        let colon = str_find_byte(ln, 0, ':')
-        if colon > 0 {
-            let k = str_trim(str_slice(ln, 0, colon))
-            if str_eq_ci(k, "Content-Length") {
-                clen = lsp_parse_content_len(str_trim(str_slice(ln, colon + 1, str_len(ln) - colon - 1)))
-            }
-        }
-    }
-    if clen < 0 { return "__EOF__" }
-    if clen == 0 { return "" }
-    let body = alloc(clen + 1)
+// Reads `n` bytes to the place `at` in `to`, or less at the end of the input.
+trusted fn lsp_read(to: ptr, at: i64, n: i64) -> i64 {
     mut got = 0
-    while got < clen {
-        let r = syscall3(0, 0, body + got, clen - got)
+    while got < n {
+        let r = #syscall3(0, 0, to + at + got, n - got)
         if r == -4 { continue }
-        if r <= 0 { return "__EOF__" }
+        if r <= 0 { break }
         got += r
     }
-    store8(body, clen, 0)
-    return body
+    return got
 }
 
-// --- RFC 8259 JSON Helpers ---
+const LENGTH = "content-length:"
+
+// Reads the next message into `into`, and returns whether there is one. `line` has room for the lines before it.
+trusted fn lsp_read_msg(line: Json, into: Room) -> bool {
+    mut size = -1
+    loop {
+        line.n = 0
+        loop {
+            if lsp_read(line.s, line.n, 1) == 0 { return false }
+            if #load8(line.s, line.n) == '\n' { break }
+            if line.n < 1000 { line.n = line.n + 1 }
+        }
+        if line.n == 0 || (line.n == 1 && line.at(0) == '\r') { if size >= 0 { break } else { continue } }
+        mut k = 0
+        while k < LENGTH.len() && to_lower_ascii(line.at(k)) == LENGTH[k] { k += 1 }
+        if k < LENGTH.len() { continue }
+        size = line.int(line.blank(k), -1)
+        if size < 0 || size > 1000000000 { return false }
+    }
+    into.need(size + 1)
+    into.n = lsp_read(into.at, 0, size)
+    return into.n == size
+}
+
+// --- JSON ---
+
+/// A message. Values are named by the place where they start, or -1, so that nothing is copied.
+pub struct Json { s: str, n: i64 }
+
+impl Json {
+    pub trusted fn at(self, i: i64) -> i64 = if i >= 0 && i < self.n { #load8(self.s, i) } else { 0 }
+
+    fn blank(self, from: i64) -> i64 {
+        mut i = from
+        while self.at(i) == ' ' || self.at(i) == '\n' || self.at(i) == '\t' || self.at(i) == '\r' || self.at(i) == ',' { i += 1 }
+        return i
+    }
+
+    fn text_end(self, from: i64) -> i64 {
+        mut i = from + 1
+        while i < self.n && self.at(i) != '"' { i += if self.at(i) == '\\' { 2 } else { 1 } }
+        return i + 1
+    }
+
+    pub fn end(self, from: i64) -> i64 {
+        mut i = from
+        if self.at(i) == '"' { return self.text_end(i) }
+        mut depth = 0
+        while i < self.n {
+            let b = self.at(i)
+            if b == '"' { i = self.text_end(i); continue }
+            if b == '{' || b == '[' { depth += 1 }
+            if (b == '}' || b == ']') && depth > 0 { depth -= 1; if depth == 0 { return i + 1 } }
+            else if depth == 0 && (b == ',' || b == '}' || b == ']' || b == ' ' || b == '\n' || b == '\r') { return i }
+            i += 1
+        }
+        return i
+    }
+
+    /// The value of `key` in the object at `obj`
+    pub fn get(self, obj: i64, key: str) -> i64 {
+        if self.at(obj) != '{' { return -1 }
+        mut i = self.blank(obj + 1)
+        while self.at(i) == '"' {
+            let to = self.text_end(i)
+            mut same = to - i - 2 == key.len()
+            for k in 0..key.len() { if same && self.at(i + 1 + k) != key[k] { same = false } }
+            mut v = self.blank(to)
+            if self.at(v) != ':' { return -1 }
+            v = self.blank(v + 1)
+            if same { return v }
+            i = self.blank(self.end(v))
+        }
+        return -1
+    }
+
+    /// The first value of the list at `list`, or -1
+    pub fn first(self, list: i64) -> i64 = if self.at(list) == '[' { self.item(list + 1) } else { -1 }
+
+    /// The value after the one at `v` in a list, or -1
+    pub fn next(self, v: i64) -> i64 = if self.end(v) > v { self.item(self.end(v)) } else { -1 }
+
+    fn item(self, from: i64) -> i64 {
+        let i = self.blank(from)
+        return if i < self.n && self.at(i) != ']' && self.at(i) != '}' { i } else { -1 }
+    }
+
+    /// The values of the list at `list`
+    pub fn items(self, list: i64) -> Vec<i64> {
+        let out: Vec<i64> = []
+        mut v = self.first(list)
+        while v >= 0 { out.push(v); v = self.next(v) }
+        return out
+    }
+
+    pub fn int(self, v: i64, other: i64) -> i64 {
+        mut i = if self.at(v) == '-' { v + 1 } else { v }
+        if !is_digit(self.at(i)) { return other }
+        mut out = 0
+        while is_digit(self.at(i)) && out < (1 << 50) { out = out * 10 + self.at(i) - '0'; i += 1 }
+        return if self.at(v) == '-' { -out } else { out }
+    }
+
+    pub trusted fn raw(self, v: i64) -> str = if v < 0 { "" } else { str_slice(self.s, v, self.end(v) - v) }
+
+    /// Adds the text at `v` to `out`.
+    pub fn read(self, v: i64, out: Room) {
+        if self.at(v) != '"' { return }
+        let end = self.text_end(v) - 1
+        mut i = v + 1
+        while i < end {
+            let c = self.at(i)
+            if c != '\\' { out.push(c); i += 1; continue }
+            let x = self.at(i + 1)
+            i += 2
+            if x != 'u' { out.push(match x { 'n' => 10, 'r' => 13, 't' => 9, 'b' => 8, 'f' => 12, _ => x }); continue }
+            mut code = self.hex(i)
+            i += 4
+            if code >= 0xD800 && code < 0xDC00 && self.at(i) == '\\' && self.at(i + 1) == 'u' {
+                code = 0x10000 + ((code - 0xD800) << 10) + (self.hex(i + 2) - 0xDC00)
+                i += 6
+            }
+            lsp_push_utf8(out, code)
+        }
+    }
+
+    pub trusted fn str(self, v: i64) -> str {
+        let n = if v < 0 { 1 } else { self.end(v) - v + 1 }
+        let room = Room { at: #alloc(n), size: 0, n: 0 } // ordinary memory: these texts are short
+        self.read(v, room)
+        return room.text()
+    }
+
+    fn hex(self, from: i64) -> i64 {
+        mut out = 0
+        for i in from..from + 4 { out = out * 16 + max(lsp_hex_val(self.at(i)), 0) }
+        return out
+    }
+}
 
 fn lsp_hex_char(v: i64) -> i64 {
     let d = v & 15
@@ -144,188 +277,22 @@ fn lsp_json_esc(s: str) -> str {
     return bytes_to_str(out)
 }
 
-fn lsp_json_skip_str(s: str, pos: i64) -> i64 {
-    let n = str_len(s)
-    if pos >= n || str_byte(s, pos) != '"' { return pos }
-    mut i = pos + 1
-    while i < n {
-        let c = str_byte(s, i)
-        if c == '\\' { i += 2; continue }
-        if c == '"' { return i + 1 }
-        i += 1
+fn lsp_push_utf8(out: Room, cp: i64) {
+    if cp <= 0 { return }
+    if cp < 128 { out.push(cp); return }
+    if cp < 2048 { out.push(192 | (cp >> 6)) }
+    else {
+        if cp < 65536 { out.push(224 | (cp >> 12)) }
+        else { out.push(240 | (cp >> 18)); out.push(128 | ((cp >> 12) & 63)) }
+        out.push(128 | ((cp >> 6) & 63))
     }
-    return n
+    out.push(128 | (cp & 63))
 }
 
-fn lsp_push_utf8(out: ptr, cp: i64) -> i64 {
-    if cp <= 0 { return 0 }
-    if cp < 128 {
-        bytes_push(out, cp)
-    } else if cp < 2048 {
-        bytes_push(out, 192 | (cp >> 6))
-        bytes_push(out, 128 | (cp & 63))
-    } else if cp < 65536 {
-        bytes_push(out, 224 | (cp >> 12))
-        bytes_push(out, 128 | ((cp >> 6) & 63))
-        bytes_push(out, 128 | (cp & 63))
-    } else {
-        bytes_push(out, 240 | (cp >> 18))
-        bytes_push(out, 128 | ((cp >> 12) & 63))
-        bytes_push(out, 128 | ((cp >> 6) & 63))
-        bytes_push(out, 128 | (cp & 63))
-    }
-    return 0
-}
-
-fn lsp_parse_u4(s: str, p: i64) -> i64 {
-    if p + 4 > str_len(s) { return -1 }
-    let d0 = lsp_hex_val(str_byte(s, p))
-    let d1 = lsp_hex_val(str_byte(s, p + 1))
-    let d2 = lsp_hex_val(str_byte(s, p + 2))
-    let d3 = lsp_hex_val(str_byte(s, p + 3))
-    if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 { return -1 }
-    return (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
-}
-
-fn lsp_json_unescape(s: str, qpos: i64) -> str {
-    let n = str_len(s)
-    if qpos >= n || str_byte(s, qpos) != '"' { return "" }
-    let out = bytes_new(64)
-    mut i = qpos + 1
-    while i < n {
-        let c = str_byte(s, i)
-        if c == '"' { break }
-        if c == '\\' && i + 1 < n {
-            let nx = str_byte(s, i + 1)
-            if nx == '"' || nx == '\\' || nx == '/' { bytes_push(out, nx); i += 2; continue }
-            if nx == 'n' { bytes_push(out, '\n'); i += 2; continue }
-            if nx == 'r' { bytes_push(out, '\r'); i += 2; continue }
-            if nx == 't' { bytes_push(out, '\t'); i += 2; continue }
-            if nx == 'b' { bytes_push(out, 8); i += 2; continue }
-            if nx == 'f' { bytes_push(out, 12); i += 2; continue }
-            if nx == 'u' {
-                let u1 = lsp_parse_u4(s, i + 2)
-                if u1 >= 0 {
-                    if u1 >= 55296 && u1 <= 56319 && i + 11 < n && str_byte(s, i + 6) == '\\' && str_byte(s, i + 7) == 'u' {
-                        let u2 = lsp_parse_u4(s, i + 8)
-                        if u2 >= 56320 && u2 <= 57343 {
-                            lsp_push_utf8(out, 65536 + ((u1 - 55296) << 10) + (u2 - 56320))
-                            i += 12
-                            continue
-                        }
-                    }
-                    lsp_push_utf8(out, u1)
-                    i += 6
-                    continue
-                }
-            }
-            bytes_push(out, nx)
-            i += 2
-            continue
-        }
-        bytes_push(out, c)
-        i += 1
-    }
-    return bytes_to_str(out)
-}
-
-fn lsp_json_skip_val(s: str, pos: i64) -> i64 {
-    let n = str_len(s)
-    mut i = str_skip_ws(s, pos)
-    if i >= n { return n }
-    let c = str_byte(s, i)
-    if c == '"' { return lsp_json_skip_str(s, i) }
-    if c == '{' || c == '[' {
-        let open = c
-        let close = if c == '{' { '}' } else { ']' }
-        mut depth = 1
-        i += 1
-        while i < n && depth > 0 {
-            let ch = str_byte(s, i)
-            if ch == '"' { i = lsp_json_skip_str(s, i); continue }
-            if ch == open { depth += 1 }
-            else if ch == close { depth -= 1 }
-            i += 1
-        }
-        return i
-    }
-    while i < n {
-        let ch = str_byte(s, i)
-        if ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' { break }
-        i += 1
-    }
-    return i
-}
-
-fn lsp_json_get_raw(obj: str, key: str) -> str {
-    let n = str_len(obj)
-    mut i = str_skip_ws(obj, 0)
-    if i >= n || str_byte(obj, i) != '{' { return "" }
-    i += 1
-    while i < n {
-        i = str_skip_ws(obj, i)
-        if i >= n || str_byte(obj, i) == '}' { break }
-        if str_byte(obj, i) == ',' { i += 1; continue }
-        if str_byte(obj, i) != '"' { break }
-        let k = lsp_json_unescape(obj, i)
-        i = str_skip_ws(obj, lsp_json_skip_str(obj, i))
-        if i >= n || str_byte(obj, i) != ':' { break }
-        let vstart = str_skip_ws(obj, i + 1)
-        let vend = lsp_json_skip_val(obj, vstart)
-        if str_eq(k, key) { return str_slice(obj, vstart, vend - vstart) }
-        i = vend
-    }
-    return ""
-}
-
-fn lsp_json_get_str(obj: str, key: str) -> str {
-    let raw = lsp_json_get_raw(obj, key)
-    if str_len(raw) >= 2 && str_byte(raw, 0) == '"' { return lsp_json_unescape(raw, 0) }
-    return ""
-}
-
-fn lsp_json_get_int(obj: str, key: str, def_v: i64) -> i64 {
-    let raw = str_trim(lsp_json_get_raw(obj, key))
-    if str_len(raw) == 0 { return def_v }
-    let c0 = str_byte(raw, 0)
-    if !is_digit(c0) && c0 != '-' { return def_v }
-    return str_to_int(raw)
-}
-
-fn lsp_json_last_elem(arr: str) -> str {
-    let n = str_len(arr)
-    mut i = str_skip_ws(arr, 0)
-    if i >= n || str_byte(arr, i) != '[' { return "" }
-    i += 1
-    mut last = ""
-    while i < n {
-        i = str_skip_ws(arr, i)
-        if i >= n || str_byte(arr, i) == ']' { break }
-        if str_byte(arr, i) == ',' { i += 1; continue }
-        let vend = lsp_json_skip_val(arr, i)
-        last = str_slice(arr, i, vend - i)
-        i = vend
-    }
-    return last
-}
-
-fn lsp_uri_to_path(uri: str) -> str {
-    mut raw = uri
-    if str_starts_with(raw, "file://") { raw = str_slice(raw, 7, str_len(raw) - 7) }
-    let n = str_len(raw)
-    let out = bytes_new(n + 8)
-    mut i = 0
-    while i < n {
-        let c = str_byte(raw, i)
-        if c == '%' && i + 2 < n {
-            let h1 = lsp_hex_val(str_byte(raw, i + 1))
-            let h2 = lsp_hex_val(str_byte(raw, i + 2))
-            if h1 >= 0 && h2 >= 0 { bytes_push(out, (h1 << 4) | h2); i += 3; continue }
-        }
-        bytes_push(out, c)
-        i += 1
-    }
-    return bytes_to_str(out)
+trusted fn lsp_uri_to_path(uri: str) -> str {
+    let out = Room { at: #alloc(uri.len() + 1), size: 0, n: 0 }
+    for b in uri.to_bytes() { out.push(b) }
+    return out.to_path()
 }
 
 fn lsp_path_to_uri(path: str) -> str {
@@ -335,10 +302,10 @@ fn lsp_path_to_uri(path: str) -> str {
     mut i = 0
     while i < str_len(path) {
         let c = str_byte(path, i)
-        if c == ' ' || c == '%' || c == '#' || c == '?' {
+        if !is_alnum(c) && !"/-._~!$&'()*+,;=:@".contains(str_slice(path, i, 1)) {
             bytes_push(out, '%')
-            bytes_push(out, lsp_hex_char(c >> 4))
-            bytes_push(out, lsp_hex_char(c))
+            bytes_push(out, to_upper_ascii(lsp_hex_char(c >> 4)))
+            bytes_push(out, to_upper_ascii(lsp_hex_char(c)))
         } else {
             bytes_push(out, c)
         }
@@ -347,59 +314,126 @@ fn lsp_path_to_uri(path: str) -> str {
     return bytes_to_str(out)
 }
 
-// --- Document & Symbol Index ---
+// --- Open files ---
 
+/// An open file. `check` is the process that looks for errors in it, or 0.
+pub struct Doc { uri: str, path: str, text: Room, check: i64 = 0 }
+
+/// A question whose answer may take its time. Its process answers as `id` and sets the byte of its place in the list in the
+/// shared memory. `pid` is 0 when the place is free.
+struct Job { pid: i64, id: Room, path: Room }
+
+const SLOTS = 4095 // the byte after them is for the question that the server waits for
+
+/// What the server remembers. It lives for days, so nothing here takes memory for a message that does not go back: the
+/// rooms are used again, other processes write the answers, and the code for this one has no tuples, which take memory too. `is_wide` says that the editor counts columns in UTF-16.
+/// Who holds the lock of the file `turn` may write. The system takes it back from a process that ends.
 struct LspState {
-    uris: ptr,
-    paths: ptr,
-    texts: ptr,
-    open_flags: ptr,
-    shutdown: i64
+    docs: Vec<Doc>,
+    is_wide: bool,
+    shutdown: bool,
+    turn: i64,
+    ask: ptr, // what the system gets for a lock and when it waits
+    jobs: Vec<Job>,
+    shared: ptr, // memory that all processes see
+    spare: Room,
+    old: Code1,
+    method: Room,
+    id: Room,
+    uri: Room
 }
 
-fn lsp_state_new() -> LspState {
-    return LspState {
-        uris: vec_new(),
-        paths: vec_new(),
-        texts: vec_new(),
-        open_flags: vec_new(),
-        shutdown: 0
+// The open file with the address at `v`, or a new one
+fn lsp_open(st: LspState, j: Json, v: i64) -> Doc {
+    let known = lsp_doc(st, j, v)
+    if known is_a Doc { return known }
+    let uri = j.str(v)
+    let new = Doc { uri, path: lsp_uri_to_path(uri), text: Room.new() }
+    st.docs.push(new)
+    return new
+}
+
+// Editors write the address of a file in several ways, so the path counts.
+fn lsp_doc(st: LspState, j: Json, v: i64) -> Doc | Missing {
+    st.uri.fill(j, v)
+    let path = st.uri.to_path()
+    for d in st.docs { let doc: Doc = d; if doc.path == path { return doc } }
+    return Missing
+}
+
+// The text of a file, as the editor shows it when it is open
+fn lsp_text(docs: Vec<Doc>, path: str) -> str {
+    for d in docs { let doc: Doc = d; if doc.path == path { return doc.text.text() } }
+    if !file_exists(path) { return "" }
+    let bytes: Vec<u8> = read_file(path)
+    return bytes.to_str()
+}
+
+// The address of a file, in the words of the editor when it is open
+fn lsp_uri(ask: Ask, path: str) -> str {
+    for d in ask.st.docs { let doc: Doc = d; if doc.path == path { return doc.uri } }
+    return lsp_path_to_uri(path)
+}
+
+/// Code with the places of its lines, in the columns of the editor
+pub struct View { c: Code1, starts: Vec<i64>, is_wide: bool }
+
+impl View {
+    pub fn of(s: str, is_wide: bool) -> View {
+        let c = Code1.of(s)
+        let starts: Vec<i64> = [0]
+        for i in 0..c.n { if c.at(i) == '\n' { starts.push(i + 1) } }
+        return View { c, starts, is_wide }
     }
-}
 
-fn lsp_find_doc(st: LspState, uri: str) -> i64 {
-    mut i = 0
-    while i < vec_len(st.uris) {
-        if vec_get(st.open_flags, i) != 0 && str_eq(vec_get(st.uris, i), uri) { return i }
-        i += 1
-    }
-    return -1
-}
-
-fn lsp_set_doc(st: LspState, uri: str, text: str) -> i64 {
-    mut i = 0
-    while i < vec_len(st.uris) {
-        if str_eq(vec_get(st.uris, i), uri) {
-            vec_set(st.texts, i, text)
-            vec_set(st.open_flags, i, 1)
-            return i
+    /// The number of the line with the byte `i`
+    pub fn line(self, i: i64) -> i64 {
+        mut (lo, hi) = (0, self.starts.len() - 1)
+        while lo < hi {
+            let mid = (lo + hi + 1) / 2
+            if self.starts[mid] <= i { lo = mid } else { hi = mid - 1 }
         }
-        i += 1
+        return lo
     }
-    vec_push(st.uris, uri)
-    vec_push(st.paths, lsp_uri_to_path(uri))
-    vec_push(st.texts, text)
-    vec_push(st.open_flags, 1)
-    return vec_len(st.uris) - 1
+
+    pub fn start(self, line: i64) -> i64 = if line < 0 { 0 } else if line >= self.starts.len() { self.c.n } else { self.starts[line] }
+
+    pub fn col(self, i: i64) -> i64 {
+        let from = self.start(self.line(i))
+        if !self.is_wide { return i - from }
+        mut out = 0
+        for k in from..i { let b = self.c.at(k); if b < 128 || b >= 192 { out += if b >= 240 { 2 } else { 1 } } }
+        return out
+    }
+
+    pub fn pos(self, i: i64) -> str = f"{{\"line\":{self.line(i)},\"character\":{self.col(i)}}}"
+
+    pub fn range(self, from: i64, to: i64) -> str = f"{{\"start\":{self.pos(from)},\"end\":{self.pos(to)}}}"
+
+    /// The place of a position in a message
+    pub fn place(self, j: Json, pos: i64) -> i64 = lsp_place(self.c, self.start(j.int(j.get(pos, "line"), 0)), j.int(j.get(pos, "character"), 0), self.is_wide)
 }
 
-fn lsp_remove_doc(st: LspState, uri: str) -> i64 {
-    let idx = lsp_find_doc(st, uri)
-    if idx >= 0 {
-        vec_set(st.texts, idx, "")
-        vec_set(st.open_flags, idx, 0)
+// The byte at column `col` of the line that starts at `from`
+fn lsp_place(c: Code1, from: i64, col: i64, is_wide: bool) -> i64 {
+    mut i = from
+    let end = c.line_end(i)
+    if !is_wide { return min(i + max(col, 0), end) }
+    mut left = col
+    while i < end && left > 0 {
+        let b = c.at(i)
+        left -= if b >= 240 { 2 } else { 1 }
+        i += if b >= 240 { 4 } else if b >= 224 { 3 } else if b >= 192 { 2 } else { 1 }
     }
-    return 0
+    return min(i, end)
+}
+
+// The same for a position in a message, without a list of all lines
+fn lsp_find_place(c: Code1, j: Json, pos: i64, is_wide: bool) -> i64 {
+    mut i = 0
+    mut line = j.int(j.get(pos, "line"), 0)
+    while line > 0 && i < c.n { i = min(c.line_end(i) + 1, c.n); line -= 1 }
+    return lsp_place(c, i, j.int(j.get(pos, "character"), 0), is_wide)
 }
 
 struct LspSymTab {
@@ -477,23 +511,14 @@ trusted fn lsp_collect_symbols(text: str, uri: str, tab: LspSymTab) -> i64 {
     let lines = str_split_byte(text, '\n')
     mut doc_buf = bytes_new(128)
     let pbox = alloc(8)
-    mut in_ml_str = false
-    mut in_blk_cmt = false
+    let inner = inner_lines(Code1.of(text))
     mut cur_impl = ""
-    mut impl_depth = 0
+    mut (impl_indent, member_indent) = (0, -1) // where `impl` and its first function start in their lines
     mut i = 0
     while i < vec_len(lines) {
         let raw: str = vec_get(lines, i)
         let tr = str_trim(raw)
-        if in_blk_cmt {
-            if str_contains(tr, "*/") { in_blk_cmt = false }
-            i += 1; continue
-        }
-        if in_ml_str {
-            if str_contains(tr, "\"\"\"") { in_ml_str = false }
-            i += 1; continue
-        }
-        if str_starts_with(tr, "/*") && !str_contains(tr, "*/") { in_blk_cmt = true; i += 1; continue }
+        if inner[i] || str_starts_with(tr, "/*") { i += 1; continue }
         if str_starts_with(tr, "///") {
             mut body = str_slice(tr, 3, str_len(tr) - 3)
             if str_len(body) > 0 && str_byte(body, 0) == ' ' { body = str_slice(body, 1, str_len(body) - 1) }
@@ -513,8 +538,9 @@ trusted fn lsp_collect_symbols(text: str, uri: str, tab: LspSymTab) -> i64 {
             }
             if str_len(target) > 0 {
                 cur_impl = target
-                impl_depth = 0
                 let lead = str_skip_ws(raw, 0)
+                impl_indent = lead
+                member_indent = -1
                 mut sig = tr
                 let ob = str_find_byte(sig, 0, '{')
                 if ob >= 0 { sig = str_trim(str_slice(sig, 0, ob)) }
@@ -528,8 +554,9 @@ trusted fn lsp_collect_symbols(text: str, uri: str, tab: LspSymTab) -> i64 {
             let np = load64(pbox, 0)
             let nm0 = str_read_ident(tr, np)
             if str_len(nm0) > 0 {
-                let nm = if kind == 1 && str_len(cur_impl) > 0 && impl_depth == 1 { str_concat3(cur_impl, ".", nm0) } else { nm0 }
                 let lead = str_skip_ws(raw, 0)
+                if member_indent < 0 { member_indent = lead }
+                let nm = if kind == 1 && str_len(cur_impl) > 0 && lead == member_indent { str_concat3(cur_impl, ".", nm0) } else { nm0 }
                 let col = lead + np
                 mut sig = tr
                 let ob = str_find_byte(sig, 0, '{')
@@ -565,55 +592,11 @@ trusted fn lsp_collect_symbols(text: str, uri: str, tab: LspSymTab) -> i64 {
                 vec_push(tab.uris, uri)
             }
         }
-        if str_len(cur_impl) > 0 {
-            mut bi = 0
-            while bi < str_len(tr) {
-                let bc = str_byte(tr, bi)
-                if bc == '{' { impl_depth += 1 }
-                else if bc == '}' {
-                    impl_depth -= 1
-                    if impl_depth <= 0 { cur_impl = ""; impl_depth = 0; break }
-                }
-                bi += 1
-            }
-        }
+        if (kind == 7 && str_ends_with(tr, "}")) || (str_starts_with(tr, "}") && str_skip_ws(raw, 0) <= impl_indent) { cur_impl = "" }
         if str_len(tr) > 0 { doc_buf = bytes_new(128) }
-        // Track odd count of `"""` toggling multiline string state
-        mut tq = str_find(raw, 0, "\"\"\"")
-        while tq >= 0 {
-            in_ml_str = !in_ml_str
-            tq = str_find(raw, tq + 3, "\"\"\"")
-        }
         i += 1
     }
     return 0
-}
-
-fn lsp_symtab_find_kind(tab: LspSymTab, name: str) -> i64 {
-    mut i = 0
-    while i < vec_len(tab.names) {
-        if str_eq(vec_get(tab.names, i), name) { return vec_get(tab.kinds, i) }
-        i += 1
-    }
-    return 0
-}
-
-fn lsp_word_at(text: str, target_line: i64, target_col: i64) -> str {
-    let lines = str_split_byte(text, '\n')
-    if target_line < 0 || target_line >= vec_len(lines) { return "" }
-    let ln: str = vec_get(lines, target_line)
-    let n = str_len(ln)
-    if n == 0 { return "" }
-    mut c = target_col
-    if c >= n { c = n - 1 }
-    if c < 0 { return "" }
-    if !is_ident_char(str_byte(ln, c)) && c > 0 && is_ident_char(str_byte(ln, c - 1)) { c -= 1 }
-    if !is_ident_char(str_byte(ln, c)) { return "" }
-    mut s = c
-    while s > 0 && is_ident_char(str_byte(ln, s - 1)) { s -= 1 }
-    mut e = c
-    while e < n && is_ident_char(str_byte(ln, e)) { e += 1 }
-    return str_slice(ln, s, e - s)
 }
 
 // --- File-Scoped, Trust-Bounded Extension Loading ---
@@ -773,13 +756,12 @@ fn lsp_apply_ext_hl(tl: LspTokList, hl_out: str, base_ln: i64, base_col: i64, ma
 }
 
 // Advances state [0]=i, [1]=ln, [2]=col across any Rama string literal
-trusted fn lsp_scan_string(text: str, st: ptr, tl: LspTokList) -> i64 {
-    let n = str_len(text)
+trusted fn lsp_scan_string(text: str, n: i64, st: ptr, tl: LspTokList) -> i64 {
     mut i = load64(st, 0); mut ln = load64(st, 8); mut col = load64(st, 16)
     let st_i = i; let st_ln = ln; let st_c = col
     let end = literal_end(text, n, i)
     while i < (if end < 0 { n } else { end }) {
-        if text[i] == '\n' { ln += 1; col = 0 } else { col += 1 }
+        if load8(text, i) == '\n' { ln += 1; col = 0 } else { col += 1 }
         i += 1
     }
     lsp_emit_multiline_span(tl, text, st_i, i, st_ln, st_c, 10, 0)
@@ -795,7 +777,7 @@ trusted fn lsp_scan_dsl_block(text: str, word: str, open_k: i64, open_ln: i64, o
     let end = block_end(text, n, open_k)
     let k = if end < 0 { n } else { end }
     mut kl = open_ln; mut kc = body_col
-    for i in body_start..k { if text[i] == '\n' { kl += 1; kc = 0 } else { kc += 1 } }
+    for i in body_start..k { if load8(text, i) == '\n' { kl += 1; kc = 0 } else { kc += 1 } }
     let body_str = str_slice(text, body_start, k - body_start)
     let ei = s1_ext_find_dsl(reg, word)
     mut used_ext = false
@@ -814,6 +796,8 @@ trusted fn lsp_scan_semantic_tokens(path: str, text: str, syms: LspSymTab) -> Ls
     let reg = s1_ext_reg_new()
     lsp_load_buffer_exts(reg, path, text)
     let tl = lsp_toklist_new()
+    let kinds = Map.new()
+    for i in 0..vec_len(syms.names) { if !kinds.has(vec_get(syms.names, i)) { kinds.set_i64(vec_get(syms.names, i), vec_get(syms.kinds, i)) } }
     let n = str_len(text)
     let cur = alloc(24)
     mut ln = 0; mut col = 0; mut i = 0
@@ -847,7 +831,7 @@ trusted fn lsp_scan_semantic_tokens(path: str, text: str, syms: LspSymTab) -> Ls
         }
         if c != '\'' && literal_end(text, n, i) != i {
             store64(cur, 0, i); store64(cur, 8, ln); store64(cur, 16, col)
-            lsp_scan_string(text, cur, tl)
+            lsp_scan_string(text, n, cur, tl)
             i = load64(cur, 0); ln = load64(cur, 8); col = load64(cur, 16); continue
         }
         if c == '\'' {
@@ -884,7 +868,7 @@ trusted fn lsp_scan_semantic_tokens(path: str, text: str, syms: LspSymTab) -> Ls
             if lsp_is_kw(word) { tt = 8 }
             else if lsp_is_prim_ty(word) { tt = 1 }
             else {
-                let sk = lsp_symtab_find_kind(syms, word)
+                let sk = kinds.get_i64(word, 0)
                 if sk == 1 || sk == 5 { tt = 4 }
                 else if sk == 2 { tt = 3 }
                 else if sk == 3 || sk == 4 { tt = 2 }
@@ -910,18 +894,21 @@ trusted fn lsp_scan_semantic_tokens(path: str, text: str, syms: LspSymTab) -> Ls
     return tl
 }
 
-fn lsp_encode_semantic_tokens(tl: LspTokList) -> str {
+fn lsp_encode_semantic_tokens(tl: LspTokList, v: View) -> str {
     let out = bytes_new(2048)
     bytes_push_str(out, "{\"data\":[")
     let n = vec_len(tl.lines)
     mut prev_ln = 0; mut prev_col = 0; mut first = true; mut i = 0
     while i < n {
-        let ln = vec_get(tl.lines, i); let col = vec_get(tl.cols, i)
+        let ln = vec_get(tl.lines, i)
+        let from = v.start(ln) + vec_get(tl.cols, i)
+        let col = if v.is_wide { v.col(from) } else { vec_get(tl.cols, i) }
+        let length = if v.is_wide { v.col(from + vec_get(tl.lens, i)) - col } else { vec_get(tl.lens, i) }
         if ln > prev_ln || (ln == prev_ln && col >= prev_col) {
             let dln = ln - prev_ln
             let dcol = if dln == 0 { col - prev_col } else { col }
             if !first { bytes_push(out, ',') }
-            bytes_push_str(out, f"{dln},{dcol},{vec_get(tl.lens, i)},{vec_get(tl.types, i)},{vec_get(tl.mods, i)}")
+            bytes_push_str(out, f"{dln},{dcol},{length},{vec_get(tl.types, i)},{vec_get(tl.mods, i)}")
             prev_ln = ln; prev_col = col; first = false
         }
         i += 1
@@ -945,12 +932,28 @@ fn lsp_has_proof_items(ast: S1Ast, items: ptr) -> bool {
     return false
 }
 
-trusted fn lsp_publish_diagnostics(uri: str, path: str, text: str) -> i64 {
+/// A checked file. `mine` are its own items, and `items` also those of the modules it uses.
+pub struct Checked { ast: S1Ast, items: Vec<i64>, mine: Vec<i64> }
+
+const NOT_ASKING = -1
+
+// Reads a file and the modules it uses. When `asks` is a line, with 1 for the first one, it goes on after mistakes and
+// checks only the function around that line, where `HERE` marks a place. With 0 it checks no function. The files in `docs`
+// have other texts than on the disk.
+pub trusted fn lsp_check(docs: Vec<Doc>, path: str, text: str, asks: i64, lists: bool) -> Checked {
     let pool = s1_pool_new()
     let ast = s1_ast_new(pool)
     ast.capture_diags = 1
+    ast.here.is_listing = lists
+    for d in docs { let doc: Doc = d; ast.here.paths.push(doc.path); ast.here.texts.push(doc.text.text()) }
+    let is_asking = asks != NOT_ASKING
+    if is_asking {
+        ast.here.sm = s1_intern(pool, HERE)
+        ast.here.line = asks
+    }
+    ast.here.only_heads = is_asking
     let reg = s1_ext_reg_new()
-    mut items = vec_new()
+    let items: Vec<i64> = []
     let pre = s1_find_prelude_path(path)
     if str_len(pre) > 0 { load_file_into(ast, pre, items) }
     let mi = s1_module_of(ast, path)
@@ -961,47 +964,79 @@ trusted fn lsp_publish_diagnostics(uri: str, path: str, text: str) -> i64 {
     let tb = str_to_bytes(text)
     let toks = s1_lex(bytes_ptr(tb), bytes_len(tb), pool)
     let raw = vec_new()
-    if s1_lex_ok(ast, toks) {
-        if toks.had_err != 0 { s1_err(ast, 1, "lex_error", "lexer error in buffer") }
+    if s1_lex_ok(ast, toks) || is_asking {
+        if toks.had_err != 0 && !is_asking { s1_err(ast, 1, "lex_error", "lexer error in buffer") }
         m.from = vec_len(ast.nodes)
+        ast.here.only_heads = false
         s1_parse_items(ast, toks, raw)
+        ast.here.only_heads = is_asking
         m.to = vec_len(ast.nodes)
     }
-    mut mine = vec_new()
+    mut mine: Vec<i64> = []
     mut runs_ext = false
     for nd in raw {
-        if nd_kind(ast, nd) != ND1_USE { vec_push(mine, nd); continue }
+        if nd_kind(ast, nd) != ND1_USE { mine.push(nd); continue }
         let target = s1_load_use(ast, mi, nd, items)
         if target < 0 || s1_module(ast, target).is_ext == 0 { continue }
-        if lsp_ext_is_trusted(s1_module(ast, target).path) { vec_push(mine, nd); runs_ext = true }
+        if lsp_ext_is_trusted(s1_module(ast, target).path) { mine.push(nd); runs_ext = true }
     }
-    if ast.had_err == 0 && runs_ext { mine = s1_ext_process_all(reg, ast, mi, mine, text) }
+    ast.here.only_heads = false
     m.items = mine
-    for nd in mine { vec_push(items, nd) }
-    if ast.had_err == 0 { s1_modules_resolve(ast, items) }
-    if ast.had_err == 0 { s1_lint(ast, mine, pre) }
-    if ast.had_err == 0 { s1_sema_run(ast, items) }
-    if ast.had_err == 0 && lsp_has_proof_items(ast, items) {
-        let pstats = alloc(24)
-        s1_proof_run(ast, items, 1, pstats)
-    }
+    s1_check_notes(ast, mi)
+    if (is_asking || ast.had_err == 0) && runs_ext { mine = s1_ext_process_all(reg, ast, mi, mine, text) }
+    m.items = mine
+    for nd in mine { items.push(nd) }
+    if is_asking || ast.had_err == 0 { s1_modules_resolve(ast, items) }
+    if ast.had_err == 0 && !is_asking { s1_lint(ast, mine, pre) }
+    if is_asking || ast.had_err == 0 { s1_sema_run(ast, items) }
+    return Checked { ast, items, mine }
+}
 
-    let out = bytes_new(512)
-    bytes_push_str(out, f"{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{lsp_json_esc(uri)}\",\"diagnostics\":[")
-    mut d = 0
-    while d < vec_len(ast.diag_lines) {
-        mut dln = vec_get(ast.diag_lines, d) - 1
-        if dln < 0 { dln = 0 }
+// The part of the line that a message is about: the first name in `..` that is in the line, or all of the line
+fn lsp_mark(v: View, line: i64, msg: str) -> str {
+    let from = v.start(line)
+    mut to = v.c.line_end(from)
+    let parts = msg.replace("'", "`").split('`')
+    for i in 0..parts.len() {
+        let word: str = parts[i]
+        if i % 2 == 0 || word == "" { continue }
+        let last = word.split('.')
+        for name in [word, last[last.len() - 1]] {
+            let at = lsp_find_name(v.c, from, to, name)
+            if at >= 0 { return v.range(at, at + name.len()) }
+        }
+    }
+    mut first = from
+    while v.c.at(first) == ' ' || v.c.at(first) == '\t' { first += 1 }
+    while to > first && v.c.at(to - 1) == ' ' { to -= 1 }
+    return v.range(min(first, to), to)
+}
+
+// Where `name` stands by itself in `from..to`, or -1
+pub fn lsp_find_name(c: Code1, from: i64, to: i64, name: str) -> i64 {
+    let n = name.len()
+    if n == 0 { return -1 }
+    for i in from..to - n + 1 {
+        if c.is(i, i + n, name) && !(is_ident_char(name[0]) && is_ident_char(c.at(i - 1))) && !(is_ident_char(name[n - 1]) && is_ident_char(c.at(i + n))) { return i }
+    }
+    return -1
+}
+
+trusted fn lsp_publish_diagnostics(st: LspState, uri: str, path: str, v: View) {
+    let code = lsp_check(st.docs, path, v.c.s, NOT_ASKING, false)
+    let ast = code.ast
+    if ast.had_err == 0 && lsp_has_proof_items(ast, code.items) { s1_proof_run(ast, code.items, 1, #alloc(24)) }
+    let out = Vec<u8>.with_cap(512)
+    for d in 0..vec_len(ast.diag_lines) {
         let code: str = vec_get(ast.diag_codes, d)
         let msg: str = vec_get(ast.diag_msgs, d)
-        let severity = if code.starts_with("unused") { 2 } else { 1 }
-        if d > 0 { bytes_push(out, ',') }
-        bytes_push_str(out, f"{{\"range\":{{\"start\":{{\"line\":{dln},\"character\":0}},\"end\":{{\"line\":{dln},\"character\":80}}}},\"severity\":{severity},\"code\":\"{lsp_json_esc(code)}\",\"source\":\"rama\",\"message\":\"{lsp_json_esc(msg)}\"}}")
-        d += 1
+        let (severity, tags) = (if code.starts_with("unused") { 2 } else { 1 }, if code.starts_with("unused") { ",\"tags\":[1]" } else { "" })
+        if d > 0 { out.push(',') }
+        out.append(f"{{\"range\":{lsp_mark(v, max(vec_get(ast.diag_lines, d) - 1, 0), msg)},\"severity\":{severity}{tags},\"code\":\"{lsp_json_esc(code)}\",\"source\":\"rama\",\"message\":\"{lsp_json_esc(msg)}\"}}")
     }
-    bytes_push_str(out, "]}}")
-    lsp_send_msg(bytes_to_str(out))
-    return 0
+    lsp_take_turn(st)
+    lsp_send_msg(f"{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{lsp_json_esc(uri)}\",\"diagnostics\":[{out.to_str()}]}}}}")
+    lsp_end_turn(st)
 }
 
 struct LspUse {
@@ -1013,7 +1048,13 @@ struct LspUse {
 trusted fn lsp_uses(path: str, text: str) -> Vec<LspUse> {
     let out: Vec<LspUse> = []
     let rver_box = alloc(8)
-    for line in text.split('\n') {
+    let c = Code1.of(text)
+    mut next = 0
+    while next < c.n {
+        let from = next
+        next = c.line_end(from) + 1
+        if !c.is(from, from + 4, "use ") && !c.is(from, from + 8, "pub use ") { continue }
+        let line = c.cut(from, next - 1)
         let words: Vec<str> = []
         for w in line.split(' ') { if w.trim().len() > 0 && !(w == "pub" && words.len() == 0) { words.push(w.trim()) } }
         if words.len() < 2 || words[0] != "use" { continue }
@@ -1026,7 +1067,7 @@ trusted fn lsp_uses(path: str, text: str) -> Vec<LspUse> {
 }
 
 // Collects the names of a file, and of the modules that it uses without a prefix.
-fn lsp_collect_module(path: str, text: str, uri: str, tab: LspSymTab, seen: Vec<str>) {
+fn lsp_collect_module(docs: Vec<Doc>, path: str, text: str, uri: str, tab: LspSymTab, seen: Vec<str>) {
     lsp_collect_symbols(text, uri, tab)
     for u in lsp_uses(path, text) {
         let e: LspUse = u
@@ -1034,20 +1075,37 @@ fn lsp_collect_module(path: str, text: str, uri: str, tab: LspSymTab, seen: Vec<
         for p in seen { if p == e.path { is_new = false } }
         if !is_new { continue }
         seen.push(e.path)
-        let fb = read_file(e.path)
-        if fb != 0 { lsp_collect_module(e.path, bytes_to_str(fb), lsp_path_to_uri(e.path), tab, seen) }
+        lsp_collect_module(docs, e.path, lsp_text(docs, e.path), lsp_path_to_uri(e.path), tab, seen)
     }
 }
 
-fn lsp_build_full_symtab(uri: str, path: str, text: str) -> LspSymTab {
+fn lsp_build_full_symtab(docs: Vec<Doc>, uri: str, path: str, text: str) -> LspSymTab {
     let tab = lsp_symtab_new()
-    lsp_collect_module(path, text, uri, tab, [])
+    lsp_collect_module(docs, path, text, uri, tab, [])
     let pre = s1_find_prelude_path(path)
     if str_len(pre) > 0 {
         let pfb = read_file(pre)
         if pfb != 0 { lsp_collect_symbols(bytes_to_str(pfb), lsp_path_to_uri(pre), tab) }
     }
     return tab
+}
+
+// Does `m.name` mean what is declared at `home`, which is `path:line`, when `m` is the module at `path`?
+fn lsp_shows(ask: Ask, path: str, name: str, home: str) -> bool {
+    let g = lsp_named(lsp_module_names(ask.st.docs, path), name)
+    return if g is_a Found { f"{g.path}:{g.line + 1}" == home } else { false }
+}
+
+// The prefixes `m` in the file of the question for which `m.name` means what is declared at `home`
+fn lsp_prefixes(ask: Ask, name: str, home: str) -> Vec<str> {
+    let out: Vec<str> = []
+    for u in lsp_uses(ask.path, ask.v.c.s) { let e: LspUse = u; if e.prefix != "" && lsp_shows(ask, e.path, name, home) { out.push(e.prefix) } }
+    return out
+}
+
+fn lsp_has(list: Vec<str>, name: str) -> bool {
+    for x in list { if x == name { return true } }
+    return false
 }
 
 // The file behind `prefix` in this text, or ""
@@ -1059,216 +1117,1280 @@ fn lsp_prefix_path(path: str, text: str, prefix: str) -> str {
     return ""
 }
 
-// The word before the dot before column `col`: `json` when `col` is in `escape` of `json.escape`
-fn lsp_prefix_at(text: str, line: i64, col: i64) -> str {
-    let lines = text.split('\n')
-    if line < 0 || line >= lines.len() { return "" }
-    let ln: str = lines[line]
-    mut dot = if col > ln.len() { ln.len() } else { col }
-    while dot > 0 && is_ident_char(ln[dot - 1]) { dot -= 1 }
-    if dot == 0 || ln[dot - 1] != '.' { return "" }
-    mut from = dot - 1
-    while from > 0 && is_ident_char(ln[from - 1]) { from -= 1 }
-    return if from > 0 && ln[from - 1] == '.' { "" } else { ln[from..dot - 1] }
+// --- Questions about a place ---
+
+struct Missing
+
+/// A question of the editor: the file, and the byte `at` that it is about
+struct Ask { st: LspState, path: str, v: View, at: i64, seen: Vec<SeenFile> }
+
+struct SeenFile { path: str, v: View }
+
+/// What a name means. It is declared in `line` of the file `path`, or at the byte `at` of the file in question when that
+/// is not -1. `owner` is the type of a member, and `home` the place of that type, as `path:line`.
+struct Found { name: str, kind: i64, head: str, doc: str, path: str, line: i64, at: i64, owner: str, home: str = "" }
+
+// The kinds of the protocol
+const KIND_METHOD = 2
+const KIND_FN = 3
+const KIND_FIELD = 5
+const KIND_VARIABLE = 6
+const KIND_PROTO = 8
+const KIND_MODULE = 9
+const KIND_ENUM = 13
+const KIND_KEYWORD = 14
+const KIND_VARIANT = 20
+const KIND_CONST = 21
+const KIND_STRUCT = 22
+
+const KEYWORDS = "as break const continue else enum false fn for if impl in is_a is_not_a let loop match move mut needs own proof proto provide pub region return struct test total true trusted use while"
+
+// Methods that the compiler writes out at the place of the call
+const LIST_METHODS = "map|map(f) -> Vec|A new list with `f(x)` for each `x`\nfilter|filter(f) -> Vec|A new list of the values for which `f(x)` is true\nfold|fold(start, f)|Goes through the list with a result: `f(result, x)` gives the next one"
+
+// The text of a file, as the editor shows it when it is open
+fn lsp_view(ask: Ask, path: str) -> View {
+    if path == ask.path { return ask.v }
+    for f in ask.seen { let seen: SeenFile = f; if seen.path == path { return seen.v } }
+    let v = View.of(lsp_text(ask.st.docs, path), ask.st.is_wide)
+    ask.seen.push(SeenFile { path, v })
+    return v
 }
 
-// The names that the word at a position can mean. After the prefix of a module, these are the names of that module.
-fn lsp_symtab_at(uri: str, path: str, text: str, line: i64, col: i64) -> LspSymTab {
-    let full = lsp_prefix_path(path, text, lsp_prefix_at(text, line, col))
-    let fb: ptr = if full != "" { read_file(full) } else { 0 }
-    if fb == 0 { return lsp_build_full_symtab(uri, path, text) }
-    let tab = lsp_symtab_new()
-    lsp_collect_module(full, bytes_to_str(fb), lsp_path_to_uri(full), tab, [])
-    return tab
+// The `///` lines above `line`
+fn lsp_doc_above(v: View, line: i64) -> str {
+    mut from = line
+    while from > 0 {
+        let above = str_trim(v.c.cut(v.start(from - 1), v.c.line_end(v.start(from - 1))))
+        if !above.starts_with("///") && !above.starts_with("@") { break }
+        from -= 1
+    }
+    let out = Vec<u8>.with_cap(64)
+    for i in from..line {
+        let text = str_trim(v.c.cut(v.start(i), v.c.line_end(v.start(i))))
+        if text.starts_with("///") { out.append(if text.starts_with("/// ") { text[4..] } else { text[3..] }); out.push('\n') }
+    }
+    return str_trim(out.to_str())
 }
 
-fn lsp_reply(id_raw: str, result: str) { lsp_send_msg(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":{result}}}") }
+// Where the type `ty` is declared, as `path:line`, or "" for a type of the compiler
+fn lsp_home(ask: Ask, code: Checked, ty: i64) -> str {
+    let a = code.ast
+    let base = s1_base_ty(a.pool, ty)
+    for nd in code.items {
+        let (k, sm) = (nd_kind(a, nd), nd_sym(a, nd))
+        if (k != ND1_STRUCT && k != ND1_ENUM && k != ND1_PROTO && k != ND1_INDUCTIVE) || (sm != ty && sm != base) { continue }
+        let ln = nd_line(a, nd)
+        return f"{if (ln >> LINE_BITS) == 0 { ask.path } else { s1_line_file(a, ln) }}:{ln & ((1 << LINE_BITS) - 1)}"
+    }
+    return ""
+}
 
-fn lsp_handle_hover(st: LspState, id_raw: str, params: str) -> i64 {
-    let pos = lsp_json_get_raw(params, "position")
-    let uri = lsp_json_get_str(lsp_json_get_raw(params, "textDocument"), "uri")
-    let di = lsp_find_doc(st, uri)
-    if di < 0 { lsp_reply(id_raw, "null"); return 0 }
-    let text: str = vec_get(st.texts, di)
-    let line = lsp_json_get_int(pos, "line", 0)
-    let col = lsp_json_get_int(pos, "character", 0)
-    let word = lsp_word_at(text, line, col)
-    if str_len(word) == 0 { lsp_reply(id_raw, "null"); return 0 }
-    let tab = lsp_symtab_at(uri, vec_get(st.paths, di), text, line, col)
-    for i in 0..vec_len(tab.names) {
-        if str_eq(vec_get(tab.names, i), word) {
-            let sig: str = vec_get(tab.sigs, i)
-            let doc: str = vec_get(tab.docs, i)
-            let md = if str_len(doc) > 0 { f"```rama\n{sig}\n```\n\n{doc}" } else { f"```rama\n{sig}\n```" }
-            lsp_reply(id_raw, f"{{\"contents\":{{\"kind\":\"markdown\",\"value\":\"{lsp_json_esc(md)}\"}}}}")
-            return 0
+fn lsp_found(ask: Ask, code: Checked, nd: i64, name: str, kind: i64, head: str, owner: str) -> Found {
+    let ln = nd_line(code.ast, nd)
+    let path = if (ln >> LINE_BITS) == 0 { ask.path } else { s1_line_file(code.ast, ln) }
+    let line = (ln & ((1 << LINE_BITS) - 1)) - 1
+    return Found { name, kind, head, doc: lsp_doc_above(lsp_view(ask, path), line), path, line, at: -1, owner }
+}
+
+// Everything after the dot of a value of type `ty`, or of the type or group `base` itself when it is not 0
+fn lsp_members(ask: Ask, code: Checked, ty: i64, base: i64) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let a = code.ast
+    let of_type = base != 0 && ty == 0
+    let of = if of_type { base } else { ty }
+    if of == 0 { return out }
+    let (name, short) = (s1_sym_str(a.pool, of), s1_sym_str(a.pool, s1_base_ty(a.pool, of)))
+    let home = lsp_home(ask, code, of)
+    for nd in code.items {
+        let k = nd_kind(a, nd)
+        let sm = nd_sym(a, nd)
+        if k == ND1_STRUCT && sm == of && !of_type {
+            for i in 0..nd_klen(a, nd) {
+                let f = nd_kid(a, nd, i)
+                let field = s1_sym_str(a.pool, nd_sym(a, f))
+                out.push(lsp_found(ask, code, f, field, KIND_FIELD, f"{field}: {s1_sym_str(a.pool, nd_sym2(a, f))}", name))
+            }
+        } else if k == ND1_ENUM && sm == of && of_type {
+            for i in 0..nd_klen(a, nd) {
+                let variant = s1_sym_str(a.pool, nd_sym(a, nd_kid(a, nd, i)))
+                out.push(lsp_found(ask, code, nd_kid(a, nd, i), variant, KIND_VARIANT, f"{name}.{variant}", name))
+            }
+        } else if k == ND1_FN || k == ND1_CONST {
+            let full = s1_sym_str(a.pool, sm)
+            mut own = ""
+            for pre in [name, short] { if own == "" && full.starts_with(f"{pre}__") { own = full[pre.len() + 2..] } }
+            if own == "" || own.contains("__") || (k == ND1_CONST && !of_type) || (k == ND1_FN && s1_takes_self(a, nd) == of_type) { continue }
+            if (nd_line(a, nd) >> LINE_BITS) != 0 && (nd_flags(a, nd) & FN1_FLAG_PUB) == 0 { continue }
+            mut is_new = true
+            for x in out { let f: Found = x; if f.name == own { is_new = false } }
+            if is_new { out.push(lsp_found(ask, code, nd, own, if k == ND1_CONST { KIND_CONST } else { KIND_METHOD }, if k == ND1_CONST { f"{name}.{own}" } else { s1_fn_head(a, nd, own) }, name)) }
         }
     }
-    lsp_reply(id_raw, "null")
-    return 0
-}
-
-fn lsp_location(uri: str, line: i64, from: i64, to: i64) -> str {
-    return f"{{\"uri\":\"{lsp_json_esc(uri)}\",\"range\":{{\"start\":{{\"line\":{line},\"character\":{from}}},\"end\":{{\"line\":{line},\"character\":{to}}}}}}}"
-}
-
-fn lsp_handle_definition(st: LspState, id_raw: str, params: str) -> i64 {
-    let pos = lsp_json_get_raw(params, "position")
-    let uri = lsp_json_get_str(lsp_json_get_raw(params, "textDocument"), "uri")
-    let di = lsp_find_doc(st, uri)
-    if di < 0 { lsp_reply(id_raw, "null"); return 0 }
-    let text: str = vec_get(st.texts, di)
-    let line = lsp_json_get_int(pos, "line", 0)
-    let col = lsp_json_get_int(pos, "character", 0)
-    let word = lsp_word_at(text, line, col)
-    if str_len(word) == 0 { lsp_reply(id_raw, "null"); return 0 }
-    let tab = lsp_symtab_at(uri, vec_get(st.paths, di), text, line, col)
-    for i in 0..vec_len(tab.names) {
-        if str_eq(vec_get(tab.names, i), word) {
-            let dcol = vec_get(tab.cols, i)
-            lsp_reply(id_raw, lsp_location(vec_get(tab.uris, i), vec_get(tab.lines, i), dcol, dcol + str_len(word)))
-            return 0
-        }
+    for x in out { let f: Found = x; f.home = home; f.owner = lsp_last_name(f.owner) }
+    if short == "Vec" && !of_type {
+        for m in lsp_table(LIST_METHODS, name) { out.push(m) }
     }
-    let full = lsp_prefix_path(vec_get(st.paths, di), text, word) // the prefix itself: the file
-    lsp_reply(id_raw, if full != "" { lsp_location(lsp_path_to_uri(full), 0, 0, 0) } else { "null" })
-    return 0
+    return out
 }
 
-// The public names of a module, after its prefix and a dot
-fn lsp_handle_completion(st: LspState, id_raw: str, params: str) -> i64 {
-    let pos = lsp_json_get_raw(params, "position")
-    let uri = lsp_json_get_str(lsp_json_get_raw(params, "textDocument"), "uri")
-    let di = lsp_find_doc(st, uri)
-    if di < 0 { lsp_reply(id_raw, "[]"); return 0 }
-    let text: str = vec_get(st.texts, di)
-    let line = lsp_json_get_int(pos, "line", 0)
-    let col = lsp_json_get_int(pos, "character", 0)
-    if lsp_prefix_path(vec_get(st.paths, di), text, lsp_prefix_at(text, line, col)) == "" { lsp_reply(id_raw, "[]"); return 0 }
-    let tab = lsp_symtab_at(uri, vec_get(st.paths, di), text, line, col)
-    let out = Vec<u8>.with_cap(1024)
+// What kernels for the GPU can ask of `gpu`
+const KERNEL_NAMES = "lane|gpu.lane: i32|The number of this thread in its warp, from 0 to 31\nwarp|gpu.warp: i32|The number of the warp in its group\nthread|gpu.thread: i32|The number of this thread in its group\nthreads|gpu.threads: i32|How many threads a group has\ngroup|gpu.group: i32|The number of this group\ngroups|gpu.groups: i32|How many groups run\nbarrier|gpu.barrier()|Waits until every thread of the group is here.\nsum|gpu.sum(x) -> f32|The sum of `x` over the 32 threads of the warp\nmax|gpu.max(x) -> f32|The largest `x` of the 32 threads of the warp\nshuffle|gpu.shuffle(x, lane: i32) -> f32|The `x` of another thread of the warp\nmultiply|gpu.multiply(rows: i32x4, columns: i32x2, sums: i32x4) -> i32x4|A warp multiplies two small matrices, and adds `sums`.\npack_f16|gpu.pack_f16(low: f32, high: f32) -> i32|Two half floats in an `i32`; `low_f16()` and `high_f16()` read them.\nmultiply_f16|gpu.multiply_f16(a: i32, b: i32) -> i32|Multiplies both half floats in `a` with those in `b`.\nregisters|gpu.registers(most: i64)|How many registers a thread may use, from 16 to 255\nstart_next|gpu.start_next()|Lets the next kernel start before this one ends.\nwait|gpu.wait()|Waits for the kernels before this one to end."
+
+// The names in a table with lines of the form `name|head|text`
+fn lsp_table(table: str, owner: str) -> Vec<Found> {
+    let out: Vec<Found> = []
+    for line in table.split('\n') {
+        let parts = line.split('|')
+        out.push(Found { name: parts[0], kind: if parts[1].contains("(") { KIND_METHOD } else { KIND_FIELD }, head: parts[1], doc: parts[2], path: "", line: 0, at: -1, owner })
+    }
+    return out
+}
+
+// What the compiler knows when the code ends at the byte `at`
+fn lsp_look(ask: Ask, at: i64) -> Checked | Missing {
+    let text = code_asking(ask.v.c.s, at)
+    return if text == "" { Missing } else { lsp_check(ask.st.docs, ask.path, text, ask.v.line(at) + 1, false) }
+}
+
+fn lsp_symbol_kind(k: i64) -> i64 = match k { 1 => KIND_FN, 5 => KIND_FN, 8 => KIND_CONST, 2 => KIND_STRUCT, 6 => KIND_PROTO, _ => KIND_ENUM }
+
+// `pub fn f()` of `@simd pub fn f()`
+fn lsp_plain_head(head: str) -> str {
+    mut out = head
+    while out.starts_with("@") {
+        let c = Code1.of(out)
+        mut i = c.name_end(1)
+        if c.at(i) == '.' { i = c.name_end(i + 1) } // `@sql.Table`
+        if c.at(i) == '(' { while i < c.n && c.at(i) != ')' { i += 1 }; i += 1 }
+        out = str_trim(c.cut(i, c.n))
+    }
+    return out
+}
+
+// The names in `tab` that the file at `own_uri` can use. It is "" for the names that a module offers after its prefix.
+fn lsp_global_names(tab: LspSymTab, own_uri: str) -> Vec<Found> {
+    let out: Vec<Found> = []
     for i in 0..vec_len(tab.names) {
         let name: str = vec_get(tab.names, i)
-        let sig: str = vec_get(tab.sigs, i)
+        let sig = lsp_plain_head(vec_get(tab.sigs, i))
+        let uri: str = vec_get(tab.uris, i)
         let k = vec_get(tab.kinds, i)
-        let is_shown = ((k == 1 || k == 8) && sig.starts_with("pub ") && !sig.contains("comptime fn")) || (k >= 2 && k <= 6)
-        if !is_shown || name.contains(".") || sig.starts_with("impl") { continue }
-        let lkind = if k == 1 || k == 5 { 3 } else if k == 8 { 21 } else if k == 2 { 22 } else if k == 6 { 8 } else { 13 }
-        if out.len() > 0 { out.push(',') }
-        out.append(f"{{\"label\":\"{name}\",\"kind\":{lkind},\"detail\":\"{lsp_json_esc(sig)}\"}}")
+        if name.contains(".") || name.contains(" ") || name.starts_with("__") || sig.starts_with("impl") || sig.starts_with("test ") || sig.contains("comptime fn") { continue }
+        if uri != own_uri && (k == 1 || (k == 8 && own_uri == "")) && !sig.starts_with("pub ") { continue }
+        out.push(Found { name, kind: lsp_symbol_kind(k), head: if sig.starts_with("pub ") { sig[4..] } else { sig }, doc: vec_get(tab.docs, i), path: lsp_uri_to_path(uri), line: vec_get(tab.lines, i), at: -1, owner: "" })
     }
-    lsp_reply(id_raw, f"[{out.to_str()}]")
-    return 0
+    return out
 }
 
-fn lsp_handle_symbols(st: LspState, id_raw: str, params: str) -> i64 {
-    let uri = lsp_json_get_str(lsp_json_get_raw(params, "textDocument"), "uri")
-    let di = lsp_find_doc(st, uri)
-    if di < 0 { lsp_send_msg(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":[]}}"); return 0 }
+// The names of the module at `path`
+fn lsp_module_names(docs: Vec<Doc>, path: str) -> Vec<Found> {
     let tab = lsp_symtab_new()
-    lsp_collect_symbols(vec_get(st.texts, di), uri, tab)
-    let out = bytes_new(512)
-    bytes_push_str(out, f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":[")
+    lsp_collect_module(docs, path, lsp_text(docs, path), lsp_path_to_uri(path), tab, [])
+    return lsp_global_names(tab, "")
+}
+
+fn lsp_names_in_reach(ask: Ask) -> Vec<Found> {
+    let uri = lsp_path_to_uri(ask.path)
+    return lsp_global_names(lsp_build_full_symtab(ask.st.docs, uri, ask.path, ask.v.c.s), uri)
+}
+
+fn lsp_named(list: Vec<Found>, name: str) -> Found | Missing {
+    for x in list { let f: Found = x; if f.name == name { return f } }
+    return Missing
+}
+
+// The word before the dot before the byte `from`, when there is nothing before it that it belongs to
+fn lsp_before_dot(c: Code1, from: i64) -> str {
+    let start = c.name_start(from - 1)
+    return if c.at(start - 1) == '.' { "" } else { c.cut(start, from - 1) }
+}
+
+fn lsp_after_dot(c: Code1, from: i64) -> bool = c.at(from - 1) == '.' && c.at(from - 2) != '.'
+
+// Everything that can follow the dot before the byte `from`
+fn lsp_after(ask: Ask, from: i64) -> Vec<Found> {
+    let module = lsp_prefix_path(ask.path, ask.v.c.s, lsp_before_dot(ask.v.c, from))
+    if module != "" { return lsp_module_names(ask.st.docs, module) }
+    let code = lsp_look(ask, from)
+    if code is_a Missing { return [] }
+    let here = code.ast.here
+    if here.ty == 0 && lsp_before_dot(ask.v.c, from) == "gpu" { return lsp_table(KERNEL_NAMES, "gpu") }
+    return lsp_members(ask, code, here.ty, here.base)
+}
+
+// The name of the struct around piece `i`, as `Hut` in `Hut { name: 1 }`, or ""
+fn lsp_struct_around(c: Code1, pieces: Vec<Piece>, i: i64) -> str {
+    let k = struct_around(c, pieces, i)
+    if k < 0 { return "" }
+    let p: Piece = pieces[k]
+    return c.cut(p.from, p.to)
+}
+
+fn lsp_fields(ask: Ask, struct_name: str) -> Vec<Found> {
+    let code = lsp_check(ask.st.docs, ask.path, ask.v.c.s, 0, false)
+    return lsp_members(ask, code, s1_intern(code.ast.pool, struct_name), 0)
+}
+
+// The place from where on the code knows the variable `l`
+fn lsp_known_from(c: Code1, pieces: Vec<Piece>, l: Local) -> i64 {
+    if l.from >= pieces.len() { return c.n }
+    mut i = l.from
+    if l.from == l.piece { // a parameter
+        mut depth = 0
+        while i < pieces.len() {
+            let b = sign_at(c, pieces, i)
+            if depth < 0 && (b == '{' || b == '=') { break }
+            if b == '(' || b == '[' { depth += 1 }
+            if b == ')' || b == ']' { depth -= 1 }
+            i += 1
+        }
+        if i >= pieces.len() { return c.n }
+    }
+    let p: Piece = pieces[i]
+    let b = sign_at(c, pieces, i)
+    if b == '=' && sign_at(c, pieces, i + 1) == '>' { return p.to + 1 }
+    return if b == '{' || b == '|' || b == '=' { p.to } else { p.from }
+}
+
+fn lsp_local_type(ask: Ask, at: i64, name: str) -> str {
+    let code = lsp_look(ask, at)
+    if code is_a Missing { return "" }
+    let here = code.ast.here
+    mut i = here.names.len() - 1
+    while i >= 0 {
+        if s1_sym_str(code.ast.pool, here.names[i]) == name { return s1_sym_str(code.ast.pool, here.types[i]) }
+        i -= 1
+    }
+    return ""
+}
+
+// The same question about another file
+fn lsp_ask_in(ask: Ask, path: str) -> Ask = Ask { st: ask.st, path, v: lsp_view(ask, path), at: 0, seen: ask.seen }
+
+fn lsp_piece_at(pieces: Vec<Piece>, from: i64) -> i64 {
+    for i in 0..pieces.len() { let p: Piece = pieces[i]; if p.from == from && p.kind == PIECE_NAME { return i } }
+    return -1
+}
+
+// What the name at the byte `at` of the question means
+fn lsp_meaning(ask: Ask) -> Found | Missing {
+    let c = ask.v.c
+    let from = c.name_start(ask.at)
+    let word = c.cut(from, c.name_end(ask.at))
+    if word == "" || is_digit(word[0]) { return Missing }
+    if lsp_after_dot(c, from) {
+        let f = lsp_named(lsp_after(ask, from), word)
+        if f is_a Found { return f }
+        let module = lsp_prefix_path(ask.path, c.s, lsp_before_dot(c, from))
+        if module == "" { return Missing }
+        for x in lsp_variant_owners(lsp_ask_in(ask, module), word) { let v: Found = x; if lsp_shows(ask, module, v.owner, v.home) { return v } }
+        return Missing
+    }
+    let pieces = pieces_of(c)
+    let i = lsp_piece_at(pieces, from)
+    if i < 0 { return Missing }
+    let locals = locals_of(c, pieces, word)
+    let k = meaning(c, pieces, locals, i)
+    if k >= 0 {
+        let l: Local = locals[k]
+        let p: Piece = pieces[l.piece]
+        let ty = lsp_local_type(ask, if l.piece == i { lsp_known_from(c, pieces, l) } else { from }, word)
+        return Found { name: word, kind: KIND_VARIABLE, head: if ty == "" { word } else { f"{word}: {ty}" }, doc: "", path: ask.path, line: ask.v.line(p.from), at: p.from, owner: "" }
+    }
+    if k == USE_MEMBER { return lsp_named(lsp_fields(ask, lsp_struct_around(c, pieces, i)), word) }
+    let line = ask.v.line(from)
+    if is_declaring(c, pieces, i) && is_in(c, pieces, i, "impl") { return lsp_declared_member(ask, line, word, true) }
+    let global = lsp_named(lsp_names_in_reach(ask), word)
+    if global is_a Found { return global }
+    let module = lsp_prefix_path(ask.path, c.s, word)
+    if module != "" { return Found { name: word, kind: KIND_MODULE, head: f"use {module}", doc: "", path: module, line: 0, at: -1, owner: "" } }
+    let own = lsp_declared_member(ask, line, word, false)
+    if own is_a Found { return own }
+    let owners = lsp_variant_owners(ask, word)
+    return if owners.len() > 0 { owners[0] } else { Missing }
+}
+
+// The enums with a variant `word`. It is written without the enum, as `Sunny`, when only one type can be meant.
+fn lsp_variant_owners(ask: Ask, word: str) -> Vec<Found> {
+    let out: Vec<Found> = []
+    if word == "" || word[0] < 'A' || word[0] > 'Z' { return out }
+    let code = lsp_check(ask.st.docs, ask.path, ask.v.c.s, 0, false)
+    for nd in code.items {
+        if nd_kind(code.ast, nd) != ND1_ENUM { continue }
+        let f = lsp_named(lsp_members(ask, code, 0, nd_sym(code.ast, nd)), word)
+        if f is_a Found { out.push(f) }
+    }
+    return out
+}
+
+// The field or variant `word` that is declared in `line`, or the function or constant of an `impl`
+fn lsp_declared_member(ask: Ask, line: i64, word: str, is_in_impl: bool) -> Found | Missing {
+    let code = lsp_check(ask.st.docs, ask.path, ask.v.c.s, 0, false)
+    let a = code.ast
+    for nd in code.items {
+        let k = nd_kind(a, nd)
+        if (nd_line(a, nd) >> LINE_BITS) != 0 { continue }
+        if k == ND1_STRUCT {
+            for i in 0..nd_klen(a, nd) {
+                let f = nd_kid(a, nd, i)
+                if nd_line(a, f) - 1 == line && s1_sym_str(a.pool, nd_sym(a, f)) == word { return lsp_named(lsp_members(ask, code, nd_sym(a, nd), 0), word) }
+            }
+        }
+        if k == ND1_ENUM {
+            for i in 0..nd_klen(a, nd) {
+                let f = nd_kid(a, nd, i)
+                if nd_line(a, f) - 1 == line && s1_sym_str(a.pool, nd_sym(a, f)) == word { return lsp_named(lsp_members(ask, code, 0, nd_sym(a, nd)), word) }
+            }
+        }
+        let full = s1_sym_str(a.pool, nd_sym(a, nd))
+        if is_in_impl && (k == ND1_FN || k == ND1_CONST) && nd_line(a, nd) - 1 == line && full.ends_with(f"__{word}") {
+            let owner = s1_intern(a.pool, full[..full.len() - word.len() - 2])
+            let takes_self = k == ND1_FN && s1_takes_self(a, nd)
+            return lsp_named(lsp_members(ask, code, if takes_self { owner } else { 0 }, if takes_self { 0 } else { owner }), word)
+        }
+    }
+    return Missing
+}
+
+// The bytes of the name of `f` in its file
+fn lsp_name_place(ask: Ask, f: Found) -> i64 {
+    if f.at >= 0 { return f.at }
+    let v = lsp_view(ask, f.path)
+    return max(lsp_find_name(v.c, v.start(f.line), v.c.line_end(v.start(f.line)), f.name), v.start(f.line))
+}
+
+fn lsp_shown(f: Found) -> str {
+    let doc = if f.doc != "" { f"\n\n{f.doc}" } else { "" }
+    return lsp_json_esc(f"```rama\n{f.head}\n```{doc}")
+}
+
+fn lsp_hover(ask: Ask) -> str {
+    let f = lsp_meaning(ask)
+    if f is_a Missing { return "null" }
+    return f"{{\"contents\":{{\"kind\":\"markdown\",\"value\":\"{lsp_shown(f)}\"}}}}"
+}
+
+fn lsp_location(ask: Ask, path: str, from: i64, to: i64) -> str {
+    return f"{{\"uri\":\"{lsp_json_esc(lsp_uri(ask, path))}\",\"range\":{lsp_view(ask, path).range(from, to)}}}"
+}
+
+fn lsp_definition(ask: Ask) -> str {
+    let f = lsp_meaning(ask)
+    if f is_a Missing { return "null" }
+    if f.path == "" { return "null" }
+    if f.kind == KIND_MODULE { return lsp_location(ask, f.path, 0, 0) }
+    let from = lsp_name_place(ask, f)
+    return lsp_location(ask, f.path, from, from + f.name.len())
+}
+
+// --- Completion ---
+
+fn lsp_add_item(out: Vec<u8>, f: Found, rank: i64, more: str) {
+    if out.len() > 0 { out.push(',') }
+    out.append(f"{{\"label\":\"{lsp_json_esc(f.name)}\",\"kind\":{f.kind},\"sortText\":\"{rank}{lsp_json_esc(f.name)}\"{more}")
+    if f.head != "" { out.append(f",\"detail\":\"{lsp_json_esc(f.head)}\"") }
+    if f.doc != "" { out.append(f",\"documentation\":{{\"kind\":\"markdown\",\"value\":\"{lsp_json_esc(f.doc)}\"}}") }
+    out.push('}')
+}
+
+fn lsp_word(name: str, kind: i64, head: str) -> Found = Found { name, kind, head, doc: "", path: "", line: 0, at: -1, owner: "" }
+
+// Files and folders for `use std/ma`
+fn lsp_use_paths(ask: Ask, typed: str, out: Vec<u8>) {
+    let slash = typed.split('/')
+    let dir = typed[..typed.len() - slash[slash.len() - 1].len()]
+    let roots: Vec<str> = []
+    let project = s1_project_root(path_dirname(ask.path))
+    roots.push(if project != "" { project } else { path_dirname(ask.path) })
+    if s1_rama_home() != "" { roots.push(s1_rama_home()) }
+    let seen = Map.new()
+    for k in 0..roots.len() {
+        if dir == "" && k > 0 { // from the compiler, only these two
+            for name in ["std", "ext"] { if !seen.has(name) { seen.set_i64(name, 1); lsp_add_item(out, lsp_word(name, KIND_MODULE, ""), 1, "") } }
+            continue
+        }
+        if k > 0 && !dir.starts_with("std/") && !dir.starts_with("ext/") { continue }
+        let root: str = roots[k]
+        let names: Vec<str> = list_dir(s1_join_path(root, dir))
+        for name in names {
+            let is_file = name.ends_with(".rama")
+            if name.starts_with(".") || (!is_file && !is_dir(s1_join_path(root, f"{dir}{name}"))) { continue }
+            let shown = if is_file { name[..name.len() - 5] } else { name }
+            if seen.has(shown) { continue }
+            seen.set_i64(shown, 1)
+            lsp_add_item(out, lsp_word(shown, if is_file { KIND_MODULE } else { 19 }, ""), 0, "")
+        }
+    }
+}
+
+// Where a new `use` line goes: after the last one, or before the first code
+fn lsp_use_place(v: View) -> i64 {
+    mut at = -1
+    mut first = -1
+    for line in 0..v.starts.len() {
+        let from = v.start(line)
+        let text = v.c.cut(from, min(from + 8, v.c.line_end(from)))
+        if text.starts_with("use ") || text.starts_with("pub use ") { at = v.start(line + 1) }
+        if first < 0 && text != "" && !text.starts_with("//!") { first = from }
+        if text.starts_with("fn ") { break }
+    }
+    return if at >= 0 { at } else { max(first, 0) }
+}
+
+fn lsp_use_edit(v: View, module: str) -> str {
+    let at = lsp_use_place(v)
+    mut has_use = false
+    for line in v.c.s.split('\n') { if line.starts_with("use ") { has_use = true } }
+    let gap = if has_use { "" } else { "\\n" }
+    return f"{{\"range\":{v.range(at, at)},\"newText\":\"use {module}\\n{gap}\"}}"
+}
+
+// Public functions and types of `std` that the file does not use yet, with the name of their module as owner
+fn lsp_std_names(ask: Ask) -> Vec<Found> {
+    let out: Vec<Found> = []
+    let used = Map.new()
+    for u in lsp_uses(ask.path, ask.v.c.s) { let e: LspUse = u; used.set_i64(e.path, 1) }
+    let dir = f"{s1_rama_home()}/std"
+    for name in list_dir(dir) {
+        let file: str = name
+        if !file.ends_with(".rama") || file == "prelude.rama" || file == "float.rama" || file == "test_rt.rama" { continue }
+        let path = f"{dir}/{file}"
+        if used.has(path) { continue }
+        let tab = lsp_symtab_new()
+        let bytes: Vec<u8> = read_file(path)
+        lsp_collect_symbols(bytes.to_str(), lsp_path_to_uri(path), tab)
+        for x in lsp_global_names(tab, "") {
+            let f: Found = x
+            f.owner = f"std/{file[..file.len() - 5]}"
+            f.path = path
+            if !f.head.starts_with("struct") || f.name != "" { out.push(f) }
+        }
+    }
+    return out
+}
+
+fn lsp_completion(ask: Ask) -> str {
+    let c = ask.v.c
+    let from = c.name_start(ask.at)
+    let out = Vec<u8>.with_cap(4096)
+    let line = c.cut(ask.v.start(ask.v.line(ask.at)), ask.at)
+    if line.starts_with("use ") || line.starts_with("pub use ") {
+        if line.ends_with(" ") || !str_trim(line[4..]).contains(" ") { lsp_use_paths(ask, str_trim(line[if line.starts_with("pub") { 8 } else { 4 }..]), out) }
+        return f"[{out.to_str()}]"
+    }
+    if lsp_after_dot(c, from) {
+        for x in lsp_after(ask, from) { let f: Found = x; lsp_add_item(out, f, if f.kind == KIND_FIELD || f.kind == KIND_VARIANT { 0 } else { 1 }, "") }
+        return f"[{out.to_str()}]"
+    }
+    let code = lsp_look(ask, from)
+    if code is_a Missing { return "[]" } // in a text or a comment
+    let a = code.ast
+    let pieces: Vec<Piece> = []
+    add_pieces(c, 0, from, pieces)
+    let around = lsp_struct_around(c, pieces, pieces.len())
+    let last = sign_at(c, pieces, pieces.len() - 1)
+    if around != "" && around[0] >= 'A' && around[0] <= 'Z' && (last == '{' || last == ',') {
+        let k = struct_around(c, pieces, pieces.len())
+        if !is_declared(c, pieces, k) { for x in lsp_members(ask, code, s1_intern(a.pool, around), 0) { let f: Found = x; if f.kind == KIND_FIELD { lsp_add_item(out, f, 0, "") } } }
+    }
+    let seen = Map.new()
+    mut i = a.here.names.len() - 1
+    while i >= 0 {
+        let name = s1_sym_str(a.pool, a.here.names[i])
+        if !seen.has(name) && !name.starts_with("__") && name != "_" {
+            let ty = s1_sym_str(a.pool, a.here.types[i])
+            lsp_add_item(out, lsp_word(name, KIND_VARIABLE, if ty == "" { name } else { f"{name}: {ty}" }), 1, "")
+        }
+        seen.set_i64(name, 1)
+        i -= 1
+    }
+    for u in lsp_uses(ask.path, c.s) { let e: LspUse = u; if e.prefix != "" { lsp_add_item(out, lsp_word(e.prefix, KIND_MODULE, f"use {e.path}"), 2, "") } }
+    let prelude = s1_find_prelude_path(ask.path)
+    for x in lsp_names_in_reach(ask) {
+        let f: Found = x
+        if seen.has(f.name) { continue }
+        seen.set_i64(f.name, 1)
+        lsp_add_item(out, f, if f.path == prelude { 5 } else { 3 }, "")
+    }
+    for w in KEYWORDS.split(' ') { lsp_add_item(out, lsp_word(w, KIND_KEYWORD, ""), 4, "") }
+    if ask.at - from >= 2 {
+        let typed = c.cut(from, ask.at)
+        for x in lsp_std_names(ask) {
+            let f: Found = x
+            if seen.has(f.name) || !f.name.starts_with(typed) { continue }
+            seen.set_i64(f.name, 1)
+            lsp_add_item(out, f, 6, f",\"labelDetails\":{{\"description\":\"{f.owner}\"}},\"additionalTextEdits\":[{lsp_use_edit(ask.v, f.owner)}]")
+        }
+    }
+    return f"[{out.to_str()}]"
+}
+
+// --- Parameters while a call is written ---
+
+fn lsp_signature(ask: Ask) -> str {
+    let c = ask.v.c
+    let call = open_call(c, ask.at)
+    if call.name < 0 { return "null" }
+    let f = lsp_meaning(Ask { st: ask.st, path: ask.path, v: ask.v, at: call.name, seen: ask.seen })
+    if f is_a Missing { return "null" }
+    let open = str_find(f.head, 0, "(")
+    if open < 0 { return "null" }
+    let h = Code1.of(f.head)
+    let params: Vec<str> = []
+    mut depth = 0
+    mut from = open + 1
+    for i in open..h.n {
+        let b = h.at(i)
+        if b == ')' && depth == 1 { params.push(str_trim(h.cut(from, i))); break }
+        if b == '(' || b == '<' || b == '[' { depth += 1 }
+        if b == ')' || b == ']' || (b == '>' && h.at(i - 1) != '-') { depth -= 1 }
+        if b == ',' && depth == 1 { params.push(str_trim(h.cut(from, i))); from = i + 1 }
+    }
+    let out = Vec<u8>.with_cap(128)
+    for p in params {
+        if p == "self" || p == "mut self" || p == "own self" || p == "" { continue }
+        if out.len() > 0 { out.push(',') }
+        out.append(f"{{\"label\":\"{lsp_json_esc(p)}\"}}")
+    }
+    let doc = if f.doc != "" { f",\"documentation\":{{\"kind\":\"markdown\",\"value\":\"{lsp_json_esc(f.doc)}\"}}" } else { "" }
+    return f"{{\"signatures\":[{{\"label\":\"{lsp_json_esc(f.head)}\"{doc},\"parameters\":[{out.to_str()}]}}],\"activeSignature\":0,\"activeParameter\":{call.comma}}}"
+}
+
+// --- Every use of a name ---
+
+// A use of a name in the bytes `from..to` of a file. `is_short` says that it also names a field, as in `Hut { name }`, and
+// `is_sure` is false when nobody knows the type of the value before the dot.
+struct Use { path: str, from: i64, to: i64, is_short: bool, is_sure: bool }
+
+// The uses of `f` in the file `path`
+fn lsp_uses_in(ask: Ask, f: Found, path: str, out: Vec<Use>) {
+    let v = lsp_view(ask, path)
+    let c = v.c
+    if lsp_find_name(c, 0, c.n, f.name) < 0 { return }
+    let pieces = pieces_of(c)
+    let locals = locals_of(c, pieces, f.name)
+    let decl = if f.path == path { lsp_name_place(ask, f) } else { -1 }
+    let is_member = f.kind == KIND_FIELD || f.kind == KIND_METHOD || (f.owner != "" && f.kind != KIND_VARIABLE)
+    mut shows = f.path == path // does a plain `name` in this file mean `f`?
+    if !shows && !is_member && f.at < 0 {
+        let uri = lsp_path_to_uri(path)
+        let g = lsp_named(lsp_global_names(lsp_build_full_symtab(ask.st.docs, uri, path, c.s), uri), f.name)
+        if g is_a Found { shows = g.path == f.path && g.line == f.line }
+    }
+    let own = lsp_ask_in(ask, path)
+    let prefixes = if is_member { lsp_prefixes(own, f.owner, f.home) } else { lsp_prefixes(own, f.name, f"{f.path}:{f.line + 1}") }
+    if f.kind == KIND_VARIANT { // does a plain `Sunny` in this file mean `f`?
+        let owners = lsp_variant_owners(own, f.name)
+        shows = owners.len() == 1 && lsp_first(owners).home == f.home
+    }
+    let (lines, all) = (Map.new(), Map.new()) // how many members of this name a line has: those of the type of `f`, and all
+    let sees = is_member && lsp_sees_owner(own, f)
+    if is_member {
+        let code = lsp_check(ask.st.docs, path, c.s, NOT_ASKING, true)
+        for x in code.ast.here.uses {
+            let u: S1MemberUse = x
+            if (u.line >> LINE_BITS) != 0 || s1_sym_str(code.ast.pool, u.sm) != f.name { continue }
+            let line = int_to_str(u.line - 1)
+            all.set_i64(line, all.get_i64(line, 0) + 1)
+            if lsp_is_owner(own, code, u.ty, f) { lines.set_i64(line, lines.get_i64(line, 0) + 1) }
+        }
+    }
+    for i in 0..pieces.len() {
+        let p: Piece = pieces[i]
+        if p.kind != PIECE_NAME || !c.is(p.from, p.to, f.name) { continue }
+        let line = v.start(v.line(p.from))
+        if c.is(line, line + 4, "use ") || c.is(line, line + 8, "pub use ") { continue } // the name of a file
+        let m = meaning(c, pieces, locals, i)
+        mut (same, is_sure) = (p.from == decl, true)
+        if f.kind == KIND_VARIABLE { same = m >= 0 && lsp_local_at(pieces, locals, m) == f.at }
+        else if is_member && m == USE_MEMBER {
+            if same { }
+            else if sign_at(c, pieces, i - 1) != '.' { same = lsp_names_owner(own, pieces, struct_around(c, pieces, i), f, sees, prefixes) }
+            else if lsp_names_owner(own, pieces, i - 2, f, sees, prefixes) { same = true }
+            else if f.kind == KIND_VARIANT || f.kind == KIND_CONST { same = lsp_has(prefixes, lsp_before_dot(c, p.from)) }
+            else if lsp_prefix_path(path, c.s, lsp_before_dot(c, p.from)) == "" {
+                let line = int_to_str(v.line(p.from))
+                let (here, seen) = (lines.get_i64(line, 0), all.get_i64(line, 0))
+                let is_clear = (here == 0 || here == seen) && seen >= lsp_members_in_line(c, pieces, i)
+                let asked = if is_clear { 0 } else { lsp_is_member_of(own, p.from, f) }
+                same = if is_clear { here > 0 } else { asked != 0 }
+                is_sure = asked >= 0
+            }
+        } else if (!is_member || f.kind == KIND_VARIANT) && m == USE_GLOBAL { same = same || (shows && !is_declaring(c, pieces, i)) }
+        else if !is_member && m == USE_MEMBER && lsp_after_dot(c, p.from) { same = lsp_has(prefixes, lsp_before_dot(c, p.from)) }
+        if same { out.push(Use { path, from: p.from, to: p.to, is_short: is_short_field(c, pieces, i), is_sure }) }
+        else if is_member && f.kind == KIND_FIELD && is_short_field(c, pieces, i) && lsp_names_owner(own, pieces, struct_around(c, pieces, i), f, sees, prefixes) { out.push(Use { path, from: p.from, to: p.to, is_short: true, is_sure: true }) }
+    }
+}
+
+// `Reader` of `gguf.Reader`
+fn lsp_last_name(name: str) -> str {
+    let parts = name.split('.')
+    return parts[parts.len() - 1]
+}
+
+fn lsp_first(list: Vec<Found>) -> Found = list[0]
+
+// Is `ty` the type that the member `f` belongs to?
+fn lsp_is_owner(ask: Ask, code: Checked, ty: i64, f: Found) -> bool {
+    if ty == 0 { return false }
+    if f.home != "" { return lsp_home(ask, code, ty) == f.home }
+    let pool = code.ast.pool
+    return s1_sym_str(pool, ty) == f.owner || s1_sym_str(pool, s1_base_ty(pool, ty)) == f.owner
+}
+
+// Does piece `k` in a file name the type that the member `f` belongs to? `sees` tells that the plain name does.
+fn lsp_names_owner(ask: Ask, pieces: Vec<Piece>, k: i64, f: Found, sees: bool, prefixes: Vec<str>) -> bool {
+    if k < 0 { return false }
+    let (c, p) = (ask.v.c, lsp_piece(pieces, k))
+    if p.kind != PIECE_NAME || !c.is(p.from, p.to, f.owner) { return false }
+    return if sign_at(c, pieces, k - 1) == '.' { lsp_has(prefixes, lsp_before_dot(c, p.from)) } else { sees }
+}
+
+fn lsp_piece(pieces: Vec<Piece>, i: i64) -> Piece = pieces[i]
+
+// Does the plain name of the type of `f` mean that type in the file of the question?
+fn lsp_sees_owner(ask: Ask, f: Found) -> bool {
+    if f.home == "" || f.home.starts_with(f"{ask.path}:") { return true }
+    let g = lsp_named(lsp_names_in_reach(ask), f.owner)
+    if g is_a Missing { return false }
+    return f"{g.path}:{g.line + 1}" == f.home
+}
+
+// Asks the compiler whether the member whose name starts at the byte `from` is `f`: 1, 0, or -1 when it does not know.
+fn lsp_is_member_of(ask: Ask, from: i64, f: Found) -> i64 {
+    let code = lsp_look(ask, from)
+    if code is_a Missing { return -1 }
+    let here = code.ast.here
+    if here.ty == 0 && here.base == 0 { return -1 }
+    return if lsp_is_owner(ask, code, here.ty, f) { 1 } else { 0 }
+}
+
+// How many members in the line of piece `i` have the same name. A value before the dot in another line counts as many.
+fn lsp_members_in_line(c: Code1, pieces: Vec<Piece>, i: i64) -> i64 {
+    let p: Piece = pieces[i]
+    let dot: Piece = pieces[i - 1]
+    if dot.first { return 1000 }
+    let name = c.cut(p.from, p.to)
+    mut from = i
+    while from > 0 && !lsp_starts_line(pieces, from) { from -= 1 }
+    mut (n, k) = (0, from)
+    while k < pieces.len() && (k == from || !lsp_starts_line(pieces, k)) {
+        let q: Piece = pieces[k]
+        if q.kind == PIECE_NAME && c.is(q.from, q.to, name) && sign_at(c, pieces, k - 1) == '.' { n += 1 }
+        k += 1
+    }
+    return n
+}
+
+fn lsp_starts_line(pieces: Vec<Piece>, i: i64) -> bool { let p: Piece = pieces[i]; return p.first }
+
+fn lsp_local_at(pieces: Vec<Piece>, locals: Vec<Local>, k: i64) -> i64 {
+    let l: Local = locals[k]
+    let p: Piece = pieces[l.piece]
+    return p.from
+}
+
+fn lsp_project(ask: Ask) -> str {
+    let root = s1_project_root(path_dirname(ask.path))
+    return if root != "" { root } else { path_dirname(ask.path) }
+}
+
+fn lsp_all_uses(ask: Ask, f: Found, here_only: bool) -> Vec<Use> {
+    let out: Vec<Use> = []
+    lsp_uses_in(ask, f, ask.path, out)
+    if here_only || f.kind == KIND_VARIABLE { return out }
+    for path in files_in(lsp_project(ask)) { if path != ask.path { lsp_uses_in(ask, f, path, out) } }
+    return out
+}
+
+fn lsp_references(ask: Ask, here_only: bool) -> str {
+    let f = lsp_meaning(ask)
+    if f is_a Missing { return "[]" }
+    let out = Vec<u8>.with_cap(256)
+    for x in lsp_all_uses(ask, f, here_only) {
+        let u: Use = x
+        if !u.is_sure { continue }
+        if out.len() > 0 { out.push(',') }
+        out.append(if here_only { f"{{\"range\":{ask.v.range(u.from, u.to)}}}" } else { lsp_location(ask, u.path, u.from, u.to) })
+    }
+    return f"[{out.to_str()}]"
+}
+
+// Why the name cannot change, or ""
+fn lsp_no_rename(ask: Ask, f: Found | Missing) -> str {
+    if f is_a Missing { return "there is no name here that can change" }
+    if f.path == "" || f.kind == KIND_MODULE || !f.path.starts_with(lsp_project(ask)) { return f"`{f.name}` is not declared in this project" }
+    if f.name == "main" || f.name == "self" { return f"`{f.name}` has a meaning for the compiler" }
+    if f.kind == KIND_VARIANT && lsp_variant_owners(ask, f.name).len() > 1 { return f"several enums have a `{f.name}`" }
+    if f.kind == KIND_FN && f.at < 0 {
+        let own = lsp_ask_in(ask, f.path)
+        let (c, place) = (own.v.c, lsp_name_place(ask, f))
+        let pieces = pieces_of(c)
+        let i = lsp_piece_at(pieces, place)
+        if is_in(c, pieces, i, "extern") { return f"`{f.name}` is the name in a library ({lsp_line_of(ask, f.path, f.line)})" }
+        let head = Code1.of(c.cut(own.v.start(max(f.line - 1, 0)), place))
+        if lsp_find_name(head, max(own.v.start(f.line) - own.v.start(max(f.line - 1, 0)) - 6, 0), head.n, "@gpu") >= 0 && !f.head.contains("->") { return f"programs start the kernel `{f.name}` by its name ({lsp_line_of(ask, f.path, f.line)})" }
+    }
+    return ""
+}
+
+// `line 3 of src/shop.rama`, where 0 is the first line
+fn lsp_line_of(ask: Ask, path: str, line: i64) -> str {
+    let root = f"{lsp_project(ask)}/"
+    return f"line {line + 1} of {if path.starts_with(root) { path[root.len()..] } else { path }}"
+}
+
+// Why `name` cannot take the place of `f`: another thing has that name where `f` is used, or ""
+fn lsp_conflict(ask: Ask, f: Found, uses: Vec<Use>, name: str) -> str {
+    if f.owner != "" {
+        let own = lsp_ask_in(ask, f.path)
+        let code = lsp_check(ask.st.docs, f.path, own.v.c.s, 0, false)
+        let ty = s1_intern(code.ast.pool, f.owner)
+        for list in [lsp_members(own, code, ty, 0), lsp_members(own, code, 0, ty)] {
+            let g = lsp_named(list, name)
+            if g is_a Found { return f"`{f.owner}` already has a `{name}` in {lsp_line_of(ask, g.path, g.line)}" }
+        }
+        if f.kind != KIND_VARIANT { return "" }
+    }
     mut i = 0
-    while i < vec_len(tab.names) {
+    while i < uses.len() {
+        let u: Use = uses[i]
+        mut to = i + 1
+        while to < uses.len() && lsp_path_of(uses[to]) == u.path { to += 1 }
+        let problem = lsp_conflict_in(ask, f, uses[i..to], name, u.path)
+        if problem != "" { return problem }
+        i = to
+    }
+    return ""
+}
+
+fn lsp_path_of(u: Use) -> str = u.path
+
+// The same for the uses in one file
+fn lsp_conflict_in(ask: Ask, f: Found, uses: Vec<Use>, name: str, path: str) -> str {
+    let own = lsp_ask_in(ask, path)
+    let v = own.v
+    let g = lsp_named(lsp_names_in_reach(own), name)
+    if g is_a Found { return f"there is already a `{name}` in {lsp_line_of(ask, g.path, g.line)}" }
+    if lsp_prefix_path(path, v.c.s, name) != "" { return f"`{name}` already stands for a module in {lsp_line_of(ask, path, 0)}" }
+    let pieces = pieces_of(v.c)
+    let locals = locals_of(v.c, pieces, name)
+    for x in uses {
+        let u: Use = x
+        let k = if lsp_after_dot(v.c, u.from) { -1 } else { meaning(v.c, pieces, locals, lsp_piece_at(pieces, u.from)) }
+        if k >= 0 { return f"`{name}` in {lsp_line_of(ask, path, v.line(lsp_local_at(pieces, locals, k)))} would mix up with the `{f.name}` in line {v.line(u.from) + 1}" }
+    }
+    if f.kind != KIND_VARIABLE { return "" }
+    let old = locals_of(v.c, pieces, f.name)
+    for i in 0..pieces.len() {
+        let p: Piece = pieces[i]
+        if p.kind != PIECE_NAME || !v.c.is(p.from, p.to, name) { continue }
+        let k = meaning(v.c, pieces, old, i)
+        if k >= 0 && lsp_local_at(pieces, old, k) == f.at { return f"`{f.name}` would mix up with the `{name}` in {lsp_line_of(ask, path, v.line(p.from))}" }
+    }
+    return ""
+}
+
+// The open files as they are after the change, and every other file that changes
+fn lsp_changed(ask: Ask, f: Found, uses: Vec<Use>, name: str) -> Vec<Doc> {
+    let out: Vec<Doc> = []
+    mut i = 0
+    while i < uses.len() {
+        let path = lsp_path_of(uses[i])
+        let (c, text) = (lsp_view(ask, path).c, Vec<u8>.with_cap(1024))
+        mut from = 0
+        while i < uses.len() && lsp_path_of(uses[i]) == path {
+            let u: Use = uses[i]
+            text.append(c.cut(from, u.from))
+            text.append(lsp_new_text(f, u, name))
+            from = u.to
+            i += 1
+        }
+        text.append(c.cut(from, c.n))
+        out.push(Doc { uri: "", path, text: Room { at: text.to_str(), size: 0, n: text.len() } })
+    }
+    for d in ask.st.docs { out.push(d) } // the first one with a path counts
+    return out
+}
+
+fn lsp_new_text(f: Found, u: Use, name: str) -> str {
+    return if !u.is_short { name } else if f.kind == KIND_FIELD { f"{name}: {f.name}" } else { f"{f.name}: {name}" }
+}
+
+// Compiles the files that can see `f` before and after the change. Gives the reason when a name would mean something else, or
+// when nobody can tell, and otherwise "".
+fn lsp_breaks(ask: Ask, f: Found, name: str, docs: Vec<Doc>) -> str {
+    let paths: Vec<str> = []
+    for is_main in [true, false] { // programs first: they load most of the other files
+        for path in if f.kind == KIND_VARIABLE { [f.path] } else { files_in(lsp_project(ask)) } {
+            let c = lsp_view(ask, path).c
+            if (lsp_find_name(c, 0, c.n, "fn main") >= 0) == is_main && (path == f.path || lsp_find_name(c, 0, c.n, f.name) >= 0 || lsp_find_name(c, 0, c.n, name) >= 0) { paths.push(path) }
+        }
+    }
+    let done = Map.new()
+    for path in paths {
+        if done.has(path) { continue }
+        let before = lsp_check(ask.st.docs, path, lsp_view(ask, path).c.s, NOT_ASKING, true)
+        mut is_near = false
+        for m in before.ast.mods.list { if m.path == f.path { is_near = true } }
+        if !is_near { continue }
+        for m in before.ast.mods.list { done.set_i64(m.path, 1) }
+        let old = lsp_mistake(ask, path, before)
+        if old != "" { return f"first repair the mistake in {old}" }
+        let writes = lsp_writes_names(lsp_ask_in(ask, path), before, f)
+        if writes != "" { return writes }
+        let after = lsp_check(docs, path, lsp_text(docs, path), NOT_ASKING, true)
+        let new = lsp_mistake(ask, path, after)
+        if new != "" { return f"the new name does not fit in {new}" }
+        let line = lsp_first_change(before.ast.here.trace, after.ast.here.trace)
+        if line >= 0 { return f"a name would mean something else in {lsp_line_at(ask, path, before, line)}" }
+    }
+    return ""
+}
+
+// The line where two lists of meanings differ first, or -1
+fn lsp_first_change(a: Vec<i64>, b: Vec<i64>) -> i64 {
+    for i in 0..min(a.len(), b.len()) { if a[i] != b[i] { return if i % 2 == 0 { a[i] } else { a[i - 1] } } }
+    return if a.len() == b.len() { -1 } else { 0 }
+}
+
+fn lsp_line_at(ask: Ask, path: str, code: Checked, line: i64) -> str {
+    return lsp_line_of(ask, if (line >> LINE_BITS) == 0 { path } else { s1_line_file(code.ast, line) }, max((line & ((1 << LINE_BITS) - 1)) - 1, 0))
+}
+
+// The first mistake in checked code, with its place, or ""
+fn lsp_mistake(ask: Ask, path: str, code: Checked) -> str {
+    let (ast, wrong) = (code.ast, code.ast.here.wrong)
+    if ast.had_err == 0 { return "" }
+    if wrong.len() == 0 { return lsp_line_of(ask, path, 0) }
+    let line: i64 = wrong[0]
+    for i in 0..vec_len(ast.diag_lines) {
+        let kind: str = vec_get(ast.diag_codes, i)
+        let msg: str = vec_get(ast.diag_msgs, i)
+        if vec_get(ast.diag_lines, i) == (line & ((1 << LINE_BITS) - 1)) && !kind.starts_with("unused") { return f"{lsp_line_at(ask, path, code, line)}: {msg}" }
+    }
+    return lsp_line_at(ask, path, code, line)
+}
+
+// `impl json.Data for Hut` writes the names of fields and variants into the program.
+fn lsp_writes_names(ask: Ask, code: Checked, f: Found) -> str {
+    if f.kind != KIND_FIELD && f.kind != KIND_VARIANT { return "" }
+    let (a, derived) = (code.ast, code.ast.mods.derived)
+    for i in 0..derived.len() / 2 {
+        let nd = derived[2 * i]
+        if lsp_home(ask, code, nd_sym2(a, nd)) == f.home && !s1_has_data_name(a, nd_sym2(a, nd), f.name) { return f"`{f.name}` is also a name in the data that `impl {s1_sym_str(a.pool, nd_sym(a, nd))}` writes in {lsp_line_at(ask, ask.path, code, nd_line(a, nd))}" }
+    }
+    return ""
+}
+
+fn lsp_prepare_rename(ask: Ask) -> str {
+    if lsp_no_rename(ask, lsp_meaning(ask)) != "" { return "null" }
+    return ask.v.range(ask.v.c.name_start(ask.at), ask.v.c.name_end(ask.at))
+}
+
+// The changes for a new name, or the reason why there are none after `!`
+fn lsp_rename(ask: Ask, name: str) -> str {
+    let f = lsp_meaning(ask)
+    let problem = lsp_no_rename(ask, f)
+    if problem != "" { return f"!{problem}" }
+    if f is_a Missing { return "null" }
+    mut is_name = name != "" && !is_digit(name[0]) && !lsp_is_kw(name)
+    for b in name.to_bytes() { if !is_ident_char(b) { is_name = false } }
+    if !is_name { return f"!`{name}` cannot be a name" }
+    let is_type = f.kind == KIND_STRUCT || f.kind == KIND_ENUM || f.kind == KIND_PROTO
+    if is_type && !(name[0] >= 'A' && name[0] <= 'Z') { return "!the name of a type starts with a capital letter" }
+    if name == f.name { return "{\"changes\":{}}" }
+    let uses = lsp_all_uses(ask, f, false)
+    for x in uses { let u: Use = x; if !u.is_sure { return f"!nobody knows the type of the value before `.{f.name}` in {lsp_line_of(ask, u.path, lsp_view(ask, u.path).line(u.from))}" } }
+    mut reason = lsp_conflict(ask, f, uses, name)
+    if reason == "" { reason = lsp_breaks(ask, f, name, lsp_changed(ask, f, uses, name)) }
+    if reason != "" { return f"!`{f.name}` keeps its name: {reason}" }
+    let out = Vec<u8>.with_cap(1024)
+    mut path = ""
+    for x in uses {
+        let u: Use = x
+        if u.path != path {
+            if path != "" { out.append("],") }
+            out.append(f"\"{lsp_json_esc(lsp_uri(ask, u.path))}\":[")
+            path = u.path
+        } else { out.push(',') }
+        out.append(f"{{\"range\":{lsp_view(ask, u.path).range(u.from, u.to)},\"newText\":\"{lsp_new_text(f, u, name)}\"}}")
+    }
+    if path != "" { out.push(']') }
+    return f"{{\"changes\":{{{out.to_str()}}}}}"
+}
+
+// --- Types of variables, and repairs ---
+
+fn lsp_inlay_hints(ask: Ask, last: i64) -> str {
+    let code = lsp_check(ask.st.docs, ask.path, ask.v.c.s, NOT_ASKING, true)
+    let (v, first) = (ask.v, ask.v.line(ask.at))
+    let out = Vec<u8>.with_cap(256)
+    for x in code.ast.here.lets {
+        let l: S1MemberUse = x
+        let line = l.line - 1
+        if (l.line >> LINE_BITS) != 0 || line < first || line > last { continue }
+        let (from, name) = (v.start(line), s1_sym_str(code.ast.pool, l.sm))
+        let to = v.c.line_end(from)
+        mut at = -1
+        for word in ["let", "mut"] { if at < 0 { at = lsp_find_name(v.c, from, to, f"{word} {name}") } }
+        if at < 0 { continue }
+        at += 4 + name.len()
+        let value = str_trim(v.c.cut(at, to))
+        let ty = s1_sym_str(code.ast.pool, l.ty)
+        if !value.starts_with("=") || value.contains(f"{ty} {{") || value.starts_with("= \"") || value.starts_with("= f\"") || (value.len() > 2 && is_digit(value[2])) { continue } // the type is plain to see
+        if out.len() > 0 { out.push(',') }
+        out.append(f"{{\"position\":{v.pos(at)},\"label\":\": {lsp_json_esc(ty)}\",\"kind\":1}}")
+    }
+    return f"[{out.to_str()}]"
+}
+
+fn lsp_action(uri: str, title: str, edit: str, mistake: str) -> str {
+    return f"{{\"title\":\"{lsp_json_esc(title)}\",\"kind\":\"quickfix\",\"isPreferred\":true,\"diagnostics\":[{mistake}],\"edit\":{{\"changes\":{{\"{lsp_json_esc(uri)}\":[{edit}]}}}}}}"
+}
+
+// Repairs for the mistakes that the editor lists
+fn lsp_actions(ask: Ask, uri: str, j: Json, list: i64) -> str {
+    let out = Vec<u8>.with_cap(256)
+    for d in j.items(list) {
+        let code = j.str(j.get(d, "code"))
+        let msg = j.str(j.get(d, "message")).replace("'", "`")
+        let parts = msg.split('`')
+        if parts.len() < 2 { continue }
+        let name: str = parts[1]
+        let at = ask.v.place(j, j.get(j.get(d, "range"), "start"))
+        mut action = ""
+        if code == "unused_variable" && ask.v.c.is(at, at + name.len(), name) {
+            action = lsp_action(uri, f"Write `_{name}`", f"{{\"range\":{ask.v.range(at, at)},\"newText\":\"_\"}}", j.raw(d))
+        }
+        if code == "undefined_fn" || code == "undefined_var" || code == "unknown_type" {
+            let f = lsp_named(lsp_std_names(ask), name)
+            if f is_a Found { action = lsp_action(uri, f"Add `use {f.owner}`", lsp_use_edit(ask.v, f.owner), j.raw(d)) }
+        }
+        if action == "" { continue }
+        if out.len() > 0 { out.push(',') }
+        out.append(action)
+    }
+    return f"[{out.to_str()}]"
+}
+
+// --- The file as a whole ---
+
+fn lsp_symbols(ask: Ask) -> str {
+    let (v, tab) = (ask.v, lsp_symtab_new())
+    lsp_collect_symbols(v.c.s, "", tab)
+    let out = Vec<u8>.with_cap(512)
+    for i in 0..vec_len(tab.names) {
         let nm: str = vec_get(tab.names, i)
         let k = vec_get(tab.kinds, i)
-        let lkind = if k == 1 { 12 } else if k == 2 { 23 } else if k == 3 { 10 } else if k == 4 { 5 } else if k == 5 || k == 8 { 14 } else { 11 }
-        let dln = vec_get(tab.lines, i); let dcol = vec_get(tab.cols, i)
-        let end_c = vec_get(tab.end_cols, i)
-        let sel_end = dcol + str_len(nm)
-        let rng_end = if end_c > sel_end { end_c } else { sel_end }
-        if i > 0 { bytes_push(out, ',') }
-        bytes_push_str(out, f"{{\"name\":\"{lsp_json_esc(nm)}\",\"kind\":{lkind},\"range\":{{\"start\":{{\"line\":{dln},\"character\":0}},\"end\":{{\"line\":{dln},\"character\":{rng_end}}}}},\"selectionRange\":{{\"start\":{{\"line\":{dln},\"character\":{dcol}}},\"end\":{{\"line\":{dln},\"character\":{sel_end}}}}}}}")
-        i += 1
+        let kind = if k == 1 { 12 } else if k == 2 { 23 } else if k == 3 { 10 } else if k == 4 { 5 } else if k == 5 || k == 8 { 14 } else { 11 }
+        let start = v.start(vec_get(tab.lines, i))
+        let from = start + vec_get(tab.cols, i)
+        let short = nm.split('.')
+        let to = from + short[short.len() - 1].len()
+        if i > 0 { out.push(',') }
+        out.append(f"{{\"name\":\"{lsp_json_esc(nm)}\",\"kind\":{kind},\"range\":{v.range(start, max(to, start + vec_get(tab.end_cols, i)))},\"selectionRange\":{v.range(from, to)}}}")
     }
-    bytes_push_str(out, "]}")
-    lsp_send_msg(bytes_to_str(out))
-    return 0
+    return f"[{out.to_str()}]"
 }
 
-fn lsp_handle_formatting(st: LspState, id_raw: str, params: str) -> i64 {
-    let uri = lsp_json_get_str(lsp_json_get_raw(params, "textDocument"), "uri")
-    let di = lsp_find_doc(st, uri)
-    if di < 0 { lsp_send_msg(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":[]}}"); return 0 }
-    let text: str = vec_get(st.texts, di)
+fn lsp_formatting(ask: Ask) -> str {
+    let text = ask.v.c.s
     let tb = str_to_bytes(text)
     let formatted = bytes_to_str(s1_format_source(bytes_ptr(tb), bytes_len(tb)))
-    if str_eq(text, formatted) { lsp_send_msg(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":[]}}"); return 0 }
-    let last_ln = vec_len(str_split_byte(text, '\n'))
-    lsp_send_msg(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{last_ln},\"character\":0}}}},\"newText\":\"{lsp_json_esc(formatted)}\"}}]}}")
-    return 0
+    return if text == formatted { "[]" } else { f"[{{\"range\":{ask.v.range(0, ask.v.c.n)},\"newText\":\"{lsp_json_esc(formatted)}\"}}]" }
 }
 
-fn lsp_handle_semantic_tokens(st: LspState, id_raw: str, params: str) -> i64 {
-    let uri = lsp_json_get_str(lsp_json_get_raw(params, "textDocument"), "uri")
-    let di = lsp_find_doc(st, uri)
-    if di < 0 { lsp_send_msg(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":{{\"data\":[]}}}}"); return 0 }
-    let text: str = vec_get(st.texts, di)
+fn lsp_colors(ask: Ask) -> str {
     let syms = lsp_symtab_new()
-    lsp_collect_symbols(text, uri, syms)
-    let tl = lsp_scan_semantic_tokens(vec_get(st.paths, di), text, syms)
-    lsp_send_msg(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":{lsp_encode_semantic_tokens(tl)}}}")
-    return 0
+    lsp_collect_symbols(ask.v.c.s, "", syms)
+    return lsp_encode_semantic_tokens(lsp_scan_semantic_tokens(ask.path, ask.v.c.s, syms), ask.v)
+}
+
+// --- The server ---
+
+const ABILITIES = "\"textDocumentSync\":{\"openClose\":true,\"change\":2,\"save\":true},\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\",\"/\"]},\"signatureHelpProvider\":{\"triggerCharacters\":[\"(\",\",\"]},\"referencesProvider\":true,\"documentHighlightProvider\":true,\"renameProvider\":{\"prepareProvider\":true},\"inlayHintProvider\":true,\"codeActionProvider\":{\"codeActionKinds\":[\"quickfix\"]},\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"enum\",\"struct\",\"function\",\"parameter\",\"variable\",\"property\",\"keyword\",\"comment\",\"string\",\"number\",\"operator\",\"macro\",\"enumMember\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"modification\",\"documentation\"]},\"full\":true}"
+
+// The answer to a question about an open file
+fn lsp_answer(st: LspState, method: str, j: Json, params: i64) -> str {
+    let doc = lsp_doc(st, j, j.get(j.get(params, "textDocument"), "uri"))
+    if doc is_a Missing { return "null" }
+    let v = View.of(doc.text.text(), st.is_wide)
+    let range = j.get(params, "range")
+    let pos = j.get(params, "position")
+    let ask = Ask { st, path: doc.path, v, at: v.place(j, if pos >= 0 { pos } else { j.get(range, "start") }), seen: [] }
+    return match method {
+        "textDocument/completion" => lsp_completion(ask)
+        "textDocument/hover" => lsp_hover(ask)
+        "textDocument/definition" => lsp_definition(ask)
+        "textDocument/signatureHelp" => lsp_signature(ask)
+        "textDocument/references" => lsp_references(ask, false)
+        "textDocument/documentHighlight" => lsp_references(ask, true)
+        "textDocument/prepareRename" => lsp_prepare_rename(ask)
+        "textDocument/rename" => lsp_rename(ask, j.str(j.get(params, "newName")))
+        "textDocument/inlayHint" => lsp_inlay_hints(ask, j.int(j.get(j.get(range, "end"), "line"), 0))
+        "textDocument/codeAction" => lsp_actions(ask, doc.uri, j, j.get(j.get(params, "context"), "diagnostics"))
+        "textDocument/documentSymbol" => lsp_symbols(ask)
+        "textDocument/formatting" => lsp_formatting(ask)
+        "textDocument/semanticTokens/full" => lsp_colors(ask)
+        _ => "null"
+    }
+}
+
+// The answer `text` to the question `id`, or why there is none when `code` is not 0
+fn lsp_reply(id: str, code: i64, text: str) -> str {
+    return if code == 0 { f"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"result\":{text}}}" }
+    else { f"{{\"jsonrpc\":\"2.0\",\"id\":{id},\"error\":{{\"code\":{code},\"message\":\"{lsp_json_esc(text)}\"}}}}" }
+}
+
+const IS_WRONG = -32602
+const IS_CANCELLED = -32800
+const IS_OLD = -32801 // the text has changed
+const HAS_FAILED = -32803
+
+// Only one process writes at a time: the one with the lock.
+trusted fn lsp_take_turn(st: LspState) { while #syscall3(72, st.turn, 7, st.ask) == -4 { } } // F_SETLKW
+
+trusted fn lsp_end_turn(st: LspState) { #syscall3(72, st.turn, 6, st.ask + 32) } // F_SETLK
+
+// A copy of this process. The system ends it with this one, after 10 seconds of work, or when it wants more than 6 GB.
+trusted fn lsp_fork() -> i64 {
+    let pid = #syscall0(57)
+    if pid == 0 { #syscall5(157, 1, 9, 0, 0, 0); lsp_limit(0, 10); lsp_limit(2, 6 << 30) } // PR_SET_PDEATHSIG, RLIMIT_CPU, and RLIMIT_DATA, which leaves out reserved addresses
+    return pid
+}
+
+trusted fn lsp_limit(what: i64, most: i64) {
+    let limit = #alloc(16)
+    #store64(limit, 0, most)
+    #store64(limit, 8, most)
+    #syscall2(160, what, limit)
+}
+
+trusted fn lsp_exit() { #syscall1(231, 0) }
+
+// Waits until the process ends.
+trusted fn lsp_wait(pid: i64) { while #syscall4(61, pid, 0, 0, 0) == -4 { } }
+
+trusted fn lsp_has_ended(pid: i64) -> bool = #syscall4(61, pid, 0, 1, 0) == pid
+
+// Ends a process that is not writing.
+trusted fn lsp_stop(st: LspState, pid: i64) {
+    lsp_take_turn(st)
+    #syscall2(62, pid, 9)
+    lsp_wait(pid)
+    lsp_end_turn(st)
+}
+
+// Sends an answer from a process of its own, so that no memory stays behind in this one.
+fn lsp_say(st: LspState, id: str, code: i64, text: str) {
+    let pid = lsp_fork()
+    if pid > 0 { lsp_wait(pid); return }
+    lsp_send(st, lsp_reply(id, code, text))
+    if pid == 0 { lsp_exit() }
+}
+
+fn lsp_send(st: LspState, message: str) {
+    lsp_take_turn(st)
+    lsp_send_msg(message)
+    lsp_end_turn(st)
+}
+
+// Looks for errors in a file, in a process of its own that the next change ends.
+fn lsp_start_check(st: LspState, doc: Doc) {
+    lsp_stop_check(st, doc)
+    let pid = lsp_fork()
+    if pid < 0 { return }
+    if pid > 0 { doc.check = pid; return }
+    let v = View.of(doc.text.text(), st.is_wide)
+    lsp_publish_diagnostics(st, doc.uri, doc.path, v)
+    lsp_exit()
+}
+
+fn lsp_stop_check(st: LspState, doc: Doc) {
+    if doc.check != 0 { lsp_stop(st, doc.check) }
+    doc.check = 0
+}
+
+// Forgets the checks that have ended, so that the system can use their numbers again. Gives back whether one still runs.
+fn lsp_collect_checks(st: LspState) -> bool {
+    mut is_busy = false
+    for d in st.docs {
+        let doc: Doc = d
+        if doc.check != 0 && lsp_has_ended(doc.check) { doc.check = 0 }
+        if doc.check != 0 { is_busy = true }
+    }
+    return is_busy
+}
+
+// Answers the question `id`, notes in the byte `slot` that it did, and ends.
+trusted fn lsp_answer_and_end(st: LspState, method: str, id: str, slot: i64, j: Json, params: i64) {
+    let text = lsp_answer(st, method, j, params)
+    let message = if text.starts_with("!") { lsp_reply(id, IS_WRONG, text[1..]) } else { lsp_reply(id, 0, text) }
+    lsp_take_turn(st)
+    #store8(st.shared, slot, 1)
+    lsp_send_msg(message)
+    lsp_end_turn(st)
+    lsp_exit()
+}
+
+// Answers in a process of its own, and waits for it. When that one fails, the answer is that there is none.
+trusted fn lsp_ask(st: LspState, method: str, id: str, j: Json, params: i64) {
+    #store8(st.shared, SLOTS, 0)
+    let pid = lsp_fork()
+    if pid == 0 { lsp_answer_and_end(st, method, id, SLOTS, j, params) }
+    if pid > 0 { lsp_wait(pid) }
+    if #load8(st.shared, SLOTS) != 0 { return }
+    if method == "textDocument/rename" { lsp_say(st, id, HAS_FAILED, "the compiler did not get through the project with the new name") } else { lsp_say(st, id, 0, "null") }
+}
+
+// Starts a process for a question about the file at `uri`, and goes on without waiting.
+trusted fn lsp_start_job(st: LspState, method: str, id: str, uri: i64, j: Json, params: i64) {
+    mut slot = 0
+    while slot < st.jobs.len() && lsp_job(st, slot).pid != 0 { slot += 1 }
+    if slot == SLOTS { lsp_say(st, id, 0, "null"); return }
+    if slot == st.jobs.len() { st.jobs.push(Job { pid: 0, id: Room.new(), path: Room.new() }) }
+    let job = lsp_job(st, slot)
+    job.id.copy(j, j.get(0, "id"))
+    job.path.fill(j, uri)
+    job.path.to_path()
+    #store8(st.shared, slot, 0)
+    job.pid = lsp_fork()
+    if job.pid == 0 { lsp_answer_and_end(st, method, id, slot, j, params) }
+    if job.pid < 0 { job.pid = 0; lsp_say(st, id, 0, "null") }
+}
+
+fn lsp_job(st: LspState, slot: i64) -> Job { let job: Job = st.jobs[slot]; return job }
+
+// Forgets the jobs that are done. Those of the file `path`, and the one with the number `id`, end now: nobody needs them.
+// Gives back whether one still runs.
+trusted fn lsp_end_jobs(st: LspState, path: str, id: str) -> bool {
+    mut is_busy = false
+    for slot in 0..st.jobs.len() {
+        let job = lsp_job(st, slot)
+        if job.pid == 0 { continue }
+        let is_over = lsp_has_ended(job.pid)
+        if !is_over && (path == "" || job.path.text() != path) && (id == "" || job.id.text() != id) { is_busy = true; continue }
+        if !is_over { lsp_stop(st, job.pid) }
+        job.pid = 0
+        if #load8(st.shared, slot) != 0 { continue }
+        if is_over { lsp_say(st, job.id.text(), 0, "null") } else { lsp_say(st, job.id.text(), if id != "" { IS_CANCELLED } else { IS_OLD }, "no longer needed") }
+    }
+    return is_busy
+}
+
+// Waits for the next message, and looks after the other processes as long as some work.
+trusted fn lsp_wait_for_message(st: LspState) {
+    loop {
+        let has_checks = lsp_collect_checks(st)
+        let has_jobs = lsp_end_jobs(st, "", "")
+        if !has_checks && !has_jobs { return }
+        if #syscall3(7, st.ask + 64, 1, 50) != 0 { return } // poll
+    }
+}
+
+// Puts the changes of the editor into the text of a file.
+fn lsp_change(st: LspState, doc: Doc, j: Json, changes: i64) {
+    mut x = j.first(changes)
+    while x >= 0 {
+        let range = j.get(x, "range")
+        let value = j.get(x, "text")
+        x = j.next(x)
+        if value < 0 { continue }
+        let old = doc.text
+        let new = st.spare
+        let c = st.old
+        mut from = 0
+        mut to = old.n
+        c.s = old.text()
+        c.n = old.n
+        if range >= 0 {
+            from = lsp_find_place(c, j, j.get(range, "start"), st.is_wide)
+            to = max(lsp_find_place(c, j, j.get(range, "end"), st.is_wide), from)
+        }
+        new.need(old.n - (to - from) + j.end(value) - value + 1)
+        new.n = 0
+        for i in 0..from { new.push(c.at(i)) }
+        j.read(value, new)
+        for i in to..old.n { new.push(c.at(i)) }
+        old.close()
+        doc.text = new
+        st.spare = old
+    }
+}
+
+trusted fn lsp_new_state() -> LspState {
+    let ask = #alloc(72) // two times what F_SETLK takes, to lock and to unlock, and what poll takes
+    for i in 0..9 { #store64(ask, i * 8, 0) }
+    #store16(ask, 0, 1)
+    #store16(ask, 32, 2)
+    #store32(ask, 68, 1)
+    let shared = #syscall6(9, 0, 4096, 3, 0x21, -1, 0) // MAP_SHARED and MAP_ANONYMOUS
+    return LspState {
+        docs: [], is_wide: true, shutdown: false, turn: #syscall2(319, "turn", 1), ask, jobs: [], shared, // memfd_create
+        spare: Room.new(), old: Code1 { s: "", n: 0 }, method: Room.new(), id: Room.new(), uri: Room.new()
+    }
+}
+
+fn lsp_initialize(st: LspState, id: str, j: Json, params: i64) {
+    for e in j.items(j.get(j.get(j.get(params, "capabilities"), "general"), "positionEncodings")) { if j.str(e) == "utf-8" { st.is_wide = false } }
+    let columns = if st.is_wide { "utf-16" } else { "utf-8" }
+    lsp_say(st, id, 0, f"{{\"capabilities\":{{\"positionEncoding\":\"{columns}\",{ABILITIES}}},\"serverInfo\":{{\"name\":\"rama-lsp\",\"version\":\"{RAMA_VERSION}\"}}}}")
+}
+
+fn lsp_close(st: LspState, doc: Doc) {
+    lsp_stop_check(st, doc)
+    lsp_send(st, f"{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{lsp_json_esc(doc.uri)}\",\"diagnostics\":[]}}}}")
+    doc.text.close()
+    let left: Vec<Doc> = []
+    for d in st.docs { let other: Doc = d; if other.path != doc.path { left.push(other) } }
+    st.docs = left
+}
+
+// What the editor tells about a file
+fn lsp_note(st: LspState, method: str, j: Json, params: i64) {
+    let td = j.get(params, "textDocument")
+    if method == "textDocument/didOpen" {
+        let doc = lsp_open(st, j, j.get(td, "uri"))
+        doc.text.fill(j, j.get(td, "text"))
+        lsp_start_check(st, doc)
+        return
+    }
+    let doc = lsp_doc(st, j, j.get(td, "uri"))
+    if doc is_a Missing { return }
+    if method == "textDocument/didClose" { lsp_close(st, doc); return }
+    if method == "textDocument/didChange" {
+        lsp_end_jobs(st, doc.path, "")
+        lsp_stop_check(st, doc)
+        lsp_change(st, doc, j, j.get(params, "contentChanges"))
+    }
+    lsp_start_check(st, doc)
 }
 
 pub fn s1_cmd_lsp() -> i64 {
-    let st = lsp_state_new()
+    let st = lsp_new_state()
+    let line = Json { s: buffer(1024), n: 0 }
+    let (room, j) = (Room.new(), Json { s: "", n: 0 })
     loop {
-        let msg = lsp_read_msg()
-        if str_eq(msg, "__EOF__") { break }
-        if str_len(msg) == 0 { continue }
-        let method = lsp_json_get_str(msg, "method")
-        let id_raw = lsp_json_get_raw(msg, "id")
-        let params = lsp_json_get_raw(msg, "params")
-
-        if str_eq(method, "initialize") && str_len(id_raw) > 0 {
-            let caps = "{\"capabilities\":{\"positionEncoding\":\"utf-8\",\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"enum\",\"struct\",\"function\",\"parameter\",\"variable\",\"property\",\"keyword\",\"comment\",\"string\",\"number\",\"operator\",\"macro\",\"enumMember\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"modification\",\"documentation\"]},\"full\":true}},\"serverInfo\":{\"name\":\"rama-lsp\",\"version\":\""
-            lsp_send_msg(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":{caps}{RAMA_VERSION}\"}}}}}}")
-        } else if str_eq(method, "initialized") {
-            continue
-        } else if str_eq(method, "shutdown") && str_len(id_raw) > 0 {
-            st.shutdown = 1
-            lsp_send_msg(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":null}}")
-        } else if str_eq(method, "exit") {
-            return if st.shutdown != 0 { 0 } else { 1 }
-        } else if str_eq(method, "textDocument/didOpen") {
-            let td = lsp_json_get_raw(params, "textDocument")
-            let uri = lsp_json_get_str(td, "uri")
-            let text = lsp_json_get_str(td, "text")
-            let di = lsp_set_doc(st, uri, text)
-            lsp_publish_diagnostics(uri, vec_get(st.paths, di), text)
-        } else if str_eq(method, "textDocument/didChange") {
-            let uri = lsp_json_get_str(lsp_json_get_raw(params, "textDocument"), "uri")
-            let last = lsp_json_last_elem(lsp_json_get_raw(params, "contentChanges"))
-            if str_len(last) > 0 {
-                let text = lsp_json_get_str(last, "text")
-                let di = lsp_set_doc(st, uri, text)
-                lsp_publish_diagnostics(uri, vec_get(st.paths, di), text)
-            }
-        } else if str_eq(method, "textDocument/didSave") {
-            let uri = lsp_json_get_str(lsp_json_get_raw(params, "textDocument"), "uri")
-            let di = lsp_find_doc(st, uri)
-            if di >= 0 { lsp_publish_diagnostics(uri, vec_get(st.paths, di), vec_get(st.texts, di)) }
-        } else if str_eq(method, "textDocument/didClose") {
-            let uri = lsp_json_get_str(lsp_json_get_raw(params, "textDocument"), "uri")
-            lsp_remove_doc(st, uri)
-            lsp_send_msg(f"{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{lsp_json_esc(uri)}\",\"diagnostics\":[]}}}}")
-        } else if str_eq(method, "textDocument/hover") && str_len(id_raw) > 0 {
-            lsp_handle_hover(st, id_raw, params)
-        } else if str_eq(method, "textDocument/definition") && str_len(id_raw) > 0 {
-            lsp_handle_definition(st, id_raw, params)
-        } else if str_eq(method, "textDocument/completion") && str_len(id_raw) > 0 {
-            lsp_handle_completion(st, id_raw, params)
-        } else if str_eq(method, "textDocument/documentSymbol") && str_len(id_raw) > 0 {
-            lsp_handle_symbols(st, id_raw, params)
-        } else if str_eq(method, "textDocument/formatting") && str_len(id_raw) > 0 {
-            lsp_handle_formatting(st, id_raw, params)
-        } else if str_eq(method, "textDocument/semanticTokens/full") && str_len(id_raw) > 0 {
-            lsp_handle_semantic_tokens(st, id_raw, params)
-        } else if str_len(id_raw) > 0 {
-            lsp_send_msg(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":null}}")
-        }
+        lsp_wait_for_message(st)
+        if !lsp_read_msg(line, room) { return 0 }
+        if room.n == 0 { continue }
+        j.s = room.text()
+        j.n = room.n
+        let params = j.get(0, "params")
+        let id_at = j.get(0, "id")
+        let method = st.method.fill(j, j.get(0, "method"))
+        let id = st.id.copy(j, id_at)
+        if method == "exit" { return if st.shutdown { 0 } else { 1 } }
+        if method == "initialize" { lsp_initialize(st, id, j, params) }
+        else if method == "shutdown" { st.shutdown = true; lsp_say(st, id, 0, "null") }
+        else if method == "$/cancelRequest" { lsp_end_jobs(st, "", st.id.copy(j, j.get(params, "id"))) }
+        else if id_at < 0 { if method.starts_with("textDocument/did") { lsp_note(st, method, j, params) } }
+        else if method == "textDocument/inlayHint" || method == "textDocument/semanticTokens/full" { lsp_start_job(st, method, id, j.get(j.get(params, "textDocument"), "uri"), j, params) }
+        else if method != "" { lsp_ask(st, method, id, j, params) }
     }
-    return 0
 }
+
+trusted fn buffer(n: i64) -> ptr { return #alloc(n) }

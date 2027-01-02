@@ -489,7 +489,7 @@ fn s1_vec_elem_ty(pool: S1Pool, ty: i64) -> i64 {
     return 0
 }
 
-fn s1_base_ty(pool: S1Pool, ty: i64) -> i64 {
+pub fn s1_base_ty(pool: S1Pool, ty: i64) -> i64 {
     if ty == 0 { return 0 }
     let ts = s1_sym_str(pool, ty)
     if str_eq(ts, "Vec<u8>") { return s1_intern(pool, "Bytes") }
@@ -1226,11 +1226,62 @@ fn s1_call_named_fn(s: S1Sema, arg: i64, params: Vec<i64>) -> i64 {
     return call
 }
 
+// Notes what is known at the place that the language server asks about.
+fn s1_look_around(s: S1Sema, nd: i64) {
+    let (a, here) = (s.ast, s.ast.here)
+    if here.found { return }
+    here.found = true
+    for i in 0..vec_len(s.loc_names) {
+        let ty = vec_get(s.loc_tys, i)
+        here.names.push(vec_get(s.loc_names, i))
+        here.types.push(if ty == 0 && s.loc_is_int[i] { s1_intern(a.pool, "i64") } else { ty })
+    }
+    if nd_kind(a, nd) != ND1_FIELD_GET { return }
+    let base = nd_a(a, nd)
+    if nd_kind(a, base) == ND1_IDENT && s1_sema_find_loc(s, nd_sym(a, base)) < 0 { here.base = nd_sym(a, base) } else { s1_sema_expr(s, base, 0) }
+    here.ty = s1_value_ty(s, base)
+}
+
+// Notes the type whose member `nd` uses. It is 0 when it is not known.
+fn s1_note_use(s: S1Sema, nd: i64, ty: i64) {
+    if s.ast.here.is_listing { s.ast.here.uses.push(S1MemberUse { line: nd_line(s.ast, nd), sm: nd_sym(s.ast, nd), ty }) }
+}
+
+// Notes what the names in `nd` and right below it mean. Two programs have the same notes when all their names mean the same.
+fn s1_note_names(s: S1Sema, nd: i64) {
+    let (a, k) = (s.ast, nd_kind(s.ast, nd))
+    s1_note_name(s, nd, nd)
+    if k == ND1_LAMBDA { return } // its parameters are not known yet, as the variable of a `for`
+    s1_note_name(s, nd, nd_a(a, nd))
+    s1_note_name(s, nd, nd_b(a, nd))
+    if k != ND1_FOR { s1_note_name(s, nd, nd_c(a, nd)) }
+    if k == ND1_CALL { for i in 0..nd_klen(a, nd) { s1_note_name(s, nd, nd_kid(a, nd, i)) } }
+}
+
+// Adds the number of the variable with the name of `nd` to the notes for a line, or those of the function, constant, struct,
+// and enum. The type of `hut` decides what `cost` means in `hut.cost()`.
+fn s1_note_name(s: S1Sema, around: i64, nd: i64) {
+    let (a, trace) = (s.ast, s.ast.here.trace)
+    let k = nd_kind(a, nd)
+    if nd == 0 || (k != ND1_IDENT && k != ND1_CALL && k != ND1_STRUCT_LIT) || (k == ND1_CALL && nd_op(a, nd) == 1 && nd_a(a, nd) != 0) { return }
+    let (sm, line) = (nd_sym(a, nd), nd_line(a, around))
+    mut sum = s1_sema_find_loc(s, sm)
+    if sum < 0 {
+        sum = -2
+        for i in 0..s.const_syms.len() { if s.const_syms[i] == sm { sum -= i } }
+        for x in [s1_sema_find_fn(s, sm), s1_find_struct_node(s, sm), s1_find_enum_by_var(s, sm)] { sum = sum * 31 + x }
+    }
+    if trace.len() > 0 && trace[trace.len() - 2] == line { sum += trace.pop() * 31 } else { trace.push(line) }
+    trace.push(sum)
+}
+
 trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
     if nd == 0 { return 0 }
     let a = s.ast
     let k = nd_kind(a, nd)
     let ln = nd_line(a, nd)
+    if a.here.is_listing { s1_note_names(s, nd) }
+    if a.here.sm != 0 && nd_sym(a, nd) == a.here.sm && (k == ND1_FIELD_GET || k == ND1_IDENT) { s1_look_around(s, nd); return 0 }
 
     if k == ND1_FSTR {
         let np = nd_klen(a, nd)
@@ -1382,6 +1433,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
         s1_check_same_type(s, nd_a(a, nd))
         let bty = s1_infer_ty(s, nd_a(a, nd))
         if bty != 0 { nd_set_sym2(a, nd, bty) }
+        s1_note_use(s, nd, bty)
         if !s1_check_one_type(s, nd_a(a, nd), bty) { return 0 }
         let st = s1_find_struct_node(s, bty)
         if st == 0 {
@@ -2033,6 +2085,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
                     let recv_ty = if known != 0 { known } else if s.loc_is_int[li] { s1_intern(a.pool, "i64") } else { 0 }
                     if recv_ty != 0 {
                         let bty = s1_base_ty(a.pool, recv_ty)
+                        s1_note_use(s, nd, recv_ty)
                         let ms = s1_method_sym(s, recv_ty, m_s)
                         if ms != 0 {
                             nd_set_sym(a, nd, ms)
@@ -2101,6 +2154,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
                 mut rty = s1_infer_ty(s, nd_a(a, nd))
                 if s1_is_alts(a.pool, rty) { s1_call_alts(s, nd, rty, is_ret); return 0 }
                 if rty == 0 && (rk == ND1_INT || rk == ND1_BINOP || rk == ND1_UNOP) { rty = s1_intern(a.pool, "i64") }
+                s1_note_use(s, nd, rty)
                 let ms = s1_method_sym(s, rty, m_s)
                 if ms != 0 {
                     nd_set_sym(a, nd, ms)
@@ -2556,6 +2610,7 @@ fn s1_sema_stmt(s: S1Sema, nd: i64) -> i64 {
     let a = s.ast
     let k = nd_kind(a, nd)
     let ln = nd_line(a, nd)
+    if a.here.is_listing { s1_note_names(s, nd) }
     if k == ND1_LET_TUPLE { s1_sema_expr(s, nd, 0); return 0 }
     if k == ND1_LET {
         let init_nd = nd_a(a, nd)
@@ -2574,6 +2629,7 @@ fn s1_sema_stmt(s: S1Sema, nd: i64) -> i64 {
         let is_int = ty == 0 && !nothing && s1_ty_kind(s, s1_value_ty(s, init_nd)) == TY_KIND_INT
         s1_sema_push_loc(s, nd_sym(a, nd), ty, nd_flags(a, nd), rhs_reg, 0, 0)
         s.loc_is_int[s.loc_is_int.len() - 1] = is_int
+        if a.here.is_listing && nd_sym2(a, nd) == 0 && (nd_flags(a, nd) & VAR1_FLAG_NARROWED) == 0 && (ty != 0 || is_int) { a.here.lets.push(S1MemberUse { line: ln, sm: nd_sym(a, nd), ty: if ty != 0 { ty } else { s1_intern(a.pool, "i64") } }) }
         vec_set(s.loc_fresh, vec_len(s.loc_fresh) - 1, rhs_fresh)
         if init_nd != 0 && nd_kind(a, init_nd) == ND1_CALL && nd_klen(a, init_nd) >= 1 && nd_sym(a, init_nd) != 0 {
             let vn = s1_sym_str(a.pool, nd_sym(a, init_nd))
@@ -3443,7 +3499,7 @@ pub fn s1_takes_self(a: S1Ast, fnd: i64) -> bool {
 }
 
 // The head of a function for messages, such as `fn sleep(ns: i64) -> bool`
-fn s1_fn_head(a: S1Ast, fnd: i64, name: str) -> str {
+pub fn s1_fn_head(a: S1Ast, fnd: i64, name: str) -> str {
     mut out = f"fn {name}("
     for i in 0..nd_klen(a, fnd) {
         let p = nd_kid(a, fnd, i)
@@ -4905,6 +4961,29 @@ fn s1_hoist_inner_fns(s: S1Sema, fn_nd: i64, items: ptr) {
     }
 }
 
+// Checks only the function around the place that the language server asks about.
+fn s1_sema_here(s: S1Sema, items: ptr) {
+    let (a, line) = (s.ast, s.ast.here.line)
+    mut best = 0
+    for i in 0..vec_len(items) {
+        let nd = vec_get(items, i)
+        let k = nd_kind(a, nd)
+        if (k != ND1_FN && k != ND1_TEST && k != ND1_FUZZ) || nd_a(a, nd) == 0 || nd_line(a, nd) > line || (nd_flags(a, nd) & FN1_FLAG_GENERIC) != 0 && k == ND1_FN { continue }
+        if best == 0 || nd_line(a, nd) >= nd_line(a, best) { best = nd }
+    }
+    if best == 0 { return }
+    let params = if nd_kind(a, best) == ND1_FN { best } else { nd_b(a, best) }
+    if params != 0 {
+        for i in 0..nd_klen(a, params) {
+            let p = nd_kid(a, params, i)
+            s1_sema_push_loc(s, nd_sym(a, p), nd_sym2(a, p), nd_flags(a, p), 0, 0, 0)
+        }
+    }
+    s.cur_ret_ty = if nd_kind(a, best) == ND1_FN { nd_sym2(a, best) } else { 0 }
+    s.cur_trusted = 1
+    s1_sema_expr(s, nd_a(a, best), 1)
+}
+
 pub trusted fn s1_sema_run(ast: S1Ast, items: ptr) -> i64 {
     mut est_fn = 0
     mut ci = 0
@@ -5081,6 +5160,8 @@ pub trusted fn s1_sema_run(ast: S1Ast, items: ptr) -> i64 {
     }
 
     for st in s.struct_nodes { s1_check_defaults(s, st) }
+
+    if ast.here.sm != 0 { s1_sema_here(s, items); return 0 }
 
     // Pass 1.5: Automatic transitive `needs` capability inference
     s1_sema_infer_all_needs(s)

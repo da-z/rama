@@ -7,10 +7,12 @@
 //!   - Zed (`editors/zed/extension.toml`, `languages/rama/*`)
 //!   - Neovim (`editors/nvim/ftdetect/rama.lua`, `queries/rama/highlights.scm`)
 //!   - Emacs (`editors/emacs/rama-mode.el`)
+//!   - Sublime Text (`editors/sublime/Rama.tmLanguage` and its settings)
 //!
 //! Usage:
 //!   rama tools/syntax_gen.rama [output_root]
 
+use ext/json@0.1.0 as json
 use spec/ext_syntax
 use spec/grammar_spec
 
@@ -294,7 +296,7 @@ module.exports = grammar({
     proof_item: $ => prec(3, seq('proof', field('name', choice($.identifier, $.type_identifier)))),
     proto_item: $ => prec(3, seq('proto', field('name', choice($.identifier, $.type_identifier)))),
     impl_item: $ => prec(3, seq('impl', optional($._prefix), field('proto', choice($.identifier, $.type_identifier)), 'for', optional($._prefix), field('type', choice($.identifier, $.type_identifier)))),
-    attribute: $ => /@[a-z_][A-Za-z0-9_]*/,
+    attribute: $ => /@[a-z_][A-Za-z0-9_]*(\.[A-Za-z_][A-Za-z0-9_]*)?/,
     primitive: $ => /#[a-z_][A-Za-z0-9_]*/,
     _prefix: $ => seq($.identifier, '.'),
     use_item: $ => prec.right(3, seq('use', $.module_path, optional(seq('as', field('prefix', $.identifier))))),
@@ -593,7 +595,7 @@ fn sg_emit_textmate_json() -> str {
     },
     "functions": {
       "patterns": [
-        { "name": "entity.name.function.decorator.rama", "match": "@[a-z_][A-Za-z0-9_]*" },
+        { "name": "entity.name.function.decorator.rama", "match": "@[a-z_][A-Za-z0-9_]*(\\.[A-Za-z_][A-Za-z0-9_]*)?" },
         { "name": "support.function.primitive.rama", "match": "#[a-z_][A-Za-z0-9_]*" },
         { "name": "entity.name.function.call.rama", "match": "\\b([a-z_][A-Za-z0-9_]*)(?=\\s*\\()" }
       ]
@@ -610,6 +612,50 @@ fn sg_emit_textmate_json() -> str {
 }
 
 // --- Emacs Major Mode Emitter (`editors/emacs/rama-mode.el`) ---
+
+// Sublime Text reads the TextMate grammar as a property list. It refuses a grammar that names one it does not have.
+fn sg_plist(v: json.Value, mut out: Vec<u8>) {
+    match v {
+        json.Record(names, values) => {
+            out.append("<dict>\n")
+            for i in 0..names.len() {
+                if names[i] == "$schema" { continue }
+                out.append(f"<key>{sg_xml(names[i])}</key>")
+                sg_plist(values[i], out)
+            }
+            out.append("</dict>\n")
+        }
+        json.List(items) => {
+            out.append("<array>\n")
+            for item in items { if !sg_is_unknown(item) { sg_plist(item, out) } }
+            out.append("</array>\n")
+        }
+        json.Text(s) => { out.append(f"<string>{sg_xml(s)}</string>\n") }
+        json.Number(s) => { out.append(f"<integer>{s}</integer>\n") }
+        json.Bool(b) => { out.append(if b { "<true/>\n" } else { "<false/>\n" }) }
+        json.Null => { out.append("<string></string>\n") }
+    }
+}
+
+fn sg_is_unknown(v: json.Value) -> bool {
+    return match v {
+        json.Record(names, values) => names.len() == 1 && names[0] == "include" && match values[0] { json.Text(s) => s == "text.haml" || s == "text.pug", _ => false }
+        _ => false
+    }
+}
+
+fn sg_xml(s: str) -> str = s.replace("&", "&amp;").replace("<", "&lt;").replace(">", "&gt;")
+
+fn sg_emit_sublime() -> str {
+    mut out = Vec<u8>.with_cap(100000)
+    out.append("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n<plist version=\"1.0\">\n")
+    match json.parse(sg_emit_textmate_json()) {
+        json.Value as v => sg_plist(v, out)
+        json.DataError as e => eprintln(e.problem)
+    }
+    out.append("</plist>\n")
+    return out.to_str()
+}
 
 fn sg_emit_emacs_el() -> str {
     let all_kw = str_concat3(grammar_kw_decl(), " ", str_concat3(grammar_kw_control(), " ", str_concat3(grammar_kw_memory(), " ", str_concat3(grammar_kw_proof(), " ", grammar_kw_logic()))))
@@ -644,6 +690,9 @@ fn sg_emit_emacs_el() -> str {
 ;;;###autoload
 (add-to-list 'auto-mode-alist '("\\\\.rama\\\\'" . rama-mode))
 
+(with-eval-after-load 'eglot
+  (add-to-list 'eglot-server-programs '(rama-mode . ("rama" "lsp"))))
+
 (provide 'rama-mode)
 """
 }
@@ -660,7 +709,9 @@ fn main(args: Vec<str>) -> i64 {
     mkdir_all(f"{root}/zed/languages/rama")
     mkdir_all(f"{root}/nvim/ftdetect")
     mkdir_all(f"{root}/nvim/queries/rama")
+    mkdir_all(f"{root}/nvim/lsp")
     mkdir_all(f"{root}/emacs")
+    mkdir_all(f"{root}/sublime")
 
     let hl = sg_emit_highlights_scm()
     let br = sg_emit_brackets_scm()
@@ -779,9 +830,25 @@ brackets = [
     // 4. Neovim
     sg_write(f"{root}/nvim/ftdetect/rama.lua", "vim.filetype.add({ extension = { rama = 'rama' } })\n")
     sg_write(f"{root}/nvim/queries/rama/highlights.scm", hl)
+    sg_write(f"{root}/nvim/lsp/rama.lua", "return { cmd = { 'rama', 'lsp' }, filetypes = { 'rama' }, root_markers = { 'project.rama', '.git' } }\n")
 
     // 5. Emacs
     sg_write(f"{root}/emacs/rama-mode.el", sg_emit_emacs_el())
+
+    // 6. Sublime Text
+    sg_write(f"{root}/sublime/Rama.tmLanguage", sg_emit_sublime())
+    sg_write(f"{root}/sublime/Rama.sublime-settings", "{\n    \"tab_size\": 4,\n    \"translate_tabs_to_spaces\": true\n}\n")
+    sg_write(f"{root}/sublime/Comments.tmPreferences", """<?xml version="1.0" encoding="UTF-8"?>
+<plist version="1.0">
+<dict>
+<key>name</key><string>Comments</string>
+<key>scope</key><string>source.rama</string>
+<key>settings</key><dict><key>shellVariables</key><array>
+<dict><key>name</key><string>TM_COMMENT_START</string><key>value</key><string>// </string></dict>
+</array></dict>
+</dict>
+</plist>
+""")
 
     println("[syntax_gen] Done.")
     return 0

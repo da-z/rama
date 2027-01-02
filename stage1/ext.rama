@@ -12,6 +12,7 @@ use stage1/codegen
 use stage1/compiler
 use stage1/lex
 use stage1/modules
+use stage1/notes
 use stage1/parse
 use stage1/proof
 use stage1/sema
@@ -23,6 +24,8 @@ struct S1ExtReg {
     has_checks: ptr,
     has_dsls: ptr,
     has_hls: ptr,
+    wants_types: Vec<bool>, // `ext_dsl` takes the structs with annotations
+    has_types: Vec<bool>, // there is an `ext_type`
     dsl_names: ptr,
     versions: ptr,
     prefixes: Vec<i64>, // pairs for `use ext/x as m`: symbol `m`, number of the extension
@@ -37,6 +40,8 @@ pub fn s1_ext_reg_new() -> S1ExtReg {
         has_checks: vec_new(),
         has_dsls: vec_new(),
         has_hls: vec_new(),
+        wants_types: [],
+        has_types: [],
         dsl_names: vec_new(),
         versions: vec_new(),
         prefixes: [],
@@ -378,8 +383,8 @@ pub trusted fn s1_ext_register(reg: S1ExtReg, src_path: str, hint: str, req_ver:
     let hkey = s1_ext_key(parent_ast.mods.ext_keys, src_path, prelude, main_dir)
     let nocache = str_len(env_get("RAMA_EXT_NOCACHE")) > 0
     let cdir = s1_ext_cache_dir()
-    let bin_path = str_concat3(cdir, "/s1_ext_v9_", str_concat(hkey, ".bin"))
-    let meta_path = str_concat3(cdir, "/s1_ext_v9_", str_concat(hkey, ".meta"))
+    let bin_path = str_concat3(cdir, "/s1_ext_v11_", str_concat(hkey, ".bin"))
+    let meta_path = str_concat3(cdir, "/s1_ext_v11_", str_concat(hkey, ".meta"))
     let nm = s1_ext_derive_name(src_path, hint)
 
     if !nocache && file_exists(bin_path) && file_exists(meta_path) {
@@ -404,6 +409,8 @@ pub trusted fn s1_ext_register(reg: S1ExtReg, src_path: str, hint: str, req_ver:
             vec_push(reg.has_checks, hc)
             vec_push(reg.has_dsls, hd)
             vec_push(reg.has_hls, hh)
+            reg.wants_types.push(ms.contains("WANTS_TYPES=1"))
+            reg.has_types.push(ms.contains("HAS_TYPE=1"))
             vec_push(reg.dsl_names, dn)
             vec_push(reg.versions, decl_ver)
             return idx
@@ -428,6 +435,7 @@ pub trusted fn s1_ext_register(reg: S1ExtReg, src_path: str, hint: str, req_ver:
     mut has_dnm = 0
     mut has_ver = 0
     mut has_hl = 0
+    mut (wants_types, has_type) = (false, false)
     let sym_chk = s1_intern(epool, "ext_check")
     let sym_dsl = s1_intern(epool, "ext_dsl")
     let sym_dnm = s1_intern(epool, "ext_dsl_name")
@@ -439,7 +447,8 @@ pub trusted fn s1_ext_register(reg: S1ExtReg, src_path: str, hint: str, req_ver:
         if nd_kind(east, nd) == ND1_FN && (nd_flags(east, nd) & 128) != 0 {
             let fs = nd_sym(east, nd)
             if fs == sym_chk { has_chk = 1 }
-            else if fs == sym_dsl { has_dsl = 1 }
+            else if fs == sym_dsl { has_dsl = 1; wants_types = nd_klen(east, nd) == 3 }
+            else if s1_sym_str(epool, fs) == "ext_type" { has_type = true }
             else if fs == sym_dnm { has_dnm = 1 }
             else if fs == sym_ver { has_ver = 1 }
             else if fs == sym_hl { has_hl = 1 }
@@ -460,7 +469,11 @@ pub trusted fn s1_ext_register(reg: S1ExtReg, src_path: str, hint: str, req_ver:
         bytes_push_str(hb, "    if str_eq(cmd, \"--check\") && args.len() >= 2 {\n        let b = read_file(args[1])\n        if b == 0 { return 1 }\n        print(ext_check(bytes_to_str(b)))\n        return 0\n    }\n")
     }
     if has_dsl != 0 {
-        bytes_push_str(hb, "    if str_eq(cmd, \"--dsl\") && args.len() >= 3 {\n        let b = read_file(args[2])\n        if b == 0 { return 1 }\n        print(ext_dsl(args[1], bytes_to_str(b)))\n        return 0\n    }\n")
+        bytes_push_str(hb, "    if str_eq(cmd, \"--dsl\") && args.len() >= 3 {\n        let b = read_file(args[2])\n        if b == 0 { return 1 }\n        ")
+        bytes_push_str(hb, if wants_types { "let text = bytes_to_str(b)\n        let at = text.find(\"\\n\")\n        let n = text[..at].to_int()\n        print(ext_dsl(args[1], text[at + 1 + n..], read_types(text[at + 1..at + 1 + n])))\n        return 0\n    }\n" } else { "print(ext_dsl(args[1], bytes_to_str(b)))\n        return 0\n    }\n" })
+    }
+    if has_type {
+        bytes_push_str(hb, "    if str_eq(cmd, \"--type\") && args.len() >= 2 {\n        let b = read_file(args[1])\n        if b == 0 { return 1 }\n        for t in read_types(bytes_to_str(b)) { print(ext_type(t)); print(\"\\x1e\") }\n        return 0\n    }\n")
     }
     if has_hl != 0 {
         bytes_push_str(hb, "    if str_eq(cmd, \"--highlight\") && args.len() >= 2 {\n        let b = read_file(args[1])\n        if b == 0 { return 1 }\n        print(ext_highlight(bytes_to_str(b)))\n        return 0\n    }\n")
@@ -522,7 +535,7 @@ pub trusted fn s1_ext_register(reg: S1ExtReg, src_path: str, hint: str, req_ver:
     }
 
     let mb = bytes_new(128)
-    bytes_push_str(mb, f"CHECK={has_chk}\nHAS_DSL={has_dsl}\nHAS_HL={has_hl}\nDSL={dn}\nVER={decl_ver}\n")
+    bytes_push_str(mb, f"CHECK={has_chk}\nHAS_DSL={has_dsl}\nHAS_HL={has_hl}\nWANTS_TYPES={if wants_types { 1 } else { 0 }}\nHAS_TYPE={if has_type { 1 } else { 0 }}\nDSL={dn}\nVER={decl_ver}\n")
     let tmp_meta = str_concat3(meta_path, ".tmp.", pid_s)
     write_file(tmp_meta, mb)
     if syscall2(82, tmp_meta, meta_path) != 0 { remove_file(tmp_meta) }
@@ -534,6 +547,8 @@ pub trusted fn s1_ext_register(reg: S1ExtReg, src_path: str, hint: str, req_ver:
     vec_push(reg.has_checks, has_chk)
     vec_push(reg.has_dsls, has_dsl)
     vec_push(reg.has_hls, has_hl)
+    reg.wants_types.push(wants_types)
+    reg.has_types.push(has_type)
     vec_push(reg.dsl_names, dn)
     vec_push(reg.versions, decl_ver)
     return idx
@@ -620,7 +635,19 @@ pub trusted fn s1_ext_invoke_highlight(reg: S1ExtReg, ei: i64, body: str) -> str
     return res
 }
 
-trusted fn s1_ext_invoke_dsl(reg: S1ExtReg, ei: i64, dname: str, body: str) -> str {
+// Runs `ext_type` on structs with annotations, and returns the code that belongs next to each of them.
+trusted fn s1_ext_invoke_type(reg: S1ExtReg, ei: i64, decls: Vec<u8>) -> Vec<str> {
+    reg.seq = reg.seq + 1
+    let tmp = f"/tmp/rama_s1_type_{getpid()}_{reg.seq}.tmp"
+    write_file(tmp, decls)
+    let (res, code) = exec_capture_rc(vec_get(reg.bin_paths, ei), "--type", tmp, "")
+    remove_file(tmp)
+    return if code != 0 { [f"ERR:the annotations of an extension stopped with status {code}\n"] } else { res.split(30) }
+}
+
+// `types` are the structs with annotations that the block can see.
+trusted fn s1_ext_invoke_dsl(reg: S1ExtReg, ei: i64, dname: str, source: str, types: str) -> str {
+    let body = if reg.wants_types[ei] { f"{str_len(types)}\n{types}{source}" } else { source }
     reg.seq = reg.seq + 1
     let tmp = f"/tmp/rama_s1_dsl_{getpid()}_{reg.seq}.tmp"
     write_file(tmp, str_to_bytes(body))
@@ -643,15 +670,46 @@ trusted fn s1_parse_generated(reg: S1ExtReg, ast: S1Ast, ei: i64, gen: str, toks
     s1_mark_generated(reg, ast, ei, gen, first, vec_len(ast.nodes))
 }
 
+fn s1_ext_types(reg: S1ExtReg, ast: S1Ast, mi: i64, ei: i64) -> str {
+    return if reg.wants_types[ei] { s1_noted_types(ast, mi, s1_module_of(ast, vec_get(reg.src_paths, ei))) } else { "" }
+}
+
+// Lets the extensions add code for the structs of module `mi` that have their annotations.
+fn s1_ext_add_for_types(reg: S1ExtReg, ast: S1Ast, mi: i64, items: Vec<i64>, out: ptr) {
+    if ast.notes.len() == 0 { return }
+    let done: Vec<i64> = [] // one extension is enough for a struct, even when several know its annotation
+    for ei in 0..reg.has_types.len() {
+        if !reg.has_types[ei] { continue }
+        let ext = s1_module_of(ast, vec_get(reg.src_paths, ei))
+        let (structs, decls) = (Vec<i64>.with_cap(8), Vec<u8>.with_cap(256))
+        for nd in items {
+            if nd_kind(ast, nd) != ND1_STRUCT { continue }
+            mut is_done = false
+            for d in done { if d == nd { is_done = true } }
+            let decl = if is_done { "" } else { s1_noted_struct(ast, mi, nd, ext) }
+            if decl != "" { structs.push(nd); decls.append(decl) }
+        }
+        if structs.len() == 0 { continue }
+        let code = s1_ext_invoke_type(reg, ei, decls)
+        for i in 0..structs.len() {
+            let nd = structs[i]
+            let gen = if i < code.len() { code[i] } else { "" }
+            done.push(nd)
+            if gen.starts_with("ERR:") { s1_err(ast, nd_line(ast, s1_noted_place(ast, nd, gen)), "annotation", gen[4..].trim()) }
+            else { s1_parse_generated(reg, ast, ei, gen, s1_lex(gen, str_len(gen), ast.pool), out, nd_line(ast, nd)) }
+        }
+    }
+}
+
 // Replaces a block such as `json! { .. }` in an expression by the code that its extension generates.
-fn s1_ext_expand_block(reg: S1ExtReg, ast: S1Ast, nd: i64) {
+fn s1_ext_expand_block(reg: S1ExtReg, ast: S1Ast, mi: i64, nd: i64) {
     while ast.had_err == 0 && nd_kind(ast, nd) == ND1_DSL_BLOCK && nd_op(ast, nd) == 1 {
         let dname = s1_sym_str(ast.pool, nd_sym(ast, nd))
         let body = s1_sym_str(ast.pool, nd_sym2(ast, nd))
         let ln = nd_line(ast, nd)
         let ei = s1_ext_pick_dsl(reg, ast, nd)
         if ei < 0 { return }
-        let gen = s1_ext_invoke_dsl(reg, ei, dname, body)
+        let gen = s1_ext_invoke_dsl(reg, ei, dname, body, s1_ext_types(reg, ast, mi, ei))
         if str_starts_with(gen, "ERR:") {
             s1_err(ast, ln, "dsl_error", gen[4..].trim())
             return
@@ -708,7 +766,7 @@ pub trusted fn s1_ext_process_all(reg: S1ExtReg, ast: S1Ast, mi: i64, items: ptr
             let ln = nd_line(ast, nd)
             let ei = s1_ext_pick_dsl(reg, ast, nd)
             if ei < 0 { return out }
-            let gen = s1_ext_invoke_dsl(reg, ei, dname, body)
+            let gen = s1_ext_invoke_dsl(reg, ei, dname, body, s1_ext_types(reg, ast, mi, ei))
             if str_starts_with(gen, "ERR:") {
                 s1_err(ast, ln, "dsl_error", gen[4..].trim())
                 return out
@@ -721,10 +779,12 @@ pub trusted fn s1_ext_process_all(reg: S1ExtReg, ast: S1Ast, mi: i64, items: ptr
         i += 1
     }
 
+    s1_ext_add_for_types(reg, ast, mi, items, out)
+
     // 3. Expand the blocks in expressions, wherever they are, and then those in the code generated for them
-    for nd in s1_module(ast, mi).from..s1_module(ast, mi).to { s1_ext_expand_block(reg, ast, nd) }
+    for nd in s1_module(ast, mi).from..s1_module(ast, mi).to { s1_ext_expand_block(reg, ast, mi, nd) }
     i = generated
-    while i < vec_len(ast.nodes) { s1_ext_expand_block(reg, ast, i); i += 1 }
+    while i < vec_len(ast.nodes) { s1_ext_expand_block(reg, ast, mi, i); i += 1 }
 
     // 4. Run all `ext_check` pure-Rama hooks over user_src
     let ne = vec_len(reg.names)

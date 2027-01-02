@@ -1,5 +1,7 @@
 //! Reads the SQL of a block at compile time, checks names and types, and writes the code that runs it.
 
+use std/annotation
+use ext/sql/0.1.0/annotations as sql
 use ext/sql/0.1.0/core
 
 // Kinds of tokens
@@ -21,10 +23,23 @@ struct Token {
 
 // Types are words: INT, REAL, TEXT, BOOL, TIME, NULL, ANY when it is unknown, and `?3` for parameter 3, whose type
 // comes from its place.
-struct Column { name: str, ty: str, is_required: bool }
+// `is_exact`: the name stands in `@sql.Column("..")`, so its capitals count where the database tells them apart.
+struct Column { name: str, ty: str, is_required: bool, can_be_null: bool = false, is_exact: bool = false }
 
-// A table, or the result of a query. In an open one, every name is a column of type ANY.
-struct Table { name: str, cols: Vec<Column>, is_open: bool }
+// A table, or the result of a query. In an open one, every name is a column of type ANY. For a table with a struct, `row` is
+// the name of the struct, and `shown` are the columns that `*` stands for.
+struct Table {
+    name: str,
+    cols: Vec<Column>,
+    is_open: bool,
+    row: str = "",
+    shown: Vec<Column> = [],
+    mark: str = "", // its name in the SQL, before `.*`
+    is_new: bool = false, // created in this block
+    is_optional: bool = false, // all its columns are NULL where an outer join finds nothing
+    merged: Vec<str> = [], // columns that a later table of the `FROM` has too, after `USING` or `NATURAL`
+    hidden: Vec<str> = [] // the same columns in that later table
+}
 
 struct Param { code: str, ty: str, token: i64 }
 
@@ -37,6 +52,7 @@ struct Reader {
     toks: Vec<Token>,
     pos: i64,
     tables: Vec<Table>,
+    types: Vec<TypeDecl>, // the structs with `@sql.Table` that the block can see
     scopes: Vec<Vec<Table>>, // what `FROM` shows, the innermost query last
     params: Vec<Param>,
     changes: Vec<Change>,
@@ -152,6 +168,7 @@ fn read_tokens(r: Reader) {
         } else if c == '"' || c == '`' || (c == '[' && r.d.quotes == "[]") {
             let end = quoted_end(s, i, if c == '[' { ']' } else { c })
             if end < 0 { fail(r, "a name in quotes has no closing quote"); return }
+            if !is_sound_name(s[i + 1..end - 1]) { fail(r, f"the name `{s[i + 1..end - 1]}` has a character that `sql!` cannot write"); return }
             i = add_token(r, NAME, s[i + 1..end - 1], i, end)
         } else if c == '$' { i = add_param(r, i) }
         else if is_ident_start(c) {
@@ -178,9 +195,11 @@ fn fail(r: Reader, message: str) {
     if r.toks.len() > 0 { r.pos = r.toks.len() - 1 }
 }
 
-fn token(r: Reader, ahead: i64) -> Token = r.toks[min(r.pos + ahead, r.toks.len() - 1)]
+fn token(r: Reader, ahead: i64) -> Token = r.toks[max(min(r.pos + ahead, r.toks.len() - 1), 0)]
 
 fn min(a: i64, b: i64) -> i64 = if a < b { a } else { b }
+
+fn max(a: i64, b: i64) -> i64 = if a > b { a } else { b }
 
 fn step(r: Reader) { if r.pos < r.toks.len() - 1 { r.pos += 1 } }
 
@@ -238,6 +257,32 @@ fn change(r: Reader, from: i64, text: str) { r.changes.push(Change { from, to: r
 // Words that cannot be the name of a column or a table without quotes
 const RESERVED = "SELECT FROM WHERE GROUP HAVING ORDER LIMIT OFFSET FETCH UNION INTERSECT EXCEPT MINUS JOIN INNER LEFT RIGHT FULL CROSS NATURAL ON USING SET VALUES AND OR NOT AS WHEN THEN ELSE END CASE IN IS LIKE ILIKE BETWEEN RETURNING INTO WITH ASC DESC BY DISTINCT EXISTS WINDOW FOR TABLE CREATE INSERT UPDATE DELETE"
 
+// Words that are fine as a name here, but that some database gives a meaning of its own. Quotes take it away.
+const SPECIAL = "ADD ALL ALTER ANALYZE ANALYSE ANY ARRAY ASYMMETRIC AUTHORIZATION AUTOINCREMENT BINARY BOTH CAST CHECK COLLATE COLLATION COLUMN COMMIT CONCURRENTLY CONSTRAINT CURRENT_CATALOG CURRENT_DATE CURRENT_ROLE CURRENT_SCHEMA CURRENT_TIME CURRENT_TIMESTAMP CURRENT_USER DEFAULT DEFERRABLE DO DROP ESCAPE FALSE FOREIGN FREEZE GRANT INDEX INITIALLY ISNULL KEY KEYS LATERAL LEADING LOCALTIME LOCALTIMESTAMP NOTHING NOTNULL NULL ONLY OUTER OVERLAPS PLACING PRIMARY RANK REFERENCES ROW ROWS SESSION_USER SIMILAR SOME SYMMETRIC SYSTEM_USER TABLESAMPLE TO TRAILING TRANSACTION TRUE UNIQUE USER VARIADIC VERBOSE"
+
+// A name that quotes can hold in every database
+fn is_sound_name(name: str) -> bool {
+    for c in name { if c < ' ' || c == '"' || c == '`' || c == ';' || c == '[' || c == ']' || c == '\\' { return false } }
+    return name != ""
+}
+
+fn has_capitals(name: str) -> bool {
+    for c in name { if c >= 'A' && c <= 'Z' { return true } }
+    return false
+}
+
+// A name as it stands in the SQL: in quotes when it is a special word, or has more than letters, digits, and `_`
+fn name_mark(name: str, is_exact: bool) -> str {
+    return if str_read_ident(name, 0) != name || has_word(RESERVED, name) || has_word(SPECIAL, name) || (is_exact && has_capitals(name)) { f"\x01N{name};" } else { name }
+}
+
+// The names of columns as they stand in the SQL, each after `before`
+fn names_in(cols: Vec<Column>, before: str) -> str {
+    let out: Vec<u8> = []
+    for c in cols { out.append(if out.len() > 0 { ", " } else { "" }).append(before).append(name_mark(c.name, c.is_exact)) }
+    return out.to_str()
+}
+
 fn is_name(t: Token) -> bool = t.kind == NAME || (t.kind == WORD && !has_word(RESERVED, t.text))
 
 fn name(r: Reader, what: str) -> str {
@@ -247,7 +292,7 @@ fn name(r: Reader, what: str) -> str {
         return ""
     }
     step(r)
-    if t.kind == NAME { change(r, r.pos - 1, f"\x01N{t.text};") }
+    if t.kind == NAME { change(r, r.pos - 1, f"\x01N{t.text};") } else if has_word(SPECIAL, t.text) { change(r, r.pos - 1, name_mark(t.text, false)) }
     return t.text
 }
 
@@ -331,9 +376,31 @@ fn find_table(r: Reader, name: str) -> i64 {
 
 fn table(r: Reader, name: str) -> Table {
     let i = find_table(r, name)
-    if i >= 0 { return r.tables[i] }
-    if name != "" { fail(r, f"there is no table `{name}`: describe it with `schema {name} (id INT, ..);`, or create it in this block") }
+    if i >= 0 {
+        if r.tables[i].row != "" { one_struct(r, name) }
+        return r.tables[i]
+    }
+    if name != "" { fail(r, f"there is no table `{name}`; {if r.types.len() == 0 { "a table needs a struct" } else { f"the structs here have {table_names(r)}" }}, as in `@sql.Table struct {camel_case(name)} {{ id: i64, .. }}`") }
     return Table { name, cols: [], is_open: true }
+}
+
+// The struct of the file itself comes before imported ones. Two others for the same table are a mistake.
+fn one_struct(r: Reader, name: str) {
+    mut first = ""
+    mut is_own = false
+    for t in r.types {
+        if !table_of(t).eq_ci(name) { continue }
+        if t.is_hidden && !is_own { fail(r, f"the struct `{t.name}` of the table `{name}` comes from a file whose names clash with others here: give the file a prefix, as in `use huts as h`") }
+        if is_own && !t.is_own { return }
+        if t.is_own { is_own = true }
+        if first != "" { fail(r, f"`{first}` and `{t.name}` are both the table `{name}`: keep one of them") }
+        first = t.name
+    }
+}
+
+fn is_in(list: Vec<str>, name: str) -> bool {
+    for x in list { if x.eq_ci(name) { return true } }
+    return false
 }
 
 fn find_column(t: Table, name: str) -> i64 {
@@ -364,7 +431,7 @@ fn lookup(r: Reader, name: str) -> str {
         mut owner = ""
         mut is_open = false
         for t in scope {
-            let k = find_column(t, name)
+            let k = if is_in(t.hidden, name) { -1 } else { find_column(t, name) }
             if k >= 0 {
                 if found != "" { fail(r, f"`{owner}` and `{t.name}` both have a column `{name}`: write `{owner}.{name}` or `{t.name}.{name}`") }
                 found = t.cols[k].ty
@@ -764,6 +831,12 @@ fn alias(r: Reader, other: str) -> str {
     return if is_name(token(r, 0)) { name(r, "a new name") } else { other }
 }
 
+// The name before the current token, as the SQL has it
+fn last_name(r: Reader) -> str {
+    let t = token(r, -1)
+    return if t.kind == NAME { f"\x01N{t.text};" } else { name_mark(t.text, false) }
+}
+
 fn from_item(r: Reader) -> Table {
     take_word(r, "LATERAL")
     if take_sign(r, "(") {
@@ -771,6 +844,7 @@ fn from_item(r: Reader) -> Table {
         need_sign(r, ")")
         let as_name = alias(r, "")
         if as_name == "" { fail(r, "a query in `FROM` needs a name, as in `(SELECT ..) AS t`") }
+        let mark = last_name(r)
         if take_sign(r, "(") { // `AS t (id, name)`
             for i in 0..q.cols.len() {
                 if i > 0 { need_sign(r, ",") }
@@ -778,7 +852,7 @@ fn from_item(r: Reader) -> Table {
             }
             need_sign(r, ")")
         }
-        return Table { name: as_name, cols: q.cols, is_open: q.is_open }
+        return Table { name: as_name, cols: q.cols, is_open: q.is_open, mark }
     }
     let first = name(r, "a table")
     if at_sign(r, "(") { // a function that returns a table
@@ -790,7 +864,8 @@ fn from_item(r: Reader) -> Table {
             while take_sign(r, ",") { settle(r, expression(r), ty) }
         }
         need_sign(r, ")")
-        let t = Table { name: alias(r, first), cols: [], is_open: true }
+        let as_name = alias(r, first)
+        let t = Table { name: as_name, cols: [], is_open: true, mark: if as_name == first { first } else { last_name(r) } }
         if take_sign(r, "(") { // the names of its columns
             loop {
                 t.cols.push(Column { name: name(r, "a column"), ty: if first.eq_ci("GENERATE_SERIES") { ty } else { "ANY" }, is_required: false })
@@ -803,22 +878,26 @@ fn from_item(r: Reader) -> Table {
     }
     let full = if take_sign(r, ".") { name(r, "a table") } else { first } // `main.hut`
     let t = table(r, full)
-    return Table { name: alias(r, full), cols: t.cols, is_open: t.is_open }
+    return Table { name: alias(r, full), cols: t.cols, is_open: t.is_open, row: t.row, shown: t.shown, mark: last_name(r) }
 }
 
 fn from(r: Reader, scope: Vec<Table>) {
     scope.push(from_item(r))
     loop {
         if take_sign(r, ",") { scope.push(from_item(r)); continue }
-        let has_match = !at_word(r, "CROSS") && !at_word(r, "NATURAL")
         let start = r.pos
-        while at_word(r, "INNER") || at_word(r, "LEFT") || at_word(r, "RIGHT") || at_word(r, "FULL") || at_word(r, "OUTER") || at_word(r, "CROSS") || at_word(r, "NATURAL") { step(r) }
+        mut kind = ""
+        while token(r, 0).kind == WORD && has_word("INNER LEFT RIGHT FULL OUTER CROSS NATURAL", token(r, 0).text) { kind = f"{kind} {token(r, 0).text.to_upper()}"; step(r) }
         if !take_word(r, "JOIN") {
             if r.pos != start { fail(r, f"`JOIN` is missing {near(r)}") }
             return
         }
-        scope.push(from_item(r))
-        if !has_match { continue }
+        let right = from_item(r)
+        if has_word(kind, "LEFT") || has_word(kind, "FULL") { right.is_optional = true }
+        if has_word(kind, "RIGHT") || has_word(kind, "FULL") { for t in scope { t.is_optional = true } }
+        scope.push(right)
+        if has_word(kind, "NATURAL") { natural(scope); continue }
+        if has_word(kind, "CROSS") { continue }
         if take_word(r, "USING") { using(r, scope); continue }
         need_word(r, "ON")
         let at = r.pos
@@ -829,17 +908,30 @@ fn from(r: Reader, scope: Vec<Table>) {
 // `USING (id)`: both sides have the column, and the result has it once.
 fn using(r: Reader, scope: Vec<Table>) {
     need_sign(r, "(")
-    let last = scope[scope.len() - 1]
     loop {
         let col = name(r, "a column")
-        column_type(r, last, col)
-        let kept: Vec<Column> = []
-        for c in last.cols { if !c.name.eq_ci(col) { kept.push(c) } }
-        scope[scope.len() - 1] = Table { name: last.name, cols: kept, is_open: last.is_open }
+        column_type(r, scope[scope.len() - 1], col)
+        merge(scope, col)
         lookup(r, col)
         if !take_sign(r, ",") { break }
     }
     need_sign(r, ")")
+}
+
+// `NATURAL JOIN`: like `USING` with all columns that both sides have
+fn natural(scope: Vec<Table>) {
+    let last = scope[scope.len() - 1]
+    for c in last.cols {
+        mut is_shared = false
+        for i in 0..scope.len() - 1 { if find_column(scope[i], c.name) >= 0 { is_shared = true } }
+        if is_shared { merge(scope, c.name) }
+    }
+}
+
+// The last table has the column `col` too, and the result shows it once.
+fn merge(scope: Vec<Table>, col: str) {
+    for i in 0..scope.len() - 1 { if find_column(scope[i], col) >= 0 && !is_in(scope[i].hidden, col) { scope[i].merged.push(col) } }
+    scope[scope.len() - 1].hidden.push(col)
 }
 
 // The index of the `FROM` that belongs to the `SELECT` here, or -1
@@ -857,31 +949,54 @@ fn find_from(r: Reader) -> i64 {
     return -1
 }
 
-// The list after `SELECT` or `RETURNING`
-fn items(r: Reader, out: Table) {
-    let scope: Vec<Table> = r.scopes[r.scopes.len() - 1]
+// The list after `SELECT` or `RETURNING`. `all` are the tables that `*` stands for.
+fn items(r: Reader, out: Table, all: Vec<Table>) {
     loop {
-        if take_sign(r, "*") {
-            if scope.len() == 0 { fail(r, "`*` needs a `FROM`") }
-            for t in scope { add_all(t, out) }
+        if at_sign(r, "*") {
+            if all.len() == 0 { fail(r, "`*` needs a `FROM`") }
+            add_all(r, all, out)
         } else if is_name(token(r, 0)) && is_sign(token(r, 1), ".") && is_sign(token(r, 2), "*") {
-            let t = source(r, name(r, "a table"))
-            step(r)
-            step(r)
-            add_all(t, out)
+            let t = source(r, token(r, 0).text)
+            add_all(r, [t], out)
         } else {
             let at = r.pos
             let ty = known(r, expression(r))
-            let col = if r.pos - at == 1 { r.toks[at].text } else if r.pos - at == 3 && is_sign(r.toks[at + 1], ".") { r.toks[at + 2].text } else { "" }
+            let col = if r.pos - at == 1 { if is_name(r.toks[at]) { r.toks[at].text } else { "" } } else if r.pos - at == 3 && is_sign(r.toks[at + 1], ".") { r.toks[at + 2].text } else { "" }
             out.cols.push(Column { name: alias(r, col), ty, is_required: false })
         }
         if !take_sign(r, ",") { return }
     }
 }
 
-fn add_all(t: Table, out: Table) {
-    for c in t.cols { out.cols.push(c) }
-    if t.is_open { out.is_open = true }
+// `*` or `hut.*`. Where a table has a struct, it is written as the columns of the struct, in the order of its fields.
+fn add_all(r: Reader, tables: Vec<Table>, out: Table) {
+    let from = r.pos
+    let is_star = at_sign(r, "*") // not `hut.*`, which shows a shared column too
+    let is_first = out.cols.len() == 0 && !out.is_open
+    while !take_sign(r, "*") { step(r) }
+    mut has_struct = false
+    for t in tables { if t.row != "" { has_struct = true } }
+    let has_names = !is_star || r.scopes[r.scopes.len() - 1].len() > 1
+    let text: Vec<u8> = []
+    for t in tables {
+        let cols: Vec<Column> = []
+        for c in if t.row == "" { t.cols } else { t.shown } { if !is_star || !is_in(t.hidden, c.name) { cols.push(c) } }
+        for c in cols { out.cols.push(c) }
+        if t.is_open { out.is_open = true }
+        if cols.len() == 0 && !t.is_open { continue }
+        text.append(if text.len() > 0 { ", " } else { "" })
+        if t.row == "" && (!is_star || t.merged.len() + t.hidden.len() == 0) { text.append(t.mark).append(".*"); continue }
+        if t.is_open && has_struct { fail(r, f"the columns of `{t.name}` are not known here: write the names of all columns in place of `*`") }
+        for i in 0..cols.len() {
+            let c = cols[i]
+            if c.name == "" && has_struct { fail(r, f"a column of `{t.name}` has no name: give it one with `AS`") }
+            // A shared column belongs to both tables, so it has no name of a table before it
+            let owner = if !has_names || (is_star && is_in(t.merged, c.name)) { "" } else { f"{t.mark}." }
+            text.append(if i > 0 { ", " } else { "" }).append(owner).append(name_mark(c.name, c.is_exact))
+        }
+    }
+    if has_struct { change(r, from, text.to_str()) }
+    out.row = if is_first && tables.len() == 1 && !tables[0].is_optional && !at_sign(r, ",") { tables[0].row } else { "" }
 }
 
 fn where(r: Reader) {
@@ -986,11 +1101,11 @@ fn select_part(r: Reader) -> Table {
         let after = r.pos
         r.pos = list
         if distinct_on { on_these(r) }
-        items(r, out)
+        items(r, out, scope)
         if r.error == "" && r.pos != at { fail(r, f"`,` or `FROM` is missing {near(r)}") }
         if r.error != "" { return out }
         r.pos = after
-    } else { if distinct_on { on_these(r) }; items(r, out) }
+    } else { if distinct_on { on_these(r) }; items(r, out, scope) }
     if at_word(r, "WHERE") { where(r) }
     if take_word(r, "GROUP") {
         need_word(r, "BY")
@@ -1024,6 +1139,7 @@ fn query(r: Reader) -> Table {
         take_word(r, "ALL")
         let inner = r.scopes.len()
         let more = select_part(r)
+        if more.row != out.row { out.row = "" }
         while r.scopes.len() > inner { r.scopes.pop() }
         if !out.is_open && !more.is_open && out.cols.len() != more.cols.len() {
             fail(r, f"the two sides of `{word}` have {out.cols.len()} and {more.cols.len()} columns")
@@ -1076,9 +1192,122 @@ fn with_tables(r: Reader) {
 
 // --- Statements ---
 
+// A table that the block creates
 fn declare(r: Reader, t: Table) {
     let i = find_table(r, t.name)
-    if i >= 0 { r.tables[i] = t } else { r.tables.push(t) }
+    t.is_new = true
+    if i < 0 { r.tables.push(t); return }
+    t.row = r.tables[i].row
+    t.shown = r.tables[i].shown
+    r.tables[i] = t
+}
+
+// Do the new tables have what their structs need? Only the end of the block tells, since `ALTER TABLE` can add columns.
+fn check_new(r: Reader) {
+    for t in r.tables {
+        if !t.is_new || t.is_open { continue }
+        for c in t.shown {
+            let k = find_column(t, c.name)
+            if k < 0 { fail(r, f"`{t.row}` has `{c.name}`, and the new table `{t.name}` has no such column"); return }
+            let new = t.cols[k]
+            if !fits(r, c.ty, new.ty) { fail(r, f"`{c.name}` is {c.ty} in `{t.row}`, and {new.ty} in the new table `{t.name}`"); return }
+            if new.can_be_null && !c.can_be_null { fail(r, f"`{c.name}` can be NULL in the new table `{t.name}`, and `{t.row}` always has a value: write `NOT NULL`, or ` | Missing` after the type of the field"); return }
+        }
+    }
+}
+
+// --- Tables from structs ---
+
+// `MountainHut` as `mountain_hut`
+fn snake_case(name: str) -> str {
+    let out: Vec<u8> = []
+    for i in 0..name.len() {
+        let c = name[i]
+        let is_upper = c >= 'A' && c <= 'Z'
+        let next_is_lower = i + 1 < name.len() && name[i + 1] >= 'a' && name[i + 1] <= 'z'
+        if is_upper && i > 0 && name[i - 1] != '_' && (!(name[i - 1] >= 'A' && name[i - 1] <= 'Z') || next_is_lower) { out.push('_') }
+        out.push(if is_upper { c + 32 } else { c })
+    }
+    return out.to_str()
+}
+
+// `mountain_hut` as `MountainHut`
+fn camel_case(name: str) -> str {
+    let out: Vec<u8> = []
+    for part in name.split('_') { if part != "" { out.append(part[..1].to_upper()).append(part[1..].to_lower()) } }
+    return out.to_str()
+}
+
+fn table_names(r: Reader) -> str {
+    let out: Vec<u8> = []
+    for t in r.types { out.append(if out.len() > 0 { ", " } else { "" }).append(f"`{table_of(t)}`") }
+    return out.to_str()
+}
+
+fn table_of(t: TypeDecl) -> str {
+    if t.arg("Table", 0) != "" { return t.arg("Table", 0) }
+    let parts = t.name.split('.') // `huts.Hut` comes from another module
+    return snake_case(parts[parts.len() - 1])
+}
+
+fn column_of(f: FieldDecl) -> str = if f.has("Column") { f.arg("Column", 0) } else { f.name }
+
+// The type of a field without `Missing`, and what its file calls a missing value: `f64` and `Missing` of `f64 | Missing`
+fn value_type(f: FieldDecl) -> (str, str) {
+    let (first, second) = f.ty.split_once('|')
+    let (first, second) = (first.trim(), second.trim())
+    return if is_missing(second) { (first, second) } else if is_missing(first) { (second, first) } else { (f.ty, "") }
+}
+
+fn is_missing(ty: str) -> bool = ty == "Missing" || ty.ends_with(".Missing")
+
+fn sql_type(f: FieldDecl) -> str {
+    let (ty, _) = value_type(f)
+    return if ty == "i64" { "INT" } else if ty == "f64" { "REAL" } else if ty == "str" { "TEXT" } else if ty == "bool" { "BOOL" } else { "" }
+}
+
+// Makes the structs known as tables.
+fn add_types(r: Reader) {
+    for t in r.types {
+        if find_table(r, table_of(t)) >= 0 { continue } // `one_struct` tells which one counts
+        let cols: Vec<Column> = []
+        for f in t.fields {
+            let (_, missing) = value_type(f)
+            cols.push(Column { name: column_of(f), ty: sql_type(f), is_required: false, can_be_null: missing != "", is_exact: f.has("Column") })
+        }
+        let shown: Vec<Column> = []
+        for c in cols { shown.push(c) }
+        r.tables.push(Table { name: table_of(t), cols, is_open: false, row: t.name, shown })
+    }
+}
+
+/// Returns what a struct with annotations gets in addition: `Hut.from_rows(rows)`, which makes values from the rows of
+/// a query that has the columns of all fields in their order, as `SELECT *` does.
+pub comptime fn sql_type_code(t: TypeDecl) -> str {
+    if t.has("Column") { return f"ERR:`@sql.Column` stands before a field, and `{t.name}` is a struct: write `@sql.Table(\"..\")`\n" }
+    if !t.has("Table") { return f"ERR:`{t.name}` has `@sql.Column` and needs `@sql.Table` too\n" }
+    if t.fields.len() == 0 { return f"ERR:`{t.name}` has no fields, so its table has no columns\n" }
+    if t.has("Table") && t.arg_count("Table") > 0 && !is_sound_name(t.arg("Table", 0)) { return f"ERR:`{t.arg("Table", 0)}` cannot be the name of a table\n" }
+    let values: Vec<u8> = []
+    for i in 0..t.fields.len() {
+        let f = t.fields[i]
+        if f.has("Table") { return f"ERR:`{f.name}` has `@sql.Table`, which stands before a struct: write `@sql.Column(\"..\")`\n" }
+        if !is_sound_name(column_of(f)) { return f"ERR:`{f.name}` has the column name `{column_of(f)}`, which no database can have\n" }
+        if sql_type(f) == "" { return f"ERR:`{f.name}` of `{t.name}` is `{f.ty}`, and a column is `i64`, `f64`, `str`, or `bool`, each also with ` | Missing`\n" }
+        for k in 0..i { if column_of(t.fields[k]).eq_ci(column_of(f)) { return f"ERR:`{t.name}` has two fields for the column `{column_of(f)}`\n" } }
+        let (ty, missing) = value_type(f)
+        let value = f"row.col({i}){if ty == "i64" { ".to_int()" } else if ty == "f64" { ".to_float()" } else if ty == "bool" { " == \"1\"" } else { "" }}"
+        let field = if missing == "" { value } else { f"if row.is_null({i}) {{ {missing} }} else {{ {value} }}" }
+        values.append(f"{if i > 0 { ", " } else { "" }}{f.name}: {field}")
+    }
+    return f"""impl {t.name} {{
+    pub fn from_rows(rows: Vec<__ext.SqlRow>) -> Vec<{t.name}> {{
+        let out: Vec<{t.name}> = []
+        for row in rows {{ out.push({t.name} {{ {values.to_str()} }}) }}
+        return out
+    }}
+}}
+"""
 }
 
 fn column_definition(r: Reader) -> Column {
@@ -1086,21 +1315,23 @@ fn column_definition(r: Reader) -> Column {
     let col = name(r, "a column")
     if at_sign(r, ",") || at_sign(r, ")") {
         if !has(r, "ANY_TYPE") { fail(r, f"`{word.text}` needs a type") }
-        return Column { name: col, ty: "ANY", is_required: false }
+        return Column { name: col, ty: "ANY", is_required: false, can_be_null: true }
     }
     let ty_word = token(r, 0).text
     let ty = type_name(r)
     mut is_required = false
     mut fills_itself = ty_word.to_upper().contains("SERIAL")
+    mut is_key = fills_itself
     mut depth = 0
     while token(r, 0).kind != END && !at_sign(r, ";") {
+        if at_word(r, "PRIMARY") && (!has(r, "NULL_KEYS") || ty_word.eq_ci("INTEGER")) { is_key = true }
         if depth == 0 && (at_sign(r, ",") || at_sign(r, ")")) { break }
         if at_sign(r, "(") { depth += 1 } else if at_sign(r, ")") { depth -= 1 }
         else if at_word(r, "NOT") && word_at(r, 1, "NULL") { is_required = true }
         else if has_word("DEFAULT AUTOINCREMENT AUTO_INCREMENT IDENTITY GENERATED PRIMARY", token(r, 0).text) { fills_itself = true }
         step(r)
     }
-    return Column { name: col, ty, is_required: is_required && !fills_itself }
+    return Column { name: col, ty, is_required: is_required && !fills_itself, can_be_null: !is_required && !is_key }
 }
 
 // `name (id INT, title TEXT NOT NULL, PRIMARY KEY (id))`
@@ -1116,8 +1347,12 @@ fn table_definition(r: Reader) {
     loop {
         if has_word("PRIMARY FOREIGN UNIQUE CHECK CONSTRAINT KEY INDEX", token(r, 0).text) && token(r, 0).kind == WORD {
             mut depth = 0
+            mut is_key = false
             while token(r, 0).kind != END && !(depth == 0 && (at_sign(r, ",") || at_sign(r, ")"))) {
+                if at_word(r, "PRIMARY") && !has(r, "NULL_KEYS") { is_key = true }
                 if at_sign(r, "(") { depth += 1 } else if at_sign(r, ")") { depth -= 1 }
+                let i = find_column(t, token(r, 0).text)
+                if is_key && depth > 0 && i >= 0 { t.cols[i].can_be_null = false }
                 step(r)
             }
         } else {
@@ -1189,8 +1424,9 @@ fn insert(r: Reader) -> bool {
     }
     need_word(r, "INTO")
     let t = table(r, name(r, "a table"))
+    let table_name = last_name(r)
     let cols: Vec<Column> = []
-    if is_sign(token(r, 0), "(") {
+    if at_sign(r, "(") {
         step(r)
         loop {
             let col = name(r, "a column")
@@ -1200,12 +1436,17 @@ fn insert(r: Reader) -> bool {
             if !take_sign(r, ",") { break }
         }
         need_sign(r, ")")
+    } else if t.row == "" { for c in t.cols { cols.push(c) } } else if !at_word(r, "DEFAULT") {
+        for c in t.shown { cols.push(c) }
+        change(r, r.pos - 1, f"{table_name} ({names_in(cols, "")})") // the table may have another order than the struct
+    }
+    if !at_word(r, "DEFAULT") {
         for c in t.cols {
             mut given = !c.is_required
             for g in cols { if g.name.eq_ci(c.name) { given = true } }
             if !given { fail(r, f"`{c.name}` of `{t.name}` is `NOT NULL`, so it needs a value") }
         }
-    } else { for c in t.cols { cols.push(c) } }
+    }
     if at_query(r) && !at_word(r, "VALUES") {
         let q = query(r)
         if !q.is_open && !t.is_open && q.cols.len() != cols.len() { fail(r, f"`{t.name}` gets {cols.len()} values, and the query has {q.cols.len()}") }
@@ -1285,7 +1526,8 @@ fn returning(r: Reader) -> bool {
     let scope: Vec<Table> = r.scopes[r.scopes.len() - 1]
     if scope.len() > 1 && scope[scope.len() - 1].name == "excluded" { scope.pop() }
     r.returned = Table { name: "", cols: [], is_open: false }
-    items(r, r.returned)
+    if !has(r, "RETURNING_ALL") { r.scopes[r.scopes.len() - 1] = [scope[0]] }
+    items(r, r.returned, [scope[0]]) // only the changed table, whatever `FROM` adds
     return true
 }
 
@@ -1325,7 +1567,7 @@ fn delete(r: Reader) -> bool {
 fn statement(r: Reader) -> bool {
     let t = token(r, 0)
     let w = if t.kind == WORD { t.text.to_upper() } else { "" }
-    if w == "SELECT" || w == "VALUES" { query(r); return true }
+    if w == "SELECT" || w == "VALUES" { r.returned = query(r); return true }
     if w == "WITH" {
         with_tables(r)
         return statement(r)
@@ -1386,17 +1628,17 @@ fn write_statement(r: Reader, from: i64) -> str {
     return f".add(\"{str_escape_rama(text)}\", {write_params(r, order)})"
 }
 
-// The `schema` and the statements of a block. Returns the code of the query and whether it has rows.
-fn block(r: Reader) -> (str, bool) {
+// The statements of a block. Returns the code of the query, whether it has rows, and the struct of a whole row, or "".
+fn block(r: Reader) -> (str, bool, str) {
     let code: Vec<u8> = []
     let dialect = if r.d.name == "SQL" { "" } else { r.d.name }
     code.append(f"__ext.SqlQuery {{ dialect: \"{dialect}\" }}")
     mut has_rows = false
+    mut row = ""
     while token(r, 0).kind != END {
         if take_sign(r, ";") { continue }
         if at_word(r, "SCHEMA") {
-            step(r)
-            table_definition(r)
+            fail(r, "`schema` is no longer needed: a struct describes the table, as in `@sql.Table struct Hut { id: i64, .. }`")
         } else {
             if has_rows { fail(r, "a statement with a result, such as `SELECT`, must be the last one of its block") }
             r.params = []
@@ -1405,18 +1647,21 @@ fn block(r: Reader) -> (str, bool) {
             let from = r.pos
             let tables = r.tables.len()
             let first = token(r, 0).text
+            r.returned = Table { name: "", cols: [], is_open: true }
             has_rows = statement(r)
+            row = if has_rows { r.returned.row } else { "" }
             if first.eq_ci("WITH") { while r.tables.len() > tables { r.tables.pop() } }
             if r.error == "" && token(r, 0).kind != END && !at_sign(r, ";") { fail(r, f"this is not expected here: {near(r)[3..]}") }
             if r.error == "" { code.append(write_statement(r, from)) }
         }
     }
-    return (code.to_str(), has_rows)
+    if r.error == "" { check_new(r) }
+    return (code.to_str(), has_rows, row)
 }
 
 /// Checks a block for the database with dialect `d` and returns the Rama code for it. `run` starts the names of the two
 /// functions that run a query of this dialect, as in `sqlite` for `sqlite_exec`; without it, any database can run it.
-pub comptime fn sql_compile(d: SqlDialect, run: str, body: str) -> str {
+pub comptime fn sql_compile(d: SqlDialect, run: str, body: str, types: Vec<TypeDecl>) -> str {
     mut script = body.trim()
     mut db = ""
     if script.starts_with("(") { // `sql!(db) { .. }` comes as `(db) | ..`
@@ -1428,12 +1673,14 @@ pub comptime fn sql_compile(d: SqlDialect, run: str, body: str) -> str {
         if str_read_ident(db, 0) != db { db = f"({db})" }
         script = script[bar + 1..]
     }
-    let r = Reader { d, src: script, toks: [], pos: 0, tables: [], scopes: [], params: [], changes: [], returned: Table { name: "", cols: [], is_open: true }, error: "" }
+    let r = Reader { d, src: script, toks: [], pos: 0, tables: [], types, scopes: [], params: [], changes: [], returned: Table { name: "", cols: [], is_open: true }, error: "" }
+    add_types(r)
     read_tokens(r)
     if r.error != "" { return f"ERR:sql!: {r.error}\n" }
-    let (code, has_rows) = block(r)
+    let (code, has_rows, row) = block(r)
     if r.error != "" { return f"ERR:sql!: {r.error}\n" }
     if db == "" { return code }
     let verb = if has_rows { "query" } else { "exec" }
-    return if run == "" { f"{db}.{verb}({code})" } else { f"__ext.{run}_{verb}({db}, {code})" }
+    let call = if run == "" { f"{db}.{verb}({code})" } else { f"__ext.{run}_{verb}({db}, {code})" }
+    return if row == "" { call } else { f"{row}.from_rows({call})" }
 }

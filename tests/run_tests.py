@@ -5,6 +5,7 @@ import hashlib
 import hmac
 import json
 import os
+import plistlib
 import random
 import re
 import select
@@ -491,7 +492,7 @@ def run_lsp_tests(b2, td):
                 out.setdefault(lines[ln_i][col_i:col_i+ll], set()).add(legend[tt])
             return out
 
-        lsp_send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {}}})
+        lsp_send({"jsonrpc": "2.0", "id": 1, "method": "initialize", "params": {"capabilities": {"general": {"positionEncodings": ["utf-8"]}}}})
         caps = lsp_recv()["result"]["capabilities"]
         assert caps["positionEncoding"] == "utf-8"
         legend = caps["semanticTokensProvider"]["legend"]["tokenTypes"]
@@ -564,14 +565,14 @@ def run_lsp_tests(b2, td):
         assert len(edits) == 1 and "    let _r = sql!" in edits[0]["newText"]
         # `sql!(db) { ... }`: arguments stay Rama code, the body uses the extension's SQL definition
         sql_u = poly_u + ".sql3.rama"
-        sql_s = 'use ext/sqlite@0.1.0\n\nfn f(db: SqliteDb, nm: str) -> Vec<SqlRow> {\n    return sql!(db) { schema t (n TEXT); SELECT n FROM t WHERE n = $nm:TEXT; }\n}\n\nfn main() {}\n'
+        sql_s = 'use ext/sqlite@0.1.0\n\nfn f(db: SqliteDb, nm: str) -> Vec<SqlRow> {\n    return sql!(db) { SELECT n FROM t WHERE n = $nm:TEXT; }\n}\n\n@sql.Table struct T { n: str }\n\nfn main() {}\n'
         lsp_send({"jsonrpc": "2.0", "method": "textDocument/didOpen", "params": {
             "textDocument": {"uri": sql_u, "languageId": "rama", "version": 1, "text": sql_s}
         }})
         d_sql = lsp_recv()["params"]["diagnostics"]; assert d_sql == [], d_sql
         lsp_send({"jsonrpc": "2.0", "id": 8, "method": "textDocument/semanticTokens/full", "params": {"textDocument": {"uri": sql_u}}})
         stok = decode_sem(sql_s, lsp_recv()["result"]["data"], legend)
-        assert "keyword" in stok.get("SELECT", set()) and "type" in stok.get("TEXT", set()), stok
+        assert "keyword" in stok.get("SELECT", set()), stok
         assert "sql!" in stok and "db" in stok and "$nm:TEXT" in stok, stok
         lsp_send({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {
             "textDocument": {"uri": poly_u, "version": 2},
@@ -615,11 +616,11 @@ def run_lsp_tests(b2, td):
             assert loc and loc["uri"].endswith("/" + file), (needle, loc)
             text = MODULE_FILES.get(file, mod_s).splitlines()[loc["range"]["start"]["line"]]
             assert text.startswith(line), (needle, text)
-        assert "pub fn escape(s: str) -> str" in at("hover", "html.escape", 6)["contents"]["value"]
+        assert "fn escape(s: str) -> str" in at("hover", "html.escape", 6)["contents"]["value"]
         labels = [c["label"] for c in at("completion", "json.escape", 5)]
         assert labels == ["LIMIT", "Page", "Color", "escape", "twice", "pick"], labels # not the private `helper`
         assert [c["label"] for c in at("completion", "json.escape", 7)] == labels
-        assert at("completion", "println", 3) == []
+        assert "println" in [c["label"] for c in at("completion", "println", 3)]
         lsp_send({"jsonrpc": "2.0", "method": "textDocument/didChange", "params": {
             "textDocument": {"uri": mod_u, "version": 2}, "contentChanges": [{"text": mod_s.replace("json.escape", "json.foo")}]}})
         d_mod = lsp_recv()["params"]["diagnostics"]
@@ -634,6 +635,11 @@ def run_lsp_tests(b2, td):
     finally:
         if lsp_proc.poll() is None:
             lsp_proc.kill()
+
+def run_lsp_question_tests(comp):
+    r = run([sys.executable, "-B", "-I", os.path.join(RAMA_DIR, "tests", "lsp_questions.py"), comp], timeout=120)
+    assert r.returncode == 0, r.stdout + r.stderr
+    ok("`rama lsp`: completion, hover, references, renaming that keeps the program the same, repairs, hints, and code in `html!` and `json!`")
 
 def run_str_ops_and_match_tests(s1_bin, td):
     """Test str comparison operators (==, !=, <, <=, >, >=, #same, null) and match upgrades (str, or, guard)."""
@@ -2852,14 +2858,165 @@ def run_private_path_tests():
     ok("no published file contains the path of a home folder")
 
 
+def run_annotation_tests(s1_bin, td):
+    """`@sql.Table` and `@sql.Column`: what an extension gets to know about structs, also from other files, and mistakes."""
+    folder = os.path.join(td, "annotations")
+    os.makedirs(folder)
+    def program(name, text):
+        path = os.path.join(folder, name)
+        with open(path, "w") as f: f.write(text)
+        return path
+    program("huts.rama", """use ext/sqlite@0.1.0
+
+pub struct Missing
+
+/// A hut
+@sql.Table
+pub struct MountainHut { pub id: i64, pub name: str, pub order: i64, @sql.Column("PRICE_EUR") pub price: Missing | f64, pub open: bool }
+
+pub fn open_huts() -> SqliteDb {
+    let db = sqlite_open(":memory:")
+    sql!(db) { -- other columns and another order than in the struct
+        CREATE TABLE mountain_hut (note TEXT, open BOOL NOT NULL, PRICE_EUR REAL, name TEXT NOT NULL, id INTEGER NOT NULL, "order" INT NOT NULL DEFAULT 0, PRIMARY KEY (id));
+        INSERT INTO mountain_hut VALUES (1, 'Falcon', 7, 34.5, TRUE), (2, 'Reed', 8, NULL, FALSE);
+    }
+    assert_eq(db.error(), "")
+    return db
+}
+""")
+    main = """use ext/sqlite@0.1.0
+use huts%s
+
+@sql.Table("TBL_STAY") struct Stay { hut_id: i64, guest: str }
+
+fn show(huts: Vec<%sMountainHut>) {
+    for h in huts {
+        let price = h.price
+        println(f"{h.id} {h.name} {h.order} {h.open} {if price is_a f64 { f"{price}" } else { "no price" }}")
+    }
+}
+
+fn main() {
+    with %sopen_huts() as db {
+        show(sql!(db) { SELECT * FROM mountain_hut ORDER BY id DESC; })
+        show(sql!(db) { SELECT h.* FROM mountain_hut h WHERE PRICE_EUR IS NOT NULL; })
+        let name = "Larch"
+        show(sql!(db) { INSERT INTO mountain_hut (name, open) VALUES ($name, TRUE) RETURNING *; })
+        sql!(db) { CREATE TABLE TBL_STAY (hut_id INT NOT NULL, guest TEXT NOT NULL); INSERT INTO TBL_STAY VALUES (1, 'Ann'); }
+        let rows = sql!(db) { SELECT *, 1 FROM mountain_hut JOIN TBL_STAY ON hut_id = id; }
+        println(f"{rows.len()} {rows[0].len()} {rows[0].col(6)} {db.error()}")
+    }
+    println(sql! { SELECT hut_id FROM TBL_STAY UNION SELECT h."order" FROM mountain_hut h; }.to_str())
+}
+"""
+    want = "2 Reed 8 false no price\n1 Falcon 7 true 34.5\n1 Falcon 7 true 34.5\n3 Larch 0 true no price\n1 8 Ann \nSELECT hut_id FROM TBL_STAY UNION SELECT h.[order] FROM mountain_hut h\n"
+    for alias, prefix in (("", ""), (" as h", "h.")):
+        r = run([s1_bin, "run", "--allow-unformatted", program("main.rama", main % (alias, prefix, prefix))], cwd=RAMA_DIR)
+        assert r.returncode == 0 and r.stdout == want, r.stdout + r.stderr
+    # `*` with joins: a shared column stands there once, and no value moves to another column
+    r = run([s1_bin, "run", "--allow-unformatted", program("stars.rama", """use ext/sqlite@0.1.0
+
+struct Missing
+@sql.Table struct Hut { id: i64, name: str, area: str }
+@sql.Table struct Stay { id: i64, guest: str | Missing }
+@sql.Table struct Both { id: i64, name: str, area: str, guest: str }
+
+fn show(rows: Vec<SqlRow>) {
+    for row in rows { println(row.cells.map(|c| f"{c}|").fold("", |a, b| f"{a}{b}")) }
+}
+
+fn main() {
+    with sqlite_open(":memory:") as db {
+        sql!(db) {
+            CREATE TABLE hut (area TEXT NOT NULL, name TEXT NOT NULL); ALTER TABLE hut ADD COLUMN id INT NOT NULL DEFAULT 0;
+            CREATE TABLE stay (guest TEXT, id INT NOT NULL DEFAULT 5);
+            CREATE TABLE both (guest TEXT NOT NULL, id INT NOT NULL, name TEXT NOT NULL, area TEXT NOT NULL);
+            INSERT INTO hut VALUES (1, 'Falcon', 'North'); INSERT INTO stay VALUES (1, 'Ann');
+            INSERT INTO both SELECT * FROM hut JOIN stay USING (id);
+        }
+        for b in sql!(db) { SELECT * FROM both; } { println(f"{b.id} {b.name} {b.area} {b.guest}") }
+        show(sql!(db) { SELECT * FROM hut NATURAL JOIN stay; })
+        show(sql!(db) { SELECT * FROM stay RIGHT JOIN hut USING (id) WHERE 1 = 1; })
+        show(sql!(db) { SELECT * FROM hut h JOIN (SELECT 7 AS n) q ON 1 = 1; })
+        show(sql!(db) { SELECT s.* FROM hut h LEFT JOIN stay s ON s.id = 99; })
+        show(sql!(db) { WITH q (id, name, area, guest) AS (SELECT * FROM hut JOIN stay USING (id)) SELECT guest, id FROM q; })
+        for h in sql!(db) { UPDATE hut AS h SET name = 'Reed' FROM stay WHERE stay.id = h.id RETURNING *; } { println(f"{h.id} {h.name} {h.area}") }
+        println(f"{sql!(db) { INSERT INTO stay DEFAULT VALUES; }} {sql!(db) { SELECT * FROM stay; }.len()} {db.error()}")
+        sql!(db) { ALTER TABLE stay DROP COLUMN guest; }
+        println(f"{sql!(db) { SELECT * FROM stay; }.len()} {db.error()}")
+    }
+}
+""")], cwd=RAMA_DIR)
+    want = "1 Falcon North Ann\n1|Falcon|North|Ann|\n1|Ann|Falcon|North|\n1|Falcon|North|7|\n||\nAnn|1|\n1 Reed North\n1 2 \n0 no such column: guest\n"
+    assert r.returncode == 0 and r.stdout == want, r.stdout + r.stderr
+    # Names that a database could read as something else
+    r = run([s1_bin, "run", "--allow-unformatted", program("names.rama", """use ext/postgres@0.1.0
+
+@sql.Table("TBL_HUT") struct Hut { id: i64, @sql.Column("PRICE_EUR") price: f64, user: str, rowNumber: i64 }
+
+fn main() {
+    for q in [sql! { SELECT * FROM "TBL_HUT"; }, sql! { INSERT INTO "TBL_HUT" VALUES (1, 2.0, 'a', 3); }, sql! { SELECT "H".*, user FROM TBL_HUT AS "H"; }] { println(q.to_str()) }
+}
+""")], cwd=RAMA_DIR)
+    want = """SELECT id, "PRICE_EUR", "user", rowNumber FROM "TBL_HUT"
+INSERT INTO "TBL_HUT" (id, "PRICE_EUR", "user", rowNumber) VALUES (1, 2.0, 'a', 3)
+SELECT "H".id, "H"."PRICE_EUR", "H"."user", "H".rowNumber, "user" FROM TBL_HUT AS "H"
+"""
+    assert r.returncode == 0 and r.stdout == want, r.stdout + r.stderr
+    # Two files that use each other, and a struct of the file itself before one with the same name from another
+    program("lodges.rama", "use ext/sqlite@0.1.0\nuse names_main\n@sql.Table struct Hut { name: str, id: str }\npub fn lodge() -> str = sql! { SELECT * FROM lodge; }.to_str()\n")
+    r = run([s1_bin, "run", "--allow-unformatted", program("names_main.rama", "use ext/sqlite@0.1.0\nuse lodges\n@sql.Table struct Hut { id: str, name: str }\n@sql.Table struct Lodge { id: i64 }\nfn main() { println(lodge()); println(sql! { SELECT * FROM hut; }.to_str()) }\n")], cwd=RAMA_DIR)
+    assert r.returncode == 0 and r.stdout == "SELECT id FROM lodge\nSELECT id, name FROM hut\n", r.stdout + r.stderr
+
+    hut = "@sql.Table struct Hut { id: i64, name: str }\n"
+    def query(sql): return f"fn q() -> SqlQuery = sql! {{ {sql} }}\n"
+    rejected = [
+        ("@sql.Tabel struct Hut { id: i64 }", "there is no annotation `@sql.Tabel`; the extensions of this file have `@sql.Table`, `@sql.Column`"),
+        ("@Table struct Hut { id: i64 }", "there is no annotation `@Table`"),
+        ("@web.Page struct Hut { id: i64 }", "there is no annotation `@web.Page`"),
+        ("@sql.Table(1) struct Hut { id: i64 }", "`name` of `@sql.Table` is `str`, not `i64`"),
+        ('@sql.Table("a", "b") struct Hut { id: i64 }', "`@sql.Table` takes one value"),
+        ("@sql.Table(name) struct Hut { id: i64 }", "must be written out"),
+        ("@sql.Table struct Hut { @sql.Column id: i64 }", "`@sql.Column` needs a value for `name: str`"),
+        ('@sql.Table @sql.Table("x") struct Hut { id: i64 }', "`@sql.Table` stands here twice"),
+        ("struct X\nimpl X { @sql.Table fn f() { } }\nstruct Y { id: i64 }", "stands before a struct, an enum, or one of"),
+        ("@sql.Tabel struct Hut { id: i64 }\n" + query("SELECT id FROM hut;"), "there is no annotation `@sql.Tabel`"),
+        ('@sql.Table("") struct Hut { id: i64 }', "cannot be the name of a table"),
+        ('@sql.Table struct Hut {\n    id: i64,\n    @sql.Column("a;b") no: i64\n}', "mistake.rama:4: error[annotation]: `no` has the column name `a;b`"),
+        ("@sql.Table struct Hut { @sql.Table id: i64 }", "which stands before a struct"),
+        ('@sql.Column("x") struct Hut { id: i64 }', "stands before a field"),
+        (hut + query("SELECT * FROM hut JOIN (SELECT 1 AS id, 2) AS q USING (id);"), "has no name: give it one with `AS`"),
+        ("@sql.Table fn f() { }", "stands before a struct, an enum, or one of"),
+        ("@sql.Table enum E { A, B }", "stands before a struct or one of its fields"),
+        ('struct Hut { @sql.Column("X") id: i64 }', "`Hut` has `@sql.Column` and needs `@sql.Table` too"),
+        ("@sql.Table struct Hut { id: i64, list: Vec<i64> }", "`list` of `Hut` is `Vec<i64>`"),
+        ("@sql.Table struct Hut", "`Hut` has no fields"),
+        ('@sql.Table struct Hut { @sql.Column("ID") no: i64, id: i64 }', "two fields for the column `id`"),
+        (hut + query("SELECT nope FROM hut;"), "there is no column `nope` here; there are id, name"),
+        (hut + query("SELECT id FROM lodge;"), "the structs here have `hut`, as in `@sql.Table struct Lodge"),
+        (query("SELECT id FROM mountain_hut;"), "a table needs a struct, as in `@sql.Table struct MountainHut"),
+        (hut + '@sql.Table("HUT") struct Name { name: str }\n' + query("SELECT id FROM hut;"), "are both the table `hut`"),
+        (hut + query("CREATE TABLE hut (id INT NOT NULL);"), "`Hut` has `name`, and the new table `hut` has no such column"),
+        (hut + query("CREATE TABLE hut (id INTEGER PRIMARY KEY, name TEXT);"), "`name` can be NULL in the new table `hut`, and `Hut` always has a value"),
+        (hut + query("CREATE TABLE hut (id INT PRIMARY KEY, name TEXT NOT NULL);"), "`id` can be NULL in the new table `hut`"), # only in SQLite
+        (hut + query("CREATE TABLE hut (id INT NOT NULL, name REAL);"), "`name` is TEXT in `Hut`, and REAL in the new table"),
+        (hut + query("schema hut (id INT);"), "`schema` is no longer needed"),
+    ]
+    for text, want in [(hut + query("SELECT id FROM hut;"), None)] + rejected:
+        r = run([s1_bin, "check", "--allow-unformatted", program("mistake.rama", f"use ext/sqlite@0.1.0\n{text}\nfn main() {{ }}\n")], cwd=RAMA_DIR)
+        if want is None: assert r.returncode == 0, r.stdout + r.stderr
+        else: assert r.returncode != 0 and want in r.stdout + r.stderr, f"{text}: {r.stdout}{r.stderr}"
+    ok(f"annotations: structs as tables of sql!, also from other files, and {len(rejected)} mistakes")
+
+
 def run_sql_tests(s1_bin, td):
     """The SQL that `ext/sqlite` and `ext/sql` accept, what they write for a database, and their errors."""
-    head = "schema hut (id INT, name TEXT NOT NULL, price REAL); schema stay (hut_id INT, guest TEXT, since DATE); "
+    tables = "@sql.Table struct Hut { id: i64, name: str, price: f64 }\n@sql.Table struct Stay { hut_id: i64, guest: str, since: str }\n\n"
     path = os.path.join(td, "sql_block.rama")
     def program(ext, queries):
-        fns = "".join(f"fn q{i}(id: i64, who: str, p: f64, ok: bool) -> SqlQuery {{\n    return sql! {{ {head}{q} }}\n}}\n\n" for i, q in enumerate(queries))
+        fns = "".join(f"fn q{i}(id: i64, who: str, p: f64, ok: bool) -> SqlQuery {{\n    return sql! {{ {q} }}\n}}\n\n" for i, q in enumerate(queries))
         calls = "".join(f"    println(q{i}(1, \"a\", 1.5, true).to_str())\n" for i in range(len(queries)))
-        with open(path, "w") as f: f.write(f"use ext/{ext}@0.1.0\n\n{fns}fn main() {{\n{calls}}}\n")
+        with open(path, "w") as f: f.write(f"use ext/{ext}@0.1.0\n\n{tables}{fns}fn main() {{\n{calls}}}\n")
         return path
     accepted = [
         'SELECT * FROM hut',
@@ -2900,16 +3057,17 @@ def run_sql_tests(s1_bin, td):
     want = []
     for q in accepted: # only the values, comments, and line ends change
         n = iter(range(1, 9))
-        want.append(re.sub(r"\$\w+", lambda _: f"?{next(n)}", q.replace("-- a comment\n ", "")).replace("; ", ";\n"))
+        want.append(re.sub(r"\$\w+", lambda _: f"?{next(n)}", q.replace("-- a comment\n ", "")).replace("; ", ";\n")
+                    .replace("SELECT * FROM hut", "SELECT id, name, price FROM hut").replace("h.*", "h.id, h.name, h.price").replace('"name"', "[name]").replace("INTO hut SELECT", "INTO hut (id, name, price) SELECT"))
     assert r.returncode == 0 and r.stdout == "\n".join(want) + "\n", r.stdout + r.stderr
     rejected = [
         ('SELECT nope FROM hut', 'there is no column `nope` here; there are id, name, price'),
-        ('SELECT name FROM huts', 'there is no table `huts`'),
+        ('SELECT name FROM huts', 'there is no table `huts`; the structs here have `hut`, `stay`'),
         ('SELECT name FROM hut WHERE id = $who:TEXT', '`id` is INT, and `$who:TEXT` is TEXT'),
         ("SELECT name FROM hut WHERE price = 'x'", "`price` is REAL, and `'x'` is TEXT"),
         ('SELECT id FROM hut JOIN stay ON hut_id = guest', '`hut_id` is INT, and `guest` is TEXT'),
         ('SELECT name FROM hut a JOIN hut b ON a.id = b.id', '`a` and `b` both have a column `name`'),
-        ('INSERT INTO hut (id) VALUES (1)', '`name` of `hut` is `NOT NULL`'),
+        ('CREATE TABLE z (a INT, b TEXT NOT NULL); INSERT INTO z (a) VALUES (1)', '`b` of `z` is `NOT NULL`'),
         ('INSERT INTO hut (id, name) VALUES (1)', 'gets 2 values here (id, name), and this row has 1'),
         ("INSERT INTO hut (id, name) VALUES ('a', 'b')", "`id` is INT, and `'a'` is TEXT"),
         ('UPDATE hut SET nope = 1', '`hut` has no column `nope`; it has id, name, price'),
@@ -2950,8 +3108,10 @@ def run_sql_tests(s1_bin, td):
     # One query, written for databases with other parameters, quotes, and limits
     with open(path, "w") as f: f.write("""use ext/sql@0.1.0
 
+@sql.Table
+struct Hut { name: str, order: i64, area: str }
+
 fn page(area: str, count: i64, skip: i64) -> SqlQuery = sql! {
-    schema hut (name TEXT, "order" INT, area TEXT);
     SELECT name FROM hut WHERE area = $area ORDER BY "order" LIMIT $count OFFSET $skip;
 }
 
@@ -3015,7 +3175,7 @@ def run_postgres_tests(s1_bin, td):
     if os.environ.get("RAMA_TEST_POSTGRES"): # a real server, as in postgres://user:password@127.0.0.1:5432/db
         r = run([program, os.environ["RAMA_TEST_POSTGRES"]], cwd=RAMA_DIR)
         assert r.returncode == 0, r.stdout + r.stderr
-    head = "schema hut (id INT, name TEXT NOT NULL, price NUMERIC, open BOOL, seen TIMESTAMPTZ, info JSONB, tags TEXT[]); schema stay (hut_id INT, guest TEXT, since DATE); "
+    tables = "struct Missing\n@sql.Table struct Hut { id: i64, name: str, price: f64, open: bool, seen: str | Missing, info: str | Missing }\n@sql.Table struct Stay { hut_id: i64, guest: str, since: str }\n\n"
     path = os.path.join(td, "pg_sql.rama")
     accepted = [ # PostgreSQL 18 ran all of these
         'SELECT * FROM hut',
@@ -3038,7 +3198,7 @@ def run_postgres_tests(s1_bin, td):
         'TRUNCATE hut',
         "CREATE TABLE z (a INT GENERATED ALWAYS AS IDENTITY PRIMARY KEY, b UUID NOT NULL DEFAULT gen_random_uuid(), c VARCHAR(20), d TIMESTAMP WITH TIME ZONE); INSERT INTO z (c) VALUES ('q') RETURNING a, c",
         'SELECT CAST($who AS DATE), $id:INT::TEXT, GREATEST(price, $p) FROM hut',
-        "SELECT name FROM hut WHERE 'a' = ANY(tags)",
+        "CREATE TABLE y (name TEXT, seen TIMESTAMPTZ, tags TEXT[]); SELECT name FROM y WHERE 'a' = ANY(tags) AND seen > NOW()",
         'SELECT name FROM hut WHERE price BETWEEN $id AND $p',
         'SELECT n FROM UNNEST(ARRAY[1, 2]) AS t (n)',
         'SELECT SUM(price) OVER w FROM hut WINDOW w AS (ORDER BY id)',
@@ -3055,8 +3215,8 @@ def run_postgres_tests(s1_bin, td):
         'SELECT SPLIT_PART(name, $who:TEXT, $id:INT), CHR($id:INT), ROUND(price, $id), LPAD(name, $id, $who:TEXT) FROM hut',
     ]
     def check(queries):
-        fns = "".join(f"fn q{i}(id: i64, who: str, p: f64, ok: bool, ids: Vec<i64>, names: Vec<str>) -> SqlQuery {{\n    return sql! {{ {head}{q} }}\n}}\n\n" for i, q in enumerate(queries))
-        with open(path, "w") as f: f.write(f"use ext/postgres@0.1.0\n\n{fns}fn main() {{ }}\n")
+        fns = "".join(f"fn q{i}(id: i64, who: str, p: f64, ok: bool, ids: Vec<i64>, names: Vec<str>) -> SqlQuery {{\n    return sql! {{ {q} }}\n}}\n\n" for i, q in enumerate(queries))
+        with open(path, "w") as f: f.write(f"use ext/postgres@0.1.0\n\n{tables}{fns}fn main() {{ }}\n")
         return run([s1_bin, "check", "--allow-unformatted", path], cwd=RAMA_DIR)
     r = check(accepted)
     assert r.returncode == 0, r.stdout + r.stderr
@@ -3165,11 +3325,14 @@ fn main() {
         with open(program, "w") as f: f.write("""use ext/sqlite@0.1.0
 use std/sync
 
+@sql.Table
+struct T { a: i64, b: str }
+
 fn work(k: i64) -> i64 {
     with sqlite_open(":memory:") as db {
-        sql!(db) { CREATE TABLE t (a INT, b TEXT); }
-        for i in 0..500 { sql!(db) { schema t (a INT, b TEXT); INSERT INTO t VALUES ($(i * k), 'x'); } }
-        return sql!(db) { schema t (a INT, b TEXT); SELECT SUM(a), POWER(2, 0.5) FROM t; }[0].col(0).to_int()
+        sql!(db) { CREATE TABLE t (a INT NOT NULL, b TEXT NOT NULL); }
+        for i in 0..500 { sql!(db) { INSERT INTO t VALUES ($(i * k), 'x'); } }
+        return sql!(db) { SELECT SUM(a), POWER(2, 0.5) FROM t; }[0].col(0).to_int()
     }
 }
 
@@ -4236,6 +4399,281 @@ fn main() {
         r = run([s1_bin, "check", "--allow-unformatted", path], cwd="/")
         assert r.returncode != 0 and want in r.stdout + r.stderr, f"{code}: {r.stdout}{r.stderr}"
     ok(f"clj! with every form of Clojure it knows, and {len(mistakes)} mistakes")
+
+
+DATA_NOTES = r"""use ext/json@0.1.0 as json
+use money as m
+
+struct Missing
+
+@data.Names("camelCase")
+struct Hut {
+    id: i64,
+    @data.Name("PRICE_EUR") @data.Convert(m.to_text, m.from_text) price: i64,
+    @data.Alias("title") hut_name: str,
+    @data.OmitEmpty tags: Vec<str>,
+    @data.OmitEmpty stars: i64 = 3,
+    @data.OmitEmpty is_open: bool,
+    @data.Skip password: str,
+    @data.Flatten place: Place,
+    guide: str | Missing,
+    @data.OmitEmpty height: f64 | Missing,
+    @data.OmitEmpty area: Place = Place { lat: 1.0, lon: 2.0 },
+    @data.OmitEmpty @data.Convert(m.to_text, m.from_text) fee: i64 | Missing
+}
+impl json.Data for Hut
+
+struct Place { lat: f64, @data.Name("long") lon: f64 }
+impl json.Data for Place
+
+@data.Tag("type") @data.Names("snake_case")
+enum Shape { Nothing, Circle(Round), @data.Name("box") BigBox(Size) }
+impl json.Data for Shape
+struct Round { r: f64 }
+impl json.Data for Round
+@data.Strict struct Size { w: i64, h: i64 }
+impl json.Data for Size
+
+@data.Tag("kind", "value")
+enum Event { Left, Came(str), Moved(i64, i64) }
+impl json.Data for Event
+
+@data.Names("SCREAMING_SNAKE_CASE")
+enum State { Open, @data.Alias("SHUT") ClosedForWinter, Other(i64) }
+impl json.Data for State
+
+@data.OmitEmpty struct Small { a: str, b: i64, c: Vec<i64>, d: f64, e: bool, s: State }
+impl json.Data for Small
+
+fn hut(text: str) {
+    let h = json.read<Hut>(text)
+    if h is_a json.DataError { println(h.message()); return }
+    println(f"{h.id} {h.price} {h.hut_name} {h.tags.len()} {h.stars} {h.is_open} [{h.password}] {h.place.lon} {h.guide is_a Missing} {h.height is_a Missing} {h.area.lat} {h.fee is_a Missing}")
+    println(json.write(h))
+}
+fn shapes(text: str) { let s = json.read<Vec<Shape>>(text); println(if s is_a json.DataError { s.message() } else { json.write(s) }) }
+fn events(text: str) { let s = json.read<Vec<Event>>(text); println(if s is_a json.DataError { s.message() } else { json.write(s) }) }
+fn states(text: str) { let s = json.read<Vec<State>>(text); println(if s is_a json.DataError { s.message() } else { json.write(s) }) }
+
+fn main() {
+    println(json.write(Hut { id: 1, price: 3450, hut_name: "Falcon", tags: [], is_open: false, password: "secret", place: Place { lat: 47.5, lon: 11.0 }, guide: Missing, height: Missing, fee: Missing }))
+    println(json.write(Hut { id: 1, price: 3450, hut_name: "Falcon", tags: ["a"], stars: 0, is_open: true, password: "secret", place: Place { lat: 47.5, lon: 11.0 }, guide: "Ann", height: 2.5, area: Place { lat: 1.0, lon: 3.0 }, fee: 5 }))
+    hut("{\"id\": 2, \"PRICE_EUR\": \"12.05 EUR\", \"title\": \"Reed\", \"lat\": 1, \"long\": 2}")
+    hut("{\"id\": 2, \"PRICE_EUR\": \"12.05 EUR\", \"hutName\": \"Reed\", \"lat\": 1, \"long\": 2, \"guide\": \"Bo\", \"height\": 7, \"fee\": \"0.50 EUR\", \"area\": null, \"stars\": 0}")
+    hut("{\"id\": 2, \"PRICE_EUR\": \"12 USD\", \"hutName\": \"Reed\", \"lat\": 1, \"long\": 2}")
+    hut("{\"id\": 2, \"PRICE_EUR\": 5, \"hutName\": \"Reed\", \"lat\": 1, \"long\": 2}")
+    hut("{\"id\": 2, \"PRICE_EUR\": \"1.00 EUR\", \"title\": 4, \"lat\": 1, \"long\": 2}")
+    hut("{\"id\": 2, \"PRICE_EUR\": \"1.00 EUR\", \"title\": \"x\", \"lat\": 1, \"lon\": 2}")
+    println(json.write([Nothing, Circle(Round { r: 1.5 }), BigBox(Size { w: 1, h: 2 })]))
+    shapes("[{\"type\": \"nothing\"}, {\"r\": 2, \"type\": \"circle\"}, {\"type\": \"box\", \"w\": 1, \"h\": 2}]")
+    shapes("[{\"type\": \"box\", \"w\": 1, \"h\": 2, \"d\": 3}]")
+    shapes("[{\"type\": \"bax\"}]")
+    shapes("[{}]")
+    shapes("[4]")
+    println(json.write([Left, Came("Ann"), Moved(1, 2)]))
+    events("[{\"kind\": \"Left\"}, {\"kind\": \"Came\", \"value\": \"Bo\"}, {\"value\": [3, 4], \"kind\": \"Moved\"}]")
+    events("[{\"kind\": \"Moved\", \"value\": [3]}]")
+    events("[{\"kind\": \"Came\"}]")
+    states("[\"OPEN\", \"CLOSED_FOR_WINTER\", \"SHUT\", {\"OTHER\": 4}]")
+    states("[\"Open\"]")
+    println(json.write(Small { a: "", b: 0, c: [], d: 0.0, e: false, s: Open }))
+    let s = json.read<Small>("{\"s\": \"OPEN\"}")
+    if s is_a Small { println(f"[{s.a}] {s.b} {s.c.len()} {s.d} {s.e}") }
+}
+"""
+
+DATA_NOTES_MONEY = r"""pub struct PriceError { pub text: str }
+impl Error for PriceError { fn message(self) -> str = f"`{self.text}` is no price" }
+pub fn to_text(cents: i64) -> str = f"{cents / 100}.{cents % 100 / 10}{cents % 10} EUR"
+pub fn from_text(text: str) -> i64 | PriceError {
+    if !text.ends_with(" EUR") { return PriceError { text } }
+    return text.replace(".", "").to_int()
+}
+"""
+
+DATA_NOTES_WANT = r"""{"id":1,"PRICE_EUR":"34.50 EUR","hutName":"Falcon","lat":47.5,"long":11.0,"guide":null}
+{"id":1,"PRICE_EUR":"34.50 EUR","hutName":"Falcon","tags":["a"],"stars":0,"isOpen":true,"lat":47.5,"long":11.0,"guide":"Ann","height":2.5,"area":{"lat":1.0,"long":3.0},"fee":"0.05 EUR"}
+2 1205 Reed 0 3 false [] 2.0 true true 1.0 true
+{"id":2,"PRICE_EUR":"12.05 EUR","hutName":"Reed","lat":1.0,"long":2.0,"guide":null}
+2 1205 Reed 0 0 false [] 2.0 false false 1.0 false
+{"id":2,"PRICE_EUR":"12.05 EUR","hutName":"Reed","stars":0,"lat":1.0,"long":2.0,"guide":"Bo","height":7.0,"fee":"0.50 EUR"}
+PRICE_EUR: `12 USD` is no price
+PRICE_EUR: expected text, found 5
+title: expected text, found 4
+long: expected a number, found nothing
+[{"type":"nothing"},{"type":"circle","r":1.5},{"type":"box","w":1,"h":2}]
+[{"type":"nothing"},{"type":"circle","r":2.0},{"type":"box","w":1,"h":2}]
+[0].d: there is no field with this name
+[0].type: expected `nothing`, `circle` or `box`, found "bax"
+[0].type: expected `nothing`, `circle` or `box`, found nothing
+[0]: expected a record, found 4
+[{"kind":"Left"},{"kind":"Came","value":"Ann"},{"kind":"Moved","value":[1,2]}]
+[{"kind":"Left"},{"kind":"Came","value":"Bo"},{"kind":"Moved","value":[3,4]}]
+[0].Moved: expected 2 values, found 1
+[0].Came: this needs a value
+["OPEN","CLOSED_FOR_WINTER","CLOSED_FOR_WINTER",{"OTHER":4}]
+[0]: expected `OPEN`, `CLOSED_FOR_WINTER` or `OTHER`, found "Open"
+{"s":"OPEN"}
+[] 0 0 0.0 false
+"""
+
+# Null, missing fields, defaults, and converters with types of other files
+DATA_NOTES_MORE = {"more.rama": r"""use ext/json@0.1.0 as json
+use m as m
+use d as dd
+const v = 7
+const __r = 8
+struct Missing
+impl json.Data for m.Hut
+struct H { x: i64 | Missing = 3, @data.OmitEmpty y: i64 | Missing = 4, z: i64 = v, @data.Alias("old") k: i64 | Missing = 5 }
+impl json.Data for H
+struct K { @data.Convert(m.w, m.r) a: i64, @data.Convert(ww, rr) b: i64 | Missing, @data.Convert(ww, rr) c: i64 | Missing = 6 }
+fn ww(x: i64 | Missing) -> str = if x is_a Missing { "-" } else { f"{x}" }
+fn rr(x: str) -> i64 | Missing { if x == "-" { return Missing }; return x.to_int() }
+impl json.Data for K
+struct P { lat: i64 } impl json.Data for P
+struct F { a: i64, pub @data.Flatten p: P = P { lat: 9 } }
+impl json.Data for F
+@data.Tag("type", "value") enum E { Any(json.Value), Left }
+impl json.Data for E
+fn show(v: i64 | Missing) -> str = if v is_a Missing { "-" } else { f"{v}" }
+fn h(text: str) { let h = json.read<H>(text); if h is_a H { println(f"{show(h.x)} {show(h.y)} {h.z} {show(h.k)}") } else { println(h.message()) } }
+fn k(text: str) { let h = json.read<K>(text); if h is_a K { println(f"{h.a} {show(h.b)} {show(h.c)} {json.write(h)}") } else { println(h.message()) } }
+fn main() {
+    println(json.write(m.Hut { x: 3 }))
+    println(json.write(H { x: Missing, y: Missing, k: Missing }))
+    println(json.write(H { x: 1, y: 4, k: 2 }))
+    h("{\"x\":null,\"y\":null,\"old\":null}"); h("{}"); h("{\"k\":null,\"old\":3}")
+    println(json.write(K { a: 1, b: Missing, c: Missing }))
+    k("{\"a\":[{\"n\":5}],\"b\":\"-\"}"); k("{\"a\":[{\"n\":5}],\"b\":null,\"c\":null}"); k("{\"a\":[]}")
+    let f = json.read<F>("{\"a\": 1}"); if f is_a F { println(f"{f.p.lat}") }
+    println(json.write([Any(json.Null), Left]))
+    let e = json.read<Vec<E>>("[{\"type\":\"Any\",\"value\":null},{\"type\":\"Left\",\"value\":null},{\"type\":\"Left\"}]")
+    println(if e is_a json.DataError { e.message() } else { json.write(e) })
+    let e2 = json.read<E>("{\"type\":\"Left\",\"value\":5}")
+    println(if e2 is_a json.DataError { e2.message() } else { json.write(e2) })
+}
+""",
+    "m.rama": r"""use ext/json@0.1.0 as json
+use d as d
+pub struct PriceError { text: str }
+impl Error for PriceError { fn message(self) -> str = f"bad {self.text}" }
+pub struct Hut { @data.Convert(up, down) x: i64 }
+fn up(x: i64) -> str = f"{x}"
+fn down(x: str) -> i64 = x.to_int()
+pub fn w(x: i64) -> Vec<d.D> = [d.D { n: x }]
+pub fn r(x: Vec<d.D>) -> PriceError | i64 { if x.len() != 1 { return PriceError { text: "len" } }; return x[0].n }
+""",
+    "d.rama": r"""use ext/json@0.1.0 as json
+pub struct D { n: i64 }
+impl json.Data for D
+"""}
+
+DATA_NOTES_MORE_WANT = r"""{"x":"3"}
+{"x":null,"y":null,"z":7,"k":null}
+{"x":1,"z":7,"k":2}
+- - 7 -
+3 4 7 5
+3 4 7 -
+{"a":[{"n":1}],"b":"-","c":"-"}
+5 - 6 {"a":[{"n":5}],"b":"-","c":"6"}
+5 - - {"a":[{"n":5}],"b":"-","c":"-"}
+a: bad len
+9
+[{"type":"Any","value":null},{"type":"Left"}]
+[{"type":"Any","value":null},{"type":"Left"},{"type":"Left"}]
+Left: this takes no value
+"""
+
+DATA_NOTES_HEAD = 'struct Missing\nstruct Place { lat: f64 }\nimpl json.Data for Place\n'
+
+DATA_NOTES_MISTAKES = [
+    ('struct Hut { @data.Alias("") id: i64 }\nimpl json.Data for Hut',
+     'is empty'),
+    ('struct In { @data.Alias("title") name: str }\nimpl json.Data for In\nstruct Hut { title: str, @data.Flatten i: In }\nimpl json.Data for Hut',
+     '`title` is the name of two fields or variants'),
+    ('struct In { @data.Flatten p: Place }\nimpl json.Data for In\nstruct Hut { lat: i64, @data.Flatten i: In }\nimpl json.Data for Hut',
+     '`lat` is the name of two fields or variants'),
+    ('struct In { @data.Flatten p: Place }\nimpl json.Data for In\n@data.Tag("lat") enum E { One(In), Two }\nimpl json.Data for E',
+     '`In` has a field `lat`, which is also the name of the tag'),
+    ('struct P { lat: i64 }\nimpl json.Data for P { fn to_data(self) -> json.Value = json.Null; fn from_data(v: json.Value) -> P | json.DataError = P { lat: 1 } }\nstruct Hut { @data.Flatten p: P }\nimpl json.Data for Hut',
+     'write `impl Data for P` without `{ .. }`'),
+    ('struct Hut { @data.Flatten p: Place | Missing }\nimpl json.Data for Hut',
+     '`Place | Missing` is none'),
+    ('struct Hut { x: i64, @data.Flatten h: Hut }\nimpl json.Data for Hut',
+     '`Hut` contains `Hut` itself'),
+    ('fn a(x: str) -> str = x\nfn b(x: str) -> i64 = 1\nstruct Hut { @data.Convert(a, b) id: i64 }\nimpl json.Data for Hut',
+     '`a` takes `str`, and `id` is `i64`'),
+    ('fn a(x: i64) -> str = ""\nfn b(x: str) -> f64 = 1.0\nstruct Hut { @data.Convert(a, b) id: i64 }\nimpl json.Data for Hut',
+     '`b` returns `f64`, and `id` is `i64`'),
+    ('@data.Name("x") struct Hut { id: i64 }\nimpl json.Data for Hut',
+     '`@data.Name` cannot stand before a struct'),
+    ('struct Hut { @data.Name("x") id: i64 }',
+     '`@data.Name` needs the line `impl Data for Hut`'),
+    ('struct Hut { @data.Name("x") id: i64 }\nimpl json.Data for Hut { fn to_data(self) -> json.Value = json.Null; fn from_data(v: json.Value) -> Hut | json.DataError = Hut { id: 1 } }',
+     '`@data.Name` needs the line `impl Data for Hut`'),
+    ('struct Hut { @json.Name("x") id: i64 }\nimpl json.Data for Hut',
+     'there is no annotation `@json.Name`; the extensions of this file have `@data.Name`'),
+    ('struct Hut { @data.Name("x") id: i64, x: i64 }\nimpl json.Data for Hut',
+     '`x` is the name of two fields or variants'),
+    ('struct Hut { @data.Name("") id: i64 }\nimpl json.Data for Hut',
+     'is empty'),
+    ('struct Hut { @data.Alias("x") id: i64, x: i64 }\nimpl json.Data for Hut',
+     '`x` is the name of two fields or variants'),
+    ('struct Hut { lat: i64, @data.Flatten p: Place }\nimpl json.Data for Hut',
+     '`lat` is the name of two fields or variants'),
+    ('struct Hut { @data.Flatten p: i64 }\nimpl json.Data for Hut',
+     '`@data.Flatten` needs a struct, and `i64` is none'),
+    ('@data.Strict struct Hut { @data.Flatten p: Place }\nimpl json.Data for Hut',
+     'does not go together with `@data.Strict`'),
+    ('struct Hut { @data.Skip p: Place }\nimpl json.Data for Hut',
+     '`p` is `Place`, which has no empty value: give the field a default value'),
+    ('struct Hut { @data.Skip @data.Name("x") p: i64 }\nimpl json.Data for Hut',
+     '`@data.Name` cannot stand before a field with `@data.Skip`'),
+    ('@data.Names("CamelCase") struct Hut { id: i64 }\nimpl json.Data for Hut',
+     'not `CamelCase`'),
+    ('fn a(x: i64) -> str = "a"\nfn b(x: i64) -> i64 = x\nstruct Hut { @data.Convert(a, b) id: i64 }\nimpl json.Data for Hut',
+     '`a` returns `str`, and `b` takes `i64`'),
+    ('fn a(x: i64) -> str = "a"\nstruct Hut { @data.Convert(a, b) id: i64 }\nimpl json.Data for Hut',
+     'there is no function `b` for `@data.Convert`'),
+    ('fn a(x: i64, y: i64) -> str = "a"\nfn b(x: str) -> i64 = 1\nstruct Hut { @data.Convert(a, b) id: i64 }\nimpl json.Data for Hut',
+     '`a` converts a field, so it takes one value and returns one'),
+    ('struct Hut { @data.Convert("a", "b") id: i64 }\nimpl json.Data for Hut',
+     'is `Function`, not `str`'),
+    ('@data.Tag("type") enum Shape { Dot(i64) }\nimpl json.Data for Shape',
+     '`@data.Tag` needs a struct, and `i64` is none'),
+    ('@data.Tag("lat") enum Shape { Dot(Place) }\nimpl json.Data for Shape',
+     '`Place` has a field `lat`, which is also the name of the tag'),
+    ('@data.Tag("a", "a") enum Shape { Dot(Place) }\nimpl json.Data for Shape',
+     'and another one for its values'),
+    ('enum Shape { @data.Skip Dot }\nimpl json.Data for Shape',
+     '`@data.Skip` cannot stand before a variant'),
+]
+
+
+def run_data_annotation_tests(s1_bin, td):
+    """`@data.Name`, `@data.OmitEmpty`, and the others: written, read back, and refused where they mean nothing."""
+    folder = os.path.join(td, "data_notes"); os.makedirs(folder, exist_ok=True)
+    env = dict(os.environ, RAMA_HOME=RAMA_DIR)
+    for name, text in (("main.rama", DATA_NOTES), ("money.rama", DATA_NOTES_MONEY)):
+        with open(os.path.join(folder, name), "w") as f: f.write(text)
+    for opt in ("-O0", "-O2"):
+        r = run([s1_bin, "run", opt, "--allow-unformatted", os.path.join(folder, "main.rama")], env=env, timeout=30)
+        assert r.returncode == 0 and r.stdout == DATA_NOTES_WANT, f"{opt}: {r.stdout}{r.stderr}"
+    for name, text in DATA_NOTES_MORE.items():
+        with open(os.path.join(folder, name), "w") as f: f.write(text)
+    r = run([s1_bin, "run", "--allow-unformatted", os.path.join(folder, "more.rama")], env=env, timeout=30)
+    assert r.returncode == 0 and r.stdout == DATA_NOTES_MORE_WANT, r.stdout + r.stderr
+    with open(os.path.join(folder, "doc.rama"), "w") as f: f.write('use ext/json@0.1.0 as json\n\n/// A hut\n@data.Names("camelCase") pub struct Hut { id: i64 }\n\nimpl json.Data for Hut\n')
+    r = run([s1_bin, "doc", os.path.join(folder, "doc.rama")], env=env, timeout=30)
+    assert "struct Hut" in r.stdout and "A hut" in r.stdout, r.stdout + r.stderr
+    for body, part in DATA_NOTES_MISTAKES:
+        bad = os.path.join(folder, "bad.rama")
+        with open(bad, "w") as f: f.write("use ext/json@0.1.0 as json\n" + DATA_NOTES_HEAD + body + "\n")
+        r = run([s1_bin, "check", "--allow-unformatted", bad], env=env, timeout=30)
+        assert r.returncode != 0 and "error[annotation" in r.stdout + r.stderr or "unknown_annotation" in r.stderr, f"{body}: {r.stdout}{r.stderr}"
+        assert part in r.stdout + r.stderr, f"{body}: {r.stdout}{r.stderr}"
+    ok(f"annotations of data: names, empty fields, converters, tags, and {len(DATA_NOTES_MISTAKES)} mistakes")
 
 
 def run_data_and_json_tests(s1_bin, td):
@@ -6274,6 +6712,8 @@ def main():
             "zed/extension.toml",
             "zed/languages/rama/highlights.scm",
             "nvim/ftdetect/rama.lua",
+            "nvim/lsp/rama.lua",
+            "sublime/Rama.tmLanguage",
             "emacs/rama-mode.el",
         ):
             g1 = open(os.path.join(ed_tmp, rel)).read()
@@ -6281,6 +6721,7 @@ def main():
             assert g1 == g2, f"editors/{rel} drifted from tools/syntax_gen.rama"
         tm_parsed = json.load(open(os.path.join(ed_tmp, "textmate/rama.tmLanguage.json")))
         tm_raw = json.dumps(tm_parsed)
+        with open(os.path.join(ed_tmp, "sublime/Rama.tmLanguage"), "rb") as f: assert plistlib.load(f)["scopeName"] == "source.rama"
         assert "\\u0008" not in tm_raw and "\x08" not in open(os.path.join(ed_tmp, "emacs/rama-mode.el")).read(), "backspace escape bug in generated syntax files!"
         ok("tools/syntax_gen.rama generates deterministic Tree-sitter, TextMate, Zed, Neovim, Emacs with 0 drift and valid escapes")
 
@@ -6422,6 +6863,7 @@ def main():
                     doc_srv.kill()
 
         run_lsp_tests(b2, td)
+        run_lsp_question_tests(b2)
         run_rune_example_tests(b2, td)
         run_rune_gpu_tests(b2, td)
 
@@ -6742,10 +7184,12 @@ def main():
         run_name_and_type_review_tests(s1_bin, td)
         run_fresh_extension_tests(s1_bin, td)
         run_data_and_json_tests(s1_bin, td)
+        run_data_annotation_tests(s1_bin, td)
         run_clj_tests(s1_bin, td)
         run_type_constant_tests(s1_bin, td)
         run_escape_tests(s1_bin, td)
         run_name_check_tests(s1_bin, td)
+        run_annotation_tests(s1_bin, td)
         run_sql_tests(s1_bin, td)
         run_postgres_tests(s1_bin, td)
         run_hash_tests(s1_bin, td)
@@ -9900,15 +10344,15 @@ fn main() {
             assert rpv.returncode == 0, rpv.stderr
             rpv = run([pv_bin], cwd=RAMA_DIR)
             assert rpv.returncode == 0 and "packed vec ok" in rpv.stdout, rpv.stdout + rpv.stderr
-        sql3 = 'use ext/sqlite@0.1.0\nfn bad(db: SqliteDb, who: str) -> i64 {\n    return %s\n}\nfn main() {}'
+        sql3 = 'use ext/sqlite@0.1.0\n@sql.Table struct T { id: i64, n: str }\nfn bad(db: SqliteDb, who: str) -> i64 {\n    return %s\n}\nfn main() {}'
         for nm, blk, want in [
-            ("type", "sql!(db) { schema t (id INT, n TEXT); DELETE FROM t WHERE id = $who:TEXT; }", "`id` is INT, and `$who:TEXT` is TEXT"),
-            ("set_type", "sql!(db) { schema t (id INT, n TEXT); UPDATE t SET id = $who:TEXT; }", "`id` is INT, and `$who:TEXT` is TEXT"),
-            ("set_column", "sql!(db) { schema t (id INT); UPDATE t SET nope = 1; }", "column `nope`"),
+            ("type", "sql!(db) { DELETE FROM t WHERE id = $who:TEXT; }", "`id` is INT, and `$who:TEXT` is TEXT"),
+            ("set_type", "sql!(db) { UPDATE t SET id = $who:TEXT; }", "`id` is INT, and `$who:TEXT` is TEXT"),
+            ("set_column", "sql!(db) { UPDATE t SET nope = 1; }", "column `nope`"),
             ("begin", "sql!(db) { BEGIN; }", "with db.begin() as tx"),
-            ("select_last", "sql!(db) { schema t (id INT); SELECT id FROM t; DELETE FROM t; }", "must be the last one"),
+            ("select_last", "sql!(db) { SELECT id FROM t; DELETE FROM t; }", "must be the last one"),
             ("no_db", "sql!() { DROP TABLE t; }", "need a database"),
-            ("value_type", "sql! { schema t (id INT); SELECT nope FROM t; }", "column `nope`"),
+            ("value_type", "sql! { SELECT nope FROM t; }", "column `nope`"),
         ]:
             check_negative(f"sql3_{nm}_{label}", sql3 % blk, want, compiler=comp)
         # `Vec<u8>` is the only spelling; `Bytes` names its implementation inside the prelude

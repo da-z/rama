@@ -1,9 +1,9 @@
 ---
 name: rama
-description: Idiomatic Rama programming language reference (0.1.10), compiler CLI and targets, memory safety and effects, standard library modules, OpenCode oc-2 web UI shell, AVX2+FMA SIMD and Blackwell f32 PTX builtins, 51-package verified scientific suite, versioned extensions, dependent proofs, and testing workflow. Use whenever writing, reviewing, proving, testing, or formatting `.rama` files.
+description: Idiomatic Rama programming language reference (0.1.11), compiler CLI and targets, memory safety and effects, standard library modules, OpenCode oc-2 web UI shell, AVX2+FMA SIMD and Blackwell f32 PTX builtins, 51-package verified scientific suite, versioned extensions, dependent proofs, and testing workflow. Use whenever writing, reviewing, proving, testing, or formatting `.rama` files.
 ---
 
-# Rama language skill (0.1.10)
+# Rama language skill (0.1.11)
 
 Rama is a minimal-core, self-hosting, memory-safe, formally verified systems and scientific programming language. It compiles directly to native machine code without an external assembler, linker, or C compiler in the build loop. Keep this skill updated in lockstep whenever syntax, compiler flags, targets, standard library modules, or extensions change.
 
@@ -13,7 +13,7 @@ Rama runs on Linux x86-64. The compiler is part of the repository, so nothing ha
 
 ```sh
 git clone --depth 1 https://github.com/da-z/rama ~/.rama
-mkdir -p ~/.local/bin && ln -s ~/.rama/stage1/rama ~/.local/bin/rama   # ~/.local/bin must be in PATH
+mkdir -p ~/.local/bin && ln -sf ~/.rama/stage1/rama ~/.local/bin/rama   # ~/.local/bin must be in PATH
 rama new hello && cd hello && rama check && rama test && rama run
 ```
 
@@ -33,7 +33,7 @@ The commands below start with `./stage1/rama`, for work inside the repository of
 ./stage1/rama build -O2 app.rama -o app              # compile native x86-64 ELF64 binary
 ./stage1/rama build --incremental app.rama -o app    # content-addressed ELF slot patching
 ./stage1/rama run app.rama -- arg1 arg2              # compile and execute immediately
-./stage1/rama -e 'println(2 + 2)'                    # evaluate a one-line expression
+./stage1/rama -e '2 + 2'                             # show the value of an expression
 ./stage1/rama check app.rama                         # format, sema, and proof check
 ./stage1/rama test app.rama --seed 42 --json         # run tests, tables, and shrinking fuzzers
 ./stage1/rama profile app.rama -- arg1               # time by function, line, and call; waiting; memory; GPU kernels and memory
@@ -42,6 +42,7 @@ The commands below start with `./stage1/rama`, for work inside the repository of
 ./stage1/rama profile -o report.html app.rama        # the same as a page (flame graph, time line, source), or -o report.json; --cpu, --memory, --gpu, --rate N
 ./stage1/rama prove spec/memory_safety.rama          # strict proof check (0 axioms, 0 holes)
 ./stage1/rama prove file.rama --emit-cert=out.ramacert # emit self-contained proof certificate
+./stage1/rama lsp                                    # language server for editors; setup in the book, chapter 1.4
 ./stage1/rama doc spec/rama_spec.rama                # render literate spec (or ext/flow, ext/atelier, --serve --port 8080)
 ./stage1/rama run tools/spec_fuzz.rama -- --strict-lint spec.rama
 ./stage1/rama run tools/rama_core.rama -- out.ramacert # independent zero-tactic certificate verifier
@@ -178,7 +179,7 @@ Import standard modules with `use std/name` (`std/prelude.rama` loads automatica
 | `std/gpu.rama` | Runs `@gpu fn` kernels on NVIDIA GPUs through the driver (`libcuda.so.1`), without C: `Gpu.open`, `load(#gpu_code())`, `kernel(name)`, `queue.run`, recorded graphs (`record`, `finish`, `replay`), copies between host and GPU memory (`queue.write`, `queue.read`, `queue.copy`), pinned host memory |
 | `std/linalg.rama` | Row-major `Mat` over packed `Vec<f64>` (`zeros`, `eye`, `add`, `scale`, `transpose`, `matmul`, `matvec`, `frobenius`, `solve_linear`) with 13 proofs |
 | `std/df.rama` | Columnar SoA `DataFrame` (`add_col`, `col`, `sum`, `mean`, `min_val`, `max_val`, `filter_gt`) with 9 proofs |
-| `std/data.rama` | `proto Data`, `Value` (`Null`, `Bool`, `Number`, `Text`, `List`, `Record`), `DataError`: one description of a type for JSON and other formats |
+| `std/data.rama` | `proto Data`, `Value` (`Null`, `Bool`, `Number`, `Text`, `List`, `Record`), `DataError`, and `@data` annotations (`Name`, `Names`, `Alias`, `OmitEmpty`, `Skip`, `Flatten`, `Convert`, `Strict`, `Tag`) for JSON and other formats |
 | `std/float.rama` | `f64_read(text) -> f64 \| NotANumber`, exact. `f"{x}"` writes the shortest exact text of an `f64` (`0.1`, `5.0`, `1e+300`), `f"{x:.2}"` two digits after the point, and `text.to_float()` reads a number from the start of a text. Loaded without `use` |
 | `std/clock.rama` | `Clock` proto with `SystemClock` and deterministic `MockClock` |
 | `std/cli.rama` | Command-line flag parsing, `.env` loading, and `Result`-based validation |
@@ -318,12 +319,12 @@ Extensions live under `ext/<name>/<semver>/ext.rama` and are scoped to the impor
 ```rama
 use ext/atelier@0.1.0       // declarative vector graphics & Bezier path DSL (canvas, paper ->, palette, layer, path { M .. -- ~ -- cycle }, #hex@op%, deg, polar)
 use ext/flow@0.1.0          // zero-alloc CPS stream fusion, Clojure Reducers `par N [chunk C]` / `fold(..., combine=...)` / `monoid` / order-preserving `foldcat` / `remove` / short-circuiting `take`/`drop`/`take_while`, and event-sourced `depot -> state -> on -> derive -> replay` services
-use ext/json@0.1.0 as json  // json! with Rama values, jq!, json.write(x), json.read<T>(text), json.parse(text); values: v.get("name"), v.at(0), v.items(), v.text_or(""), v.int_or(0); see `impl json.Data for T`
+use ext/json@0.1.0 as json  // json! with Rama values, jq!, json.write(x), json.read<T>(text), json.parse(text); `impl json.Data for T` (no body) supports `T | Missing` (`null` or absent reads as `Missing`) and `@data` annotations (`Name`, `Names`, `Alias`, `OmitEmpty`, `Skip`, `Flatten`, `Convert`, `Strict`, `Tag`); values: v.get("name"), v.at(0), v.items(), v.text_or(""), v.int_or(0)
 use ext/xml@0.1.0           // quasi-quoted xml!, xml_str!, xml_query! with {expr} auto-escaping, {!raw}, {?cond => val}, fragments
 use ext/html@0.1.0          // checked, auto-escaped HTML: html! { <ul>{for x in xs { <li>{x}</li> }}</ul> }, html_into!(out) { .. }
 use ext/haml@0.1.0          // the same as an outline in the style of Ruby's Haml: haml! { .. }
 use ext/pug@0.1.0           // the same in the style of Pug: pug! { .. }
-use ext/sqlite@0.1.0        // typed, atomic sql!(db) { ... } blocks for SQLite, with joins, subqueries, `WITH`, `RETURNING`; `$name`, `$a.b[0]`, `$(expr)` take their type from the column (`$x:INT` where no column shows it); `with db.begin() as tx { ...; return tx.commit() }` rolls back otherwise; `sql! { ... }` without a database returns a `SqlQuery` to run later with `db.query(q)` / `db.exec(q)` or print with `q.to_str()`. `use ext/sql@0.1.0` instead for `fn f<D: SqlDb>(db: D)` that runs on any database
+use ext/sqlite@0.1.0        // typed, atomic sql!(db) { ... } blocks for SQLite; mark tables once with `@sql.Table` (prefix stays `@sql.`; optional `@sql.Table("NAME")`, `@sql.Column("COL")`, `T | Missing` for NULL; `CREATE TABLE` must agree on NULL, and in SQLite only `INTEGER PRIMARY KEY` is non-null); `SELECT *` / `RETURNING *` return `Vec<T>` (except nullable join sides; `T.from_rows(db.query(q))` for `SqlQuery`); `$name`, `$a.b[0]`, `$(expr)` take their type from the column (`$x:INT` where no column shows it); `with db.begin() as tx { ...; return tx.commit() }` rolls back otherwise; `sql! { ... }` returns a `SqlQuery`. `use ext/sql@0.1.0` for `fn f<D: SqlDb>(db: D)` on any database
 use ext/postgres@0.1.0      // the same for PostgreSQL: `with postgres_open("postgres://user:password@host:5432/db") as db { .. }`; `= ANY($ids)` takes a `Vec`, `db.code` is the SQLSTATE; TLS and DNS are missing
 use ext/clj@0.1.0          // Clojure: clj! { (defn f ^str [^str name n] ..) }, let, cond, loop/recur, ->>, map/filter/reduce, (:field x), (.method x); (ns shop.prices (:require [shop.shapes :as s])) is `impl shop_prices { .. }`
 use ext/ml@0.1.0            // OCaml in `ml! { .. }`: `let`, `type`, `match .. with`, `|>`; types are hints, without one a value is `int`
@@ -333,7 +334,7 @@ Additional domain modules live under `ext/quantum/` (quantum circuit simulator, 
 
 Each versioned extension splits by visibility into three layers:
 1. Formal proofs (`inductive`, `total fn`, `proof`), verified with zero axioms and zero holes before hooks execute.
-2. Compile-time hooks (`pub comptime fn`): `ext_version() -> str`, `ext_dsl_name() -> str`, `ext_dsl(name: str, body: str) -> str`, and `ext_check(src: str) -> str`. Return `"ERR:<message>\n"` from `ext_dsl` or `"ERR:<line>:<code>:<message>\n"` from `ext_check` to raise a compile error.
+2. Compile-time hooks (`pub comptime fn`): `ext_version() -> str`, `ext_dsl_name() -> str`, `ext_dsl(name: str, body: str, types: Vec<TypeDecl>) -> str` (`types` optional), `ext_type(t: TypeDecl) -> str` (for `std/annotation` structs), and `ext_check(src: str) -> str`. Return `"ERR:<message>\n"` from `ext_dsl` or `ext_type`, or `"ERR:<line>:<code>:<message>\n"` from `ext_check`, to raise a compile error.
 3. Optional runtime library API (`pub fn`, `struct`, `enum` without `comptime`), imported once into callers while private helpers stay compile-time-only. Code that `ext_dsl` returns calls the runtime functions as `__ext.name(...)`, which works for every way a file can import the extension.
 
 ## Dependent proofs, mutation fuzzing, and `rama-core`

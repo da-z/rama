@@ -5,6 +5,15 @@
 use ext/sql@0.1.0 as any
 use ext/sqlite@0.1.0
 
+@sql.Table
+struct Account { id: i64, owner: str, balance: i64 }
+
+@sql.Table
+struct Album { id: i64, title: str }
+
+@sql.Table
+struct T { a: i64 }
+
 /// A driver that only records what it was asked to run.
 struct Recorder {
     log: Vec<str>
@@ -32,7 +41,6 @@ fn setup(db: SqliteDb) -> i64 {
 
 fn balances(db: SqliteDb) -> str {
     let rows = sql!(db) {
-        schema account (id INT, owner TEXT, balance INT);
         SELECT balance FROM account ORDER BY id;
     }
     let out: Vec<u8> = []
@@ -43,12 +51,10 @@ fn balances(db: SqliteDb) -> str {
 fn transfer(db: SqliteDb, from: i64, to: i64, amount: i64) -> i64 {
     with db.begin() as tx {
         let taken = sql!(tx) {
-            schema account (id INT, balance INT);
             UPDATE account SET balance = balance - $amount WHERE id = $from;
         }
         if taken != 1 { return -1 }
         let added = sql!(tx) {
-            schema account (id INT, balance INT);
             UPDATE account SET balance = balance + $amount WHERE id = $to;
         }
         if added != 1 { return -1 }
@@ -58,7 +64,7 @@ fn transfer(db: SqliteDb, from: i64, to: i64, amount: i64) -> i64 {
 
 fn forget_commit(db: SqliteDb) {
     with db.begin() as tx {
-        let _ = sql!(tx) { schema account (id INT); DELETE FROM account; }
+        let _ = sql!(tx) { DELETE FROM account; }
     }
 }
 
@@ -66,12 +72,10 @@ fn caught_error(db: SqliteDb) -> i64 {
     with db.begin() as tx {
         let owner = "Cy"
         let first = sql!(tx) {
-            schema account (id INT, owner TEXT, balance INT);
             INSERT INTO account (owner, balance) VALUES ($owner, 7);
         }
         assert_eq(first, 1)
         let second = sql!(tx) {
-            schema account (id INT, owner TEXT, balance INT);
             INSERT INTO account (id, owner, balance) VALUES (9, 'Di', 1);
             INSERT INTO account (id, owner, balance) VALUES (1, 'Dup', 1);
         }
@@ -88,7 +92,6 @@ fn main() {
         // A block that fails halfway changes nothing, including earlier parameterized writes.
         let owner = "Eve"
         let bad = sql!(db) {
-            schema account (id INT, owner TEXT, balance INT);
             INSERT INTO account (owner, balance) VALUES ($owner, 1);
             UPDATE account SET balance = 0;
             INSERT INTO account (id, owner, balance) VALUES (1, 'Dup', 1);
@@ -101,7 +104,6 @@ fn main() {
         // Every statement of a parameterized block runs, each with its own parameters.
         let id = 2
         let n = sql!(db) {
-            schema account (id INT, owner TEXT, balance INT);
             UPDATE account SET balance = balance * 2, owner = $owner WHERE id = $id;
             UPDATE account SET balance = 5 WHERE id > $id;
         }
@@ -120,10 +122,10 @@ fn main() {
         // A second `begin` is inactive and leaves the outer transaction alone.
         with db.begin() as outer {
             with db.begin() as inner {
-                assert_eq(sql!(inner) { schema account (id INT); DELETE FROM account; }, -21)
+                assert_eq(sql!(inner) { DELETE FROM account; }, -21)
                 assert(inner.commit() < 0)
             }
-            assert_eq(sql!(outer) { schema account (id INT); DELETE FROM account; }, 3)
+            assert_eq(sql!(outer) { DELETE FROM account; }, 3)
             assert_eq(outer.close(), 0)
             assert_eq(outer.commit(), -21)
         }
@@ -135,21 +137,20 @@ fn main() {
 
     let rec = Recorder { log: [] }
     let v = 41
-    let got = any.sql!(rec) { schema t (a INT); INSERT INTO t VALUES ($(v + 1)); DELETE FROM t; }
+    let got = any.sql!(rec) { INSERT INTO t VALUES ($(v + 1)); DELETE FROM t; }
     assert_eq(got, 42)
-    assert_eq(rec.log[0], "INSERT INTO t VALUES ($1)")
+    assert_eq(rec.log[0], "INSERT INTO t (a) VALUES ($1)")
     assert_eq(rec.log[1], "DELETE FROM t")
 
     // Without a database, `sql!` only builds the query. It keeps its parameters and can run often.
     let who = "it's"
     let rename = sql! {
-        schema album (id INT, title TEXT);
         UPDATE album SET title = $who WHERE id = 1;
         DELETE FROM album WHERE title = 'a\n';
     }
     assert_eq(rename.to_str(), "UPDATE album SET title = ?1 WHERE id = 1;\nDELETE FROM album WHERE title = 'a\\n'")
-    let add = sql! { schema album (title TEXT); INSERT INTO album (title) VALUES ($who); }
-    let find = sql! { schema album (title TEXT); SELECT title FROM album WHERE title = $who; }
+    let add = sql! { INSERT INTO album (title) VALUES ($who); }
+    let find = sql! { SELECT title FROM album WHERE title = $who; }
     with sqlite_open(":memory:") as db {
         assert_eq(sql!(db) { CREATE TABLE album (id INTEGER PRIMARY KEY, title TEXT NOT NULL); }, 0)
         assert_eq(db.exec(add), 1)

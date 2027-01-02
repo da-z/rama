@@ -20,18 +20,57 @@
 //! | --- | --- |
 //! | `sql!(db) { .. }` | Runs the statements on `db`: all of them, or none when one fails |
 //! | `sql! { .. }` | Returns the checked statements as an `SqlQuery`, for `db.exec(q)` or `db.query(q)` later |
-//! | `schema hut (id INT, name TEXT);` | Describes a table that already exists. It is never sent to the database |
 //! | `$price` | The value of the Rama name `price`. It also takes fields, indexes, and calls: `$hut.price`, `$ids[0]` |
 //! | `$(price + 1)` | The value of any Rama expression |
 //! | `$price:REAL` | The same with a type, where its place does not show one |
 //!
-//! A block that ends in a `SELECT`, or in a statement with `RETURNING`, gives a `Vec<SqlRow>`. Any other block gives a
-//! whole number: how many rows its last statement changed. A negative number is an error, and `db.error()` tells
-//! what happened.
+//! A block that ends in `SELECT * FROM hut ..`, `SELECT h.* FROM hut h ..`, or `RETURNING *` gives a `Vec<Hut>`, unless
+//! the table is on the nullable side of a join. Any other `SELECT` or `RETURNING` gives a `Vec<SqlRow>`, read with
+//! `row.col(0)`. Any other block gives a whole number, how many rows its last statement changed. A negative number is
+//! an error, and `db.error()` tells what happened.
 //!
 //! The compiler checks the names of tables and columns, also through joins, subqueries, and `WITH`; the types of all
 //! values and comparisons; the number of values in an `INSERT`, and that no `NOT NULL` column is missing; and the names
 //! of functions and types.
+//!
+//! ## Tables and Structs
+//!
+//! Describe each table once as a struct with `@sql.Table`:
+//!
+//! ```rama
+//! use ext/sql@0.1.0
+//!
+//! struct Missing
+//!
+//! @sql.Table
+//! struct Hut { id: i64, name: str, area: str, @sql.Column("PRICE_EUR") price: f64 | Missing }
+//! ```
+//!
+//! Every `sql!` block that can see `Hut` (in the same file, or imported with `use`) knows `hut`. A struct in the file
+//! itself comes before an imported one for the same table; two structs in the same place are an error. The prefix is
+//! always `@sql.` even with `use ext/sqlite@0.1.0` or `use ext/postgres@0.1.0` (with or without `as`), because
+//! `ext/sql` declares the annotation.
+//!
+//! Field types are `i64` (`INT`), `f64` (`REAL`), `str` (`TEXT`, also for dates and JSON), and `bool` (`BOOL`). Add
+//! `| Missing` (with your own `struct Missing`) when a column can be `NULL`. Write database names in SQL and field
+//! names in Rama.
+//!
+//! | Case | Rule |
+//! | --- | --- |
+//! | Table name | Snake case by default (`MountainHut` is `mountain_hut`), or `@sql.Table("TBL_HUT")` |
+//! | Column name | `@sql.Column("PRICE_EUR")` is exact (quoted on PostgreSQL); special words like `order` are quoted |
+//! | `SELECT *`, `h.*`, `RETURNING *` | Returns `Vec<Hut>` (also `UPDATE .. FROM ..`); `*` sends columns by name |
+//! | `LEFT JOIN stay s`, `SELECT s.*` | Returns `Vec<SqlRow>` because all columns of `stay` can be `NULL` |
+//! | `INSERT INTO hut VALUES (..)` | Without column names, uses the struct fields in their order |
+//! | `sql! { SELECT * .. }` | Returns an `SqlQuery`; call `Hut.from_rows(db.query(q))` to get `Vec<Hut>` |
+//! | `CREATE TABLE`, `ALTER TABLE` | Checked against the struct for columns and types; a column that can be `NULL` needs a field with `Missing` |
+//! | `NULL` in a field without `Missing` | In a table that another program created, it reads as `""`, `0`, or `false` |
+//!
+//! Because `*` sends struct columns by name, database column order and extra columns do not matter. A table created in
+//! the same block needs no struct, and `ALTER TABLE .. ADD COLUMN` in the same block counts too. In SQLite,
+//! `id INT PRIMARY KEY` can still hold `NULL`; only `INTEGER PRIMARY KEY` cannot. The compiler also reports unknown
+//! tables (listing the known ones), unknown columns, wrong types, misspelled annotations, `@sql.Column` without
+//! `@sql.Table`, and unsupported field types.
 //!
 //! ## Examples
 //!
@@ -43,12 +82,13 @@
 //! ```rama
 //! use ext/sql@0.1.0
 //!
-//! fn cheapest<D: SqlDb>(db: D, area: str, count: i64) -> Vec<str> {
-//!     let rows = sql!(db) {
-//!         schema hut (id INT, name TEXT, area TEXT, price REAL);
-//!         SELECT name FROM hut WHERE area = $area ORDER BY price LIMIT $count;
+//! @sql.Table
+//! struct Hut { id: i64, name: str, area: str, price: f64 }
+//!
+//! fn cheapest<D: SqlDb>(db: D, area: str, count: i64) -> Vec<Hut> {
+//!     return sql!(db) {
+//!         SELECT * FROM hut WHERE area = $area ORDER BY price LIMIT $count;
 //!     }
-//!     return rows.map(|row| row.col(0))
 //! }
 //! ```
 //!
@@ -57,28 +97,32 @@
 //! ```rama
 //! use ext/sql@0.1.0
 //!
+//! @sql.Table
+//! struct Hut { id: i64, name: str, area: str, price: f64 }
+//!
 //! fn by_area(area: str) -> SqlQuery {
 //!     return sql! {
-//!         schema hut (id INT, name TEXT, area TEXT);
-//!         SELECT name FROM hut WHERE area = $area;
+//!         SELECT * FROM hut WHERE area = $area;
 //!     }
 //! }
 //!
 //! fn main() {
-//!     println(by_area("North Ridge").to_str()) // SELECT name FROM hut WHERE area = ?1
+//!     println(by_area("North Ridge").to_str()) // SELECT id, name, area, price FROM hut WHERE area = ?1
 //! }
 //! ```
 //!
 //! ### A Mistake Stops the Build
 //!
-//! This block is rejected: ``id` is INT, and `$name` is TEXT: they cannot be compared`.
+//! This block is rejected because `id` is `INT` and `$name:TEXT` is `TEXT`, so they cannot be compared.
 //!
 //! ```rama
 //! use ext/sql@0.1.0
 //!
+//! @sql.Table
+//! struct Hut { id: i64, name: str }
+//!
 //! fn rejected<D: SqlDb>(db: D, name: str) -> Vec<SqlRow> {
 //!     return sql!(db) {
-//!         schema hut (id INT, name TEXT);
 //!         SELECT name FROM hut WHERE id = $name:TEXT;
 //!     }
 //! }
@@ -86,10 +130,13 @@
 //!
 //! ## Adding a Database
 //!
-//! An extension for a database has three parts: a `SqlDialect` that names what is different in its SQL, a type with
-//! `impl SqlDb` that runs an `SqlQuery`, and the hook `ext_dsl`, which passes the dialect to `sql_compile`. A dialect can
-//! start from another one. `ext/sqlite` is a complete example.
+//! An extension for a database has three parts. First is a `SqlDialect` that names what is different in its SQL.
+//! Second is a type with `impl SqlDb` that runs an `SqlQuery`. Third are the hooks `ext_dsl`, which takes
+//! `types: Vec<TypeDecl>` and passes them with the dialect to `sql_compile`, and `ext_type`, which calls
+//! `sql_type_code`. A dialect can start from another one. `ext/sqlite` is a complete example.
 
+use std/annotation
+use ext/sql/0.1.0/annotations as sql
 use ext/sql/0.1.0/check
 use ext/sql/0.1.0/core
 use ext/sql/0.1.0/syntax
@@ -130,4 +177,5 @@ proof sql_param_numbers_grow(n: Int) : n < n + 1 { omega }
 pub comptime fn ext_version() -> str = "0.1.0"
 pub comptime fn ext_dsl_name() -> str = "sql"
 pub comptime fn ext_highlight(body: str) -> str = sql_syntax().highlight(body)
-pub comptime fn ext_dsl(_name: str, body: str) -> str = sql_compile(SqlDialect { }, "", body)
+pub comptime fn ext_dsl(_name: str, body: str, types: Vec<TypeDecl>) -> str = sql_compile(SqlDialect { }, "", body, types)
+pub comptime fn ext_type(t: TypeDecl) -> str = sql_type_code(t)

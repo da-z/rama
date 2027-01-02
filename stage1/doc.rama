@@ -115,8 +115,11 @@ trusted fn s1_doc_emit_table_row(out: ptr, line: str, tag: str) -> i64 {
 
 /// Whether a line starts a declaration, such as `pub trusted fn read(..`.
 fn s1_starts_decl(line: str) -> bool {
+    mut depth = 0 // inside of the values of an annotation, as in `@sql.Table("my huts") struct Hut`
     for word in line.split(' ') {
-        if word == "pub" || word == "trusted" || word == "total" || word == "checkfree" || word == "comptime" { continue }
+        let opened = depth
+        for c in word { if c == '(' { depth += 1 } else if c == ')' { depth -= 1 } }
+        if opened > 0 || word.starts_with("@") || word == "pub" || word == "trusted" || word == "total" || word == "checkfree" || word == "comptime" { continue }
         return word == "fn" || word == "proof" || word == "struct" || word == "enum" || word == "inductive" || word == "const" || word == "proto"
     }
     return false

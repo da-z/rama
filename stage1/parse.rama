@@ -119,8 +119,36 @@ const COND1_FLAG_ASKS = 65536 // the sides of this `&&` or `||` know the facts o
 const VAR1_FLAG_NARROWED = 8 // the same value as the variable of this name before it, with fewer types
 
 // Node layout: 12 x i64 = 96 bytes per node stored in flat Vec of pointers
+// What the language server asks: what is known at the name `sm`, and which types have the members in the code.
+struct S1Here {
+    sm: i64, // the name that marks the place, or 0
+    line: i64,
+    only_heads: bool, // skip the blocks of functions: this is a file that the one in question uses
+    found: bool,
+    base: i64, // `Hut` of `Hut.__here`, when it is not a variable
+    ty: i64, // type of `x` in `x.__here`, or 0
+    names: Vec<i64>, // the variables that are known there, the newest last
+    types: Vec<i64>,
+    is_listing: bool, // collect what follows
+    uses: Vec<S1MemberUse>,
+    lets: Vec<S1MemberUse>, // variables without a written type
+    trace: Vec<i64>, // pairs of a line and a number that stands for what the names there mean
+    wrong: Vec<i64>, // the lines of the mistakes, with their files
+    paths: Vec<str>, // files that are open in the editor, and their texts
+    texts: Vec<str>
+}
+
+// In `line`, the member `sm` of a value of type `ty` is used.
+struct S1MemberUse { line: i64, sm: i64, ty: i64 }
+
+// An annotation of an extension, such as `@sql.Table("TBL_HUT")`, on the struct or field `on`
+struct S1Note { on: i64, prefix: i64, name: i64, args: Vec<i64>, line: i64 }
+
 struct S1Ast {
     pool: S1Pool,
+    here: S1Here,
+    notes: Vec<S1Note>,
+    open_notes: Vec<S1Note>, // those whose struct or field comes next
     nodes: ptr, // Vec of node pointers
     kids: ptr, // Vec of i64 child node indices
     had_err: i64,
@@ -141,6 +169,9 @@ struct S1Ast {
 pub fn s1_ast_new(pool: S1Pool) -> S1Ast {
     let a = S1Ast {
         pool,
+        notes: [],
+        open_notes: [],
+        here: S1Here { sm: 0, line: 0, only_heads: false, found: false, base: 0, ty: 0, names: [], types: [], is_listing: false, uses: [], lets: [], trace: [], wrong: [], paths: [], texts: [] },
         nodes: vec_new(),
         kids: vec_new(),
         had_err: 0,
@@ -247,6 +278,7 @@ pub fn s1_err(a: S1Ast, line: i64, code: str, msg: str) -> i64 {
         vec_push(a.diag_lines, ln)
         vec_push(a.diag_codes, code)
         vec_push(a.diag_msgs, msg)
+        if a.here.is_listing { a.here.wrong.push(full_ln) }
         return 0
     }
     eprint(s1_line_file(a, full_ln))
@@ -1786,6 +1818,21 @@ fn p_stmt(p: S1Parser) -> i64 {
     return nd
 }
 
+// An empty block in place of one that nobody reads
+fn p_skip_block(p: S1Parser) -> i64 {
+    let nd = s1_nd_new(p.ast, ND1_BLOCK, p_line(p))
+    mut depth = 0
+    loop {
+        let k = p_kind(p)
+        if k == TK_EOF { return nd }
+        if k == TK_LBRACE { depth += 1 }
+        if k == TK_RBRACE { depth -= 1 }
+        p_adv(p)
+        if depth == 0 { return nd }
+    }
+    return nd
+}
+
 fn p_block(p: S1Parser) -> i64 {
     let ln = p_line(p)
     p_expect(p, TK_LBRACE, "{")
@@ -1910,7 +1957,7 @@ fn p_fn_decl(p: S1Parser, flags: i64) -> i64 {
         nd_set_b(p.ast, contract_nd, ens_e)
     }
     mut body = 0
-    if p_kind(p) == TK_LBRACE { body = p_block(p) }
+    if p_kind(p) == TK_LBRACE { body = if p.ast.here.only_heads { p_skip_block(p) } else { p_block(p) } }
     else if p_match(p, TK_ASSIGN) {
         if rty == 0 && recv == 0 { s1_err(p.ast, ln, "missing_type", f"`{s1_sym_str(p.ast.pool, nm)}` gives a value, so write its type before the `=`: `-> i64 = ..`") }
         let expr = p_expr(p, 0)
@@ -1952,6 +1999,33 @@ fn p_const(p: S1Parser, fl: i64) -> i64 {
     return nd
 }
 
+// The rest of an annotation of an extension, after `@` and its first name
+fn p_note(p: S1Parser, first: i64) {
+    let line = p_line(p)
+    let args: Vec<i64> = []
+    mut (prefix, name) = (0, first)
+    if p_match(p, TK_DOT) { prefix = first; name = p_ident(p) }
+    if p_match(p, TK_LPAREN) {
+        while p_kind(p) != TK_RPAREN && p_kind(p) != TK_EOF {
+            args.push(p_expr(p, 0))
+            if !p_match(p, TK_COMMA) { break }
+        }
+        p_expect(p, TK_RPAREN, ")")
+    }
+    p.ast.open_notes.push(S1Note { on: 0, prefix, name, args, line })
+}
+
+// Puts the annotations that were just read on node `nd`. With 0, there is nothing that can have them.
+fn p_put_notes(p: S1Parser, nd: i64) {
+    for n in p.ast.open_notes {
+        let note: S1Note = n
+        if nd == 0 { s1_err(p.ast, note.line, "annotation_place", "an annotation stands before a struct, an enum, or one of their fields and variants"); continue }
+        note.on = nd
+        p.ast.notes.push(note)
+    }
+    if p.ast.open_notes.len() > 0 { p.ast.open_notes = [] }
+}
+
 fn p_fn_modifiers(p: S1Parser) -> i64 {
     mut fl = 0
     loop {
@@ -1961,8 +2035,10 @@ fn p_fn_modifiers(p: S1Parser) -> i64 {
             if p_match(p, TK_CHECKFREE) {
                 fl = fl | 2
             } else {
-                let an = s1_sym_str(p.ast.pool, p_ident(p))
-                if an == "checkfree" { fl = fl | 2 }
+                let an_sym = p_ident(p)
+                let an = s1_sym_str(p.ast.pool, an_sym)
+                if p_kind(p) == TK_DOT || (an != "" && an[0] >= 'A' && an[0] <= 'Z') { p_note(p, an_sym) }
+                else if an == "checkfree" { fl = fl | 2 }
                 else if an == "gpu" { fl = fl | FN1_FLAG_GPU }
                 else if an == "abortfree" { fl = fl | 256 }
                 else if an == "pure" { fl = fl | 512 }
@@ -2086,6 +2162,7 @@ fn p_top(p: S1Parser) -> i64 {
     let fl = p_fn_modifiers(p)
 
     let k = p_kind(p)
+    if k != TK_STRUCT && k != TK_ENUM { p_put_notes(p, 0) }
     if k == TK_FN { return p_fn_decl(p, fl) }
     if k == TK_IDENT && p_kind2(p) == TK_STR {
         let kw = s1_sym_str(p.ast.pool, p_sym(p))
@@ -2116,21 +2193,26 @@ fn p_top(p: S1Parser) -> i64 {
         p_adv(p)
         let nm = p_ident(p)
         let flds = vec_new()
+        let notes = p.ast.open_notes
+        p.ast.open_notes = []
         if p_kind(p) != TK_LBRACE { // `struct NotFound` has no fields
             let nd = s1_nd_new(p.ast, ND1_STRUCT, ln)
             nd_set_sym(p.ast, nd, nm)
             nd_set_kids(p.ast, nd, flds)
+            p.ast.open_notes = notes
+            p_put_notes(p, nd)
             return nd
         }
         p_expect(p, TK_LBRACE, "{")
         if p_kind(p) == TK_RBRACE { s1_err(p.ast, ln, "empty_braces", f"a struct without fields has no braces: write `struct {s1_sym_str(p.ast.pool, nm)}`") }
         while p_kind(p) != TK_RBRACE && p_kind(p) != TK_EOF {
-            p_match(p, TK_PUB)
+            while p_kind(p) == TK_AT || p_kind(p) == TK_PUB { if p_match(p, TK_AT) { p_note(p, p_ident(p)) } else { p_adv(p) } }
             let fln = p_line(p)
             let fnm = p_ident(p)
             p_expect(p, TK_COLON, ":")
             let fty = p_type(p)
             let fn_nd = s1_nd_new(p.ast, ND1_FIELD, fln)
+            p_put_notes(p, fn_nd)
             nd_set_sym(p.ast, fn_nd, fnm)
             nd_set_sym2(p.ast, fn_nd, fty)
             if p_match(p, TK_ASSIGN) { nd_set_a(p.ast, fn_nd, p_expr(p, 0)) } // the value when a struct literal leaves the field out
@@ -2142,6 +2224,8 @@ fn p_top(p: S1Parser) -> i64 {
         let nd = s1_nd_new(p.ast, ND1_STRUCT, ln)
         nd_set_sym(p.ast, nd, nm)
         nd_set_kids(p.ast, nd, flds)
+        p.ast.open_notes = notes
+        p_put_notes(p, nd)
         return nd
     }
     if k == TK_IDENT && s1_sym_str(p.ast.pool, p_sym(p)) == "extern" {
@@ -2195,6 +2279,8 @@ fn p_top(p: S1Parser) -> i64 {
         let nk = if k == TK_INDUCTIVE { ND1_INDUCTIVE } else { ND1_ENUM }
         p_adv(p)
         let nm = p_ident(p)
+        let notes = p.ast.open_notes
+        p.ast.open_notes = []
         mut idx_nd = 0
         mut sort_sym = 0
         if nk == ND1_INDUCTIVE && p_match(p, TK_LPAREN) {
@@ -2219,6 +2305,7 @@ fn p_top(p: S1Parser) -> i64 {
         p_expect(p, TK_LBRACE, "{")
         let vars = vec_new()
         while p_kind(p) != TK_RBRACE && p_kind(p) != TK_EOF {
+            while p_match(p, TK_AT) { p_note(p, p_ident(p)) }
             let vln = p_line(p)
             let vnm = p_ident(p)
             let vps = vec_new()
@@ -2251,6 +2338,7 @@ fn p_top(p: S1Parser) -> i64 {
                 ret_idx = p_prop(p)
             }
             let vn = s1_nd_new(p.ast, ND1_VARIANT, vln)
+            p_put_notes(p, if nk == ND1_ENUM { vn } else { 0 })
             nd_set_sym(p.ast, vn, vnm)
             nd_set_ival(p.ast, vn, vec_len(vars))
             nd_set_a(p.ast, vn, ret_idx)
@@ -2265,6 +2353,8 @@ fn p_top(p: S1Parser) -> i64 {
         nd_set_sym2(p.ast, nd, sort_sym)
         nd_set_a(p.ast, nd, idx_nd)
         nd_set_kids(p.ast, nd, vars)
+        p.ast.open_notes = notes
+        p_put_notes(p, nd)
         return nd
     }
     if k == TK_PROOF || k == TK_AXIOM {
@@ -2333,6 +2423,7 @@ fn p_top(p: S1Parser) -> i64 {
         let ms = vec_new()
         while p_kind(p) != TK_RBRACE && p_kind(p) != TK_EOF {
             let mfl = p_fn_modifiers(p) | FN1_FLAG_METHOD | (if tr != 0 { FN1_FLAG_PUB } else { 0 }) // whoever sees the type can use its `proto`s
+            p_put_notes(p, 0)
             if p_is_const(p) { // `const size = 3` in `impl Hut` is the constant `Hut__size`
                 if tparams != 0 { s1_err(p.ast, p_line(p), "generic_impl", "a generic `impl` cannot have constants") }
                 let c = p_const(p, mfl)

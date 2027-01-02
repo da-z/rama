@@ -1,8 +1,10 @@
 //! One description of a type for every format.
 //!
 //! A type with `impl Data` turns into a `Value` and back. Formats such as JSON only know `Value`, so they work with
-//! every such type, and a type works with every format.
+//! every such type, and a type works with every format. Add `@data` annotations from `std/data/annotations` to shape
+//! how fields and variants appear in every format.
 
+use std/data/annotations as notes
 use std/float
 
 /// Data of any kind, as it is written in JSON and similar formats
@@ -124,6 +126,89 @@ pub fn check_record(v: Value) -> bool | DataError {
     return match v { Record(_n, _v) => true, _ => wrong("a record", v) }
 }
 
+/// Is there no field `name`, or nothing in it?
+pub fn is_null(v: Value, name: str) -> bool = is_nothing(v.get(name))
+
+fn is_nothing(v: Value) -> bool = match v { Null => true, _ => false }
+
+/// Does the record have a field `name`? It may be null.
+pub fn has(v: Value, name: str) -> bool = has_any(v, [name])
+
+pub fn has_any(v: Value, names: Vec<str>) -> bool {
+    let own = match v { Record(n, _v) => n, _ => [] }
+    for x in own { for name in names { if x == name { return true } } }
+    return false
+}
+
+/// The name that the record uses: `old` when it only has a field of that name
+pub fn present(v: Value, name: str, old: str) -> str = if !has(v, name) && has(v, old) { old } else { name }
+
+pub fn failed(place: str, problem: str) -> DataError = DataError { place, problem }
+
+/// Refuses a record with other names than `known`.
+pub fn check_names(v: Value, known: Vec<str>) -> bool | DataError {
+    let names = match v { Record(n, _v) => n, _ => [] }
+    for name in names {
+        mut is_known = false
+        for k in known { if k == name { is_known = true } }
+        if !is_known { return DataError { place: name, problem: "there is no field with this name" } }
+    }
+    return true
+}
+
+/// Adds a field to the names and values of a record.
+pub fn put(names: Vec<str>, values: Vec<Value>, name: str, value: Value) {
+    names.push(name)
+    values.push(value)
+}
+
+/// The same, unless the value is the `empty` one
+pub fn put_unless(names: Vec<str>, values: Vec<Value>, empty: Value, name: str, value: Value) { if !same(value, empty) { put(names, values, name, value) } }
+
+/// Adds all fields of the record `v`.
+pub fn put_all(names: Vec<str>, values: Vec<Value>, v: Value) {
+    match v { Record(n, x) => { for i in 0..n.len() { put(names, values, n[i], x[i]) } }, _ => assert(false) }
+}
+
+/// Are both the same data? The order of fields counts.
+pub fn same(a: Value, b: Value) -> bool {
+    return match a {
+        Null => match b { Null => true, _ => false },
+        Bool(x) => match b { Bool(y) => x == y, _ => false },
+        Number(x) => match b { Number(y) => x == y, _ => false },
+        Text(x) => match b { Text(y) => x == y, _ => false },
+        List(x) => match b { List(y) => all_same(x, y), _ => false },
+        Record(n, x) => match b { Record(m, y) => n == m && all_same(x, y), _ => false }
+    }
+}
+
+fn all_same(a: Vec<Value>, b: Vec<Value>) -> bool {
+    if a.len() != b.len() { return false }
+    for i in 0..a.len() { if !same(a[i], b[i]) { return false } }
+    return true
+}
+
+/// The record `v` with the name of a variant in front, in the field `tag`
+pub fn tagged(tag: str, variant: str, v: Value) -> Value {
+    let (names, values) = ([tag], [Text(variant)])
+    put_all(names, values, v)
+    return Record(names, values)
+}
+
+/// The way back, as an enum without a tag looks: `{"Circle": ..}`. Without `content`, the other fields are the value.
+pub fn untag(v: Value, tag: str, content: str) -> Value {
+    let variant = v.get(tag).text_or("")
+    if content != "" { return if !has(v, content) { Text(variant) } else { Record([variant], [v.get(content)]) } }
+    let (names, values) = (Vec<str>.with_cap(v.len()), Vec<Value>.with_cap(v.len()))
+    match v { Record(n, x) => { for i in 0..n.len() { if n[i] != tag { put(names, values, n[i], x[i]) } } }, _ => { } }
+    return Record([variant], [Record(names, values)])
+}
+
+/// What to say about the record `v` whose `tag` names no variant
+pub fn wrong_tag(wanted: str, v: Value, tag: str) -> DataError {
+    return match v { Record(_n, _v) => wrong(wanted, v.get(tag)).inside(tag), _ => wrong("a record", v) }
+}
+
 /// The name of an enum variant, which stands alone or in front of its values
 pub fn variant_name(v: Value) -> str {
     return match v { Text(t) => t, Record(names, _v) => if names.len() == 1 { names[0] } else { "" }, _ => "" }
@@ -131,7 +216,7 @@ pub fn variant_name(v: Value) -> str {
 
 /// Does `v` have the `n` values of the variant `name`?
 pub fn check_variant(v: Value, name: str, n: i64) -> bool | DataError {
-    let given = match v { Text(_t) => 0, _ => 1 }
+    let given = match v { Text(_t) => 0, _ => if n == 0 && is_nothing(variant_value(v)) { 0 } else { 1 } }
     if n == 0 { return if given == 0 { true } else { DataError { place: name, problem: "this takes no value" } } }
     if given == 0 { return DataError { place: name, problem: if n == 1 { "this needs a value" } else { f"this needs a list of {n} values" } } }
     if n == 1 { return true }

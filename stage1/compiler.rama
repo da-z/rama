@@ -17,6 +17,7 @@ use stage1/lex
 use stage1/lint
 use stage1/lsp
 use stage1/modules
+use stage1/notes
 use stage1/parse
 use stage1/perf
 use stage1/profile
@@ -103,6 +104,12 @@ fn s1_load_rest(ast: S1Ast, mi: i64, out_items: ptr) {
     for nd in m.items { if !s1_is_runtime_item(ast, nd) { vec_push(out_items, nd) } }
 }
 
+// The text of a file, as the editor shows it when the language server asks
+fn s1_source(ast: S1Ast, path: str) -> ptr {
+    for i in 0..ast.here.paths.len() { if ast.here.paths[i] == path { return str_to_bytes(ast.here.texts[i]) } }
+    return read_file(path)
+}
+
 // Loads module `mi` once. A file that another file uses as an extension adds only its runtime items.
 fn s1_load_module(ast: S1Ast, mi: i64, is_used: bool, out_items: ptr) -> bool {
     let m = s1_module(ast, mi)
@@ -110,7 +117,7 @@ fn s1_load_module(ast: S1Ast, mi: i64, is_used: bool, out_items: ptr) -> bool {
         if ast.mods.in_ext == 0 { s1_load_rest(ast, mi, out_items) }
         return true
     }
-    let fb = read_file(m.path)
+    let fb = s1_source(ast, m.path)
     if fb == 0 { return false }
     m.loaded = 1
     let prev_dsl = ast.has_dsl
@@ -177,6 +184,8 @@ pub trusted fn s1_load_use(ast: S1Ast, mi: i64, nd: i64, out_items: ptr) -> i64 
 
 fn load_parsed_into(ast: S1Ast, mi: i64, fb: ptr, raw: ptr, file_has_dsl: i64, out_items: ptr) {
     let local_items = vec_new()
+    let m = s1_module(ast, mi)
+    m.items = raw // for the files that this one uses, when they use this one too
     mut has_local_ext = false
     for nd in raw {
         if nd_kind(ast, nd) == ND1_USE {
@@ -188,7 +197,7 @@ fn load_parsed_into(ast: S1Ast, mi: i64, fb: ptr, raw: ptr, file_has_dsl: i64, o
     }
 
     // Run THIS file's own versioned extensions BEFORE merging with parent/imported AST!
-    let m = s1_module(ast, mi)
+    s1_check_notes(ast, mi)
     m.items = if (has_local_ext || file_has_dsl != 0) && ast.had_err == 0 {
         s1_ext_process_all(s1_ext_reg_new(), ast, mi, local_items, bytes_to_str(fb))
     } else { local_items }

@@ -27,4 +27,7 @@
 ;;;###autoload
 (add-to-list 'auto-mode-alist '("\\.rama\\'" . rama-mode))
 
+(with-eval-after-load 'eglot
+  (add-to-list 'eglot-server-programs '(rama-mode . ("rama" "lsp"))))
+
 (provide 'rama-mode)

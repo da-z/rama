@@ -111,11 +111,12 @@ Start a file `main.rama`. It imports the extension and describes what the progra
 ```rama
 use ext/sqlite@0.1.0
 
+@sql.Table
 struct Hut {
     id: i64,
     name: str,
     area: str,
-    price: str
+    price: f64
 }
 
 enum HutLookup {
@@ -124,17 +125,13 @@ enum HutLookup {
 }
 
 impl Hut {
-    fn from_row(row: SqlRow) -> Hut {
-        return Hut { id: row.col(0).to_int(), name: row.col(1), area: row.col(2), price: row.col(3) }
-    }
-
-    fn describe(self) -> str = f"#{self.id} {self.name}, {self.area}: {self.price} per night"
+    fn describe(self) -> str = f"#{self.id} {self.name}, {self.area}: {self.price:.2} per night"
 }
 ```
 
+- `@sql.Table` tells the compiler that `Hut` describes the table `hut`, with columns `id`, `name`, `area`, and `price`. Every `sql!` block in this file now knows the table without repeating its columns. The prefix stays `@sql.` because `ext/sql` declares the annotation and `ext/sqlite` brings it along, even if you write `use ext/sqlite@0.1.0 as db`.
 - Every hut has a number, a name, an area, and a price for one night.
-- A search for one hut may find nothing. `HutLookup` says so in its type, and callers have to handle both cases.
-- `Hut.from_row` turns a row of the database into a `Hut`.
+- A search for one hut may find nothing. `HutLookup` expresses both outcomes in its type, so callers have to handle both cases.
 
 ## Create the table
 
@@ -158,7 +155,7 @@ fn create_huts(db: SqliteDb) -> i64 {
 
 The block runs both statements on `db` and returns the number of the last new row. It is **atomic**: when one statement fails, SQLite undoes all of them, and the block returns a negative number. `db.error()` then says why.
 
-While compiling, the extension notes the columns of `hut` and checks the `INSERT` against them: all three columns exist, and every row has a text, a text, and a number.
+While compiling, the extension checks `CREATE TABLE hut` against `Hut` (so a missing column, another type, or a missing `NOT NULL` stops the build) and checks the `INSERT` against those columns: all three columns exist, and every row has a text, a text, and a number.
 
 Nothing in the block names SQLite. It works with every type that has the methods `exec` and `query`.
 
@@ -166,29 +163,24 @@ Nothing in the block names SQLite. It works with every type that has the methods
 
 ```rama
 fn huts_in(db: SqliteDb, area: str) -> Vec<Hut> {
-    let rows = sql!(db) {
-        schema hut (id INT, name TEXT, area TEXT, price REAL);
-        SELECT id, name, area, price FROM hut
+    return sql!(db) {
+        SELECT * FROM hut
         WHERE area = $area
         ORDER BY price;
     }
-    return rows.map(Hut.from_row)
 }
 ```
 
-- This function has no `CREATE TABLE`, so `schema hut (..)` tells the compiler which columns there are. The line is only for checking and is not sent to the database.
+- The block already knows `hut` from `@sql.Table` on `Hut`.
 - `$area` stands for the parameter `area`. SQLite gets `WHERE area = ?1` and the value next to it.
-- A block that ends in `SELECT` returns rows, and `map` turns each of them into a `Hut`.
+- Because the query selects `*` from `hut`, the block returns a `Vec<Hut>` directly. The compiler sends `*` as the column names of `Hut`, so column order in the database does not matter.
 
 ## Find one hut
 
 ```rama
 fn find_hut(db: SqliteDb, id: i64) -> HutLookup {
-    let rows = sql!(db) {
-        schema hut (id INT, name TEXT, area TEXT, price REAL);
-        SELECT id, name, area, price FROM hut WHERE id = $id;
-    }
-    return if rows.len() == 0 { NotFound } else { Found(Hut.from_row(rows[0])) }
+    let huts = sql!(db) { SELECT * FROM hut WHERE id = $id; }
+    return if huts.len() == 0 { NotFound } else { Found(huts[0]) }
 }
 ```
 
@@ -197,14 +189,13 @@ fn find_hut(db: SqliteDb, id: i64) -> HutLookup {
 ```rama
 fn add_hut(db: SqliteDb, name: str, area: str, price: f64) -> i64 {
     let rows = sql!(db) {
-        schema hut (id INT, name TEXT, area TEXT, price REAL);
         INSERT INTO hut (name, area, price) VALUES ($name, $area, $price) RETURNING id;
     }
     return if rows.len() == 0 { -1 } else { rows[0].col(0).to_int() }
 }
 ```
 
-`RETURNING id` makes the `INSERT` return the number that the database chose for the new row. Without it, a block that ends in `INSERT`, `UPDATE`, or `DELETE` returns how many rows changed.
+`RETURNING id` makes the `INSERT` return the number that the database chose for the new row. Because it asks for one column instead of `*`, the block gives a `Vec<SqlRow>`, read with `row.col(0)`. Without `RETURNING`, a block that ends in `INSERT`, `UPDATE`, or `DELETE` returns how many rows changed.
 
 ## Save several changes together
 
@@ -215,7 +206,6 @@ fn open_area(db: SqliteDb, area: str, names: Vec<str>) -> i64 {
     with db.begin() as tx {
         for name in names {
             let added = sql!(tx) {
-                schema hut (id INT, name TEXT, area TEXT, price REAL);
                 INSERT INTO hut (name, area, price) VALUES ($name, $area, 25.0);
             }
             if added < 0 { return added } // nothing is saved
@@ -269,8 +259,8 @@ rama build -O2 examples/tutorials/database_access/main.rama -o huts
 
 ```text
 North Ridge:
-  #1 Falcon Hut, North Ridge: 34.5 per night
-  #2 Cloud Hut, North Ridge: 41.0 per night
+  #1 Falcon Hut, North Ridge: 34.50 per night
+  #2 Cloud Hut, North Ridge: 41.00 per night
 Hut 3 is Reed Hut
 Juniper Hut got the number 5
 Glacier Basin has 2 huts
@@ -285,7 +275,6 @@ Compare the number of a hut with its area:
 
 ```rama
 let rows = sql!(db) {
-    schema hut (id INT, name TEXT, area TEXT, price REAL);
     SELECT name FROM hut WHERE id = area;
 }
 ```
@@ -302,14 +291,13 @@ error[dsl_error]: sql!: `id` is INT, and `area` is TEXT: they cannot be compared
 
 ```rama
 let cheap = sql! {
-    schema hut (id INT, name TEXT, area TEXT, price REAL);
-    SELECT name FROM hut WHERE price < $limit;
+    SELECT * FROM hut WHERE price < $limit;
 }
-println(cheap.to_str())    // SELECT name FROM hut WHERE price < ?1
-let rows = db.query(cheap)
+println(cheap.to_str())    // SELECT id, name, area, price FROM hut WHERE price < ?1
+let huts = Hut.from_rows(db.query(cheap))
 ```
 
-Use `db.query` for a `SELECT` and `db.exec` for everything else. The text shows `?1` instead of the value, so it is safe to write into a log.
+Use `db.query` for a `SELECT` (and `Hut.from_rows` when you select `*`) and `db.exec` for everything else. The text shows `?1` instead of the value, so it is safe to write into a log.
 
 ## Next steps
 

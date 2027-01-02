@@ -5,11 +5,12 @@
 
 use ext/sqlite@0.1.0
 
+@sql.Table
 struct Hut {
     id: i64,
     name: str,
     area: str,
-    price: str
+    price: f64
 }
 
 enum HutLookup {
@@ -18,11 +19,7 @@ enum HutLookup {
 }
 
 impl Hut {
-    fn from_row(row: SqlRow) -> Hut {
-        return Hut { id: row.col(0).to_int(), name: row.col(1), area: row.col(2), price: row.col(3) }
-    }
-
-    fn describe(self) -> str = f"#{self.id} {self.name}, {self.area}: {self.price} per night"
+    fn describe(self) -> str = f"#{self.id} {self.name}, {self.area}: {self.price:.2} per night"
 }
 
 fn create_huts(db: SqliteDb) -> i64 {
@@ -42,26 +39,20 @@ fn create_huts(db: SqliteDb) -> i64 {
 }
 
 fn huts_in(db: SqliteDb, area: str) -> Vec<Hut> {
-    let rows = sql!(db) {
-        schema hut (id INT, name TEXT, area TEXT, price REAL);
-        SELECT id, name, area, price FROM hut
+    return sql!(db) {
+        SELECT * FROM hut
         WHERE area = $area
         ORDER BY price;
     }
-    return rows.map(Hut.from_row)
 }
 
 fn find_hut(db: SqliteDb, id: i64) -> HutLookup {
-    let rows = sql!(db) {
-        schema hut (id INT, name TEXT, area TEXT, price REAL);
-        SELECT id, name, area, price FROM hut WHERE id = $id;
-    }
-    return if rows.len() == 0 { NotFound } else { Found(Hut.from_row(rows[0])) }
+    let huts = sql!(db) { SELECT * FROM hut WHERE id = $id; }
+    return if huts.len() == 0 { NotFound } else { Found(huts[0]) }
 }
 
 fn add_hut(db: SqliteDb, name: str, area: str, price: f64) -> i64 {
     let rows = sql!(db) {
-        schema hut (id INT, name TEXT, area TEXT, price REAL);
         INSERT INTO hut (name, area, price) VALUES ($name, $area, $price) RETURNING id;
     }
     return if rows.len() == 0 { -1 } else { rows[0].col(0).to_int() }
@@ -71,7 +62,6 @@ fn open_area(db: SqliteDb, area: str, names: Vec<str>) -> i64 {
     with db.begin() as tx {
         for name in names {
             let added = sql!(tx) {
-                schema hut (id INT, name TEXT, area TEXT, price REAL);
                 INSERT INTO hut (name, area, price) VALUES ($name, $area, 25.0);
             }
             if added < 0 { return added } // nothing is saved

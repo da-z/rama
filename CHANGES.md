@@ -2,6 +2,21 @@
 
 Rama is an alpha project: every version can change the language. Updates count up the last number: 0.1.1, 0.1.2, and so on. Each version below lists what is new and, under "Upgrade", what to change in your code. `rama --version` prints the version you have.
 
+## 0.1.11
+
+- **SQL tables come from structs:** mark a struct with `@sql.Table`, and every `sql!` block that can see it knows its table and columns without repeating a `schema` line. `SELECT *`, `SELECT h.*`, and `INSERT .. RETURNING *` return `Vec<Hut>` directly, expanding `*` to the columns of the struct by name. `@sql.Table("TBL_HUT")` and `@sql.Column("PRICE_EUR")` set database names that differ from Rama names, `price: f64 | Missing` reads `NULL` as `Missing`, and `CREATE TABLE` is checked against the struct.
+- **Annotations for data:** mark structs, enums, fields, or variants with `@data` annotations (`@data.Name`, `@data.Names`, `@data.Alias`, `@data.OmitEmpty`, `@data.Skip`, `@data.Flatten`, `@data.Convert`, `@data.Strict`, and `@data.Tag`) to shape how `impl json.Data` (and any later format) writes and reads them. A field such as `guide: str | Missing` now writes `null` and reads `null` or a missing field as `Missing` without any annotation.
+- **Annotations for extensions:** an extension can define its own `@EXTENSION.Name` annotations on structs and fields by implementing `Annotation` from `std/annotation`, and read them in `ext_type` and the new third parameter of `ext_dsl`.
+- **A language server that knows your code:** `rama lsp` used to offer all names it knew at every place, and not one field or method. Now it completes the members of a value by its type, also in half-written code, and shows the types of variables, the parameters of a call, and every use of a name. It renames variables, functions, types, fields, and variants in all files of a project, and repairs some mistakes. Before renaming, the server compiles every file that can see the name, before and after; when the new name would change what the program does or the server cannot be sure, it refuses and names the line. Names used in `haml!` and `pug!` blocks, and fields that `impl json.Data` writes into data, are refused; a field with `@data.Name` can still be renamed since its name in the data stays. The book has the setup for [editors](https://da-z.github.io/rama/book/ch01-04-tooling/#editors).
+- **It works inside of extensions:** in `html! { <li>{hut.` you get the fields of `hut`, and a new name for `hut` also changes the code in `html!`, `xml!`, `json!`, and `sql!` blocks, but not the words in the markup.
+- **It stays small and quick:** the server kept up to 116 MB more after every change of a large file. Now it stays at about 1 MB for files of normal size, because a process of its own answers each question and then ends. Colors for a file of 236 KB take 18 ms instead of 440 ms. Completion takes about 10 ms in a small project, and 30 to 70 ms in the source of the compiler (1 MB).
+- **Columns are right after characters such as `ü`:** most editors count columns in UTF-16. The server answered in bytes, whatever the editor asked for.
+- **Files for Sublime Text** in `editors/sublime`, and setups of the language server for Neovim and Emacs.
+
+### Upgrade
+
+- `schema` lines inside `sql!` blocks are gone. Replace each one with a `@sql.Table` struct that describes the table once, such as `@sql.Table struct Hut { id: i64, name: str }`, and import it with `use` in files that query it.
+
 ## 0.1.10
 
 - **Equal names in expanded functions:** with `-O2`, the default, the compiler puts small functions in the place of their call. Names could mix up there. `fn a(x: i64) -> i64 { let x = x + 1; return x }` gave 3 for `a(3)`, `inc(inc(10))` could use a value from the function around it, and in a loop `for i in ..`, the remainder of a negative number could come out positive when its name was also `i`. All earlier versions have this mistake, so please update. `spec-self/inliner.rama` proves the new rule for all programs of its model, and the test suite compares random programs at `-O0` and `-O2` with results from Python.

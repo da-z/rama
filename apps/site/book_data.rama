@@ -158,7 +158,7 @@ Rama runs on Linux x86-64, which is the only complete target today. The compiler
 
 ```sh
 git clone --depth 1 https://github.com/da-z/rama ~/.rama
-mkdir -p ~/.local/bin && ln -s ~/.rama/stage1/rama ~/.local/bin/rama
+mkdir -p ~/.local/bin && ln -sf ~/.rama/stage1/rama ~/.local/bin/rama
 rama version
 ```
 
@@ -289,7 +289,7 @@ The file holds a few constants:
 ```rama
 const NAME = "huts"
 const VERSION = "0.1.0"
-const RAMA = "0.1.10"
+const RAMA = "0.1.11"
 ```
 
 | Constant | Meaning |
@@ -332,6 +332,7 @@ One program, `rama`, compiles, formats, tests, proves, profiles, and shows docum
 | `rama prove file.rama` | Verify `total fn` and `proof` declarations (`--emit-cert=out.ramacert`) |
 | `rama profile file.rama` | Show where time and memory go; see [the next page](/book/ch01-05-profile) |
 | `rama doc ext/flow` | Extract literate Markdown documentation (`--html`, `--serve --port 8080`) |
+| `rama lsp` | Answer the questions of an [editor](#editors) |
 
 ## C libraries, outside or inside the program
 
@@ -374,6 +375,31 @@ test "clamp stays within bounds" {
 ```
 
 Run tests with `rama test file.rama`.
+
+## Editors
+
+`rama lsp` is a language server: an editor starts it, sends the code that you write, and asks what it means. It works in every editor that speaks the Language Server Protocol, and offers:
+
+- mistakes while you type, marked at the name they are about, with repairs such as adding a missing `use` line
+- completion: the fields and methods of a value, variants of an enum, variables with their types, files after `use`, and names from `std` together with their `use` line
+- the head and the text above a function when you point at its name, and its parameters while you write a call
+- the way to a declaration and to every use of a name
+- new names for variables, functions, types, fields, and variants, in all files of the project
+- the types of variables that have none written, colors, an outline, and the standard format
+
+This also works in half-written code, and for the Rama code inside `html!`, `xml!`, `json!`, and `sql!` blocks.
+
+Before renaming a symbol, the server compiles every file that can see it, before and after the change. If the new name would change what the program does, or if the server cannot be sure, it refuses and names the line. Names used in `haml!` and `pug!` blocks, and fields that `impl json.Data` writes into data, are refused; a field with `@data.Name` can still be renamed because its name in the data stays.
+
+The folder `editors/` in the repository has the files for these editors. `rama` must be in your `PATH`.
+
+| Editor | Setup |
+| --- | --- |
+| Neovim 0.11 | Add `editors/nvim` to `runtimepath`, and call `vim.lsp.enable('rama')` |
+| Emacs 29 | Load `editors/emacs/rama-mode.el`, then `M-x eglot` |
+| Sublime Text | Copy `editors/sublime` to the folder `Packages/Rama`. Install the package LSP, and add `"rama": { "enabled": true, "command": ["rama", "lsp"], "selector": "source.rama" }` to `clients` in its settings |
+| Zed | Run `zed: install dev extension` with `editors/zed` |
+| VS Code | `editors/textmate` has the colors. The language server needs an extension that starts any server by its command |
 "#
     ))
 
@@ -1353,7 +1379,32 @@ test "a hut as JSON" {
 }
 ```
 
-A field with a default value may be missing in the JSON. Write the two functions yourself when the data should look different from the type.
+A field with a default value may be missing in the JSON, and a field such as `guide: str | Missing` (with your own `struct Missing`) is written as `null` and reads `null` or a missing field as `Missing`.
+
+When the data uses other names or rules than your type, add `@data` annotations from `std/data` to the struct, enum, fields, or variants. They apply to every format and need no extra `use` line beside `ext/json`:
+
+```rama
+use ext/json@0.1.0 as json
+
+struct Missing
+
+@data.Names("camelCase")
+struct Hut {
+    hut_name: str,
+    @data.OmitEmpty tags: Vec<str>,
+    @data.Skip password: str,
+    guide: str | Missing
+}
+
+impl json.Data for Hut
+
+test "annotated hut" {
+    let hut = Hut { hut_name: "Reed", tags: [], password: "secret", guide: Missing }
+    assert_eq(json.write(hut), r#"{"hutName":"Reed","guide":null}"#)
+}
+```
+
+[`ext/json@0.1.0`](/extensions/json) lists all `@data` annotations, including `@data.Name`, `@data.Alias`, `@data.Flatten`, `@data.Convert`, `@data.Strict`, and `@data.Tag`. Write `to_data` and `from_data` yourself only when those are not enough.
 
 ## Asking for a type
 
@@ -2141,6 +2192,8 @@ fn middle(a: i64, b: i64) -> i64 {
     return (a + b) / 2
 }
 ```
+
+Extensions can also bring their own annotations for structs and fields, written with the extension name first, such as `@sql.Table` and `@sql.Column`. See [`ext/sql`](/extensions/sql) for an example and `std/annotation.rama` for how extensions define them.
 "#
     ))
 

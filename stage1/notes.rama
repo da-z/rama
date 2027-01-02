@@ -1,0 +1,229 @@
+//! Annotations such as `@sql.Table("TBL_HUT")` and `@data.Name("PRICE_EUR")`. See `std/annotation`.
+
+use stage1/lex
+use stage1/modules
+use stage1/parse
+
+// The struct that declares an annotation, and its module, or `(0, -1)`. `mi` is the module with the annotation. The name
+// before the dot is that of the extension, which another one can bring along: `ext/sqlite` comes with `@sql.Table`.
+fn note_find(a: S1Ast, mi: i64, note: S1Note) -> (i64, i64) {
+    let seen: Vec<i64> = []
+    note_reach(a, mi, seen)
+    for m in seen {
+        if note_extension(a, m) != s1_sym_str(a.pool, note.prefix) { continue }
+        for nd in s1_module(a, m).items {
+            if nd_kind(a, nd) == ND1_STRUCT && nd_sym(a, nd) == note.name && note_is_annotation(a, m, note.name) { return (nd, m) }
+        }
+    }
+    return (0, -1)
+}
+
+// The extension that module `m` belongs to, such as `sql` for `ext/sql/0.1.0/core.rama`, and `data` for
+// `std/data/annotations.rama`, or ""
+fn note_extension(a: S1Ast, m: i64) -> str {
+    let parts = s1_module(a, m).path.split('/')
+    mut at = parts.len() - 3 // a folder above the program may be called `ext` too
+    while at >= 0 { if parts[at] == "ext" || parts[at] == "std" { return parts[at + 1] }; at -= 1 }
+    return ""
+}
+
+// The name as it was written, such as `sql.Table`
+fn note_name(a: S1Ast, note: S1Note) -> str {
+    let name = s1_sym_str(a.pool, note.name)
+    return if note.prefix == 0 { name } else { f"{s1_sym_str(a.pool, note.prefix)}.{name}" }
+}
+
+// Is there an `impl Annotation for` the struct `sm` in module `m`?
+fn note_is_annotation(a: S1Ast, m: i64, sm: i64) -> bool {
+    for nd in s1_module(a, m).items {
+        if nd_kind(a, nd) == ND1_IMPL && nd_sym2(a, nd) == sm && s1_sym_str(a.pool, nd_sym(a, nd)) == "Annotation" { return true }
+    }
+    return false
+}
+
+// Adds module `m` and all that it uses to `seen`.
+fn note_reach(a: S1Ast, m: i64, seen: Vec<i64>) {
+    for x in seen { if x == m { return } }
+    seen.push(m)
+    for u in s1_module(a, m).uses { let e: S1Use = u; note_reach(a, e.target, seen) }
+}
+
+fn note_has(list: Vec<i64>, x: i64) -> bool {
+    for y in list { if y == x { return true } }
+    return false
+}
+
+// The annotations that module `m` offers, for messages
+fn note_offers(a: S1Ast, m: i64) -> str {
+    let seen: Vec<i64> = []
+    let out: Vec<u8> = []
+    note_reach(a, m, seen)
+    for k in seen {
+        for nd in s1_module(a, k).items {
+            if nd_kind(a, nd) != ND1_IMPL || s1_sym_str(a.pool, nd_sym(a, nd)) != "Annotation" { continue }
+            if out.len() > 0 { out.append(", ") }
+            out.append(f"`@{note_extension(a, k)}.{s1_sym_str(a.pool, nd_sym2(a, nd))}`")
+        }
+    }
+    return out.to_str()
+}
+
+/// Checks that every annotation in module `mi` exists and gets the values that it takes.
+pub fn s1_check_notes(a: S1Ast, mi: i64) {
+    for i in 0..a.notes.len() {
+        let note: S1Note = a.notes[i]
+        if note.on < s1_module(a, mi).from || note.on >= s1_module(a, mi).to { continue }
+        let (decl, home) = note_find(a, mi, note)
+        let name = note_name(a, note)
+        if decl == 0 {
+            let offers = note_offers(a, mi)
+            s1_err(a, note.line, "unknown_annotation", if offers == "" { f"there is no annotation `@{name}`: this file uses no extension that has one" } else { f"there is no annotation `@{name}`; the extensions of this file have {offers}" })
+            continue
+        }
+        for k in 0..i {
+            let other: S1Note = a.notes[k]
+            if other.on == note.on && other.name == note.name && other.prefix == note.prefix { s1_err(a, note.line, "annotation_twice", f"`@{name}` stands here twice") }
+        }
+        let on = nd_kind(a, note.on)
+        if (on == ND1_ENUM || on == ND1_VARIANT) && !note_is_std(a, home) { s1_err(a, note.line, "annotation_place", f"`@{name}` stands before a struct or one of its fields") }
+        let most = nd_klen(a, decl)
+        if note.args.len() > most {
+            let count = if most == 0 { "no values" } else if most == 1 { "one value" } else { f"at most {most} values" }
+            s1_err(a, note.line, "annotation_value", f"`@{name}` takes {count}")
+            continue
+        }
+        for k in 0..most {
+            let field = nd_kid(a, decl, k)
+            let (label, ty) = (s1_sym_str(a.pool, nd_sym(a, field)), s1_sym_str(a.pool, nd_sym2(a, field)))
+            if k >= note.args.len() {
+                if nd_a(a, field) == 0 { s1_err(a, note.line, "annotation_value", f"`@{name}` needs a value for `{label}: {ty}`") }
+                continue
+            }
+            let got = note_type(a, note.args[k])
+            let sample = if ty == "Function" { "name_of_a_function" } else if ty == "str" { "\"text\"" } else if ty == "bool" { "true" } else { "1" }
+            if got == "" || (got == "Function" && ty != "Function") { s1_err(a, note.line, "annotation_value", f"the values of `@{name}` must be written out, as in `@{name}({sample})`") }
+            else if got != ty { s1_err(a, note.line, "annotation_value", f"`{label}` of `@{name}` is `{ty}`, not `{got}`") }
+        }
+    }
+}
+
+fn note_type(a: S1Ast, value: i64) -> str {
+    let k = nd_kind(a, value)
+    return if k == ND1_STR { "str" } else if k == ND1_INT { "i64" } else if k == ND1_BOOL { "bool" } else if k == ND1_IDENT || (k == ND1_FIELD_GET && nd_kind(a, nd_a(a, value)) == ND1_IDENT) { "Function" } else { "" }
+}
+
+/// The value of an annotation as text. A function is its name.
+pub fn s1_note_text(a: S1Ast, value: i64) -> str {
+    let k = nd_kind(a, value)
+    if k == ND1_STR || k == ND1_IDENT { return s1_sym_str(a.pool, nd_sym(a, value)) }
+    if k == ND1_FIELD_GET { return f"{s1_note_text(a, nd_a(a, value))}.{s1_sym_str(a.pool, nd_sym(a, value))}" }
+    if k == ND1_BOOL { return if nd_ival(a, value) != 0 { "true" } else { "false" } }
+    return f"{nd_ival(a, value)}"
+}
+
+/// Does `@data.Name` give the field or variant `name` of a type `ty` its name in the data?
+pub fn s1_has_data_name(a: S1Ast, ty: i64, name: str) -> bool {
+    for m in 0..a.mods.list.len() {
+        for decl in s1_module(a, m).items {
+            if (nd_kind(a, decl) != ND1_STRUCT && nd_kind(a, decl) != ND1_ENUM) || nd_sym(a, decl) != ty { continue }
+            for i in 0..nd_klen(a, decl) {
+                let kid = nd_kid(a, decl, i)
+                if s1_sym_str(a.pool, nd_sym(a, kid)) != name { continue }
+                for n in a.notes { let note: S1Note = n; if note.on == kid && s1_sym_str(a.pool, note.name) == "Name" && s1_sym_str(a.pool, note.prefix) == "data" { return true } }
+            }
+        }
+    }
+    return false
+}
+
+// Is module `m` a part of `std`, whose annotations the compiler reads itself?
+fn note_is_std(a: S1Ast, m: i64) -> bool = s1_module(a, m).path.ends_with("std/data/annotations.rama")
+
+fn note_value(a: S1Ast, value: i64) -> str {
+    return s1_note_text(a, value).replace("\\", "\\b").replace("\t", "\\t").replace("\n", "\\n")
+}
+
+// Adds the annotations of node `on` that the extension knows, whose modules are `known`. Returns whether there are any.
+fn note_write(a: S1Ast, mi: i64, on: i64, known: Vec<i64>, out: Vec<u8>) -> bool {
+    mut some = false
+    for n in a.notes {
+        let note: S1Note = n
+        if note.on != on { continue }
+        let (decl, home) = note_find(a, mi, note)
+        if decl == 0 || !note_has(known, home) || note_is_std(a, home) { continue }
+        out.append(f"note\t{s1_sym_str(a.pool, note.name)}")
+        for arg in note.args { out.append(f"\t{note_value(a, arg)}") }
+        out.push('\n')
+        some = true
+    }
+    return some
+}
+
+// The struct `decl` of module `mi` as `read_types` of `std/annotation` reads it, or "" without an annotation of the
+// extension. `place` is `own`, `used`, or `hidden` when its name means another struct in the file that asks.
+fn note_struct(a: S1Ast, mi: i64, decl: i64, name: str, place: str, known: Vec<i64>) -> str {
+    let out: Vec<u8> = []
+    out.append(f"struct\t{name}\t{place}\n")
+    mut some = note_write(a, mi, decl, known, out)
+    for i in 0..nd_klen(a, decl) {
+        let field = nd_kid(a, decl, i)
+        out.append(f"field\t{s1_sym_str(a.pool, nd_sym(a, field))}\t{s1_sym_str(a.pool, nd_sym2(a, field))}\n")
+        if note_write(a, mi, field, known, out) { some = true }
+    }
+    return if some { out.to_str() } else { "" }
+}
+
+/// The struct `decl` in module `mi` with its annotations of the extension at module `ext`, or "" when it has none
+pub fn s1_noted_struct(a: S1Ast, mi: i64, decl: i64, ext: i64) -> str {
+    let known: Vec<i64> = []
+    note_reach(a, ext, known)
+    return note_struct(a, mi, decl, s1_sym_str(a.pool, nd_sym(a, decl)), "own", known)
+}
+
+/// The field that a message of an extension is about, or the struct `decl` itself: the first name in `..` tells
+pub fn s1_noted_place(a: S1Ast, decl: i64, message: str) -> i64 {
+    let parts = message.split('`')
+    for i in 0..nd_klen(a, decl) { if parts.len() > 1 && s1_sym_str(a.pool, nd_sym(a, nd_kid(a, decl, i))) == parts[1] { return nd_kid(a, decl, i) } }
+    return decl
+}
+
+// What a file can see: `names` are those that have a meaning already, and `seen` the modules done.
+struct NoteView { known: Vec<i64>, names: Vec<str>, seen: Vec<i64>, prefixed: Vec<i64>, out: Vec<u8> }
+
+/// All structs with annotations of the extension at module `ext` that module `mi` can see, its own first
+pub fn s1_noted_types(a: S1Ast, mi: i64, ext: i64) -> str {
+    if a.notes.len() == 0 { return "" }
+    let v = NoteView { known: [], names: [], seen: [], prefixed: [], out: [] }
+    note_reach(a, ext, v.known)
+    let uses = s1_module(a, mi).uses
+    for u in uses { let e: S1Use = u; if e.prefix != 0 { v.prefixed.push(e.target) } }
+    for u in uses { let e: S1Use = u; if e.prefix == 0 { v.prefixed = note_without(v.prefixed, e.target) } }
+    note_collect(a, mi, "", "own", v)
+    for u in uses {
+        let e: S1Use = u
+        if e.prefix == 0 || !note_has(v.prefixed, e.target) { continue }
+        v.prefixed = note_without(v.prefixed, e.target)
+        note_collect(a, e.target, f"{s1_sym_str(a.pool, e.prefix)}.", "used", v)
+    }
+    return v.out.to_str()
+}
+
+fn note_without(list: Vec<i64>, x: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for y in list { if y != x { out.push(y) } }
+    return out
+}
+
+fn note_collect(a: S1Ast, m: i64, prefix: str, place: str, v: NoteView) {
+    if note_has(v.seen, m) || note_has(v.prefixed, m) { return }
+    v.seen.push(m)
+    for nd in s1_module(a, m).items {
+        if nd_kind(a, nd) != ND1_STRUCT { continue }
+        let name = f"{prefix}{s1_sym_str(a.pool, nd_sym(a, nd))}"
+        mut is_taken = false
+        for other in v.names { if other == name { is_taken = true } }
+        v.names.push(name)
+        v.out.append(note_struct(a, m, nd, name, if is_taken { "hidden" } else { place }, v.known))
+    }
+    for u in s1_module(a, m).uses { let e: S1Use = u; if e.prefix == 0 { note_collect(a, e.target, prefix, "used", v) } }
+}

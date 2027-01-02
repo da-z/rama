@@ -103,7 +103,7 @@ Or do it yourself. The compiler is in the repository, for Linux on x86-64:
 
 ```sh
 git clone --depth 1 https://github.com/da-z/rama ~/.rama
-mkdir -p ~/.local/bin && ln -s ~/.rama/stage1/rama ~/.local/bin/rama
+mkdir -p ~/.local/bin && ln -sf ~/.rama/stage1/rama ~/.local/bin/rama
 rama new huts && cd huts && rama run
 ```
 

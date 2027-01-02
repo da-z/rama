@@ -1,0 +1,840 @@
+//! Names and brackets in Rama code that may be half written. The language server uses them to ask the compiler about
+//! a place in a file, and to find every place where a name means the same thing.
+
+use std/source
+use stage1/lex
+
+const PIECE_NAME = 0
+const PIECE_SIGN = 1
+const PIECE_TEXT = 2 // a text or a number
+const PIECE_BLOCK = 3 // the block of an extension; the Rama code in it follows as pieces of its own
+const PIECE_HOLE = 4 // a `{` or `}` around code in such a block
+const PIECE_END = 5 // the same around `{let n = 3}`: it counts as `;`, so `n` is known after it
+
+/// The name that stands for the place the editor asks about
+pub const HERE = "__here"
+
+/// A name, a sign, or a text in code. `first` says that it is the first one in its line.
+pub struct Piece { kind: i64, from: i64, to: i64, first: bool }
+
+/// Code with its length, so that reading one byte is instant
+pub struct Code1 { s: str, n: i64 }
+
+impl Code1 {
+    pub fn of(s: str) -> Code1 { return Code1 { s, n: s.len() } }
+
+    pub trusted fn at(self, i: i64) -> i64 = if i >= 0 && i < self.n { #load8(self.s, i) } else { 0 }
+
+    pub fn is(self, from: i64, to: i64, word: str) -> bool {
+        if to - from != word.len() { return false }
+        for i in from..to { if self.at(i) != word[i - from] { return false } }
+        return true
+    }
+
+    pub fn cut(self, from: i64, to: i64) -> str = str_slice(self.s, from, to - from)
+
+    /// How many blanks the line around `i` starts with
+    pub fn indent(self, i: i64) -> i64 {
+        mut from = i
+        while from > 0 && self.at(from - 1) != '\n' { from -= 1 }
+        mut to = from
+        while self.at(to) == ' ' || self.at(to) == '\t' { to += 1 }
+        return to - from
+    }
+
+    pub fn line_end(self, i: i64) -> i64 {
+        mut to = i
+        while to < self.n && self.at(to) != '\n' { to += 1 }
+        return to
+    }
+
+    /// Where the name around or right before `i` starts
+    pub fn name_start(self, i: i64) -> i64 {
+        mut from = i
+        while from > 0 && is_ident_char(self.at(from - 1)) { from -= 1 }
+        return from
+    }
+
+    pub fn name_end(self, i: i64) -> i64 {
+        mut to = i
+        while is_ident_char(self.at(to)) { to += 1 }
+        return to
+    }
+}
+
+fn is_f_text(c: Code1, at: i64) -> bool = c.at(at) == 'f' || (c.at(at) == 'r' && c.at(at + 1) == 'f')
+
+// Do two bytes at `i` in an f-string stand for one, as `{{` and, unless it is raw, `\\`?
+fn is_pair(c: Code1, i: i64, is_raw: bool) -> bool = (c.at(i) == '\\' && !is_raw) || (c.at(i) == '{' && c.at(i + 1) == '{')
+
+// The code inside of the `{..}` of the f-string at `from`
+fn add_holes(c: Code1, from: i64, to: i64, out: Vec<Piece>) {
+    mut i = from + 1
+    while i < to {
+        let b = c.at(i)
+        if is_pair(c, i, c.at(from) == 'r') { i += 2; continue }
+        let end = if b == '{' { hole_end(c.s, c.n, i, false) } else { -1 }
+        if end > 0 { add_pieces(c, i + 1, end - 1, out); i = end } else { i += 1 }
+    }
+}
+
+fn skip_blanks(c: Code1, from: i64) -> i64 {
+    mut i = from
+    while c.at(i) == ' ' || c.at(i) == '\n' || c.at(i) == '\t' || c.at(i) == '\r' { i += 1 }
+    return i
+}
+
+// The Rama code in the block of an extension: all of `json! { .. }`, what is between braces in markup such as
+// `html! { <b>{name}</b> }`, and `$name`, `$hut.price`, and `$(a + b)` in others
+fn add_block(c: Code1, name: str, from: i64, to: i64, out: Vec<Piece>) {
+    if name == "json" { add_pieces(c, from, to, out); return }
+    if c.at(skip_blanks(c, from)) == '<' { add_markup(c, from, to, out); return }
+    mut i = from
+    while i < to {
+        let end = if c.at(i) == '$' { value_end(c, i + 1, to) } else { 0 }
+        if end > i + 1 { add_pieces(c, i + 1, end, out); i = end } else { i += 1 }
+    }
+}
+
+// Where the value `name`, `hut.price`, `a[0]`, or `(a + b)` at `from` ends
+fn value_end(c: Code1, from: i64, to: i64) -> i64 {
+    mut i = c.name_end(from)
+    while i < to {
+        if c.at(i) == '.' && is_ident_start(c.at(i + 1)) && i > from { i = c.name_end(i + 1); continue }
+        if c.at(i) != '(' && (c.at(i) != '[' || i == from) { return i }
+        mut depth = 0
+        while i < to {
+            let end = literal_end(c.s, c.n, i)
+            if end > i { i = end; continue }
+            if c.at(i) == '(' || c.at(i) == '[' { depth += 1 }
+            if c.at(i) == ')' || c.at(i) == ']' { depth -= 1 }
+            i += 1
+            if depth == 0 { break }
+        }
+    }
+    return min(i, to)
+}
+
+fn starts(c: Code1, i: i64, word: str) -> bool = c.is(i, i + word.len(), word)
+
+// Adds the code in markup, up to a `}` that closes the code around it. Gives back where that is, or `to`.
+fn add_markup(c: Code1, from: i64, to: i64, out: Vec<Piece>) -> i64 {
+    mut i = from
+    mut raw = false // in `<script>` and `<style>`, only `{!..}` is Rama code
+    while i < to {
+        let b = c.at(i)
+        if b == '<' && (starts(c, i, "<script") || starts(c, i, "<style")) { raw = true }
+        if b == '<' && (starts(c, i, "</script") || starts(c, i, "</style")) { raw = false }
+        if b == '}' && !raw { return i }
+        if b == '{' && (!raw || c.at(i + 1) == '!') { i = add_hole_code(c, i, to, out) } else { i += 1 }
+    }
+    return to
+}
+
+// Adds the code from the `{` at `at` on, which may hold markup again, as in `{for x in xs { <li>{x}</li> }}`.
+fn add_hole_code(c: Code1, at: i64, to: i64, out: Vec<Piece>) -> i64 {
+    mut i = skip_blanks(c, at + 1)
+    if c.at(i) == '!' || c.at(i) == '?' { i += 1 }
+    let kind = if starts(c, i, "let ") { PIECE_END } else { PIECE_HOLE }
+    out.push(Piece { kind, from: at, to: at + 1, first: false })
+    mut start = i
+    mut depth = 0
+    while i < to {
+        let end = literal_end(c.s, c.n, i)
+        if end < 0 { break }
+        if end > i { i = end; continue }
+        let b = c.at(i)
+        if b == '{' && c.at(skip_blanks(c, i + 1)) == '<' {
+            add_pieces(c, start, i + 1, out)
+            start = add_markup(c, i + 1, to, out)
+            i = start
+        } else if b == '{' { depth += 1 }
+        else if b == '}' {
+            if depth == 0 {
+                add_pieces(c, start, i, out)
+                out.push(Piece { kind, from: i, to: i + 1, first: false })
+                return i + 1
+            }
+            depth -= 1
+        }
+        i += 1
+    }
+    add_pieces(c, start, to, out)
+    return to
+}
+
+/// Adds the pieces that start in `from..to`, without comments. Gives back where the last thing ends: it is after `to`
+/// when `to` is inside of a text or a comment.
+pub fn add_pieces(c: Code1, from: i64, to: i64, out: Vec<Piece>) -> i64 {
+    mut i = from
+    mut first = from == 0 || c.at(from - 1) == '\n'
+    while i < to {
+        let b = c.at(i)
+        if b == '\n' { first = true }
+        if b == '\n' || b == ' ' || b == '\t' || b == '\r' { i += 1; continue }
+        if b == '/' && c.at(i + 1) == '/' { i = c.line_end(i) + 1; first = true; continue }
+        if b == '/' && c.at(i + 1) == '*' {
+            i += 2
+            while i < c.n && !(c.at(i) == '*' && c.at(i + 1) == '/') { i += 1 }
+            i += 2
+            continue
+        }
+        mut end = literal_end(c.s, c.n, i)
+        if end < 0 { end = c.line_end(i) }
+        if end > i {
+            out.push(Piece { kind: PIECE_TEXT, from: i, to: end, first })
+            if is_f_text(c, i) { add_holes(c, i, end, out) }
+        } else if is_digit(b) {
+            end = i
+            while is_ident_char(c.at(end)) || (c.at(end) == '.' && is_digit(c.at(end + 1))) { end += 1 }
+            out.push(Piece { kind: PIECE_TEXT, from: i, to: end, first })
+        } else if is_ident_char(b) {
+            end = c.name_end(i)
+            out.push(Piece { kind: PIECE_NAME, from: i, to: end, first })
+            let open = if c.at(end) == '!' { dsl_brace_pos(c.s, c.n, end + 1) } else { -1 }
+            if open >= 0 {
+                add_pieces(c, end + 1, open, out)
+                let close = block_end(c.s, c.n, open)
+                let name = c.cut(i, end)
+                end = if close < 0 { c.n + 1 } else { close + 1 }
+                out.push(Piece { kind: PIECE_BLOCK, from: open, to: end, first: false })
+                add_block(c, name, open + 1, end - 1, out)
+            }
+        } else {
+            end = i + 1
+            out.push(Piece { kind: PIECE_SIGN, from: i, to: end, first })
+        }
+        first = false
+        i = end
+    }
+    return i
+}
+
+pub fn pieces_of(c: Code1) -> Vec<Piece> {
+    let out: Vec<Piece> = []
+    add_pieces(c, 0, c.n, out)
+    return out
+}
+
+/// For each line, whether it starts inside of a text, a comment, or the block of an extension
+pub fn inner_lines(c: Code1) -> Vec<bool> {
+    let out: Vec<bool> = [false]
+    mut i = 0
+    while i < c.n {
+        let b = c.at(i)
+        mut end = i + 1
+        if b == '/' && c.at(i + 1) == '/' { end = c.line_end(i) }
+        else if b == '/' && c.at(i + 1) == '*' {
+            while end < c.n && !(c.at(end) == '*' && c.at(end + 1) == '/') { end += 1 }
+            end += 2
+        } else if b == '"' || b == '\'' || b == 'r' || b == 'f' { end = max(literal_end(c.s, c.n, i), i + 1) }
+        if end == i + 1 && is_ident_char(b) {
+            end = c.name_end(i)
+            let open = if c.at(end) == '!' { dsl_brace_pos(c.s, c.n, end + 1) } else { -1 }
+            if open >= 0 { end = block_end(c.s, c.n, open); if end < 0 { end = c.n } }
+        }
+        let is_one = end == i + 1
+        for k in i..min(end, c.n) { if c.at(k) == '\n' { out.push(!is_one) } }
+        i = end
+    }
+    return out
+}
+
+// --- Half written code ---
+
+// A bracket that is still open, after the word `of`, which has `indent` blanks before it. `wait` is a word inside of it
+// that still needs a block, as the `if` of `if a.`, with `wait_indent` blanks before it.
+struct Level { open: i64, of: str, indent: i64, wait: str, wait_indent: i64, in_arm: bool }
+
+const OPENERS = " if while for loop match fn test fuzz impl struct enum inductive proto extern region provide with proof "
+
+fn level(open: i64, of: str, indent: i64) -> Level { return Level { open, of, indent, wait: "", wait_indent: 0, in_arm: false } }
+
+fn is_code_item(word: str) -> bool = word == "fn" || word == "test" || word == "fuzz" || word == "proof"
+
+fn open_levels(c: Code1, pieces: Vec<Piece>) -> Vec<Level> {
+    let out: Vec<Level> = [level(0, "", 0)]
+    for p in pieces {
+        let piece: Piece = p
+        let top: Level = out[out.len() - 1]
+        if piece.first { top.in_arm = false }
+        if piece.kind == PIECE_NAME {
+            let word = c.cut(piece.from, piece.to)
+            if !OPENERS.contains(f" {word} ") || (word == "for" && top.wait == "impl") || (word == "fn" && top.open == '(') { continue }
+            top.wait = word
+            top.wait_indent = c.indent(piece.from)
+            continue
+        }
+        if piece.kind != PIECE_SIGN { continue }
+        let b = c.at(piece.from)
+        if b == '{' { out.push(level(b, top.wait, top.wait_indent)); top.wait = "" }
+        else if b == '(' || b == '[' { out.push(level(b, "", 0)) }
+        else if b == '}' || b == ')' || b == ']' { if out.len() > 1 { out.pop() } }
+        else if b == ';' { top.wait = "" }
+        else if b == ',' { top.in_arm = false; if !is_code_item(top.wait) { top.wait = "" } }
+        else if b == '>' && c.at(piece.from - 1) == '=' { top.in_arm = true; top.wait = "" }
+    }
+    return out
+}
+
+// What a word that waits for its block still needs, such as ` { }` after `if x`
+fn missing_block(l: Level) -> str {
+    if l.of == "match" && !l.in_arm && l.wait == "if" { return " => 0" }
+    if l.wait == "match" { return " { _ => 0 }" }
+    return if l.wait == "if" || l.wait == "while" || l.wait == "for" || l.wait == "with" || l.wait == "provide" { " { }" } else { "" }
+}
+
+// Where the `{` opens that is still open at `at` in the f-string at `from`, or -1
+fn open_hole(c: Code1, from: i64, at: i64) -> i64 {
+    mut i = from + 1
+    while i < at {
+        let b = c.at(i)
+        if is_pair(c, i, c.at(from) == 'r') { i += 2; continue }
+        let close = if b == '{' { hole_end(c.s, c.n, i, false) } else { 0 }
+        if b == '{' && (close < 0 || close > at) { return i }
+        i = if close > 0 { close } else { i + 1 }
+    }
+    return -1
+}
+
+fn newlines(c: Code1, from: i64, to: i64) -> str {
+    let out = Vec<u8>.with_cap(8)
+    for i in from..to { if c.at(i) == '\n' { out.push('\n') } }
+    return out.to_str()
+}
+
+// The code that ends in the block of an extension, with only the Rama code around its end left of the block:
+// `html! { <ul>{for hut in huts { <li>{hut.` becomes `if true { for hut in huts { hut.`. It is "" outside of Rama code.
+fn without_block(c: Code1, pieces: Vec<Piece>, at: i64) -> str {
+    let (block, last) = (piece_from(pieces, at), piece_from(pieces, pieces.len() - 1))
+    mut name = at - 1 // the name of the extension, before `!` and perhaps `(..)`
+    mut depth = 0
+    while name > 0 {
+        let b = sign_at(c, pieces, name)
+        if b == ')' { depth += 1 }
+        if b == '(' { depth -= 1 }
+        if b == 0 && depth == 0 { break }
+        name -= 1
+    }
+    let named: Piece = pieces[name]
+    let out = Vec<u8>.from_str(c.cut(0, named.from))
+    out.append("if true { ")
+    mut from = at + 1
+    mut is_code = false
+    if c.is(named.from, named.to, "json") {
+        // What follows the last `:`, `,`, `[`, or `{` that is still open around the end
+        mut k = pieces.len() - 1
+        depth = 0
+        while k > at {
+            let b = sign_at(c, pieces, k)
+            if b == ')' || b == ']' || b == '}' { depth += 1 }
+            if depth == 0 && (b == ':' || b == ',' || b == '[' || b == '{') { break }
+            if (b == '(' || b == '[' || b == '{') && depth > 0 { depth -= 1 }
+            k -= 1
+        }
+        from = k + 1
+        is_code = k > at
+    } else if c.at(c.n - 1) == '$' && c.at(skip_blanks(c, block + 1)) != '<' {
+        out.append(newlines(c, named.from, c.n))
+        return out.to_str()
+    }
+    out.append(newlines(c, named.from, if from < pieces.len() { piece_from(pieces, from) } else { c.n }))
+    let holes: Vec<i64> = [] // how long `out` was before each hole that is open
+    let starts_at: Vec<i64> = []
+    mut in_let = false
+    mut to = if from < pieces.len() { piece_from(pieces, from) } else { c.n }
+    mut text_to = 0
+    for i in from..pieces.len() {
+        let p: Piece = pieces[i]
+        if p.from < text_to { continue } // code in an f-string
+        out.append(newlines(c, to, p.from))
+        if p.from > to && p.kind != PIECE_HOLE { out.push(' ') }
+        to = p.to
+        if p.kind == PIECE_TEXT || p.kind == PIECE_BLOCK { text_to = p.to }
+        if p.kind == PIECE_END { in_let = !in_let; out.push(';') }
+        else if p.kind == PIECE_HOLE && c.at(p.from) == '{' { holes.push(out.len()); starts_at.push(p.from) }
+        else if p.kind == PIECE_HOLE {
+            if holes.len() > 0 { // this code is over, and nothing in it matters here
+                let n = holes[holes.len() - 1]
+                out.truncate(n)
+                out.append(newlines(c, starts_at[starts_at.len() - 1], p.from))
+                holes.pop()
+                starts_at.pop()
+            }
+        } else { out.append(c.cut(p.from, p.to)) }
+    }
+    if !is_code && !in_let && holes.len() == 0 { return "" }
+    // Is the end in markup, as in `{if open { <b>`?
+    if !is_code && ends_in_markup(c, pieces, last) { return "" }
+    out.append(newlines(c, to, c.n))
+    return out.to_str()
+}
+
+// Is there markup after the last piece of code?
+fn ends_in_markup(c: Code1, pieces: Vec<Piece>, last: i64) -> bool {
+    let p: Piece = pieces[pieces.len() - 1]
+    let next = skip_blanks(c, min(p.to, c.n))
+    return sign_of(c, p) == '{' && p.kind == PIECE_SIGN && c.at(next) == '<' && last >= 0
+}
+
+/// The code with `__here` in place of the name at `pos`, so that the compiler can say what is known there. What follows in
+/// the same function is left out and its brackets are closed, because it may be half written. Lines keep their numbers.
+/// It is "" inside of texts and comments.
+pub fn code_asking(s: str, pos: i64) -> str {
+    let c = Code1.of(s)
+    let at = c.name_start(pos)
+    mut head = s[..at]
+    let pieces: Vec<Piece> = []
+    let end = add_pieces(c, 0, at, pieces)
+    if end > at {
+        // Inside of a text or a block. Only `{..}` of an f-string is code: `f"{hut.` becomes `(hut.`.
+        mut text = Piece { kind: PIECE_SIGN, from: 0, to: 0, first: false }
+        for p in pieces { let piece: Piece = p; if piece.from < at && piece.to > at && (piece.kind == PIECE_TEXT || piece.kind == PIECE_BLOCK) { text = piece } }
+        if text.kind == PIECE_SIGN { return "" }
+        if text.kind == PIECE_TEXT {
+            let open = if is_f_text(c, text.from) { open_hole(c, text.from, at) } else { -1 }
+            if open < 0 { return "" }
+            head = f"{s[..text.from]}{newlines(c, text.from, open)}({s[open + 1..at]}"
+        }
+        loop {
+            let (short, inner) = (Code1.of(head), pieces_of(Code1.of(head)))
+            mut block = -1
+            for i in 0..inner.len() { let piece: Piece = inner[i]; if piece.kind == PIECE_BLOCK && piece.to > short.n { block = i } }
+            if block < 0 { break }
+            head = without_block(short, inner, block)
+            if head == "" { return "" }
+        }
+        pieces.clear()
+        let short = Code1.of(head)
+        add_pieces(short, 0, short.n, pieces)
+    }
+    let levels = open_levels(Code1.of(head), pieces)
+    mut last = 0
+    for i in 0..levels.len() {
+        let l: Level = levels[i]
+        if last == 0 && is_code_item(l.of) { last = i }
+    }
+    let out = Vec<u8>.from_str(head)
+    out.append(HERE)
+    mut i = levels.len() - 1
+    while i >= last {
+        let l: Level = levels[i]
+        out.append(missing_block(l))
+        if l.open == '(' { out.push(')') }
+        if l.open == '[' { out.push(']') }
+        if l.open == '{' { out.append(" }") }
+        i -= 1
+    }
+    // The code goes on after this function, with the next line that is not further inside.
+    let own: Level = levels[last]
+    let indent = if last == 0 { own.wait_indent } else { own.indent }
+    mut to = c.line_end(pos)
+    for k in at..to { if c.at(k) == '\n' { out.push('\n') } }
+    while to < c.n {
+        out.push('\n')
+        let from = to + 1
+        to = c.line_end(from)
+        mut first = from
+        while c.at(first) == ' ' || c.at(first) == '\t' { first += 1 }
+        if first >= to || first - from > indent { continue }
+        if first - from == indent && (c.at(first) == '}' || c.at(first) == ')') { continue }
+        out.append(s[from..])
+        break
+    }
+    return out.to_str()
+}
+
+/// A call that is being written: the place of its name, and how many commas come before the cursor
+pub struct OpenCall { name: i64, comma: i64 }
+
+/// The innermost open call around `pos`. Its `name` is -1 when there is none.
+pub fn open_call(c: Code1, pos: i64) -> OpenCall {
+    let pieces: Vec<Piece> = []
+    add_pieces(c, 0, pos, pieces)
+    let calls: Vec<OpenCall> = []
+    for i in 0..pieces.len() {
+        let p: Piece = pieces[i]
+        if p.kind != PIECE_SIGN { continue }
+        let b = c.at(p.from)
+        if b == '(' || b == '[' || b == '{' {
+            mut name = -1
+            if b == '(' && i > 0 {
+                let before: Piece = pieces[i - 1]
+                if before.kind == PIECE_NAME && before.to == p.from { name = before.from }
+            }
+            calls.push(OpenCall { name, comma: 0 })
+        } else if b == ')' || b == ']' || b == '}' {
+            if calls.len() > 0 { calls.pop() }
+        } else if b == ',' && calls.len() > 0 {
+            let call: OpenCall = calls[calls.len() - 1]
+            call.comma = call.comma + 1
+        }
+    }
+    if calls.len() == 0 { return OpenCall { name: -1, comma: 0 } }
+    return calls[calls.len() - 1]
+}
+
+// --- Where a name means the same variable ---
+
+/// A variable: the piece that declares it, and the pieces `from..to` that can see it
+pub struct Local { piece: i64, from: i64, to: i64 }
+
+// For each piece, the piece that closes the innermost bracket around it
+fn closing_pieces(c: Code1, pieces: Vec<Piece>) -> Vec<i64> {
+    let n = pieces.len()
+    let out = Vec<i64>.with_cap(n)
+    for _ in 0..n { out.push(n) }
+    let ends: Vec<i64> = [n]
+    mut i = n - 1
+    while i >= 0 {
+        let p: Piece = pieces[i]
+        let b = sign_of(c, p)
+        if (b == '(' || b == '[' || b == '{') && ends.len() > 1 { ends.pop() }
+        out[i] = ends[ends.len() - 1]
+        if b == ')' || b == ']' || b == '}' { ends.push(i) }
+        i -= 1
+    }
+    return out
+}
+
+// The first piece from `i` on, outside of inner brackets, where a new line starts that is not further inside than `indent`
+fn item_end(c: Code1, pieces: Vec<Piece>, from: i64, indent: i64) -> i64 {
+    mut i = from
+    mut depth = 0
+    while i < pieces.len() {
+        let p: Piece = pieces[i]
+        let b = sign_of(c, p)
+        if b == ')' || b == ']' || b == '}' { depth -= 1 }
+        if depth < 0 { return i }
+        if depth == 0 && p.first && b != '{' && !goes_on(c, pieces, i) && c.indent(p.from) <= indent { return i }
+        if b == '(' || b == '[' || b == '{' { depth += 1 }
+        i += 1
+    }
+    return i
+}
+
+/// All variables with the name `word`
+pub fn locals_of(c: Code1, pieces: Vec<Piece>, word: str) -> Vec<Local> {
+    let out: Vec<Local> = []
+    let closing = closing_pieces(c, pieces)
+    let n = pieces.len()
+    for i in 0..n {
+        let p: Piece = pieces[i]
+        if p.kind != PIECE_NAME || !c.is(p.from, p.to, word) { continue }
+        let (before, after) = (sign_at(c, pieces, i - 1), sign_at(c, pieces, i + 1))
+        if before == '.' { continue }
+        // Goes back to the word or bracket that this name belongs to.
+        mut k = i - 1
+        mut depth = 0
+        mut (in_type, is_first) = (false, true)
+        while k >= 0 && !(p.first && !is_going_on(c, pieces, i)) {
+            let q: Piece = pieces[k]
+            let b = sign_at(c, pieces, k)
+            if b == ')' || b == ']' || b == '}' { depth += 1 }
+            if b == '(' || b == '[' || b == '{' { if depth == 0 { break }; depth -= 1 }
+            if depth == 0 && b == ':' && is_first { in_type = true }
+            if depth == 0 && b == ',' { is_first = false }
+            if depth == 0 && (b == '=' || b == '|' || b == ';') { break }
+            if depth == 0 && q.kind == PIECE_NAME && is_binder(c, pieces, k) { break }
+            if depth == 0 && q.first && !is_going_on(c, pieces, k) { k -= 1; break }
+            k -= 1
+        }
+        if in_type || k < 0 { continue }
+        mut word_at = k
+        if sign_at(c, pieces, k) == '(' { // `let (a, b) = ..`, `for (a, b) in ..`, or the parameters of a function
+            word_at = k - 1
+            if !is_binder(c, pieces, max(word_at, 0)) { // `fn name<T>(`
+                while word_at > 0 && !is_fn_word(c, pieces[word_at]) && is_in_head(c, pieces, word_at) { word_at -= 1 }
+            }
+        }
+        let w: Piece = pieces[if word_at < 0 { 0 } else { word_at }]
+        if is_binder(c, pieces, max(word_at, 0)) {
+            if c.is(w.from, w.to, "const") && (closing[word_at] == n || is_in(c, pieces, word_at, "impl")) { continue } // others can see it
+            if c.is(w.from, w.to, "for") {
+                let open = loop_block(c, pieces, closing, i)
+                if open < n && is_before_in(c, pieces, i) { out.push(Local { piece: i, from: open, to: closing[if open + 1 < n { open + 1 } else { open }] }) }
+            } else if !is_after_equals(c, pieces, word_at, i) {
+                out.push(Local { piece: i, from: statement_end(c, pieces, i, closing[i]), to: closing[word_at] })
+            }
+            continue
+        }
+        if sign_at(c, pieces, k) == '(' && is_fn_word(c, w) && (after == ':' || word == "self") {
+            out.push(Local { piece: i, from: i, to: item_end(c, pieces, k, c.indent(w.from)) })
+            continue
+        }
+        if sign_at(c, pieces, k) == '|' && is_lambda(c, pieces, k) {
+            mut from = i
+            while from < n && sign_at(c, pieces, from) != '|' { from += 1 }
+            if before == '|' || before == ',' { out.push(Local { piece: i, from, to: lambda_end(c, pieces, from + 1) }) }
+            continue
+        }
+        let arrow = arm_arrow(c, pieces, i)
+        if arrow > 0 && after != '(' && after != '{' && after != '.' && !is_type_word(word) && before != '=' { out.push(Local { piece: i, from: condition_start(c, pieces, i, arrow), to: arm_end(c, pieces, arrow + 2) }) }
+    }
+    return out
+}
+
+/// The sign of piece `i`, or 0 when it is something else
+pub fn sign_at(c: Code1, pieces: Vec<Piece>, i: i64) -> i64 = if i < 0 || i >= pieces.len() { 0 } else { sign_of(c, pieces[i]) }
+
+fn sign_of(c: Code1, p: Piece) -> i64 = if p.kind == PIECE_SIGN || p.kind == PIECE_HOLE { c.at(p.from) } else if p.kind == PIECE_END { ';' } else { 0 }
+
+// The `{` of the loop that declares piece `i`. Those in `for n in all(Box { n: 3 }) {` and `for n in Box { n: 3 }.all() {`
+// come before it.
+fn loop_block(c: Code1, pieces: Vec<Piece>, closing: Vec<i64>, i: i64) -> i64 {
+    let around = closing[i]
+    mut k = i
+    while k < around {
+        let b = sign_at(c, pieces, k)
+        if (b == '(' || b == '[' || b == '{') && k + 1 < around {
+            let close = if sign_at(c, pieces, k + 1) == b + (if b == '(' { 1 } else { 2 }) { k + 1 } else { closing[k + 1] }
+            let next = sign_at(c, pieces, close + 1)
+            if b == '{' && (close + 1 >= around || p_first(pieces, close + 1) || (next != '{' && next != '.')) { return k }
+            k = close
+        }
+        k += 1
+    }
+    // `for (a, b) in ..` declares inside of brackets.
+    return if around < pieces.len() && sign_at(c, pieces, around) == ')' { loop_block(c, pieces, closing, around) } else { pieces.len() }
+}
+
+// Does the line that starts with piece `i` go on with a list from the line before it?
+fn is_going_on(c: Code1, pieces: Vec<Piece>, i: i64) -> bool {
+    let b = sign_at(c, pieces, i - 1)
+    return b == ',' || b == '('
+}
+
+fn p_first(pieces: Vec<Piece>, i: i64) -> bool { let p: Piece = pieces[i]; return p.first }
+
+// Does piece `i` start a declaration? The `mut` in `fn add(mut out: Vec)` and in `add(mut list)` does not.
+fn is_binder(c: Code1, pieces: Vec<Piece>, i: i64) -> bool {
+    let p: Piece = pieces[i]
+    if p.kind != PIECE_NAME { return false }
+    if c.is(p.from, p.to, "mut") { return sign_at(c, pieces, i - 1) != '(' && sign_at(c, pieces, i - 1) != ',' }
+    return c.is(p.from, p.to, "let") || c.is(p.from, p.to, "for") || c.is(p.from, p.to, "const")
+}
+
+fn is_fn_word(c: Code1, p: Piece) -> bool = p.kind == PIECE_NAME && (c.is(p.from, p.to, "fn") || c.is(p.from, p.to, "proof") || c.is(p.from, p.to, "axiom"))
+
+// Can piece `i` stand between `fn` and the `(` of its parameters?
+fn is_in_head(c: Code1, pieces: Vec<Piece>, i: i64) -> bool {
+    let p: Piece = pieces[i]
+    let b = sign_at(c, pieces, i)
+    return p.kind == PIECE_NAME || b == '<' || b == '>' || b == ',' || b == ':'
+}
+
+fn is_type_word(w: str) -> bool = w == "str" || w == "i64" || w == "i32" || w == "u8" || w == "f64" || w == "bool" || w == "_" || w == "true" || w == "false" || (w.len() > 0 && w[0] >= 'A' && w[0] <= 'Z')
+
+fn is_before_in(c: Code1, pieces: Vec<Piece>, from: i64) -> bool {
+    for i in from..pieces.len() {
+        let p: Piece = pieces[i]
+        if p.kind == PIECE_NAME && c.is(p.from, p.to, "in") { return true }
+        if sign_at(c, pieces, i) == '{' { return false }
+    }
+    return false
+}
+
+fn is_after_equals(c: Code1, pieces: Vec<Piece>, from: i64, to: i64) -> bool {
+    for i in from..to { if sign_at(c, pieces, i) == '=' { return true } }
+    return false
+}
+
+// Does piece `i`, the first one in its line, go on with what the line before it began?
+fn goes_on(c: Code1, pieces: Vec<Piece>, i: i64) -> bool {
+    let b = sign_at(c, pieces, i)
+    if b == '!' { return sign_at(c, pieces, i + 1) == '=' }
+    return is_one_of(b, ")]}.,+-*/%<>=&|^?") || is_one_of(sign_at(c, pieces, i - 1), "([.,+-*/%<>=!&|^")
+}
+
+fn is_one_of(b: i64, signs: str) -> bool {
+    for i in 0..signs.len() { if signs[i] == b { return true } }
+    return false
+}
+
+// Does a new statement start with piece `i`?
+fn is_next(c: Code1, pieces: Vec<Piece>, i: i64) -> bool = sign_at(c, pieces, i) == ';' || (p_first(pieces, i) && !goes_on(c, pieces, i))
+
+fn after_block(pieces: Vec<Piece>, block: i64) -> i64 {
+    let b: Piece = pieces[block]
+    mut i = block + 1
+    while i < pieces.len() && piece_from(pieces, i) < b.to { i += 1 }
+    return i
+}
+
+fn piece_from(pieces: Vec<Piece>, i: i64) -> i64 { let p: Piece = pieces[i]; return p.from }
+
+// Where the statement around piece `from` ends: its variables are known after it.
+fn statement_end(c: Code1, pieces: Vec<Piece>, from: i64, most: i64) -> i64 {
+    mut i = from + 1
+    mut depth = 0
+    while i < most {
+        let p: Piece = pieces[i]
+        if p.kind == PIECE_BLOCK { i = after_block(pieces, i); continue }
+        let b = sign_at(c, pieces, i)
+        if b == ')' || b == ']' || b == '}' { depth -= 1 }
+        if depth <= 0 && is_next(c, pieces, i) { return i }
+        if b == '(' || b == '[' || b == '{' { depth += 1 }
+        i += 1
+    }
+    return most
+}
+
+// Does the `|` at `i` start the parameters of a function without a name?
+fn is_lambda(c: Code1, pieces: Vec<Piece>, i: i64) -> bool {
+    let b = sign_at(c, pieces, i - 1)
+    return b == '(' || b == ',' || b == '=' || b == '[' || b == '{' || b == ':' || b == '>'
+}
+
+fn lambda_end(c: Code1, pieces: Vec<Piece>, from: i64) -> i64 {
+    mut i = from
+    mut depth = 0
+    while i < pieces.len() {
+        let b = sign_at(c, pieces, i)
+        if b == ')' || b == ']' || b == '}' { depth -= 1 }
+        if depth < 0 || (depth == 0 && (b == ',' || (i > from && is_next(c, pieces, i)))) { return i }
+        if b == '(' || b == '[' || b == '{' { depth += 1 }
+        i += 1
+    }
+    return i
+}
+
+// The `=` of `=>` when piece `i` is in the pattern of a `match`, or -1
+fn arm_arrow(c: Code1, pieces: Vec<Piece>, i: i64) -> i64 {
+    mut k = i
+    while k >= 0 { // `if` starts the condition of a pattern
+        let p: Piece = pieces[k]
+        if p.kind == PIECE_NAME && c.is(p.from, p.to, "if") { return -1 }
+        if p.first || sign_at(c, pieces, k) == '{' { break }
+        k -= 1
+    }
+    k = i + 1
+    mut depth = 0
+    mut in_list = false // after a comma, which only has a place between brackets
+    while k + 1 < pieces.len() {
+        let b = sign_at(c, pieces, k)
+        if b == '(' { depth += 1 }
+        if b == ')' { if depth == 0 { in_list = false }; depth -= 1 }
+        if b == ',' { if depth < 0 { return -1 }; if depth == 0 { in_list = true } }
+        if b == '=' { return if sign_at(c, pieces, k + 1) == '>' && !in_list { k } else { -1 } }
+        if b == '{' || b == '}' || b == ';' || p_first(pieces, k) { return -1 }
+        let p: Piece = pieces[k]
+        if p.kind == PIECE_NAME && c.is(p.from, p.to, "if") {
+            while k + 1 < pieces.len() && !(sign_at(c, pieces, k) == '=' && sign_at(c, pieces, k + 1) == '>') { if is_next(c, pieces, k) { return -1 }; k += 1 }
+            return k
+        }
+        k += 1
+    }
+    return -1
+}
+
+// The `if` between the pattern of piece `i` and its `=>` at `arrow`, or `arrow`
+fn condition_start(c: Code1, pieces: Vec<Piece>, i: i64, arrow: i64) -> i64 {
+    for k in i..arrow { let p: Piece = pieces[k]; if p.kind == PIECE_NAME && c.is(p.from, p.to, "if") { return k } }
+    return arrow
+}
+
+fn arm_end(c: Code1, pieces: Vec<Piece>, from: i64) -> i64 {
+    mut i = from
+    mut depth = 0
+    while i < pieces.len() {
+        let b = sign_at(c, pieces, i)
+        if b == ')' || b == ']' || b == '}' { depth -= 1 }
+        if depth < 0 || (depth == 0 && i > from && (b == ',' || is_next(c, pieces, i))) { return i }
+        if b == '(' || b == '[' || b == '{' { depth += 1 }
+        i += 1
+    }
+    return i
+}
+
+/// What the name in piece `i` is
+pub const USE_MEMBER = -2 // after a dot, or the name of a field in `Hut { name: .. }`
+pub const USE_GLOBAL = -1
+
+/// The number of the variable in `locals` that piece `i` means, `USE_MEMBER`, or `USE_GLOBAL`
+pub fn meaning(c: Code1, pieces: Vec<Piece>, locals: Vec<Local>, i: i64) -> i64 {
+    mut best = -1
+    for k in 0..locals.len() {
+        let l: Local = locals[k]
+        if l.piece == i { return k }
+        if i >= l.from && i < l.to && (best < 0 || local_from(locals, best) <= l.from) { best = k }
+    }
+    if sign_at(c, pieces, i - 1) == '.' && sign_at(c, pieces, i - 2) != '.' { return USE_MEMBER }
+    if sign_at(c, pieces, i + 1) == ':' && (sign_at(c, pieces, i - 1) == '{' || sign_at(c, pieces, i - 1) == ',') && struct_around(c, pieces, i) >= 0 { return USE_MEMBER }
+    return best
+}
+
+fn local_from(locals: Vec<Local>, i: i64) -> i64 { let l: Local = locals[i]; return l.from }
+
+/// The piece with the name `Hut` when piece `i` is right inside of the struct `Hut { .. }`, or -1
+pub fn struct_around(c: Code1, pieces: Vec<Piece>, i: i64) -> i64 {
+    mut k = i - 1
+    mut depth = 0
+    while k > 0 {
+        let b = sign_at(c, pieces, k)
+        if b == ')' || b == ']' || b == '}' { depth += 1 }
+        if b == '(' || b == '[' || b == '{' {
+            if depth == 0 { return if b == '{' && is_type_name(c, pieces[k - 1]) && !is_in_condition(c, pieces, k - 1) { k - 1 } else { -1 } }
+            depth -= 1
+        }
+        k -= 1
+    }
+    return -1
+}
+
+fn is_type_name(c: Code1, p: Piece) -> bool = p.kind == PIECE_NAME && c.at(p.from) >= 'A' && c.at(p.from) <= 'Z'
+
+// Is piece `i` between an `if`, or a word like it, and its block? There, `LIMIT { x }` is no struct.
+fn is_in_condition(c: Code1, pieces: Vec<Piece>, i: i64) -> bool {
+    mut k = i
+    mut depth = 0
+    while k >= 0 {
+        let p: Piece = pieces[k]
+        let b = sign_at(c, pieces, k)
+        if b == ')' || b == ']' || b == '}' { depth += 1 }
+        if b == '(' || b == '[' || b == '{' { if depth == 0 { return false }; depth -= 1 }
+        if depth == 0 && p.kind == PIECE_NAME && (c.is(p.from, p.to, "if") || c.is(p.from, p.to, "while") || c.is(p.from, p.to, "match") || c.is(p.from, p.to, "in")) { return true }
+        if depth == 0 && (b == ';' || p.first || (b == '>' && sign_at(c, pieces, k - 1) == '=')) { return false }
+        k -= 1
+    }
+    return false
+}
+
+/// Is piece `i` right inside of a block that starts with `word`, as in `impl Hut { .. }`?
+pub fn is_in(c: Code1, pieces: Vec<Piece>, i: i64, word: str) -> bool {
+    mut k = i - 1
+    mut depth = 0
+    while k >= 0 && depth >= 0 {
+        let b = sign_at(c, pieces, k)
+        if b == ')' || b == ']' || b == '}' { depth += 1 }
+        if b == '(' || b == '[' || b == '{' { depth -= 1 }
+        k -= 1
+    }
+    while k > 0 && !p_first(pieces, k) { k -= 1 }
+    return depth < 0 && (is_word(c, pieces, k, word) || is_word(c, pieces, k + 1, word))
+}
+
+/// Is piece `i` this word?
+pub fn is_word(c: Code1, pieces: Vec<Piece>, i: i64, word: str) -> bool {
+    if i < 0 || i >= pieces.len() { return false }
+    let p: Piece = pieces[i]
+    return p.kind == PIECE_NAME && c.is(p.from, p.to, word)
+}
+
+/// Does piece `i` name the function, type, or constant that is being declared?
+pub fn is_declaring(c: Code1, pieces: Vec<Piece>, i: i64) -> bool {
+    for word in ["fn", "const", "struct", "enum", "proto", "inductive", "proof", "axiom"] { if is_word(c, pieces, i - 1, word) { return true } }
+    return false
+}
+
+/// Is the type name in piece `k` being declared, as in `struct Hut { .. }`?
+pub fn is_declared(c: Code1, pieces: Vec<Piece>, k: i64) -> bool {
+    if k < 1 { return false }
+    let p: Piece = pieces[k - 1]
+    return p.kind == PIECE_NAME && " struct enum proto impl for ".contains(f" {c.cut(p.from, p.to)} ")
+}
+
+/// Does `name` stand for `name: name` here, as in `Hut { name }`?
+pub fn is_short_field(c: Code1, pieces: Vec<Piece>, i: i64) -> bool {
+    let (before, after, k) = (sign_at(c, pieces, i - 1), sign_at(c, pieces, i + 1), struct_around(c, pieces, i))
+    return (before == '{' || before == ',') && (after == '}' || after == ',') && k >= 0 && !is_declared(c, pieces, k)
+}

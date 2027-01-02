@@ -11,6 +11,9 @@
 //!   reads as `1` or `0`, as with other databases.
 //! - **Failures:** `db.error()` is the message for people, and `db.code` is the code of PostgreSQL for programs, such as
 //!   `23505` for a value that exists already.
+//! - **Tables:** mark structs with `@sql.Table` (the prefix stays `@sql.`, even with `use ext/postgres@0.1.0 as db`,
+//!   because `ext/sql` declares it). Because PostgreSQL tells capitals apart inside quotes, `*` quotes names from
+//!   `@sql.Column("PRICE_EUR")` so their case stays exact.
 //! - **Only in PostgreSQL:** `ILIKE`, `x::INT`, `DISTINCT ON`, `FILTER`, the JSON operators `->`, `->>`, and `@>`,
 //!   `generate_series(..)` in `FROM`, and functions such as `DATE_TRUNC`, `STRING_AGG`, and `TO_CHAR`.
 //!
@@ -48,14 +51,16 @@
 //! ```rama
 //! use ext/postgres@0.1.0
 //!
+//! @sql.Table
+//! struct Hut { id: i64, beds: i64 }
+//!
 //! fn move_guests(db: PostgresDb, from: i64, to: i64, count: i64) -> i64 {
 //!     with db.begin() as tx {
 //!         let free = sql!(tx) {
-//!             schema hut (id INT, beds INT);
 //!             UPDATE hut SET beds = beds - $count WHERE id = $to AND beds >= $count;
 //!         }
 //!         if free != 1 { return -1 }
-//!         sql!(tx) { schema hut (id INT, beds INT); UPDATE hut SET beds = beds + $count WHERE id = $from; }
+//!         sql!(tx) { UPDATE hut SET beds = beds + $count WHERE id = $from; }
 //!         return tx.commit()
 //!     }
 //! }
@@ -63,12 +68,16 @@
 //!
 //! ### JSON and Groups
 //!
+//! `JSONB` and `DATE` columns are read as text, so their fields have the type `str`.
+//!
 //! ```rama
 //! use ext/postgres@0.1.0
 //!
+//! @sql.Table
+//! struct Hut { name: str, details: str, opened: str }
+//!
 //! fn by_color(db: PostgresDb, since: str) -> Vec<SqlRow> {
 //!     return sql!(db) {
-//!         schema hut (name TEXT, details JSONB, opened DATE);
 //!         SELECT details ->> 'color' AS color, COUNT(*) AS huts, STRING_AGG(name, ', ' ORDER BY name) AS names
 //!         FROM hut
 //!         WHERE opened >= $since
@@ -78,10 +87,12 @@
 //! }
 //! ```
 
+use std/annotation
 use std/encoding
 use std/hash
 use std/sys
 use ext/postgres/0.1.0/dialect
+use ext/sql/0.1.0/annotations as sql
 use ext/sql/0.1.0/check
 use ext/sql/0.1.0/core
 use ext/sql/0.1.0/syntax
@@ -89,7 +100,8 @@ use ext/sql/0.1.0/syntax
 pub comptime fn ext_version() -> str = "0.1.0"
 pub comptime fn ext_dsl_name() -> str = "sql"
 pub comptime fn ext_highlight(body: str) -> str = sql_dialect_syntax(postgres_dialect()).highlight(body)
-pub comptime fn ext_dsl(_name: str, body: str) -> str = sql_compile(postgres_dialect(), "postgres", body)
+pub comptime fn ext_dsl(_name: str, body: str, types: Vec<TypeDecl>) -> str = sql_compile(postgres_dialect(), "postgres", body, types)
+pub comptime fn ext_type(t: TypeDecl) -> str = sql_type_code(t)
 
 /// Marks the types that understand the SQL of PostgreSQL. `sql!` of this extension runs only on them.
 pub proto PostgresSql { }

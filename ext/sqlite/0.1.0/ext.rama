@@ -10,6 +10,9 @@
 //! - **New IDs:** `INSERT .. RETURNING id` gives the ID of a new row; `db.exec` returns how many rows changed.
 //! - **Types:** `INT` and its relatives are whole numbers, `REAL` has fractions, `TEXT` is text, and `BOOLEAN` is the
 //!   whole number 0 or 1. Any other word is accepted as a type, as SQLite does.
+//! - **Tables:** mark structs with `@sql.Table` (the prefix stays `@sql.`, even with `use ext/sqlite@0.1.0 as db`,
+//!   because `ext/sql` declares it). In SQLite, `id INT PRIMARY KEY` can still hold `NULL`; only `INTEGER PRIMARY KEY`
+//!   cannot.
 //! - **Only in SQLite:** `RETURNING`, `ON CONFLICT .. DO UPDATE`, `INSERT OR IGNORE`, `REPLACE INTO`, `||`, `PRAGMA`, and
 //!   functions such as `GROUP_CONCAT` and `JSON_EXTRACT`.
 //!
@@ -34,6 +37,9 @@
 //! ```rama
 //! use ext/sqlite@0.1.0
 //!
+//! @sql.Table
+//! struct Hut { id: i64, name: str, price: f64 }
+//!
 //! fn demo() -> str {
 //!     with sqlite_open(":memory:") as db {
 //!         let added = sql!(db) {
@@ -41,12 +47,11 @@
 //!             INSERT INTO hut (name, price) VALUES ('Falcon Hut', 34.5), ('Reed Hut', 28.0);
 //!         }
 //!         if added < 0 { return db.error() }
-//!         let limit = 20.0
-//!         let rows = sql!(db) {
-//!             schema hut (id INT, name TEXT, price REAL);
-//!             SELECT name FROM hut WHERE price < $limit;
+//!         let limit = 30.0
+//!         let huts = sql!(db) {
+//!             SELECT * FROM hut WHERE price < $limit;
 //!         }
-//!         return rows[0].col(0)
+//!         return huts[0].name
 //!     }
 //! }
 //! ```
@@ -58,15 +63,16 @@
 //! ```rama
 //! use ext/sqlite@0.1.0
 //!
+//! @sql.Table
+//! struct Account { id: i64, balance: i64 }
+//!
 //! fn transfer(db: SqliteDb, from: i64, to: i64, amount: i64) -> i64 {
 //!     with db.begin() as tx {
 //!         let taken = sql!(tx) {
-//!             schema account (id INT, balance INT);
 //!             UPDATE account SET balance = balance - $amount WHERE id = $from;
 //!         }
 //!         if taken != 1 { return -1 }
 //!         let added = sql!(tx) {
-//!             schema account (id INT, balance INT);
 //!             UPDATE account SET balance = balance + $amount WHERE id = $to;
 //!         }
 //!         if added != 1 { return -1 }
@@ -80,10 +86,14 @@
 //! ```rama
 //! use ext/sqlite@0.1.0
 //!
+//! @sql.Table
+//! struct Hut { id: i64, name: str }
+//!
+//! @sql.Table
+//! struct Stay { hut_id: i64, guest: str, nights: i64 }
+//!
 //! fn guests_per_hut(db: SqliteDb, least: i64) -> Vec<SqlRow> {
 //!     return sql!(db) {
-//!         schema hut (id INT, name TEXT);
-//!         schema stay (hut_id INT, guest TEXT, nights INT);
 //!         SELECT hut.name, COUNT(*) AS guests, SUM(nights) AS nights
 //!         FROM hut LEFT JOIN stay ON stay.hut_id = hut.id
 //!         GROUP BY hut.name
@@ -98,9 +108,11 @@
 //! ```rama
 //! use ext/sqlite@0.1.0
 //!
+//! @sql.Table("visits")
+//! struct Visit { page: str, total: i64 }
+//!
 //! fn count_visit(db: SqliteDb, page: str) -> i64 {
 //!     let rows = sql!(db) {
-//!         schema visits (page TEXT, total INT);
 //!         INSERT INTO visits (page, total) VALUES ($page, 1)
 //!         ON CONFLICT (page) DO UPDATE SET total = total + 1
 //!         RETURNING total;
@@ -109,6 +121,8 @@
 //! }
 //! ```
 
+use std/annotation
+use ext/sql/0.1.0/annotations as sql
 use ext/sql/0.1.0/check
 use ext/sql/0.1.0/core
 use ext/sql/0.1.0/syntax
@@ -117,7 +131,8 @@ use ext/sqlite/0.1.0/dialect
 pub comptime fn ext_version() -> str = "0.1.0"
 pub comptime fn ext_dsl_name() -> str = "sql"
 pub comptime fn ext_highlight(body: str) -> str = sql_dialect_syntax(sqlite_dialect()).highlight(body)
-pub comptime fn ext_dsl(_name: str, body: str) -> str = sql_compile(sqlite_dialect(), "sqlite", body)
+pub comptime fn ext_dsl(_name: str, body: str, types: Vec<TypeDecl>) -> str = sql_compile(sqlite_dialect(), "sqlite", body, types)
+pub comptime fn ext_type(t: TypeDecl) -> str = sql_type_code(t)
 
 /// Marks the types that understand the SQL of SQLite. `sql!` of this extension runs only on them.
 pub proto SqliteSql { }

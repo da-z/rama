@@ -15,6 +15,89 @@
 //! Mistakes inside of `json!` and `jq!` are compile errors. Text from your program is always escaped, so no name can
 //! break the JSON or add a field to it.
 //!
+//! ## Annotations for data
+//!
+//! A type with `impl json.Data for T` (without a body) can carry `@data` annotations from `std/data` on the struct,
+//! enum, fields, or variants. They apply to every format, not only JSON, and need no extra `use` line beside
+//! `ext/json`. Even without an annotation, a field such as `guide: str | Missing` (with your own `struct Missing`) is
+//! written as `null`, and `null` or a missing field reads back as `Missing`. On `stars: i64 | Missing = 3`, `null`
+//! still reads as `Missing` and only an absent field gets `3` (without `Missing`, both `null` and an absent field get
+//! the default).
+//!
+//! | Annotation | On | Effect |
+//! | --- | --- | --- |
+//! | `@data.Name("PRICE_EUR")` | field, variant | Sets its name in the data |
+//! | `@data.Names("camelCase")` | struct, enum | Sets the style of all names; `@data.Name` wins |
+//! | `@data.Alias("title")` | field, variant | Reading also accepts this name |
+//! | `@data.OmitEmpty` | field, struct | Omits empty values when writing, and reads missing ones as empty |
+//! | `@data.Skip` | field | Neither written nor read; reading gives the default or empty value |
+//! | `@data.Flatten` | field | Places the fields of that struct directly in the outer record |
+//! | `@data.Convert(to_s, from_s)` | field | Converts on write and read; a read error becomes a `json.DataError` |
+//! | `@data.Strict` | struct | Reading refuses unknown names |
+//! | `@data.Tag("type")` | enum | Tags variants in the record; `@data.Tag("type", "value")` wraps any values |
+//!
+//! `@data.Names` accepts `camelCase`, `PascalCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, and `kebab-case`. For
+//! `@data.OmitEmpty`, empty means `""`, `0`, `0.0`, `false`, `[]`, `Missing`, or the default value of the field when it
+//! has one; on a struct it covers every field that can be empty.
+//!
+//! `@data.Convert(to_eur, from_eur)` takes two functions (also from other files, such as `money.to_eur`). The first
+//! returns any type with `Data`, and the second may return an error (such as `-> i64 | PriceError`), which becomes a
+//! `json.DataError` naming the field. Both functions may take and return `i64 | Missing` themselves; otherwise
+//! `Missing` stays `null` and never reaches them.
+//!
+//! `@data.Tag("type")` writes `Circle(c)` as `{"type":"Circle","r":1.5}` for variants with no value or one struct.
+//! `@data.Tag("type", "value")` writes `Moved(1, 2)` as `{"type":"Moved","value":[1,2]}` and works for any variant
+//! values. Both `@data.Flatten` and `@data.Tag("type")` need structs that have their own `impl json.Data for ..`
+//! without a body, and a flattened field with a default value gets it when none of its names appear in the data.
+//!
+//! Mistakes stop the build with their line number: two fields with the same data name, an annotation in a place where
+//! it has no meaning, converters whose types do not fit, `@data.Skip` on a field without an empty value, or an
+//! annotation on a type without `impl json.Data for ..`.
+//!
+//! ```rama
+//! use ext/json@0.1.0 as json
+//!
+//! struct Missing
+//! struct PriceError { text: str }
+//! impl Error for PriceError { fn message(self) -> str = f"`{self.text}` is not a price" }
+//!
+//! fn to_eur(cents: i64) -> str = f"{cents / 100}.{cents % 100 / 10}{cents % 10} EUR"
+//!
+//! fn from_eur(text: str) -> i64 | PriceError {
+//!     if !text.ends_with(" EUR") { return PriceError { text } }
+//!     return text.replace(".", "").to_int()
+//! }
+//!
+//! struct Place { lat: f64, @data.Name("long") lon: f64 }
+//! impl json.Data for Place
+//!
+//! @data.Names("camelCase")
+//! struct Hut {
+//!     @data.Alias("title") hut_name: str,
+//!     @data.Name("PRICE_EUR") @data.Convert(to_eur, from_eur) price: i64,
+//!     @data.OmitEmpty tags: Vec<str>,
+//!     @data.Skip password: str,
+//!     @data.Flatten place: Place,
+//!     guide: str | Missing
+//! }
+//! impl json.Data for Hut
+//!
+//! test "a hut with annotations" {
+//!     let hut = Hut {
+//!         hut_name: "Falcon",
+//!         price: 3450,
+//!         tags: [],
+//!         password: "secret",
+//!         place: Place { lat: 47.5, lon: 11.0 },
+//!         guide: Missing
+//!     }
+//!     let text = json.write(hut)
+//!     assert_eq(text, r#"{"hutName":"Falcon","PRICE_EUR":"34.50 EUR","lat":47.5,"long":11.0,"guide":null}"#)
+//!     let read = json.read<Hut>(r#"{"title":"Reed","PRICE_EUR":"28.00 EUR","lat":47.5,"long":11.0}"#)
+//!     assert(read is_a Hut)
+//! }
+//! ```
+//!
 //! ## Examples
 //!
 //! Your own types. One line is enough, and the compiler writes both directions. A field with a default value may be

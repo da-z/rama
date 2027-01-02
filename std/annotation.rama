@@ -1,0 +1,92 @@
+//! Annotations let an extension read notes attached to structs and their fields while the program is built.
+//!
+//! To define an annotation, declare a public struct with `impl Annotation`. Its fields are the values inside the
+//! parentheses, in order, and any field with a default value may be left out:
+//!
+//! ```rama
+//! use std/annotation
+//!
+//! pub struct Table { pub name: str = "" }
+//!
+//! impl Annotation for Table { }
+//! ```
+//!
+//! Callers write `@EXTENSION.Name` or `@EXTENSION.Name(values)` before a struct or a field, using the name of the
+//! extension that declares it (an `as` alias does not change the prefix), such as `@sql.Table` or
+//! `@sql.Table("TBL_HUT")`. Every value must be written out directly as text, a whole number, `true`, `false`, or the
+//! name of a function (the annotation field then has the type `Function`). Extension annotations stand only on structs
+//! and their fields; only `@data` annotations can stand on enums and variants.
+//!
+//! An extension reads these annotations through two hooks that run while the program is built:
+//!
+//! - `pub comptime fn ext_type(t: TypeDecl) -> str` runs once for each struct that carries an annotation of the
+//!   extension, and returns Rama code to add next to the struct.
+//! - `pub comptime fn ext_dsl(name: str, body: str, types: Vec<TypeDecl>) -> str` also receives every such struct
+//!   visible in the file of the block, including structs imported with `use`.
+//!
+//! If either hook returns text starting with `ERR:`, the compiler stops the build and reports the rest as an error.
+
+/// Marks the structs that can be written as annotations.
+pub proto Annotation { }
+
+/// The type of a value that names a function, as in `@data.Convert(to_text, from_text)`
+pub struct Function { pub name: str }
+
+/// An annotation as it was written, with its values as text
+pub struct Note { pub name: str, pub args: Vec<str> }
+
+pub struct FieldDecl { pub name: str, pub ty: str, pub notes: Vec<Note> }
+
+/// A struct with annotations. Its `name` is the one that the code of the block can use, such as `Hut` or `huts.Hut`. It `is_own`
+/// when the file of the block declares it, and `is_hidden` when its name means another struct there.
+pub struct TypeDecl { pub name: str, pub is_own: bool, pub is_hidden: bool, pub notes: Vec<Note>, pub fields: Vec<FieldDecl> }
+
+fn note_named(notes: Vec<Note>, name: str) -> i64 {
+    for i in 0..notes.len() { if notes[i].name == name { return i } }
+    return -1
+}
+
+fn note_arg(notes: Vec<Note>, name: str, i: i64) -> str {
+    let k = note_named(notes, name)
+    return if k >= 0 && i < notes[k].args.len() { notes[k].args[i] } else { "" }
+}
+
+impl TypeDecl {
+    /// How many values the annotation `note` was written with
+    pub fn arg_count(self, note: str) -> i64 {
+        let k = note_named(self.notes, note)
+        return if k >= 0 { self.notes[k].args.len() } else { 0 }
+    }
+
+    pub fn has(self, note: str) -> bool = note_named(self.notes, note) >= 0
+
+    /// Value `i` of the annotation `note`, or "" when it was left out
+    pub fn arg(self, note: str, i: i64) -> str = note_arg(self.notes, note, i)
+}
+
+impl FieldDecl {
+    pub fn has(self, note: str) -> bool = note_named(self.notes, note) >= 0
+
+    /// Value `i` of the annotation `note`, or "" when it was left out
+    pub fn arg(self, note: str, i: i64) -> str = note_arg(self.notes, note, i)
+}
+
+fn note_plain(text: str) -> str = text.replace("\\t", "\t").replace("\\n", "\n").replace("\\b", "\\")
+
+/// Reads the structs as the compiler sends them: a line for each struct, field, and annotation, with tabs between the parts.
+pub fn read_types(text: str) -> Vec<TypeDecl> {
+    let out: Vec<TypeDecl> = []
+    for line in text.split('\n') {
+        let parts = line.split('\t')
+        if parts.len() < 2 { continue }
+        if parts[0] == "struct" { out.push(TypeDecl { name: parts[1], is_own: parts[2] == "own", is_hidden: parts[2] == "hidden", notes: [], fields: [] }); continue }
+        if out.len() == 0 { continue }
+        let t = out[out.len() - 1]
+        if parts[0] == "field" { t.fields.push(FieldDecl { name: parts[1], ty: parts[2], notes: [] }); continue }
+        let args: Vec<str> = []
+        for i in 2..parts.len() { args.push(note_plain(parts[i])) }
+        let note = Note { name: parts[1], args }
+        if t.fields.len() == 0 { t.notes.push(note) } else { t.fields[t.fields.len() - 1].notes.push(note) }
+    }
+    return out
+}

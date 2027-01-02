@@ -34,7 +34,6 @@ Code returned by `ext_dsl` is placed in the file of the caller, which may have f
 | --- | --- | --- |
 | Prover | `use ext/prover@0.1.0` | `cubical! { ... }` paths and theorems, checked by the kernel of the compiler |
 | No heap | `use ext/noheap@0.1.0` | Proved region invariants and zero-heap check inside `checkfree fn` |
-| Blood traits | `use ext/blood_traits@0.1.0` | Proved effect-subset boundaries and trait implementation checks |
 | Clojure | `use ext/clj@0.1.0` | `clj! { ... }` with `defn`, `let`, `loop`, `->>`, `map`, `filter`, and `reduce` |
 | OCaml / Haskell | `use ext/ml@0.1.0` | Proved ML let/pipe soundness and `ml! { ... }` functional DSL |
 | JSON and jq | `use ext/json@0.1.0 as json` | `json!` with Rama expressions as values, `jq!(value) { ... }` queries, `json.read<T>` and `json.write` for types with `impl json.Data` |

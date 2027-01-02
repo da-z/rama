@@ -195,8 +195,7 @@ fn main() -> i64 {
     check_negative("goose_checkfree_rejects_fstr",
         'use ext/noheap@0.1.0\ncheckfree fn bad(x: i64) -> str { return f"v={x}" }\nfn main() -> i64 { return 0 }',
         "heap_allocation", compiler=comp)
-    build_and_run("blood_traits_strict_subset_allowed", """
-use ext/blood_traits@0.1.0
+    build_and_run("impl_may_need_less", """
 proto A { fn fa() -> i64 }
 proto B { fn fb() -> i64 }
 proto T { fn m(x: i64) -> i64 needs { A, B } }
@@ -3202,8 +3201,62 @@ def run_process_tests(s1_bin):
     """`std/process` runs programs with any arguments, and tells how they ended."""
     for o in ("-O0", "-O2"):
         r = run([s1_bin, "run", o, "tests/process.rama"], cwd=RAMA_DIR)
-        assert r.returncode == 0 and r.stdout == "3 22 one two||$HOME|4|5|\n0 true\n143\n137\n127 127\n400\n", f"{o}: {r.stdout}{r.stderr}"
+        assert r.returncode == 0 and r.stdout == "3 22 one two||$HOME|4|5|\n0 true\n143\n136\n137\n127 127\n400\n", f"{o}: {r.stdout}{r.stderr}"
     ok("std/process: arguments, environment, zero bytes, exit codes, signals, and a limit on the output")
+
+
+def run_condition_tests(s1_bin):
+    """A condition is a `bool` or asks whether a value is there. Facts hold on the right of `&&` and after leaving."""
+    r = run([s1_bin, "test", "tests/test_conditions.rama"], cwd=RAMA_DIR)
+    assert r.returncode == 0 and "4 passed, 0 failed" in r.stdout, r.stdout + r.stderr
+    top = """struct Missing
+struct Oops { why: str }
+impl Error for Oops { fn message(self) -> str = self.why }
+fn hut(n: i64) -> i64 | Missing { if n > 0 { return n }; return Missing }
+fn off(n: i64) -> bool | Missing { if n > 0 { return n > 5 }; return Missing }
+fn load(n: i64) -> i64 | Oops { if n > 0 { return n }; return Oops { why: "no" } }
+fn two() -> (i64, i64) = (1, 2)
+fn nothing() { }
+"""
+    whole = "error[type_mismatch]: this is a whole number, and the other one a fraction: write"
+    bad = "error[not_a_condition]: a condition is a `bool`, and this is"
+    cases = [("if n { }", f"{bad} `i64`: write `n != 0`"), ("while n { }", f"{bad} `i64`: write `n != 0`"),
+             ("println(f\"{!n}\")", f"{bad} `i64`: write `n != 0`"), ("println(f\"{true && n}\")", f"{bad} `i64`: write `n != 0`"),
+             ("assert(n)", f"{bad} `i64`: write `n != 0`"), ("if s { }", f"{bad} `str`: write `!s.is_empty()`"),
+             ("if v { }", f"{bad} `Vec<i64>`: write `v.len() > 0`"), ("if x { }", f"{bad} `f64`: write `x != 0.0`"),
+             ("if n & 4 == 0 { }", "error[type_mismatch]: `&` joins a `bool` and a number here, since comparing comes first: write `(a & b) == c`"),
+             ("if n >= x { }", f"{whole} `to_f64(n)`"), ("println(f\"{x * 2}\")", f"{whole} `2.0`"),
+             ("mut z = 1.5; z += 1; println(f\"{z}\")", f"{whole} `1.0`"), ("mut k = 3; k -= 1.5; println(f\"{k}\")", f"{whole} `to_f64(k)`"), ("if x == 0 { }", f"{whole} `0.0`"),
+             ("match n { 1 if n => { }, _ => { } }", f"{bad} `i64`: write `n != 0`"), ("if two() { }", f"{bad} `Tuple<i64,i64>`, which is always there"),
+             ("if nothing() { }", "error[not_a_condition]: a condition is a `bool`, and this has no value"),
+             ("} fn f(n: i64) -> i64 requires n { return n", f"{bad} `i64`: write `n != 0`"), ("} fn f(n: i64) -> i64 ensures result { return n", f"{bad} `i64`: write `result != 0`"),
+             ("if off(1) { }", "error[not_a_condition]: this value is `bool | Missing`, and `false` and a missing value would look alike: ask with `is_a`, or use `match`"),
+             ("if load(1) { }", "error[not_a_condition]: this value is `i64 | Oops`, and it can be an error: handle that with `match`, or pass it on with `?`")]
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "main.rama")
+        for code, want in cases:
+            with open(path, "w") as f: f.write(top + 'fn main() {\n    let (n, x, s, v) = (5, 1.5, "a", [1])\n    ' + code + "\n}\n")
+            r = run([s1_bin, "check", "--allow-unformatted", path], cwd=tmp)
+            assert r.returncode == 1 and want in r.stdout + r.stderr, f"{code}: {r.stdout}{r.stderr}"
+    ok(f"conditions: {len(cases)} mistakes are reported, and a missing value is one")
+
+
+def run_unicode_tests(s1_bin):
+    """`std/unicode` splits texts where Unicode says so."""
+    lines = [l.strip() for l in open(os.path.join(RAMA_DIR, "tests/unicode_breaks.txt")) if l[0] != "#"]
+    emoji = ["👩‍🚀", "👍🏽", "🇷🇴", "1️⃣", "❤️", "🏴󠁧󠁢󠁳󠁣󠁴󠁿", "👨‍👩‍👧‍👦"]
+    plain = [("a", 1), ("中", 2), ("é", 1), ("©", 1), ("☺\ufe0e", 1), ("가", 2)]
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "texts")
+        with open(path, "w") as f: f.write("".join(t + "\n" for t in [l.replace("/", "") for l in lines] + [e.encode().hex() for e in emoji] + [p.encode().hex() for p, _ in plain]))
+        r = run([s1_bin, "run", "-O2", "tests/unicode_tool.rama", "--", path], cwd=RAMA_DIR)
+        assert r.returncode == 0, r.stdout + r.stderr
+        got = [l.split(" ") for l in r.stdout.splitlines()]
+    assert len(got) == len(lines) + len(emoji) + len(plain), len(got)
+    for l, g in zip(lines, got): assert g[:-4] == l.split("/") and g[-4] == str(len(l.split("/"))) and g[-1] == "true", (l, g)
+    for e, g in zip(emoji, got[len(lines):]): assert g[-4:] == ["1", "true", "2", "true"], (e, g)
+    for (p, width), g in zip(plain, got[len(lines) + len(emoji):]): assert g[-4:] == ["1", "false", str(width), "true"], (p, g)
+    ok(f"std/unicode: {len(lines)} official texts are split right, emoji with joiners, skin tones, and flags are one character")
 
 
 def run_long_text_tests(s1_bin):
@@ -5691,8 +5744,10 @@ def main():
     check_negative("ext_noheap_heap_in_checkfree", "use ext/noheap@0.1.0\ncheckfree trusted fn bad() -> ptr { return alloc(16) }\nfn main() -> i64 { return 0 }", "heap_allocation")
     check_negative("ext_noheap_struct_lit_in_checkfree", "use ext/noheap@0.1.0\nstruct S { x: i64 }\ncheckfree fn bad() -> S { return S { x: 1 } }\nfn main() -> i64 { return 0 }", "heap_allocation")
     check_negative("missing_provider", "proto Clock { fn now() -> i64 }\nfn f() -> i64 needs { Clock } { return 1 }\nfn main() -> i64 { return f() }", "missing_provider")
-    check_negative("ext_blood_traits_missing_method", "use ext/blood_traits@0.1.0\nproto T { fn a(x: i64) -> i64; fn b(x: i64) -> i64 }\nstruct S { v: i64 }\nimpl T for S { fn a(x: i64) -> i64 { return x } }\nfn main() -> i64 { return 0 }", "blood_trait_missing_method")
-    check_negative("ext_blood_traits_mismatched_needs", "use ext/blood_traits@0.1.0\nproto A { fn fa() -> i64 }\nproto B { fn fb() -> i64 }\nproto T { fn m(x: i64) -> i64 needs { A } }\nstruct S { v: i64 }\nimpl T for S { fn m(x: i64) -> i64 needs { B } { return x } }\nfn main() -> i64 { return 0 }", "blood_trait_undeclared_needs")
+    check_negative("impl_missing_method", "proto T { fn a(x: i64) -> i64; fn b(x: i64) -> i64 }\nstruct S { v: i64 }\nimpl T for S { fn a(x: i64) -> i64 { return x } }\nfn main() -> i64 { return 0 }", "missing_method")
+    check_negative("impl_needs_more", "proto A { fn fa() -> i64 }\nproto B { fn fb() -> i64 }\nproto T { fn m(x: i64) -> i64 needs { A } }\nstruct S { v: i64 }\nimpl T for S { fn m(x: i64) -> i64 needs { B } { return x } }\nfn main() -> i64 { return 0 }", "extra_need")
+    check_negative("impl_needs_more_in_its_code", "proto A { fn fa() -> i64 }\nproto B { fn fb() -> i64 }\nproto T { fn m(x: i64) -> i64 needs { A } }\nstruct S { v: i64 }\nimpl T for S { fn m(x: i64) -> i64 { return B.fb() } }\nfn main() -> i64 { return 0 }", "extra_need")
+    check_negative("impl_needs_more_than_nothing", "proto A { fn fa() -> i64 }\nproto B { fn fb() -> i64 }\nproto T { fn m(x: i64) -> i64 needs { } }\nstruct S { v: i64 }\nimpl T for S { fn m(x: i64) -> i64 { return B.fb() } }\nfn main() -> i64 { return 0 }", "extra_need")
     check_negative("non_exhaustive_match", "enum Color { Red, Green, Blue }\nfn f(c: Color) -> i64 { match c { Red => 1, Green => 2 } }\nfn main() -> i64 { return 0 }", "non_exhaustive_match")
     check_negative("unproved_ext_fail_closed", "use bad_ext\nfn main() -> i64 { return 0 }", "ext_proof_failed", files={
         "bad_ext.rama": 'proof bogus() : Eq(1, 2) { sorry }\npub comptime fn ext_check(src: str) -> str { return "" }\n'})
@@ -5732,7 +5787,6 @@ def main():
             "apps/rune/spec.rama",
             "apps/sql/spec.rama",
             "ext/atelier/0.1.0/ext.rama",
-            "ext/blood_traits/0.1.0/ext.rama",
             "ext/noheap/0.1.0/ext.rama",
             "ext/ml/0.1.0/ext.rama",
             "ext/prover/0.1.0/ext.rama",
@@ -5916,7 +5970,7 @@ def main():
                 ("/ext", "Literate Documentation"),
                 ("/ext/prover", "De Morgan Interval Lattice"),
                 ("/ext/prover@0.1.0", "De Morgan Interval Lattice"),
-                ("/ext/flow", "Clojure-Reducers Parallelism"),
+                ("/ext/flow", "data streams in one loop"),
                 ("/ext/atelier", "Declarative Vector Graphics"),
             ]:
                 with urllib.request.urlopen(f"http://127.0.0.1:{doc_port}{route}", timeout=2.0) as resp:
@@ -6276,6 +6330,8 @@ def main():
         run_hash_tests(s1_bin, td)
         run_fraction_tests(s1_bin, td)
         run_process_tests(s1_bin)
+        run_condition_tests(s1_bin)
+        run_unicode_tests(s1_bin)
         run_long_text_tests(s1_bin)
         run_deflate_tests(s1_bin, td)
         run_embed_tests(s1_bin, td)
@@ -9389,7 +9445,7 @@ fn main() {
         # 46g. Literate self-documenting extensions (`rama doc ext/*` for all versioned extensions) & ext/sql SQLite tutorials
         ext_specs = [
             "ext/flow", "ext/atelier", "ext/prover",
-            "ext/sql", "ext/sql@0.1.0", "ext/sqlite", "ext/postgres", "ext/json", "ext/xml", "ext/clj", "ext/ml", "ext/blood_traits", "ext/noheap",
+            "ext/sql", "ext/sql@0.1.0", "ext/sqlite", "ext/postgres", "ext/json", "ext/xml", "ext/clj", "ext/ml", "ext/noheap",
         ]
         for esp in ext_specs:
             rd = run([s1_bin, "doc", esp], cwd=RAMA_DIR)
@@ -9524,7 +9580,7 @@ fn main() {
                 ("/book/ch01-02-hello-world", "Hello, World!"),
                 ("/book/ch05-02-tactics", "bv_decide"),
                 ("/book/ch08-00-rama-web", "web.serve(server"),
-                ("/extensions/flow", "Clojure-Reducers Parallelism"),
+                ("/extensions/flow", "data streams in one loop"),
                 ("/extensions/atelier", "Declarative Vector Graphics"),
                 ("/extensions/sql", "ext/sql@0.1.0"),
                 ("/extensions/html", '<span class="tok-kw">&lt;li</span> <span class="tok-attr">class</span>=<span class="tok-str">&quot;nav-item&quot;</span>'),

@@ -151,6 +151,13 @@ use ext/clj/0.1.0/syntax
 
 // --- Run time ---
 
+/// Is `x` true in Clojure? Only `false` and a missing value are not: 0, "", and an empty list are true.
+pub fn is_true<T>(x: T) -> bool {
+    if x is_a bool { return x }
+    if x is_a Error { let this_can_be_an_error: bool = "ask with match first"; return this_can_be_an_error }
+    return x is_not_a __Missing
+}
+
 /// The remainder with the sign of `b`, as `mod` in Clojure.
 pub fn floor_mod(a: i64, b: i64) -> i64 {
     let rest = a % b
@@ -467,9 +474,9 @@ fn step(mut r: Reader, f: Form) -> str {
     let (h, n) = (head(f), f.items.len())
     if h == "if" && (n == 3 || n == 4) {
         let other = if n == 4 { f" else {{ {step(mut r, f.items[3])} }}" } else { "" }
-        return f"if {value(mut r, f.items[1])} {{ {step(mut r, f.items[2])} }}{other}"
+        return f"if {condition(mut r, f.items[1])} {{ {step(mut r, f.items[2])} }}{other}"
     }
-    if h == "when" && n >= 3 { return f"if {value(mut r, f.items[1])} {{ {steps(mut r, f.items, 2, n)} }}" }
+    if h == "when" && n >= 3 { return f"if {condition(mut r, f.items[1])} {{ {steps(mut r, f.items, 2, n)} }}" }
     if h == "do" { return steps(mut r, f.items, 1, n) }
     let visible = r.locals.len()
     if h == "let" && n >= 2 {
@@ -499,7 +506,7 @@ fn tail_block(mut r: Reader, forms: Vec<Form>, from: i64) -> str {
 fn tail(mut r: Reader, f: Form) -> str {
     let (h, n) = (head(f), f.items.len())
     if h == "if" && n == 4 {
-        return f"if {value(mut r, f.items[1])} {{ {tail(mut r, f.items[2])} }} else {{ {tail(mut r, f.items[3])} }}"
+        return f"if {condition(mut r, f.items[1])} {{ {tail(mut r, f.items[2])} }} else {{ {tail(mut r, f.items[3])} }}"
     }
     if h == "cond" { return cond_code(mut r, f, true) }
     if h == "do" && n >= 2 { return tail_block(mut r, f.items, 1) }
@@ -627,10 +634,25 @@ fn cond_code(mut r: Reader, f: Form, is_tail: bool) -> str {
     mut i = 1
     while i < n {
         let code = if is_tail { tail(mut r, f.items[i + 1]) } else { value(mut r, f.items[i + 1]) }
-        out.append(if i == n - 2 { f"{{ {code} }}" } else { f"if {value(mut r, f.items[i])} {{ {code} }} else " })
+        out.append(if i == n - 2 { f"{{ {code} }}" } else { f"if {condition(mut r, f.items[i])} {{ {code} }} else " })
         i += 2
     }
     return out.to_str()
+}
+
+// Code for a value that decides. Comparisons are a `bool` already.
+fn condition(mut r: Reader, f: Form) -> str {
+    let code = value(mut r, f)
+    return match head(f) {
+        "=" | "not=" | "<" | "<=" | ">" | ">=" | "and" | "or" | "not" | "zero?" | "pos?" | "neg?" | "even?" | "odd?" | "empty?" => code,
+        _ => if code == "true" || code == "false" { code } else { f"__ext.is_true({code})" }
+    }
+}
+
+fn all_or_any(mut r: Reader, f: Form, op: str) -> str {
+    let out = Vec<u8>.with_cap(64)
+    for i in 1..f.items.len() { out.append(if i > 1 { f" {op} " } else { "" }).append(condition(mut r, f.items[i])) }
+    return f"({out.to_str()})"
 }
 
 fn infix(mut r: Reader, f: Form, op: str) -> str {
@@ -759,8 +781,8 @@ fn call(mut r: Reader, f: Form) -> str {
         "=" => compare(mut r, f, "=="),
         "not=" => infix(mut r, f, "!="),
         "<" | "<=" | ">" | ">=" => compare(mut r, f, h),
-        "and" | "or" => if n >= 2 { infix(mut r, f, if h == "and" { "&&" } else { "||" }) } else { fail(mut r, f.from, f"`{h}` needs a value") },
-        "not" => f"(!({value(mut r, f.items[1])}))",
+        "and" | "or" => if n >= 2 { all_or_any(mut r, f, if h == "and" { "&&" } else { "||" }) } else { fail(mut r, f.from, f"`{h}` needs a value") },
+        "not" => f"(!({condition(mut r, f.items[1])}))",
         "inc" => f"({value(mut r, f.items[1])} + 1)",
         "dec" => f"({value(mut r, f.items[1])} - 1)",
         "zero?" => f"({value(mut r, f.items[1])} == 0)",
@@ -789,7 +811,7 @@ fn call(mut r: Reader, f: Form) -> str {
         "reduce" => if n == 4 { f"({value(mut r, f.items[3])}).fold({value(mut r, f.items[2])}, {function(mut r, f.items[1], 2)})" } else { fail(mut r, f.from, "write `(reduce f start values)`, as in `(reduce + 0 xs)`") },
         "->" | "->>" => thread(mut r, f),
         "fn" => function(mut r, f, -1),
-        "if" => if n == 4 { f"(if {value(mut r, f.items[1])} {{ {value(mut r, f.items[2])} }} else {{ {value(mut r, f.items[3])} }})" } else { fail(mut r, f.from, "a value needs both cases: `(if test a b)`") },
+        "if" => if n == 4 { f"(if {condition(mut r, f.items[1])} {{ {value(mut r, f.items[2])} }} else {{ {value(mut r, f.items[3])} }})" } else { fail(mut r, f.from, "a value needs both cases: `(if test a b)`") },
         "cond" => f"({cond_code(mut r, f, false)})",
         "do" => if n >= 2 { block(mut r, f.items, 1) } else { fail(mut r, f.from, "`do` needs a value") },
         "let" => {

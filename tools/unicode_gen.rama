@@ -1,0 +1,71 @@
+//! Writes `std/unicode_data.rama` from the files of the Unicode Character Database.
+//!
+//!     rama run tools/unicode_gen.rama -- FOLDER 18.0.0
+//!
+//! The folder holds `GraphemeBreakProperty.txt`, `emoji-data.txt`, `DerivedCoreProperties.txt`, and `EastAsianWidth.txt`
+//! from https://www.unicode.org/Public/18.0.0/ucd/.
+
+use std/unicode
+
+const CODES = 0x110000
+
+fn hex(text: str) -> i64 {
+    mut n = 0
+    for c in text { n = n * 16 + (if c <= '9' { c - '0' } else { c - 'A' + 10 }) }
+    return n
+}
+
+/// Adds `bits` to all codes that have the value `name` in column `column` of a file
+fn mark(kinds: Vec<i64>, path: str, column: i64, name: str, bits: i64) {
+    let file: Vec<u8> = read_file(path)
+    mut start = 0
+    mut found = 0
+    for i in 0..file.len() {
+        if file[i] != '\n' { continue }
+        let line = file[start..i].to_str()
+        start = i + 1
+        let words = line.split('#')[0].split(';')
+        if words.len() <= column || words[column].trim() != name { continue }
+        let range = words[0].trim()
+        let (first, last) = if range.contains("..") { range.split_once('.') } else { (range, range) }
+        let end = if last.starts_with(".") { last[1..] } else { last }
+        for c in hex(first)..hex(end) + 1 { kinds[c] = kinds[c] | bits }
+        found += 1
+    }
+    if found == 0 { eprintln(f"{path} has no `{name}`"); exit_proc(1) }
+}
+
+fn digits(out: Vec<u8>, value: i64, n: i64) {
+    for i in 0..n { out.push(48 + ((value >> ((n - 1 - i) * 6)) & 63)) }
+}
+
+fn main(args: Vec<str>) {
+    let (dir, kinds) = (args[0], Vec<i64>.zeros(CODES))
+    let breaks = ["CR", "LF", "Control", "Extend", "ZWJ", "Regional_Indicator", "Prepend", "SpacingMark", "L", "V", "T"]
+    for i in 0..breaks.len() { mark(kinds, f"{dir}/GraphemeBreakProperty.txt", 1, breaks[i], i + 1) }
+    for name in ["LV", "LVT"] { mark(kinds, f"{dir}/GraphemeBreakProperty.txt", 1, name, HANGUL) }
+    mark(kinds, f"{dir}/emoji-data.txt", 1, "Extended_Pictographic", PICTURE)
+    mark(kinds, f"{dir}/emoji-data.txt", 1, "Emoji_Presentation", COLORED)
+    for name in ["W", "F"] { mark(kinds, f"{dir}/EastAsianWidth.txt", 1, name, WIDE) }
+    mark(kinds, f"{dir}/DerivedCoreProperties.txt", 2, "Consonant", CONSONANT)
+    mark(kinds, f"{dir}/DerivedCoreProperties.txt", 2, "Extend", JOINED)
+    mark(kinds, f"{dir}/DerivedCoreProperties.txt", 2, "Linker", LINKER)
+    let table = Vec<u8>.with_cap(16384)
+    mut last = -1
+    for c in 0..CODES {
+        if kinds[c] == last { continue }
+        last = kinds[c]
+        digits(table, c, 4)
+        digits(table, last, 2)
+    }
+    let text = Vec<u8>.with_cap(20000)
+    text.append(f"//! Kinds of characters in Unicode {args[1]}, written by `tools/unicode_gen.rama`. Do not edit.\n")
+    text.append("//! The data is (c) Unicode, Inc., under the Unicode License v3: https://www.unicode.org/license.txt\n\n")
+    text.append("/// For each run of codes of one kind, the first code in 4 digits and the kind in 2. A digit is a character from `0` on.\n")
+    text.append("pub const KINDS: str = r\"")
+    text.append_bytes(table)
+    text.append("\"\n")
+    text.append(f"\npub const KINDS_COUNT = {table.len() / 6}\n")
+    write_file("std/unicode_data.rama", text)
+    println(f"{table.len() / 6} runs")
+}

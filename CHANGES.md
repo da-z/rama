@@ -2,6 +2,21 @@
 
 Rama is an alpha project: every version can change the language. Updates count up the last number: 0.1.1, 0.1.2, and so on. Each version below lists what is new and, under "Upgrade", what to change in your code. `rama --version` prints the version you have.
 
+## 0.1.8
+
+- **Conditions are a `bool`:** `if n` with a number, `if text`, and `if list` do not compile any more, and the error says what to write. Before, `0` was false, but `""` and `[]` were true, and `-0.0` was true although it equals `0.0`. The same holds in `match` arms with `if`, in `requires`, and in `ensures`. The rule also finds `a & b == 0`, which compared first. It found such a mistake in `std/process`: a program that crashed by dividing by zero was reported as finished without an error.
+- **Is there a value?** `if hut { println(hut.name) }` works for `hut: Hut | Missing`, and so do `!hut`, `hut && hut.price < 30`, and `if !hut { return }`. In both blocks, on the right of `&&` and `||`, and after leaving early, the compiler knows what `hut` is.
+- **Characters and emoji:** `std/unicode` splits a text into characters as readers see them. 👩‍🚀, 👍🏽, and 🇷🇴 are one character each. `text.chars()`, `.count_chars()`, `.first_chars(20)`, `.codes()`, `.is_emoji()`, and `.columns()` follow Unicode 18 and pass its official tests.
+- **An `impl` keeps the promise of its `proto`:** when a method of a `proto` says `needs { Clock }`, an `impl` that also uses the network is an error, even if only its code shows it.
+- **`clj!`:** in conditions, `0` and `""` are true, as in Clojure. Only `false` and a missing value are not.
+
+### Upgrade
+
+- `ext/blood_traits` is gone: delete its `use` line. The compiler checks the same: a missing method is `missing_method`, and needing more than the `proto` allows is `extra_need`.
+- `n += 1.5` for a whole number `n`, and `x += 1` for a fraction `x`, are errors. Before, they gave wrong numbers. Write `x += 1.0`.
+- Conditions: write `n != 0` for `n`, `!text.is_empty()` for `text`, `list.len() > 0` for `list`, and `(a & b) == 0` for `a & b == 0`.
+- Comparing or adding a whole number and a fraction held in variables is an error, since `1 >= 1.0` was false: write `to_f64(n) >= x`, or `1.0` for `1`.
+
 ## 0.1.7
 
 - **Files inside of a program:** `#embed("ui/page.html")` puts a file of the project into the program, so that an app with a web page is one file. `.text()` and `.bytes()` of `std/deflate` give it back.

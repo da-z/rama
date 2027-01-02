@@ -1,9 +1,9 @@
 ---
 name: rama
-description: Idiomatic Rama programming language reference (0.1.7), compiler CLI and targets, memory safety and effects, standard library modules, OpenCode oc-2 web UI shell, AVX2+FMA SIMD and Blackwell f32 PTX builtins, 51-package verified scientific suite, versioned extensions, dependent proofs, and testing workflow. Use whenever writing, reviewing, proving, testing, or formatting `.rama` files.
+description: Idiomatic Rama programming language reference (0.1.8), compiler CLI and targets, memory safety and effects, standard library modules, OpenCode oc-2 web UI shell, AVX2+FMA SIMD and Blackwell f32 PTX builtins, 51-package verified scientific suite, versioned extensions, dependent proofs, and testing workflow. Use whenever writing, reviewing, proving, testing, or formatting `.rama` files.
 ---
 
-# Rama language skill (0.1.7)
+# Rama language skill (0.1.8)
 
 Rama is a minimal-core, self-hosting, memory-safe, formally verified systems and scientific programming language. It compiles directly to native machine code without an external assembler, linker, or C compiler in the build loop. Keep this skill updated in lockstep whenever syntax, compiler flags, targets, standard library modules, or extensions change.
 
@@ -111,6 +111,8 @@ Rama uses minimal syntax with inferred local types and one canonical formatter (
 - `let s = read(p) else { return }` and `read(p) else { "default" }` handle all errors in one place. `save(x) else { }` ignores them; a call whose errors nobody looks at does not compile (`unhandled_error`).
 - `() | IoError` is the result of a function without a value.
 - `if r is_a IoError { .. } else { .. }` narrows `r` in both blocks, unless it is `mut`. So does leaving early, `if r is_not_a str { return }`, for the rest of the block, and `match r { str => r.len(), .. }` without `as`.
+- A condition is a `bool`. `if n`, `if text`, and `if list` are the error `not_a_condition`: write `n != 0`, `!text.is_empty()`, `list.len() > 0`. `a & b == 0` is an error too: write `(a & b) == 0`.
+- `if hut { hut.name }` works for `hut: Hut | Missing`, where `Missing` is a struct without fields and no error. So do `!hut`, `hut && hut.price < 30`, and leaving early with `if !hut { return }`.
 - Parameters, fields, and `Vec`s can hold such values too: `Vec<str | i64>`.
 
 ### String literal forms
@@ -154,7 +156,7 @@ Rama enforces memory safety and side-effect boundaries without a garbage collect
 - **Unused names** are warnings: a variable, parameter, loop variable, or pattern name that nothing reads. Start the name with `_` when that is intended (`for _ in 0..3`, `_reason`). Assigning to a variable does not count as reading it.
 - **Runtime trap exit codes**: `requires` violation exits with status `101`, `ensures` violation exits with `102`, `assert` failure exits with `103`, and out-of-bounds access exits with `104`. Each prints `FAIL file:line: ..` with the reason.
 - **C libraries**: `extern "libm.so.6" { fn hypot(x: f64, y: f64) -> f64 }` loads the library of the system. `rama build --static` links `NAME.o` for `libNAME.so` from the folder of the file or `~/.cache/rama/c` (x86-64, built with `-ffreestanding -fno-pic`, no missing functions). SQLite: run `sh tools/sqlite/build.sh` once. Libraries of the system hang or crash when several `Task`s call them.
-- **Capabilities and FFI**: Declare interfaces with `proto P { fn f(self) -> str }` and implement them with `impl P for T { .. }` for any type, also `str` or a type of another module; an `impl` must define exactly the functions of its `proto`. `impl T { .. }` adds functions to an existing type. `fn f<T: P>(x: T)` takes only types with an `impl P`, and methods can have type parameters too, called as `x.f(y)` or `x.f<T>(y)`. `impl<T: P> P for Vec<T> { .. }` covers all lists, and `Self` in a `proto` is the implementing type. `impl Data for T` without a body (`proto Data` of `std/data`, also `json.Data`) is written by the compiler for structs and enums: `to_data(self) -> Value` and `from_data(v: Value) -> Self | DataError`; fields with a default value may be missing. `x is_a T` and `x is_not_a T` ask for a type or a proto at compile time, and the branch that does not apply is left out. List requirements with `needs { ... }`, and bind providers lexically with `with Proto = Type { ... }` or `with resource as r { ... }` (which invokes `close()` on scope exit). Declare external C libraries with `extern "libname.so" { fn ... }`; calls to them add the `Ffi` capability, which is inferred everywhere, including `main`, so do not write it. `needs` is an optional promise: a written list (`needs {}` or `needs { Clock }`) rejects anything beyond it. C calls are rejected in `@pure`, `@checkfree`, and `@abortfree` functions.
+- **Capabilities and FFI**: Declare interfaces with `proto P { fn f(self) -> str }` and implement them with `impl P for T { .. }` for any type, also `str` or a type of another module; an `impl` must define exactly the functions of its `proto`. `impl T { .. }` adds functions to an existing type. `fn f<T: P>(x: T)` takes only types with an `impl P`, and methods can have type parameters too, called as `x.f(y)` or `x.f<T>(y)`. `impl<T: P> P for Vec<T> { .. }` covers all lists, and `Self` in a `proto` is the implementing type. `impl Data for T` without a body (`proto Data` of `std/data`, also `json.Data`) is written by the compiler for structs and enums: `to_data(self) -> Value` and `from_data(v: Value) -> Self | DataError`; fields with a default value may be missing. `x is_a T` and `x is_not_a T` ask for a type or a proto at compile time, and the branch that does not apply is left out. When a method of a `proto` says what it `needs`, an `impl` that needs more is the error `extra_need`. List requirements with `needs { ... }`, and bind providers lexically with `with Proto = Type { ... }` or `with resource as r { ... }` (which invokes `close()` on scope exit). Declare external C libraries with `extern "libname.so" { fn ... }`; calls to them add the `Ffi` capability, which is inferred everywhere, including `main`, so do not write it. `needs` is an optional promise: a written list (`needs {}` or `needs { Clock }`) rejects anything beyond it. C calls are rejected in `@pure`, `@checkfree`, and `@abortfree` functions.
 
 ## Standard library modules (`std/`)
 
@@ -164,6 +166,7 @@ Import standard modules with `use std/name` (`std/prelude.rama` loads automatica
 | --- | --- |
 | `std/prelude.rama` | Core types (`Vec<T>`, `Vec<f64>`, `Vec<i32>`, `Vec<u8>`, `Map`), polymorphic `len(x)` / `.len()`, ASCII/scalar helpers (`hex_val`, `is_alnum`, `is_hex_digit`, `to_lower_ascii`, `min`, `max`, `abs`), `impl str` / `Vec<u8>` / `Vec` / `Map` methods, file/dir syscalls, subprocess capture |
 | `std/encoding.rama` | Pure-Rama zero-libc codecs (`hex_encode`, `hex_decode`, `pct_encode`, `pct_decode`, `base64_encode`, `base64_decode`, `base64url_encode`, `base64url_decode`) with 14 zero-axiom proofs |
+| `std/unicode.rama` | Characters as readers see them (Unicode 18): `text.chars()`, `.count_chars()`, `.first_chars(n)`, `.codes()` and `text_of(codes)`, `.is_emoji()`, `.columns()` in a terminal. `text.len()` counts bytes |
 | `std/process.rama` | `process.run(path, args, most)` gives `Finished { code, printed }`; `process.find("git")` looks in `PATH` |
 | `std/hash.rama` | `sha256(bytes)`, `hmac_sha256(key, message)`, `pbkdf2_sha256(password, salt, rounds)`; `sys_random(n)` of `std/sys` gives random bytes |
 | `std/sync.rama` | Zero-libc Linux OS threads (`Task.spawn`, `join`), bounded MPMC `Channel`, structured `Scope`, `Mutex`, `AtomicInt`, `par_for` (with 1T inline fast-path), `ThreadPool`, reusable barrier `ParPool` |
@@ -325,7 +328,6 @@ use ext/postgres@0.1.0      // the same for PostgreSQL: `with postgres_open("pos
 use ext/clj@0.1.0          // Clojure: clj! { (defn f ^str [^str name n] ..) }, let, cond, loop/recur, ->>, map/filter/reduce, (:field x), (.method x); (ns shop.prices (:require [shop.shapes :as s])) is `impl shop_prices { .. }`
 use ext/ml@0.1.0            // tensor shape checking and ml! DSL
 use ext/noheap@0.1.0        // rejects heap allocation in `checkfree fn`
-use ext/blood_traits@0.1.0  // traits with algebraic effect-subset enforcement on impls
 ```
 
 Additional domain modules live under `ext/quantum/` (quantum circuit simulator, OpenQASM 3.0, 7 proofs) and `ext/accel/` (`tt_metal.rama`, `csl.rama`, `dgx_nccl.rama`).

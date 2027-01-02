@@ -289,7 +289,7 @@ The file holds a few constants:
 ```rama
 const NAME = "huts"
 const VERSION = "0.1.0"
-const RAMA = "0.1.7"
+const RAMA = "0.1.8"
 ```
 
 | Constant | Meaning |
@@ -524,6 +524,34 @@ const MAX_WORKERS = 64
 | `Map` | String-keyed hash map | Literal `{"k": "v"}`, `.get(k)`, `.set(k, v)`, `.has(k)` |
 | `(A, B, ...)` | Stack/register tuple | Destructured with `let (a, b) = pair_fn()` |
 
+## Text and emoji
+
+A `str` holds bytes in UTF-8. What a reader sees as one character can take many of them, and several codes: 👩‍🚀 is a woman, an invisible joiner, and a rocket. `std/unicode` knows the rules:
+
+```rama
+use std/unicode
+
+test "characters" {
+    let crew = "👩‍🚀 é"
+    assert_eq(crew.count_chars(), 3)
+    assert_eq(crew.chars(), ["👩‍🚀", " ", "é"])
+    assert_eq(crew.len(), 14) // bytes
+    assert_eq("👩‍🚀".codes(), [0x1F469, 0x200D, 0x1F680])
+    assert_eq(crew.first_chars(1), "👩‍🚀")
+    assert("👍🏽".is_emoji())
+    let (r, o) = ("🇷", "🇴")
+    assert_eq(f"{r}{o}".count_chars(), 1) // two halves make the flag 🇷🇴
+}
+```
+
+| You want | Write |
+| --- | --- |
+| The bytes | `text.len()`, `text.to_bytes()` |
+| What a reader counts | `text.count_chars()`, `text.chars()` |
+| The numbers of Unicode | `text.codes()`, and back with `text_of(codes)` |
+| The start of a text, without half of an emoji | `text.first_chars(20)` |
+| Columns in a terminal, where an emoji takes two | `text.columns()` |
+
 ## Lists
 
 A list takes its type from its items. An empty list has none, so you write the type:
@@ -613,6 +641,17 @@ In `compute(3)`, `3 |> double` yields `6`, `|> add(10)` yields `16`, and `|> |v|
 ```rama
 let sign = if x < 0 { -1 } else if x > 0 { 1 } else { 0 }
 ```
+
+A condition is a `bool`. Numbers, texts, and lists are not, so nobody has to remember whether `0` or `""` counts as true:
+
+| Instead of | Write |
+| --- | --- |
+| `if count` | `if count != 0` |
+| `if name` | `if !name.is_empty()` |
+| `if huts` | `if huts.len() > 0` |
+| `if flags & 4 == 0` | `if (flags & 4) == 0`, since comparing comes first |
+
+A value that can be missing is a condition too: [is there a value?](/book/ch04-04-errors)
 
 ## Loops: `for`, `while`, and `loop`
 
@@ -1352,6 +1391,8 @@ test "deterministic clock injection" {
 }
 ```
 
+A method can promise what it does not do. With `fn now_ns() -> i64 needs { }` in the proto, no `impl` may use another proto, such as `Network`, and with `needs { Network }` only that one. The compiler looks into the code of each `impl`, and reports `extra_need`.
+
 Production code runs inside `with Clock = SystemClock { ... }`, while unit tests swap in `FixedClock` with zero mocking frameworks and zero runtime indirection overhead.
 "##
     ))
@@ -1498,7 +1539,56 @@ test "found or not" {
     assert_eq(label(1), "Blue")
     assert_eq(label(2), "?")
 }
-```"#
+```
+The same holds after a block that leaves, and in the arms of a `match` on the variable:
+
+```rama
+fn shout(s: str) -> str = f"{s}!"
+
+fn twice(x: str | i64) -> str {
+    if x is_not_a str { return f"{x * 2}" } // here `x` is an `i64`
+    return shout(x) // and from here on a `str`
+}
+
+fn short(x: str | i64) -> str = match x { str => shout(x), i64 => f"{x * 2}" }
+
+test "the type of x" {
+    assert_eq(twice("a"), short("a"))
+    assert_eq(twice(4), "8")
+}
+```
+
+A function that takes only a `str` does not take a `str | i64`, as it may be a number. One that takes `str | i64 | NotFound` does.
+
+### Is there a value?
+
+When all that a value can be besides its type is a struct without fields, such as `NotFound`, the value itself is a condition:
+
+```rama
+struct Missing
+struct Hut { name: str, price: i64 }
+
+fn find(name: str) -> Hut | Missing {
+    if name == "Reed" { return Hut { name, price: 28 } }
+    return Missing
+}
+
+fn offer(name: str, budget: i64) -> str {
+    let hut = find(name)
+    if !hut { return "no such hut" }
+    return f"{hut.name} costs {hut.price}"
+}
+
+test "offers" {
+    assert_eq(offer("Reed", 30), "Reed costs 28")
+    assert_eq(offer("Moon", 30), "no such hut")
+    let hut = find("Reed")
+    assert(hut && hut.price < 30) // on the right of `&&` there is a hut
+}
+```
+
+This does not work for an error, because `if` would hide what went wrong, and not for `bool | Missing`, where `false` and "missing" would look alike. Ask those with `is_a`, `match`, or `?`.
+"#
     ))
 
     vec_push(pages, bp(
@@ -1539,26 +1629,6 @@ proof nat_add_zero_right(n: Nat) : Eq(nat_add(n, Z), n) {
     }
 }
 ```
-
-The same holds after a block that leaves, and in the arms of a `match` on the variable:
-
-```rama
-fn shout(s: str) -> str = f"{s}!"
-
-fn twice(x: str | i64) -> str {
-    if x is_not_a str { return f"{x * 2}" } // here `x` is an `i64`
-    return shout(x) // and from here on a `str`
-}
-
-fn short(x: str | i64) -> str = match x { str => shout(x), i64 => f"{x * 2}" }
-
-test "the type of x" {
-    assert_eq(twice("a"), short("a"))
-    assert_eq(twice(4), "8")
-}
-```
-
-A function that takes only a `str` does not take a `str | i64`, as it may be a number. One that takes `str | i64 | NotFound` does.
 
 ## Strict positivity and universe stratification
 
@@ -1735,7 +1805,7 @@ pub comptime fn ext_highlight(body: str) -> str {
 
 | Extension | DSL / Hook | Purpose |
 | --- | --- | --- |
-| [`ext/flow@0.1.0`](/extensions/flow) | `flow!` | CPS stream fusion, Clojure Reducers `par`/`chunk`/`foldcat`, verified `monoid`, event-sourced `service` |
+| [`ext/flow@0.1.0`](/extensions/flow) | `flow!` | Streams in one loop, parallel `fold` and `foldcat`, proved `monoid`, event logs with `service` |
 | [`ext/atelier@0.1.0`](/extensions/atelier) | `atelier!` | Declarative vector graphics, named palettes, scoped `layer`, cubic and quadratic Bézier paths |
 | [`ext/prover@0.1.0`](/extensions/prover) | `cubical!` | De Morgan interval lattice, `PathEq`, algebraic path normalizer, zero-trust theorem elaborator |
 | [`ext/sql@0.1.0`](/extensions/sql) | `sql!(db)` / `sql!` | SQL that the compiler checks, for code that works with any database |
@@ -1748,7 +1818,6 @@ pub comptime fn ext_highlight(body: str) -> str {
 | [`ext/json@0.1.0`](/extensions/json) | `json!` / `jq!` | JSON for your own types, and JSON built and queried with Rama expressions |
 | [`ext/clj@0.1.0`](/extensions/clj) | `clj!` | Clojure functions in a Rama file: `defn`, `let`, `loop`, `->>`, `map`, `filter`, `reduce` |
 | [`ext/ml@0.1.0`](/extensions/ml) | `ml!` | OCaml / Haskell functional dialect (`let rec`, `match ... with`, `|>`) |
-| [`ext/blood_traits@0.1.0`](/extensions/blood_traits) | `ext_check` | Trait completeness and effect-boundary verification |
 | [`ext/noheap@0.1.0`](/extensions/noheap) | `ext_check` | Zero-heap discipline inside `checkfree fn` |
 "#
     ))
@@ -1799,7 +1868,6 @@ Beyond `flow!`, `atelier!`, `sql!`, `html!`, and `cubical!`, Rama ships addition
 - [ext/json@0.1.0: JSON for your own types, `json!`, and `jq!`](/extensions/json)
 - [ext/clj@0.1.0: Clojure in Rama](/extensions/clj)
 - [ext/ml@0.1.0: OCaml and Haskell ML dialect](/extensions/ml)
-- [ext/blood_traits@0.1.0: Trait and effect-boundary checker](/extensions/blood_traits)
 - [ext/noheap@0.1.0: Zero-heap `checkfree fn` verifier](/extensions/noheap)
 
 ## Polyglot single-file interop
@@ -1920,7 +1988,7 @@ Reproduce locally with `python3 benchmarks/bench_qsort.py --check`:
 | `stage0/` | Small C compiler that only builds `stage1/` |
 | `stage1/` | Self-hosted pure-Rama compiler, formatter, profiler, LSP, and `rama doc` |
 | `std/` | Zero-libc standard library (`prelude`, `sys`, `encoding`, `math`, `linalg`, `sync`, `stm`, `pds`, `gpu`, `cli`, `clock`) |
-| `ext/` | 18 self-documenting versioned pure-Rama extensions (`flow`, `atelier`, `prover`, `sql`, `html`, `haml`, `pug`, `xml`, `json`, `clj`, `ml`, `blood_traits`, `noheap`) |
+| `ext/` | 17 self-documenting versioned pure-Rama extensions (`flow`, `atelier`, `prover`, `sql`, `html`, `haml`, `pug`, `xml`, `json`, `clj`, `ml`, `noheap`) |
 | `tools/` | Independent `rama_core.rama` proof rechecker, `spec_fuzz.rama` mutation auditor, and `syntax_gen.rama` editor grammar generator |
 | `spec/` & `spec-self/` | Literate language specification, canonical proofs, and 109-theorem self-hosted QTT metatheory |
 | `examples/tutorials/` | Runnable companion programs for the Tutorials section (`database_access`, `web_service`) |

@@ -1,0 +1,219 @@
+//! Characters of a text, as readers see them.
+//!
+//!     use std/unicode
+//!
+//!     let crew = "👩‍🚀 é"
+//!     crew.len()          // 14 bytes
+//!     crew.codes().len()  // 5 codes: woman, joiner, rocket, space, and é
+//!     crew.chars()        // ["👩‍🚀", " ", "é"]
+//!
+//! Joining two texts can make one character of two: `"🇷"` and `"🇴"` together are `"🇷🇴"`. So the characters of a joined text
+//! can be fewer than those of its parts. The rules are those of Unicode for "extended grapheme clusters" (UAX 29).
+
+use std/unicode_data
+
+// Kinds of codes: the lowest 4 bits say how they join, the others are separate facts
+const CR = 1
+const LF = 2
+const CONTROL = 3
+const EXTEND = 4 // accents, skin tones, and others that belong to the code before
+const JOINER = 5
+const FLAG = 6 // half of a flag
+const PREPEND = 7
+const SPACING = 8
+const HANGUL_L = 9
+const HANGUL_V = 10
+const HANGUL_T = 11
+pub const HANGUL = 12 // a whole syllable
+const JOINING = 15
+pub const PICTURE = 16
+pub const COLORED = 32 // an emoji without the code that asks for it
+pub const WIDE = 64
+pub const CONSONANT = 128 // of Indian scripts, which join with a linker between them
+pub const JOINED = 256
+pub const LINKER = 512
+
+const UNKNOWN = 0xFFFD // stands for a byte that is no UTF-8
+const AS_EMOJI = 0xFE0F
+const AS_TEXT = 0xFE0E
+const KEYCAP = 0x20E3
+
+trusted fn byte_at(p: ptr, at: i64) -> i64 = #load8(p, at)
+
+trusted fn digit_at(p: ptr, at: i64) -> i64 = #load8(p, at) - 48
+
+/// How many bytes the code takes that starts at `at`, 1 for a byte that is no UTF-8
+fn code_size(p: ptr, at: i64, n: i64) -> i64 {
+    let a = byte_at(p, at)
+    if a < 0xC2 || a > 0xF4 { return 1 }
+    let size = if a < 0xE0 { 2 } else if a < 0xF0 { 3 } else { 4 }
+    if at + size > n { return 1 }
+    for i in 1..size { if (byte_at(p, at + i) & 0xC0) != 0x80 { return 1 } }
+    let b = byte_at(p, at + 1)
+    // Codes that are written longer than needed, halves of pairs, and codes above the last one
+    if (a == 0xE0 && b < 0xA0) || (a == 0xED && b > 0x9F) || (a == 0xF0 && b < 0x90) || (a == 0xF4 && b > 0x8F) { return 1 }
+    return size
+}
+
+fn code_at(p: ptr, at: i64, size: i64) -> i64 {
+    let a = byte_at(p, at)
+    if size == 1 { return if a < 0x80 { a } else { UNKNOWN } }
+    mut code = a & (0x7F >> size)
+    for i in 1..size { code = (code << 6) | (byte_at(p, at + i) & 0x3F) }
+    return code
+}
+
+fn kind_of(code: i64) -> i64 {
+    if code >= 0x20 && code < 0x7F { return 0 }
+    let p: ptr = KINDS
+    mut low = 0
+    mut high = KINDS_COUNT
+    while high - low > 1 {
+        let middle = (low + high) / 2
+        let at = middle * 6
+        let start = (digit_at(p, at) << 18) | (digit_at(p, at + 1) << 12) | (digit_at(p, at + 2) << 6) | digit_at(p, at + 3)
+        if start <= code { low = middle } else { high = middle }
+    }
+    return (digit_at(p, low * 6 + 4) << 6) | digit_at(p, low * 6 + 5)
+}
+
+/// Does a syllable of Hangul end with a consonant?
+fn is_closed(code: i64) -> bool = (code - 0xAC00) % 28 != 0
+
+/// The end of the character that starts at `from`
+fn char_end(p: ptr, from: i64, n: i64) -> i64 {
+    let a = byte_at(p, from)
+    if a >= 0x20 && a < 0x7F && (from + 1 == n || byte_at(p, from + 1) < 0x80) { return from + 1 }
+    mut at = from + code_size(p, from, n)
+    mut code = code_at(p, from, at - from)
+    mut kind = kind_of(code)
+    mut flags = if (kind & JOINING) == FLAG { 1 } else { 0 }
+    mut picture = (kind & PICTURE) != 0 // only accents since the last picture
+    mut joined = false // and then a joiner
+    mut linked = (kind & LINKER) != 0 // only joined marks since the last linker of an Indian script
+    while at < n {
+        let size = code_size(p, at, n)
+        let next = code_at(p, at, size)
+        let next_kind = kind_of(next)
+        let (left, right) = (kind & JOINING, next_kind & JOINING)
+        if left == CR { return if right == LF { at + size } else { at } }
+        if left == LF || left == CONTROL || right == CR || right == LF || right == CONTROL { return at }
+        let syllable = (left == HANGUL_L && (right == HANGUL_L || right == HANGUL_V || right == HANGUL)) ||
+        ((left == HANGUL_V || (left == HANGUL && !is_closed(code))) && (right == HANGUL_V || right == HANGUL_T)) ||
+        ((left == HANGUL_T || (left == HANGUL && is_closed(code))) && right == HANGUL_T)
+        let joins = syllable || right == EXTEND || right == JOINER || right == SPACING || left == PREPEND ||
+        (linked && (next_kind & CONSONANT) != 0) || (joined && (next_kind & PICTURE) != 0) || (right == FLAG && flags == 1)
+        if !joins { return at }
+        flags = if right == FLAG { flags + 1 } else { 0 }
+        joined = picture && right == JOINER
+        picture = (next_kind & PICTURE) != 0 || (picture && right == EXTEND)
+        linked = (next_kind & LINKER) != 0 || (linked && (next_kind & JOINED) != 0)
+        at += size
+        code = next
+        kind = next_kind
+    }
+    return at
+}
+
+/// Is the character from `from` to `end` an emoji?
+fn is_picture(p: ptr, from: i64, end: i64) -> bool {
+    mut size = code_size(p, from, end)
+    let kind = kind_of(code_at(p, from, size))
+    if (kind & JOINING) == FLAG { return from + size < end }
+    mut at = from + size
+    while at < end {
+        size = code_size(p, at, end)
+        let code = code_at(p, at, size)
+        if code == AS_EMOJI || code == KEYCAP { return true }
+        if code == AS_TEXT { return false }
+        if (kind & PICTURE) != 0 && (kind_of(code) & (PICTURE | COLORED)) != 0 { return true } // a skin tone or a joined picture
+        at += size
+    }
+    return (kind & COLORED) != 0
+}
+
+impl str {
+    /// The characters as readers see them, each as a text. An emoji with a skin tone, a flag, and a letter with accents are
+    /// one character each.
+    pub fn chars(self) -> Vec<str> {
+        let n = self.len()
+        let out: Vec<str> = []
+        mut at = 0
+        while at < n {
+            let end = char_end(self, at, n)
+            out.push(str_slice(self, at, end - at))
+            at = end
+        }
+        return out
+    }
+
+    /// How many characters a reader sees. `len()` counts bytes.
+    pub fn count_chars(self) -> i64 {
+        let n = self.len()
+        mut at = 0
+        mut count = 0
+        while at < n { at = char_end(self, at, n); count += 1 }
+        return count
+    }
+
+    /// The first `most` characters. Cutting with `text[..n]` can leave a part of a character.
+    pub fn first_chars(self, most: i64) -> str {
+        let n = self.len()
+        mut at = 0
+        for _ in 0..most { if at < n { at = char_end(self, at, n) } }
+        return str_slice(self, 0, at)
+    }
+
+    /// The numbers that Unicode gives to the parts of the text. A byte that is no UTF-8 becomes 0xFFFD.
+    pub fn codes(self) -> Vec<i64> {
+        let n = self.len()
+        let out: Vec<i64> = []
+        mut at = 0
+        while at < n {
+            let size = code_size(self, at, n)
+            out.push(code_at(self, at, size))
+            at += size
+        }
+        return out
+    }
+
+    /// Is this one emoji, such as `"🚀"`, `"👍🏽"`, or `"🇷🇴"`?
+    pub fn is_emoji(self) -> bool {
+        let n = self.len()
+        return n > 0 && char_end(self, 0, n) == n && is_picture(self, 0, n)
+    }
+
+    /// Columns that the text takes in a terminal: 2 for an emoji or a letter of Chinese, Japanese, and Korean
+    pub fn columns(self) -> i64 {
+        let n = self.len()
+        mut at = 0
+        mut sum = 0
+        while at < n {
+            let end = char_end(self, at, n)
+            let kind = kind_of(code_at(self, at, code_size(self, at, n)))
+            let joining = kind & JOINING
+            if joining == CR || joining == LF || joining == CONTROL || joining == EXTEND || joining == JOINER { at = end; continue }
+            sum += if (kind & WIDE) != 0 || is_picture(self, at, end) { 2 } else { 1 }
+            at = end
+        }
+        return sum
+    }
+}
+
+/// The text with these codes, the opposite of `codes()`. Numbers that are no code become 0xFFFD.
+pub fn text_of(codes: Vec<i64>) -> str {
+    let out: Vec<u8> = []
+    for given in codes {
+        let c = if given < 1 || given > 0x10FFFF || (given >= 0xD800 && given < 0xE000) { UNKNOWN } else { given }
+        if c < 0x80 { out.push(c); continue }
+        if c < 0x800 { out.push(0xC0 | (c >> 6)) } else {
+            if c < 0x10000 { out.push(0xE0 | (c >> 12)) } else {
+                out.push(0xF0 | (c >> 18))
+                out.push(0x80 | ((c >> 12) & 63))
+            }
+            out.push(0x80 | ((c >> 6) & 63))
+        }
+        out.push(0x80 | (c & 63))
+    }
+    return out.to_str()
+}

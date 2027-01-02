@@ -700,6 +700,7 @@ fn s1_infer_ty(s: S1Sema, nd: i64) -> i64 {
         op == TK_GT || op == TK_GE || op == TK_ANDAND || op == TK_OROR {
             return sym_bool
         }
+        if (op == TK_AMP || op == TK_PIPE || op == TK_CARET) && s1_infer_ty(s, nd_a(a, nd)) == sym_bool && s1_infer_ty(s, nd_b(a, nd)) == sym_bool { return sym_bool }
         if s1_infer_ty(s, nd_a(a, nd)) == s.sym_f64 || s1_infer_ty(s, nd_b(a, nd)) == s.sym_f64 {
             return s.sym_f64
         }
@@ -1345,9 +1346,11 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
     if k == ND1_UNOP || k == ND1_QUOTE || k == ND1_SPLICE {
         let before = s.in_quote
         if k != ND1_UNOP { s.in_quote = k == ND1_QUOTE }
+        let asks = k == ND1_UNOP && nd_op(a, nd) == TK_BANG
+        if asks { s1_ask_present(s, nd_a(a, nd)) }
         s1_sema_expr(s, nd_a(a, nd), 0)
         s.in_quote = before
-        if k == ND1_UNOP { s1_check_one_type(s, nd_a(a, nd), s1_infer_ty(s, nd_a(a, nd))) }
+        if asks { s1_check_condition(s, nd_a(a, nd)) } else if k == ND1_UNOP { s1_check_one_type(s, nd_a(a, nd), s1_infer_ty(s, nd_a(a, nd))) }
         if k == ND1_UNOP && nd_op(a, nd) == TK_MINUS && s1_infer_ty(s, nd_a(a, nd)) == s.sym_f64 {
             nd_set_flags(a, nd, nd_flags(a, nd) | 1)
         }
@@ -1373,13 +1376,16 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
         return 0
     }
     if k == ND1_IS_A { if s1_fold_is_a(s, nd) < 0 { s1_sema_expr(s, nd, 0) }; return 0 }
+    if k == ND1_BINOP { s1_ask_all(s, nd); s1_narrow_sides(s, nd) }
     if k == ND1_BINOP && s1_fold_is_a(s, nd) >= 0 { return 0 }
     if k == ND1_BINOP {
         let op = nd_op(a, nd)
         let orig_a = nd_a(a, nd)
         let orig_b = nd_b(a, nd)
+        let asks = op == TK_ANDAND || op == TK_OROR
         s1_sema_expr(s, orig_a, 0)
         s1_sema_expr(s, orig_b, 0)
+        if asks { s1_check_condition(s, orig_a); s1_check_condition(s, orig_b); return 0 }
         if !s1_check_operands(s, op, orig_a, orig_b) { return 0 }
         let lt0 = s1_infer_ty(s, orig_a)
         let rt0 = s1_infer_ty(s, orig_b)
@@ -1781,7 +1787,9 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
                         nd_set_flags(a, nd, nd_flags(a, nd) | 32)
                     }
                 } else {
+                    s1_ask_present(s, cond)
                     s1_sema_expr(s, cond, 0)
+                    s1_check_condition(s, cond)
                 }
                 if na == 2 { s1_sema_expr(s, nd_kid(a, nd, 1), 0) }
                 if (nd_flags(a, nd) & 32) == 0 {
@@ -2295,7 +2303,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
             return s1_sema_expr(s, nd, is_ret)
         }
         s1_sema_expr(s, nd_a(a, nd), 0)
-        s1_check_one_type(s, nd_a(a, nd), s1_infer_ty(s, nd_a(a, nd)))
+        s1_check_condition(s, nd_a(a, nd))
         let saved_n = vec_len(s.loc_moved)
         let saved_m = vec_new()
         let saved_nn = vec_new()
@@ -2441,7 +2449,11 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
                 let bty = if variant != 0 && b < nd_klen(a, variant) { nd_sym2(a, nd_kid(a, variant, b)) } else { 0 }
                 s1_sema_push_loc(s, nd_sym(a, nd_kid(a, arm, b)), bty, 0, 0, 0, 0)
             }
-            if nd_b(a, arm) != 0 { s1_sema_expr(s, nd_b(a, arm), 0) }
+            if nd_b(a, arm) != 0 {
+                s1_ask_all(s, nd_b(a, arm))
+                nd_set_a(a, arm, s1_with_facts(a, nd_a(a, arm), s1_facts(s, nd_b(a, arm), true)))
+                s1_sema_condition(s, nd_b(a, arm))
+            }
             s1_sema_expr(s, nd_a(a, arm), is_ret)
             mut mk = 0
             while mk < saved_n {
@@ -2473,29 +2485,31 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
     }
     if k == ND1_BLOCK {
         let saved = vec_len(s.loc_names)
+        let no_facts = Facts { names: [], types: [] }
         mut n = nd_klen(a, nd)
         mut i = 0
         while i < n {
             let st = nd_kid(a, nd, i)
-            let asked = if i + 1 < n { s1_asked_type(s, st) } else { 0 }
-            let question = if asked != 0 { nd_a(a, if nd_kind(a, st) == ND1_EXPR_STMT { nd_a(a, st) } else { st }) } else { 0 }
-            let about = if asked != 0 { nd_sym(a, nd_a(a, question)) } else { 0 }
-            let (is, negated) = if asked != 0 { (nd_sym2(a, question), nd_flags(a, question) != 0) } else { (0, false) }
+            if (nd_flags(a, nd) & COND1_FLAG_ASKS) != 0 && i + 1 == n && nd_kind(a, st) == ND1_EXPR_STMT { s1_ask_present(s, nd_a(a, st)) }
+            let choice = if i + 1 < n { s1_if_in(a, st) } else { 0 }
+            if choice != 0 { s1_ask_all(s, nd_a(a, choice)) }
+            let yes = if choice != 0 { s1_facts(s, nd_a(a, choice), true) } else { no_facts }
+            let no = if choice != 0 { s1_facts(s, nd_a(a, choice), false) } else { no_facts }
             if is_ret != 0 && i + 1 == n && nd_kind(a, st) == ND1_EXPR_STMT {
                 s1_sema_expr(s, nd_a(a, st), 1)
             } else {
                 s1_sema_stmt(s, st)
             }
             if i + 1 < n { s1_check_unused(s, st) }
-            let rest = if asked != 0 { s1_narrow_rest(s, st, about, asked, is, negated) } else { 0 }
-            if rest != 0 { // comes after this statement
+            let rest = if yes.names.len() + no.names.len() > 0 { s1_narrow_rest(s, choice, yes, no) } else { no_facts.names }
+            if rest.len() > 0 { // comes after this statement
                 let kids: Vec<i64> = []
                 for j in 0..n {
                     kids.push(nd_kid(a, nd, j))
-                    if j == i { kids.push(rest) }
+                    if j == i { for r in rest { kids.push(r) } }
                 }
                 nd_set_kids(a, nd, kids)
-                n += 1
+                n += rest.len()
             }
             i += 1
         }
@@ -2561,6 +2575,7 @@ fn s1_sema_stmt(s: S1Sema, nd: i64) -> i64 {
                 if (vec_get(s.loc_flags, li) & 1) == 0 {
                     s1_err(a, ln, "immutable_assign", "cannot assign to immutable binding")
                 }
+                if nd_op(a, nd) != TK_ASSIGN { s1_check_mixed(s, lhs, rhs, s1_ty_kind(s, s1_value_ty(s, lhs)), s1_ty_kind(s, s1_value_ty(s, rhs))) }
                 if nd_op(a, nd) != TK_ASSIGN && vec_get(s.loc_moved, li) != 0 {
                     s1_err(a, ln, "use_after_move", s1_no_value(s, li))
                 }
@@ -2616,8 +2631,9 @@ fn s1_sema_stmt(s: S1Sema, nd: i64) -> i64 {
         let pby = vec_new()
         mut wi = 0
         while wi < sn { vec_push(pnn, vec_get(s.loc_bnonneg, wi)); vec_push(pby, vec_get(s.loc_bby, wi)); wi += 1 }
+        s1_ask_present(s, nd_a(a, nd))
         s1_sema_expr(s, nd_a(a, nd), 0)
-        s1_check_one_type(s, nd_a(a, nd), s1_infer_ty(s, nd_a(a, nd)))
+        s1_check_condition(s, nd_a(a, nd))
         s1_sema_expr(s, nd_b(a, nd), 0)
         s1_check_unused(s, nd_b(a, nd))
         mut w2 = 0
@@ -2889,6 +2905,7 @@ fn s1_value_ty(s: S1Sema, nd: i64) -> i64 {
     if k == ND1_EXPR_STMT { return s1_value_ty(s, nd_a(a, nd)) }
     if k == ND1_INDEX && s1_infer_ty(s, nd_a(a, nd)) == s.sym_str { return i64_ty }
     if k == ND1_UNOP {
+        if nd_op(a, nd) == TK_BANG { return s.sym_bool }
         let ty = s1_value_ty(s, nd_a(a, nd))
         return if s1_ty_kind(s, ty) == TY_KIND_INT { i64_ty } else { ty } // also for a `u8`
     }
@@ -3082,6 +3099,16 @@ fn s1_same_fn(s: S1Sema, left: i64, right: i64, ln: i64) -> i64 {
     return name
 }
 
+// An error when one of two numbers is whole and the other one a fraction
+fn s1_check_mixed(s: S1Sema, x: i64, y: i64, left: i64, right: i64) -> bool {
+    let a = s.ast
+    if !((left == TY_KIND_INT && right == TY_KIND_FLOAT) || (left == TY_KIND_FLOAT && right == TY_KIND_INT)) { return true }
+    let whole = if left == TY_KIND_INT { x } else { y }
+    let fix = if nd_kind(a, whole) == ND1_INT { f"`{nd_ival(a, whole)}.0`" } else if nd_kind(a, whole) == ND1_IDENT { f"`to_f64({s1_sym_str(a.pool, nd_sym(a, whole))})`" } else { "`to_f64(..)`" }
+    s1_err(a, nd_line(a, whole), "type_mismatch", f"this is a whole number, and the other one a fraction: write {fix}")
+    return false
+}
+
 // Can the operator work on these two values? Reports an error if not.
 fn s1_check_operands(s: S1Sema, op: i64, x: i64, y: i64) -> bool {
     let a = s.ast
@@ -3107,20 +3134,27 @@ fn s1_check_operands(s: S1Sema, op: i64, x: i64, y: i64) -> bool {
     if equal || op == TK_LT || op == TK_LE || op == TK_GT || op == TK_GE {
         // `x == 0` asks whether there is a value at all, until `A | NotFound` exists (roadmap item 226)
         let none = (nd_kind(a, x) == ND1_INT && nd_ival(a, x) == 0) || (nd_kind(a, y) == ND1_INT && nd_ival(a, y) == 0)
-        if equal && none && left != TY_KIND_BOOL && right != TY_KIND_BOOL { return true }
+        if equal && none && left != TY_KIND_BOOL && right != TY_KIND_BOOL { return s1_check_mixed(s, x, y, left, right) }
         let numbers = (left == TY_KIND_INT || left == TY_KIND_FLOAT) && (right == TY_KIND_INT || right == TY_KIND_FLOAT)
         if !numbers && !s1_type_fits(s, lt, rt) {
             s1_err(a, ln, "type_mismatch", f"cannot compare `{s1_sym_str(a.pool, lt)}` with `{s1_sym_str(a.pool, rt)}`")
             return false
         }
+        if numbers && !s1_check_mixed(s, x, y, left, right) { return false }
         if !equal && left >= TY_KIND_VEC {
             s1_err(a, ln, "type_mismatch", f"`{s1_sym_str(a.pool, lt)}` has no order: `<`, `<=`, `>`, and `>=` compare numbers and text")
             return false
         }
         return true
     }
+    if !s1_check_mixed(s, x, y, left, right) { return false }
     if (op == TK_PLUS) && (left == TY_KIND_STR || right == TY_KIND_STR) {
         s1_err(a, ln, "type_mismatch", "`+` adds numbers; to join text, write f\"{a}{b}\"")
+        return false
+    }
+    if (op == TK_AMP || op == TK_PIPE || op == TK_CARET) && (left == TY_KIND_BOOL) != (right == TY_KIND_BOOL) {
+        let sign = if op == TK_AMP { "&" } else if op == TK_PIPE { "|" } else { "^" }
+        s1_err(a, ln, "type_mismatch", f"`{sign}` joins a `bool` and a number here, since comparing comes first: write `(a {sign} b) == c`")
         return false
     }
     return true
@@ -3721,6 +3755,79 @@ fn s1_is_type_word(head: str) -> bool {
     return false
 }
 
+// `x is_a __Missing` in an extension asks whether the value is there, without knowing what the program calls a missing one
+const MISSING_TYPE = "__Missing"
+
+fn s1_is_missing_type(s: S1Sema, ty: i64) -> bool = s1_is_plain_struct(s, ty) && !s1_has_impl(s, ty, s1_intern(s.ast.pool, "Error"))
+
+// Can a value of these types be missing, and is that all that a condition can ask? The type for "missing", or 0. It has no
+// fields and is no `Error`: an error must not look like `false`. For `bool | Missing`, `false` and "missing" would look alike.
+fn s1_missing_type(s: S1Sema, ty: i64) -> i64 {
+    let a = s.ast
+    if !s1_is_alts(a.pool, ty) { return 0 }
+    mut missing = 0
+    for t in s1_alts(a.pool, ty) {
+        if t == s.sym_bool || s1_has_impl(s, t, s1_intern(a.pool, "Error")) { return 0 }
+        if !s1_is_plain_struct(s, t) { continue }
+        if missing != 0 { return 0 }
+        missing = t
+    }
+    return missing
+}
+
+// Turns the condition `hut`, for a value that can be missing, into `hut is_not_a Missing`, and `!hut` into `hut is_a Missing`
+fn s1_ask_present(s: S1Sema, nd: i64) {
+    let a = s.ast
+    let negated = nd_kind(a, nd) == ND1_UNOP && nd_op(a, nd) == TK_BANG
+    let value = if negated { nd_a(a, nd) } else { nd }
+    let k = nd_kind(a, value)
+    if k != ND1_IDENT && k != ND1_CALL && k != ND1_FIELD_GET && k != ND1_INDEX { return }
+    let missing = s1_missing_type(s, s1_infer_ty(s, value))
+    if missing == 0 { return }
+    let none: Vec<i64> = []
+    let copy = s1_clone_ast_subst(a, value, [], [])
+    nd_set_kind(a, nd, ND1_IS_A)
+    nd_set_op(a, nd, 0)
+    nd_set_sym(a, nd, 0)
+    nd_set_b(a, nd, 0)
+    nd_set_c(a, nd, 0)
+    nd_set_kids(a, nd, none)
+    nd_set_a(a, nd, copy)
+    nd_set_sym2(a, nd, missing)
+    nd_set_flags(a, nd, if negated { 0 } else { 1 })
+}
+
+// Checks a condition and everything in it
+fn s1_sema_condition(s: S1Sema, nd: i64) {
+    s1_ask_all(s, nd)
+    s1_narrow_sides(s, nd)
+    s1_sema_expr(s, nd, 0)
+    s1_check_condition(s, nd)
+}
+
+// An error when a condition is no `bool`. The value `nd` is checked already.
+fn s1_check_condition(s: S1Sema, nd: i64) -> bool {
+    let a = s.ast
+    let ty = s1_value_ty(s, nd)
+    let kind = s1_ty_kind(s, ty)
+    let shown = if ty != 0 { s1_sym_str(a.pool, ty) } else { "" }
+    let called = if ty == 0 && nd_kind(a, nd) == ND1_CALL { s1_sema_find_fn(s, nd_sym(a, nd)) } else { -1 }
+    if shown == "unit" || (called >= 0 && nd_sym2(a, vec_get(s.fn_nodes, called)) == 0) { s1_err(a, nd_line(a, nd), "not_a_condition", "a condition is a `bool`, and this has no value"); return false }
+    if kind == TY_KIND_BOOL || (kind == TY_KIND_UNKNOWN && !shown.starts_with("Tuple<")) { return true }
+    let name = if nd_kind(a, nd) == ND1_IDENT { s1_shown_name(s1_sym_str(a.pool, nd_sym(a, nd)), false) } else { "x" }
+    if kind == TY_KIND_ALTS {
+        let hint = if s1_alts_of(s, s1_alts(a.pool, ty), s1_intern(a.pool, "Error")).len() > 0 { "it can be an error: handle that with `match`, or pass it on with `?`" }
+        else if s1_alts_of(s, s1_alts(a.pool, ty), s.sym_bool).len() > 0 { "`false` and a missing value would look alike: ask with `is_a`, or use `match`" }
+        else { "find out which one with `is_a` or `match`" }
+        s1_err(a, nd_line(a, nd), "not_a_condition", f"this value is `{shown}`, and {hint}")
+        return false
+    }
+    let fix = if kind == TY_KIND_INT { f"`{name} != 0`" } else if kind == TY_KIND_FLOAT { f"`{name} != 0.0`" } else if kind == TY_KIND_STR { f"`!{name}.is_empty()`" } else if kind == TY_KIND_VEC { f"`{name}.len() > 0`" } else { "" }
+    let hint = if fix != "" { f": write {fix}" } else { ", which is always there" }
+    s1_err(a, nd_line(a, nd), "not_a_condition", f"a condition is a `bool`, and this is `{shown}`{hint}")
+    return false
+}
+
 // An error when a value that can have several types is used as if it had one
 fn s1_check_one_type(s: S1Sema, nd: i64, ty: i64) -> bool {
     let a = s.ast
@@ -3754,7 +3861,9 @@ fn s1_alts_of(s: S1Sema, types: Vec<i64>, sm: i64) -> Vec<i64> {
     let a = s.ast
     let out: Vec<i64> = []
     let is_proto = s1_proto_node(a, s.items, sm) != 0
+    let asks_missing = s1_sym_str(a.pool, sm) == MISSING_TYPE
     for t in types {
+        if asks_missing { if s1_is_missing_type(s, t) { out.push(t) }; continue }
         let fits = s1_ty_kind(s, t) != TY_KIND_UNKNOWN && s1_ty_kind(s, sm) != TY_KIND_UNKNOWN && s1_type_fits(s, sm, t)
         if (is_proto && s1_has_impl(s, t, sm)) || (!is_proto && (fits || s1_alt_tag(a.pool, t) == s1_alt_tag(a.pool, sm))) { out.push(t) }
     }
@@ -3791,20 +3900,84 @@ fn s1_ask_alts(s: S1Sema, nd: i64) {
     nd_set_sym2(a, nd, s.sym_bool)
 }
 
+// What a condition says about variables of several types that cannot change: `types[i]` are the types that are left for the
+// variable `names[i]`
+struct Facts { names: Vec<i64>, types: Vec<i64> }
+
+// The facts that hold when the condition `cond` is `truth`. Both sides of `&&` hold when it is true, and neither side of `||`
+// when it is false.
+fn s1_add_facts(s: S1Sema, cond: i64, truth: bool, out: Facts) {
+    let a = s.ast
+    let k = nd_kind(a, cond)
+    if k == ND1_UNOP && nd_op(a, cond) == TK_BANG { s1_add_facts(s, nd_a(a, cond), !truth, out); return }
+    if k == ND1_BINOP && nd_op(a, cond) == (if truth { TK_ANDAND } else { TK_OROR }) {
+        s1_add_facts(s, nd_a(a, cond), truth, out)
+        s1_add_facts(s, nd_b(a, cond), truth, out)
+        return
+    }
+    if k != ND1_IS_A || nd_kind(a, nd_a(a, cond)) != ND1_IDENT { return }
+    let sm = nd_sym(a, nd_a(a, cond))
+    let li = s1_sema_find_loc(s, sm)
+    if li < 0 || (vec_get(s.loc_flags, li) & 1) != 0 || !s1_is_alts(a.pool, vec_get(s.loc_tys, li)) { return } // a `mut` variable can change
+    mut at = -1
+    for i in 0..out.names.len() { if out.names[i] == sm { at = i } }
+    let all = s1_alts(a.pool, if at < 0 { vec_get(s.loc_tys, li) } else { vec_get(out.types, at) })
+    let yes = s1_alts_of(s, all, nd_sym2(a, cond))
+    let left = if truth == (nd_flags(a, cond) == 0) { yes } else { s1_alts_without(all, yes) }
+    if left.len() == 0 { return }
+    if at >= 0 { out.types[at] = s1_join_alts(a.pool, left); return }
+    out.names.push(sm)
+    out.types.push(s1_join_alts(a.pool, left))
+}
+
+fn s1_facts(s: S1Sema, cond: i64, truth: bool) -> Facts {
+    let out = Facts { names: Vec<i64>.with_cap(2), types: Vec<i64>.with_cap(2) }
+    s1_add_facts(s, cond, truth, out)
+    return out
+}
+
+// The same code where the variables have the types of `facts`
+fn s1_with_facts(a: S1Ast, body: i64, facts: Facts) -> i64 {
+    mut out = body
+    for i in 0..facts.names.len() {
+        out = s1_narrowed(a, out, vec_get(facts.names, i), s1_alts(a.pool, vec_get(facts.types, i)))
+        nd_set_flags(a, out, COND1_FLAG_ASKS)
+    }
+    return out
+}
+
+// Finds the questions in a condition that is not checked yet
+fn s1_ask_all(s: S1Sema, cond: i64) {
+    let a = s.ast
+    s1_ask_present(s, cond)
+    let k = nd_kind(a, cond)
+    if k == ND1_UNOP && nd_op(a, cond) == TK_BANG { s1_ask_all(s, nd_a(a, cond)) }
+    if k != ND1_BINOP || (nd_op(a, cond) != TK_ANDAND && nd_op(a, cond) != TK_OROR) || (nd_flags(a, cond) & COND1_FLAG_ASKS) != 0 { return }
+    s1_ask_all(s, nd_a(a, cond))
+    s1_ask_all(s, nd_b(a, cond))
+}
+
+// In `hut is_a Hut && hut.price < 30`, `hut` is a `Hut` on the right side
+fn s1_narrow_sides(s: S1Sema, cond: i64) {
+    let a = s.ast
+    if nd_kind(a, cond) == ND1_UNOP && nd_op(a, cond) == TK_BANG { s1_narrow_sides(s, nd_a(a, cond)) }
+    if nd_kind(a, cond) != ND1_BINOP || (nd_op(a, cond) != TK_ANDAND && nd_op(a, cond) != TK_OROR) || (nd_flags(a, cond) & COND1_FLAG_ASKS) != 0 { return }
+    let facts = s1_facts(s, nd_a(a, cond), nd_op(a, cond) == TK_ANDAND)
+    s1_narrow_sides(s, nd_a(a, cond))
+    s1_narrow_sides(s, nd_b(a, cond))
+    nd_set_b(a, cond, s1_with_facts(a, nd_b(a, cond), facts))
+    nd_set_flags(a, cond, nd_flags(a, cond) | COND1_FLAG_ASKS)
+}
+
 // In `if v is_a IoError { .. } else { .. }`, `v` is an `IoError` in the first block, and the rest in the second.
 fn s1_narrow_if(s: S1Sema, nd: i64) {
     let a = s.ast
     let cond = nd_a(a, nd)
-    if nd_kind(a, cond) != ND1_IS_A || nd_kind(a, nd_a(a, cond)) != ND1_IDENT { return }
-    let sm = nd_sym(a, nd_a(a, cond))
-    let li = s1_sema_find_loc(s, sm)
-    if li < 0 || (vec_get(s.loc_flags, li) & 1) != 0 || !s1_is_alts(a.pool, vec_get(s.loc_tys, li)) { return } // a `mut` variable can change
-    let all = s1_alts(a.pool, vec_get(s.loc_tys, li))
-    let yes = s1_alts_of(s, all, nd_sym2(a, cond))
-    let no = s1_alts_without(all, yes)
-    let negated = nd_flags(a, cond) != 0
-    nd_set_b(a, nd, s1_narrowed(a, nd_b(a, nd), sm, if negated { no } else { yes }))
-    if nd_c(a, nd) != 0 { nd_set_c(a, nd, s1_narrowed(a, nd_c(a, nd), sm, if negated { yes } else { no })) }
+    s1_ask_all(s, cond)
+    let (yes, no) = (s1_facts(s, cond, true), s1_facts(s, cond, false))
+    s1_narrow_sides(s, cond)
+    nd_set_b(a, nd, s1_with_facts(a, nd_b(a, nd), yes))
+    if nd_c(a, nd) != 0 { nd_set_c(a, nd, s1_with_facts(a, nd_c(a, nd), no)) }
 }
 
 fn s1_narrowed(a: S1Ast, body: i64, sm: i64, types: Vec<i64>) -> i64 {
@@ -3815,28 +3988,28 @@ fn s1_narrowed(a: S1Ast, body: i64, sm: i64, types: Vec<i64>) -> i64 {
     return out
 }
 
-// The type of `v` when `nd` is the statement `if v is_a .. { .. }` for a `v` of several types that cannot change, or 0
-fn s1_asked_type(s: S1Sema, nd: i64) -> i64 {
-    let a = s.ast
-    if nd_kind(a, nd) == ND1_EXPR_STMT { return s1_asked_type(s, nd_a(a, nd)) }
-    if nd_kind(a, nd) != ND1_IF || nd_kind(a, nd_a(a, nd)) != ND1_IS_A || nd_kind(a, nd_a(a, nd_a(a, nd))) != ND1_IDENT { return 0 }
-    let li = s1_sema_find_loc(s, nd_sym(a, nd_a(a, nd_a(a, nd))))
-    return if li >= 0 && (vec_get(s.loc_flags, li) & 1) == 0 && s1_is_alts(a.pool, vec_get(s.loc_tys, li)) { vec_get(s.loc_tys, li) } else { 0 }
+// The statement `if` in `nd`, or 0
+fn s1_if_in(a: S1Ast, nd: i64) -> i64 {
+    if nd_kind(a, nd) == ND1_EXPR_STMT { return s1_if_in(a, nd_a(a, nd)) }
+    return if nd_kind(a, nd) == ND1_IF { nd } else { 0 }
 }
 
-// After `if v is_not_a str { return }`, `v` is a `str`. Returns `let v: str = ..` for the statements that follow, or 0.
-// `sm` is `v`, `ty` its type, and `asked` the type in the question.
-fn s1_narrow_rest(s: S1Sema, nd: i64, sm: i64, ty: i64, asked: i64, negated: bool) -> i64 {
+// After `if v is_not_a str { return }`, `v` is a `str`. Returns `let v: str = ..` for the statements that follow the statement
+// `nd`, which is checked already. `yes` and `no` are the facts for a true and a false condition.
+fn s1_narrow_rest(s: S1Sema, nd: i64, yes: Facts, no: Facts) -> Vec<i64> {
     let a = s.ast
-    if nd_kind(a, nd) == ND1_EXPR_STMT { return s1_narrow_rest(s, nd_a(a, nd), sm, ty, asked, negated) }
+    let out: Vec<i64> = []
+    if nd_kind(a, nd) != ND1_IF { return out }
     let first = s1_diverges(s, nd_b(a, nd))
     let second = nd_c(a, nd) != 0 && s1_diverges(s, nd_c(a, nd))
-    if first == second { return 0 }
-    let all = s1_alts(a.pool, ty)
-    let yes = s1_alts_of(s, all, asked)
-    let rest = if negated == first { yes } else { s1_alts_without(all, yes) }
+    if first == second { return out }
+    let facts = if first { no } else { yes }
     let ln = nd_line(a, nd)
-    return if rest.len() > 0 { s1_narrow_nd(a, sm, s1_join_alts(a.pool, rest), s1_alt_value(a, sm, rest, ln), ln) } else { 0 }
+    for i in 0..facts.names.len() {
+        let (sm, ty) = (vec_get(facts.names, i), vec_get(facts.types, i))
+        out.push(s1_narrow_nd(a, sm, ty, s1_alt_value(a, sm, s1_alts(a.pool, ty), ln), ln))
+    }
+    return out
 }
 
 fn s1_arm_let_nd(a: S1Ast, arm: i64, sm: i64, ty: i64, value: i64, ln: i64) -> i64 {
@@ -3889,6 +4062,7 @@ fn s1_match_alts(s: S1Sema, nd: i64, ty: i64, is_ret: i64) {
             if guard != 0 {
                 let asked = s1_nd_new(a, ND1_BLOCK, ln)
                 s1_become_block(a, asked, s1_arm_let_nd(a, arm, name, s1_join_alts(a.pool, types), s1_alt_value(a, value, types, ln), ln), s1_stmt_nd(a, guard, ln))
+                nd_set_flags(a, asked, COND1_FLAG_ASKS)
                 guard = asked
             }
             let block = s1_nd_new(a, ND1_BLOCK, ln)
@@ -4049,6 +4223,7 @@ fn s1_is_a(s: S1Sema, nd: i64) -> bool {
         return false
     }
     if s1_proto_node(a, s.items, want) != 0 { return s1_has_impl(s, ty, want) }
+    if asked == MISSING_TYPE { return s1_is_missing_type(s, ty) }
     let head = s1_type_head(asked)
     mut is_type = false
     for t in "i64 i32 u8 f64 f32 bool str ptr unit Vec Map Tuple Fn".split(' ') { is_type = is_type || t == head }
@@ -4071,7 +4246,12 @@ fn s1_known_bool(a: S1Ast, nd: i64, v: bool) -> i64 {
 fn s1_fold_is_a(s: S1Sema, nd: i64) -> i64 {
     let a = s.ast
     let k = nd_kind(a, nd)
-    if k == ND1_IS_A && s1_is_alts(a.pool, s1_infer_ty(s, nd_a(a, nd))) { s1_ask_alts(s, nd); return -1 }
+    if k == ND1_IS_A && s1_is_alts(a.pool, s1_infer_ty(s, nd_a(a, nd))) {
+        let types = s1_alts(a.pool, s1_infer_ty(s, nd_a(a, nd)))
+        if nd_kind(a, nd_a(a, nd)) == ND1_IDENT && s1_alts_of(s, types, nd_sym2(a, nd)).len() == 0 { return s1_known_bool(a, nd, nd_flags(a, nd) != 0) } // never
+        s1_ask_alts(s, nd)
+        return -1
+    }
     if k == ND1_IS_A { return s1_known_bool(a, nd, s1_is_a(s, nd) != (nd_flags(a, nd) != 0)) }
     if k == ND1_UNOP && nd_op(a, nd) == TK_BANG {
         let v = s1_fold_is_a(s, nd_a(a, nd))
@@ -4111,6 +4291,32 @@ fn s1_check_impl(a: S1Ast, items: Vec<i64>, nd: i64, pre: str) {
         if found[j] == 0 {
             let want = s1_clone_ast_subst(a, nd_kid(a, decl, j), [s1_intern(a.pool, "Self")], [nd_sym2(a, nd)])
             s1_err(a, nd_line(a, nd), "missing_method", f"`{type_name}` lacks `{s1_fn_head(a, want, s1_sym_str(a.pool, nd_sym(a, want)))}`, which `{proto_name}` asks for")
+        }
+    }
+}
+
+// When a method of a `proto` says what it `needs`, no `impl` may need anything else, written or found in its code.
+fn s1_check_impl_needs(s: S1Sema, nd: i64) {
+    let a = s.ast
+    let decl = s1_proto_node(a, s.items, nd_sym(a, nd))
+    if decl == 0 { return }
+    for i in 0..nd_klen(a, nd) {
+        let m = nd_kid(a, nd, i)
+        let full = s1_sym_str(a.pool, nd_sym(a, m))
+        for j in 0..nd_klen(a, decl) {
+            let want = nd_kid(a, decl, j)
+            let name = s1_sym_str(a.pool, nd_sym(a, want))
+            if !full.ends_with(f"__{name}") || (nd_ival(a, want) == 0 && (nd_flags(a, want) & FN1_FLAG_PURE) == 0) { continue }
+            let may: Vec<i64> = []
+            if nd_ival(a, want) != 0 { for k in 0..nd_klen(a, nd_ival(a, want)) { may.push(nd_sym(a, nd_kid(a, nd_ival(a, want), k))) } }
+            let fi = s1_sema_find_fn(s, nd_sym(a, m))
+            if fi < 0 { continue }
+            let found: Vec<i64> = vec_get(s.fn_needs, fi)
+            for need in found {
+                mut listed = false
+                for one in may { listed = listed || one == need }
+                if !listed { s1_err(a, nd_line(a, m), "extra_need", f"`{name}` needs `{s1_sym_str(a.pool, need)}`, which `{s1_sym_str(a.pool, nd_sym(a, nd))}` does not allow: add it to the `needs` of `{name}` there, or do without it") }
+            }
         }
     }
 }
@@ -4730,6 +4936,8 @@ pub trusted fn s1_sema_run(ast: S1Ast, items: ptr) -> i64 {
     // Pass 1.5: Automatic transitive `needs` capability inference
     s1_sema_infer_all_needs(s)
 
+    for it in items { if nd_kind(ast, it) == ND1_IMPL && nd_sym(ast, it) != 0 { s1_check_impl_needs(s, it) } }
+
     // Pass 2: check every function, test, and fuzz body (and any monomorphized instantiations appended to items)
     mut j = 0
     while j < vec_len(items) {
@@ -4800,7 +5008,7 @@ pub trusted fn s1_sema_run(ast: S1Ast, items: ptr) -> i64 {
                 p += 1
             }
             if cnd != 0 && nd_kind(ast, cnd) == ND1_CONTRACT && nd_a(ast, cnd) != 0 {
-                s1_sema_expr(s, nd_a(ast, cnd), 0)
+                s1_sema_condition(s, nd_a(ast, cnd))
                 s1_sema_propagate_bounds(s, nd_a(ast, cnd))
             }
             s1_sema_expr(s, nd_a(ast, nd), 1)
@@ -4808,7 +5016,7 @@ pub trusted fn s1_sema_run(ast: S1Ast, items: ptr) -> i64 {
             if cnd != 0 && nd_kind(ast, cnd) == ND1_CONTRACT && nd_b(ast, cnd) != 0 {
                 let saved_l = vec_len(s.loc_names)
                 s1_sema_push_loc(s, s1_intern(ast.pool, "result"), nd_sym2(ast, nd), 0, 0, 0, 0)
-                s1_sema_expr(s, nd_b(ast, cnd), 0)
+                s1_sema_condition(s, nd_b(ast, cnd))
                 s1_sema_pop_locs(s, saved_l)
             }
         }

@@ -1,4 +1,4 @@
-//! # `ext/flow@0.1.0` — Verified Multi-Emit Dataflow, Clojure-Reducers Parallelism & Event-Sourced Topology DSL
+//! # `ext/flow@0.1.0` — data streams in one loop, in parallel, and event logs
 //!
 //! `ext/flow@0.1.0` brings a declarative dataflow, parallel reducer, and stateful-topology
 //! language (`flow! { ... }`) directly into Rama. It fuses three classic ideas under one
@@ -8,7 +8,7 @@
 //!    filtering (`where` / `remove`), short-circuiting sequence reducers (`take`, `drop`,
 //!    `take_while`), multi-way `tee` fan-out, and `group by` aggregations compiled into a single
 //!    nested native loop with zero intermediate vectors.
-//! 2. **Clojure Reducers parallel fold & `foldcat`** (top-level `pipeline ... par N [chunk C]`) —
+//! 2. **Parallel `fold` and `foldcat`** (top-level `pipeline ... par N [chunk C]`) —
 //!    separating per-element `reducef` from monoidal cross-partition `combinef`, configurable
 //!    chunk granularity (default `chunk 512` — skips OS-thread spawning completely when
 //!    `n <= chunk`), order-preserving lock-free parallel `foldcat(expr)` backed by per-worker
@@ -42,7 +42,7 @@
 //! | `take N` / `drop N` / `take_while cond` | Short-circuiting / prefix reducers | Sequential only (compile error under `par`) |
 //! | `reduce sum(e) \| count() \| min(e) \| max(e) \| xor(e)` | Built-in proved monoid reductions | Yes |
 //! | `reduce monoid(M, e)` | Kernel-proved user `monoid M` reduction | Yes |
-//! | `reduce fold(id = E, \|a, x\| step, combine = \|l, r\| comb)` | Clojure Reducers separate `reducef` / `combinef` | Yes |
+//! | `reduce fold(id = E, \|a, x\| step, combine = \|l, r\| comb)` | One step for each item, and `combine` for the results of two threads | Yes |
 //! | `reduce fold(init, \|a, x\| step)` | Sequential left fold | Sequential only (compile error under `par`) |
 //! | `foldcat(e)` | Order-preserving parallel concat (per-worker `mmap` + concat) | Yes |
 //! | `collect(e)` / `group by k -> agg(v)` | Materialize `Vec` or `FlowMap` | Sequential only |
@@ -83,7 +83,7 @@
 //! }
 //! ```
 //!
-//! ### Example 2 — Clojure Reducers: Parallel `fold`, Custom `monoid`, `chunk`, and `foldcat`
+//! ### Example 2 — Parallel `fold`, a `monoid` of your own, `chunk`, and `foldcat`
 //!
 //! ```rama
 //! use ext/flow@0.1.0
@@ -527,7 +527,7 @@ pub trusted fn fl_put(p: ptr, at: i64, value: i64) { store64(p, at, value) }
 
 pub trusted fn fl_room(bytes: i64) -> ptr = alloc(bytes)
 
-/// Partition `0..n` across at most `nt_in` OS threads honoring Clojure-Reducers `chunk_in`
+/// Partition `0..n` across at most `nt_in` OS threads in parts of `chunk_in`
 /// granularity: when `n <= chunk_in`, runs directly on the caller thread with zero thread spawns!
 pub trusted fn fl_par_run_chunked(n: i64, nt_in: i64, chunk_in: i64, worker_fn: i64, ctx: ptr) -> i64 {
     if n <= 0 { return 0 }
@@ -830,7 +830,7 @@ fn fl_parse_expr(p: FlParser, mode: i64) -> str {
     return bytes_to_str(out)
 }
 
-//! ## Section 3 — CPS Stream-Fusion & Clojure-Reducers Compiler (`comptime`)
+//! ## Section 3 — Compiler for streams in one loop (`comptime`)
 //!
 //! `flow!` parses stream stages into an intermediate representation (`FlBranch`) and lowers
 //! them via continuation-passing style directly into flat Rama loops:
@@ -838,7 +838,7 @@ fn fl_parse_expr(p: FlParser, mode: i64) -> str {
 //! - Top-level `take N` and `take_while cond` emit early `break` instructions for true O(k)
 //!   short-circuiting; nested or `tee`-scoped instances use per-branch counters/latches.
 //! - Under `par N [chunk C]`, only proved commutative monoids (`sum`, `count`, `min`, `max`,
-//!   `xor`, `monoid(M, e)`), Clojure-style separate-combiner `fold(..., combine = ...)`, and
+//!   `xor`, `monoid(M, e)`), `fold(..., combine = ...)`, and
 //!   order-preserving `foldcat(e)` are accepted; order-dependent stages are statically rejected.
 
 const STG_EMIT_LIST = 1

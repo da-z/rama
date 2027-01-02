@@ -132,7 +132,7 @@
 <li><strong>JSON for your own types:</strong> after <code>impl json.Data for Hut</code>, <code>json.write(hut)</code> and <code>json.read&lt;Hut&gt;(text)</code> work, also for lists. A mistake names its place, as in <code>huts[2].price: expected a number, found &quot;cheap&quot;</code>. <code>json! { &quot;name&quot;: hut.name }</code> takes any Rama expression as a value, also another <code>json!</code> or <code>jq!</code>.</li>
 <li><strong>Generic methods and lists:</strong> <code>impl&lt;T: Show&gt; Show for Vec&lt;T&gt; { .. }</code> covers every list, methods can have type parameters, <code>cx.json&lt;T: Data&gt;(x: T)</code>, and a <code>proto</code> can speak of its own type as <code>Self</code>.</li>
 <li><strong>Enum variants hold any type,</strong> as in <code>List(Vec&lt;Value&gt;)</code>.</li>
-<li><strong><code>std/float</code></strong> writes the shortest text that reads back as the same <code>f64</code>, and reads text exactly.</li>
+<li><strong>Exact fractions:</strong> <code>f&quot;{x}&quot;</code> writes the shortest text that reads back as the same number, so <code>0.1</code> and no longer <code>0.100000</code>. <code>f&quot;{x:.2}&quot;</code> writes two digits after the point. Numbers in source code and <code>text.to_float()</code> are exact too.</li>
 <li><strong>Web apps keep their data in fields:</strong> <code>web.serve(server, HutsApi { huts })</code>, and <code>handle(self, cx)</code> uses <code>self.huts</code>.</li>
 <li><strong>Extensions:</strong> <code>haml!</code>, <code>pug!</code>, Rama code in <code>html!</code>, and <code>sql!(db) { .. }</code> blocks that save everything or nothing.</li>
 <li><strong>Clojure in Rama:</strong> <code>use ext/clj@0.1.0</code> and <code>clj! { .. }</code> know <code>defn</code> with type hints, <code>cond</code>, <code>loop</code>/<code>recur</code>, <code>-&gt;&gt;</code>, <code>map</code>, <code>filter</code>, <code>reduce</code>, <code>#(* % 2)</code>, and <code>(:price hut)</code>. Mistakes show what to write instead, and editors and the site color it.</li>
@@ -158,6 +158,7 @@
 <div class="table-wrapper"><table><thead><tr><th>Before</th><th>Now</th></tr></thead><tbody><tr><td><code>let mut x = 1</code></td><td><code>mut x = 1</code></td></tr>
 <tr><td><code>&quot;\d&quot;</code></td><td><code>&quot;\\d&quot;</code>, or <code>r&quot;\d&quot;</code></td></tr>
 <tr><td><code>fn helper()</code> used in another file</td><td><code>pub fn helper()</code></td></tr>
+<tr><td><code>f64_text(x)</code>, and <code>f&quot;{x}&quot;</code> for six digits after the point</td><td><code>f&quot;{x}&quot;</code> for the shortest exact text, and <code>f&quot;{x:.6}&quot;</code> for six digits</td></tr>
 <tr><td><code>$n + 1:INT</code> in <code>sql!</code></td><td><code>$(n + 1)</code></td></tr>
 <tr><td>The ID of a new row as the result of <code>sql!(db) { INSERT .. }</code></td><td><code>RETURNING id</code> in the <code>INSERT</code>, and <code>rows[0].col(0)</code>. The result of a block is now always how many rows changed</td></tr>
 <tr><td><code>use apps/web/jwt</code> for <code>sha256</code> and <code>hmac_sha256</code></td><td><code>use std/hash</code></td></tr>
@@ -639,7 +640,7 @@ rama version
 <h2 id="ch01-02-hello-world-anatomy-of-a-rama-program"><a class="header" href="#ch01-02-hello-world-anatomy-of-a-rama-program">Anatomy of a Rama program</a></h2>
 <ul><li><code>fn main()</code> declares the entry point and implicitly returns exit code <code>0</code>. You can also write <code>fn main() -&gt; i64</code> and return an explicit status code when needed.</li>
 <li><code>println(...)</code> writes a line to standard output via the Linux <code>write</code> syscall. Rama links against zero C libraries; the resulting static binary is roughly 5 KiB.</li>
-<li>String interpolation uses <code>f&quot;...&quot;</code> (for example <code>println(f&quot;count = {n}&quot;)</code>), and raw strings use <code>r#&quot;...&quot;#</code> or <code>rf#&quot;...&quot;#</code>.</li>
+<li>String interpolation uses <code>f&quot;...&quot;</code> (for example <code>println(f&quot;count = {n}&quot;)</code>), <code>f&quot;{price:.2}&quot;</code> writes two digits after the point, and raw strings use <code>r#&quot;...&quot;#</code> or <code>rf#&quot;...&quot;#</code>.</li>
 <li>Strings know the escapes <code>\n</code>, <code>\r</code>, <code>\t</code>, <code>\0</code>, <code>\\</code>, <code>\&quot;</code>, <code>\&#39;</code>, <code>\x1B</code> for a byte up to <code>7F</code>, and <code>\u{1F600}</code> for any character. Any other escape is an error.</li>
 <li>A character in single quotes is its number: <code>&#39;A&#39;</code> is 65 and <code>&#39;€&#39;</code> is 8364.</li>
 <li>Statements are separated by newlines or semicolons. Trailing semicolons are optional.</li>

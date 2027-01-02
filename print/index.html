@@ -16,13 +16,14 @@
                     h.classList.remove("sidebar-visible");
                 }
             })();
-            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.14</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
+            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.15</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
 <li class="chapter-item"><a href="/rama/whats-new/">What is new</a></li>
 <li class="chapter-item"><a href="/rama/book/ch00-00-introduction/">Introduction</a></li>
 <li class="chapter-item"><a href="/rama/tutorials/">Tutorials</a></li>
 <li><ol class="section"><li class="chapter-item"><a href="/rama/tutorials/getting-started/">Get started with Rama</a></li>
 <li class="chapter-item"><a href="/rama/tutorials/database-access/">Storing data in SQLite</a></li>
 <li class="chapter-item"><a href="/rama/tutorials/web-service-rama-web/">A JSON service with rama-web</a></li>
+<li class="chapter-item"><a href="/rama/tutorials/cloudflare-workers/">Cloudflare Workers</a></li>
 <li class="chapter-item"><a href="/rama/tutorials/verified-dataflow/">Building verified parallel pipelines with flow!</a></li>
 </ol></li>
 <li class="part-title">Foundations</li>
@@ -90,7 +91,7 @@ mkdir -p ~/.local/bin &amp;&amp; ln -sf ~/.rama/stage1/rama ~/.local/bin/rama</c
 <tr><td>Formal correctness in proofs</td><td>Stratified universes, indexed families, <code>omega</code>, <code>ring</code>, 64-bit <code>bv_decide</code>, <code>simp</code>, <code>grind</code>, and independent <code>rama_core</code> replay</td><td>109-theorem self-hosted QTT metatheory, 0 axioms, 0 holes</td></tr>
 <tr><td>Memory safety and effects without a GC</td><td>Bounds and range checks, <code>trusted fn</code> boundaries, deep-copied task values, <code>Mutex&lt;T&gt;</code>, linear ownership, regions, and algebraic <code>proto</code> / <code>with</code> effects</td><td>No GC pauses; <a href="/rama/book/ch03-04-borrow-checker/">compared with Rust</a></td></tr>
 <tr><td>Versioned extensions</td><td>File-scoped extensions (<code>use ext/flow@0.1.0</code>, <code>ext/html@0.1.0</code>, <code>ext/sql@0.1.0</code>) with zero core bloat</td><td>18 self-documenting extensions, zero-axiom proofs</td></tr>
-<tr><td>Direct native compilation and self-hosting</td><td>Writes x86-64 machine code directly, with no libc or LLVM; ARM64, RISC-V, and WebAssembly are partial, and GPU kernels compile to SPIR-V and PTX</td><td>2.6 ms compile, 4.58 ms Quicksort (200k <code>i64</code>), 5.4 KiB static ELF64</td></tr>
+<tr><td>Direct native compilation and self-hosting</td><td>Writes x86-64 machine code and WebAssembly (WASI preview 1 and Cloudflare Workers) directly, with no libc or LLVM; ARM64 and RISC-V are partial, and GPU kernels compile to SPIR-V and PTX</td><td>2.6 ms compile, 4.58 ms Quicksort (200k <code>i64</code>), 5.4 KiB static ELF64</td></tr>
 </tbody></table></div>
 <h2 id="index-a-quick-taste-of-rama"><a class="header" href="#index-a-quick-taste-of-rama">A quick taste of Rama</a></h2>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">use</span> ext/flow@<span class="tok-num">0.1.0</span>
@@ -116,6 +117,11 @@ mkdir -p ~/.local/bin &amp;&amp; ln -sf ~/.rama/stage1/rama ~/.local/bin/rama</c
 <hr>
 <h1 id="whats-new-what-is-new"><a class="header" href="#whats-new-what-is-new">What is new</a></h1>
 <p>Rama is an alpha project: every version can change the language. Updates count up the last number: 0.1.1, 0.1.2, and so on. Each version below lists what is new and, under &quot;Upgrade&quot;, what to change in your code. <code>rama --version</code> prints the version you have.</p>
+<h2 id="whats-new-0-1-15"><a class="header" href="#whats-new-0-1-15">0.1.15</a></h2>
+<ul><li><strong>Whole programs compile to WebAssembly (<code>--target wasm32</code>):</strong> <code>rama build --target wasm32 app.rama -o app.wasm</code> now compiles whole programs to a WebAssembly module with WASI preview 1 (exporting <code>memory</code> and <code>_start</code>), implemented in <code>stage1/wasm.rama</code>, <code>std/os/wasi.rama</code>, and <code>std/plain.rama</code>. Before, it compiled only straight-line integer code. Hello world is 2,280 bytes, and <code>-O0</code> keeps function names in the module. The test suite compares 91 programs (the 51 in <code>examples/verified</code> and 40 random ones) against x86-64 under Node's <code>node:wasi</code>; other WASI hosts such as <code>wasmtime</code> have not been tested yet. Tasks run one after the other when waited on (<code>ParPool</code> and <code>ThreadPool</code> use one worker, a full <code>Channel</code> grows instead of waiting, and a cycle of tasks waiting on each other stops with exit code 107). Out of memory exits with 105, and division by zero or endless recursion ends in a host trap. C libraries (including SQLite), <code>#gpu_code</code>, <code>fact</code>/<code>rule</code>/<code>query</code>, <code>@simd fn</code>, and quoted code are refused with <code>unsupported_on_target</code>.</li>
+<li><strong>Cloudflare Workers (<code>--target worker</code> and <code>apps/web/workers</code>):</strong> <code>rama build --target worker app.rama -o folder</code> (default folder <code>worker</code>) writes <code>app.wasm</code>, <code>index.js</code>, <code>worker.js</code>, and <code>wrangler.toml</code> (keeping an existing <code>wrangler.toml</code>), ready for <code>npx wrangler dev</code> and <code>npx wrangler deploy</code>. Any web service written with <code>apps/web/web</code> (<code>web.listen</code>, <code>web.serve</code>, <code>proto HttpHandler</code>, <code>cx.stream</code>), including <code>apps/web/examples/express_rest.rama</code>, runs without changes. Each request starts the program anew with its own memory, so requests stay isolated, memory is freed after every request, and a failing handler returns status 500 without harming others. <code>apps/web/workers.rama</code> adds <code>workers.fetch</code>, <code>workers.send</code>, <code>workers.kv</code> (<code>get</code>, <code>put</code>, <code>put_for</code>, <code>delete</code>, <code>keys</code>), and <code>workers.d1</code> (for <code>sql!(db) { .. }</code> in the SQLite dialect, rejecting whole numbers beyond 9,007,199,254,740,991 because D1 would change them), while <code>env_get(&quot;NAME&quot;)</code> reads settings and secrets. Calls look like ordinary functions with no <code>async</code> or <code>await</code> and use host JSPI so other requests run while one waits (40 requests waiting 200 ms each finish together); on Linux they return <code>WorkersError</code>. <code>apps/web/examples/huts_worker.rama</code> compiles to about 40 KB. Tested locally with Cloudflare's <code>workerd</code> and miniflare's D1 and KV; not yet deployed to Cloudflare, and <code>wrangler</code> itself has not been run yet.</li>
+<li><strong>Tuple destructuring takes no memory:</strong> <code>let (a, b) = (x, y)</code> no longer allocates memory on the heap. 30 million destructurings dropped from 457 MB to 11 MB and ran 10 times faster (0.129 s down to 0.012 s).</li>
+</ul>
 <h2 id="whats-new-0-1-14"><a class="header" href="#whats-new-0-1-14">0.1.14</a></h2>
 <ul><li><strong>Memory safety outside of <code>trusted fn</code>:</strong> outside of a <code>trusted fn</code>, a program cannot reach memory that does not belong to it. The compiler rejects unsafe code, or a runtime check stops the program with a message. About 200 attack programs are now a permanent part of the test suite, and about 10,000 generated random programs ran without a crash and with the same output at <code>-O0</code> and <code>-O2</code>. Honest limits remain: this is tested rather than formally proved, there has been no outside review yet, <code>trusted fn</code>, C functions, and trusted library code sit outside these checks, division by zero and endless recursion still end the program without a message (without damaging memory), and data is still freed only when its thread ends (so a program making 20 million short lists uses 2.9 GB).</li>
 <li><strong>Raw memory and C calls stay in <code>trusted fn</code>:</strong> outside of a <code>trusted fn</code>, nothing turns into a <code>ptr</code> or comes from one, functions taking a <code>ptr</code> and <code>extern</code> C functions can only be called from a <code>trusted fn</code>, and <code>trusted struct</code> values or structs holding a <code>ptr</code> can only be built and changed there (<code>unsafe_op</code>, <code>type_mismatch</code>).</li>
@@ -269,6 +275,7 @@ rama run hello.rama
 <div class="table-wrapper"><table><thead><tr><th>Tutorial</th><th>Description</th></tr></thead><tbody><tr><td><a href="/rama/tutorials/getting-started/">Get started with Rama</a></td><td>Write, format, run, and build a standalone static binary with Rama.</td></tr>
 <tr><td><a href="/rama/tutorials/database-access/">Storing data in SQLite</a></td><td>Keep a list of mountain huts in a database, with SQL that the compiler checks.</td></tr>
 <tr><td><a href="/rama/tutorials/web-service-rama-web/">A JSON service with <code>rama-web</code></a></td><td>Offer the list of huts over HTTP.</td></tr>
+<tr><td><a href="/rama/tutorials/cloudflare-workers/">Cloudflare Workers</a></td><td>Run a mountain huts web service on Cloudflare Workers with D1, KV, and <code>fetch</code>.</td></tr>
 <tr><td><a href="/rama/tutorials/verified-dataflow/">Building verified parallel pipelines with <code>flow!</code></a></td><td>Fuse data streams, parallelize across OS threads (<code>par</code>, <code>chunk</code>, <code>foldcat</code>), and prove custom monoids in the kernel.</td></tr>
 </tbody></table></div>
 <aside class="callout callout-tip"><div class="callout-title">Tip</div><p>All tutorial programs live as runnable source files in the repository under <code>examples/tutorials/</code> and are compiled and tested in the test suite.</p></aside>
@@ -558,6 +565,160 @@ curl -s http://127.0.0.1:8081/huts -d &#39;{&quot;name&quot;:&quot;Juniper Hut&q
 {&quot;error&quot;:&quot;price: expected a number, found \&quot;cheap\&quot;&quot;}
 </code></pre></div>
 <hr>
+<h1 id="tutorial-cloudflare-workers-tutorial-cloudflare-workers"><a class="header" href="#tutorial-cloudflare-workers-tutorial-cloudflare-workers">Tutorial: Cloudflare Workers</a></h1>
+<p>Rama compiles whole programs to WebAssembly (<code>--target wasm32</code>) and packages web services for Cloudflare Workers (<code>--target worker</code>). In this tutorial you build a small mountain huts service backed by a D1 database and a KV store. The complete program is <code>apps/web/examples/huts_worker.rama</code>, and its compiled Worker module is about 40 KB.</p>
+<p>So far, this target has been tested locally with Cloudflare's <code>workerd</code> runtime and miniflare's D1 and KV. It has not been deployed to Cloudflare yet, and <code>wrangler</code> itself has not been run yet.</p>
+<h2 id="tutorial-cloudflare-workers-a-first-service"><a class="header" href="#tutorial-cloudflare-workers-a-first-service">A first service</a></h2>
+<p>Any web service written with <code>apps/web/web</code> (<code>web.listen</code>, <code>web.serve</code>, and <code>proto HttpHandler</code>) runs on Cloudflare Workers without changes. Existing Linux services, such as <code>apps/web/examples/express_rest.rama</code>, run there as well:</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">use</span> apps/web/web <span class="tok-kw">as</span> web
+
+<span class="tok-kw">struct</span> <span class="tok-ty">Hello</span>
+
+<span class="tok-kw">impl</span> web.<span class="tok-ty">HttpHandler</span> <span class="tok-kw">for</span> <span class="tok-ty">Hello</span> {
+<span class="guide"> </span>   <span class="tok-kw">fn</span> handle(self, cx: web.<span class="tok-ty">Cx</span>) {
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">if</span> cx.get(<span class="tok-str">&quot;/&quot;</span>) { cx.text(<span class="tok-str">&quot;Mountain huts are open&quot;</span>) }
+<span class="guide"> </span>   }
+}
+
+<span class="tok-kw">fn</span> main(args: <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">str</span>&gt;) {
+<span class="guide"> </span>   <span class="tok-kw">let</span> server = web.listen(web.<span class="tok-ty">Config</span>.from_args(args, <span class="tok-num">8080</span>))
+<span class="guide"> </span>   <span class="tok-kw">if</span> server <span class="tok-kw">is_a</span> web.<span class="tok-ty">CannotListen</span> { eprintln(server.message()); <span class="tok-kw">return</span> }
+<span class="guide"> </span>   web.serve(server, <span class="tok-ty">Hello</span>)
+}
+</code></pre></div>
+<h2 id="tutorial-cloudflare-workers-build-the-folder-and-try-it"><a class="header" href="#tutorial-cloudflare-workers-build-the-folder-and-try-it">Build the folder and try it</a></h2>
+<p>Compile the service into a folder for Workers:</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">sh</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-sh">rama build --target worker apps/web/examples/huts_worker.rama -o huts
+</code></pre></div>
+<p>Without <code>-o</code>, the folder is named <code>worker</code>. The compiler writes four files into it:</p>
+<div class="table-wrapper"><table><thead><tr><th>File</th><th>Purpose</th></tr></thead><tbody><tr><td><code>app.wasm</code></td><td>The compiled WebAssembly module</td></tr>
+<tr><td><code>index.js</code></td><td>Loads <code>app.wasm</code> and exports <code>worker(app)</code></td></tr>
+<tr><td><code>worker.js</code></td><td>Bridges Cloudflare Workers requests, D1, KV, and <code>fetch</code> to WASI</td></tr>
+<tr><td><code>wrangler.toml</code></td><td>Worker settings. If the file already exists, the compiler keeps it</td></tr>
+</tbody></table></div>
+<p>Start a local server with <code>npx wrangler dev</code>, or publish with <code>npx wrangler deploy</code>:</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">sh</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-sh">cd huts
+npx wrangler dev
+</code></pre></div>
+<p>For the mountain huts service below, add the <code>DB</code> (D1) and <code>VISITS</code> (KV) bindings in <code>wrangler.toml</code>, and create the <code>hut</code> table in the database:</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">sql</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-sql"><span class="tok-kw">CREATE</span> <span class="tok-kw">TABLE</span> hut (id <span class="tok-ty">INTEGER</span> <span class="tok-kw">PRIMARY</span> <span class="tok-kw">KEY</span>, <span class="tok-ty">name</span> <span class="tok-ty">TEXT</span> <span class="tok-kw">NOT</span> <span class="tok-kw">NULL</span>, price <span class="tok-ty">REAL</span> <span class="tok-kw">NOT</span> <span class="tok-kw">NULL</span>)
+</code></pre></div>
+<h2 id="tutorial-cloudflare-workers-d1-with-sql"><a class="header" href="#tutorial-cloudflare-workers-d1-with-sql">D1 with <code>sql!</code></a></h2>
+<p><code>apps/web/workers.rama</code> exposes a D1 database with <code>workers.d1(&quot;DB&quot;)</code>, matching the binding name in <code>wrangler.toml</code>. It speaks the SQLite dialect (<code>use ext/sqlite@0.1.0</code>), so <code>sql!(db) { .. }</code> checks tables, columns, and types at compile time:</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-attr">@sql.Table</span>
+<span class="tok-kw">struct</span> <span class="tok-ty">Hut</span> { id: <span class="tok-ty">i64</span>, name: <span class="tok-ty">str</span>, price: <span class="tok-ty">f64</span> }
+
+<span class="tok-kw">impl</span> json.<span class="tok-ty">Data</span> <span class="tok-kw">for</span> <span class="tok-ty">Hut</span>
+
+<span class="tok-kw">struct</span> <span class="tok-ty">NewHut</span> { name: <span class="tok-ty">str</span>, price: <span class="tok-ty">f64</span> }
+
+<span class="tok-kw">impl</span> json.<span class="tok-ty">Data</span> <span class="tok-kw">for</span> <span class="tok-ty">NewHut</span>
+</code></pre></div>
+<p>A <code>sql!</code> block with several statements changes everything or nothing. Whole numbers beyond <code>9,007,199,254,740,991</code> (or below <code>-9,007,199,254,740,991</code>) are refused because D1 would change them.</p>
+<p>Inside <code>handle</code>, <code>GET /huts</code> returns <code>Vec&lt;Hut&gt;</code> directly and <code>POST /huts</code> inserts a row and returns it:</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">if</span> cx.get(<span class="tok-str">&quot;/huts&quot;</span>) {
+<span class="guide"> </span>   <span class="tok-kw">let</span> db = self.db
+<span class="guide"> </span>   <span class="tok-kw">let</span> huts = <span class="tok-mac">sql!</span>(db) { <span class="tok-kw">SELECT</span> * <span class="tok-kw">FROM</span> hut <span class="tok-kw">ORDER</span> <span class="tok-kw">BY</span> id }
+<span class="guide"> </span>   <span class="tok-kw">if</span> db.error() != <span class="tok-str">&quot;&quot;</span> { cx.status(<span class="tok-num">500</span>).text(db.error()); <span class="tok-kw">return</span> }
+<span class="guide"> </span>   cx.json(huts)
+<span class="guide"> </span>   <span class="tok-kw">return</span>
+}
+<span class="tok-kw">if</span> cx.post(<span class="tok-str">&quot;/huts&quot;</span>) {
+<span class="guide"> </span>   <span class="tok-kw">let</span> hut = json.read&lt;<span class="tok-ty">NewHut</span>&gt;(cx.body())
+<span class="guide"> </span>   <span class="tok-kw">if</span> hut <span class="tok-kw">is_a</span> json.<span class="tok-ty">DataError</span> { cx.bad_request(hut.message()); <span class="tok-kw">return</span> }
+<span class="guide"> </span>   <span class="tok-kw">let</span> db = self.db
+<span class="guide"> </span>   <span class="tok-kw">let</span> (name, price) = (hut.name, hut.price)
+<span class="guide"> </span>   <span class="tok-kw">let</span> made = <span class="tok-mac">sql!</span>(db) { <span class="tok-kw">INSERT</span> <span class="tok-kw">INTO</span> hut (<span class="tok-ty">name</span>, price) <span class="tok-kw">VALUES</span> (<span class="tok-attr">$name</span>, <span class="tok-attr">$price</span>) <span class="tok-kw">RETURNING</span> * }
+<span class="guide"> </span>   <span class="tok-kw">if</span> db.error() != <span class="tok-str">&quot;&quot;</span> { cx.bad_request(db.error()); <span class="tok-kw">return</span> }
+<span class="guide"> </span>   cx.created(made)
+<span class="guide"> </span>   <span class="tok-kw">return</span>
+}
+</code></pre></div>
+<h2 id="tutorial-cloudflare-workers-kv"><a class="header" href="#tutorial-cloudflare-workers-kv">KV</a></h2>
+<p><code>workers.kv(&quot;VISITS&quot;)</code> opens a KV store with <code>get</code>, <code>put</code>, <code>put_for(key, value, seconds)</code> (at least 60 seconds), <code>delete</code>, and <code>keys(prefix)</code>. <code>get</code> returns <code>str | workers.NoSuchKey | workers.WorkersError</code>:</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">fn</span> count_visit(visits: workers.<span class="tok-ty">Kv</span>) -&gt; <span class="tok-ty">i64</span> | workers.<span class="tok-ty">WorkersError</span> {
+<span class="guide"> </span>   <span class="tok-kw">let</span> before = visits.get(<span class="tok-str">&quot;all&quot;</span>)
+<span class="guide"> </span>   <span class="tok-kw">let</span> n = <span class="tok-kw">match</span> before { <span class="tok-ty">str</span> =&gt; before.to_int() + <span class="tok-num">1</span>, workers.<span class="tok-ty">NoSuchKey</span> =&gt; <span class="tok-num">1</span>, workers.<span class="tok-ty">WorkersError</span> =&gt; <span class="tok-kw">return</span> before }
+<span class="guide"> </span>   visits.put(<span class="tok-str">&quot;all&quot;</span>, <span class="tok-str">f&quot;{n}&quot;</span>)?
+<span class="guide"> </span>   <span class="tok-kw">return</span> n
+}
+</code></pre></div>
+<h2 id="tutorial-cloudflare-workers-fetch-and-settings"><a class="header" href="#tutorial-cloudflare-workers-fetch-and-settings">Fetch and settings</a></h2>
+<p><code>workers.fetch(url)</code> fetches a page, and <code>workers.send(method, url, headers, body)</code> sends a custom request. Both return <code>workers.Answer | workers.WorkersError</code>, where <code>Answer</code> has <code>status</code>, <code>header(name)</code>, and <code>text()</code>. Settings and secrets from the Worker environment come from <code>env_get(&quot;NAME&quot;)</code>:</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">use</span> apps/web/workers <span class="tok-kw">as</span> workers
+
+<span class="tok-kw">fn</span> forecast() -&gt; <span class="tok-ty">str</span> {
+<span class="guide"> </span>   <span class="tok-kw">let</span> url = env_get(<span class="tok-str">&quot;WEATHER_URL&quot;</span>)
+<span class="guide"> </span>   <span class="tok-kw">let</span> answer = workers.fetch(url) <span class="tok-kw">else</span> { <span class="tok-kw">return</span> <span class="tok-str">&quot;no forecast&quot;</span> }
+<span class="guide"> </span>   <span class="tok-kw">return</span> answer.text()
+}
+</code></pre></div>
+<p>All <code>workers</code> calls look like ordinary functions, with no <code>async</code> and no <code>await</code>. While one request waits for the network, KV, or D1, other requests keep running (40 requests waiting 200 ms each finish together) through JavaScript Promise Integration (JSPI) in the host. On Linux, these calls return <code>WorkersError</code> with the message <code>&quot;this works only in Cloudflare Workers&quot;</code>.</p>
+<h2 id="tutorial-cloudflare-workers-put-it-together"><a class="header" href="#tutorial-cloudflare-workers-put-it-together">Put it together</a></h2>
+<p>Here is the full program in <code>apps/web/examples/huts_worker.rama</code>:</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">use</span> ext/json@<span class="tok-num">0.1.0</span> <span class="tok-kw">as</span> json
+<span class="tok-kw">use</span> ext/sqlite@<span class="tok-num">0.1.0</span>
+<span class="tok-kw">use</span> apps/web/web <span class="tok-kw">as</span> web
+<span class="tok-kw">use</span> apps/web/workers <span class="tok-kw">as</span> workers
+
+<span class="tok-attr">@sql.Table</span>
+<span class="tok-kw">struct</span> <span class="tok-ty">Hut</span> { id: <span class="tok-ty">i64</span>, name: <span class="tok-ty">str</span>, price: <span class="tok-ty">f64</span> }
+
+<span class="tok-kw">impl</span> json.<span class="tok-ty">Data</span> <span class="tok-kw">for</span> <span class="tok-ty">Hut</span>
+
+<span class="tok-kw">struct</span> <span class="tok-ty">NewHut</span> { name: <span class="tok-ty">str</span>, price: <span class="tok-ty">f64</span> }
+
+<span class="tok-kw">impl</span> json.<span class="tok-ty">Data</span> <span class="tok-kw">for</span> <span class="tok-ty">NewHut</span>
+
+<span class="tok-kw">fn</span> count_visit(visits: workers.<span class="tok-ty">Kv</span>) -&gt; <span class="tok-ty">i64</span> | workers.<span class="tok-ty">WorkersError</span> {
+<span class="guide"> </span>   <span class="tok-kw">let</span> before = visits.get(<span class="tok-str">&quot;all&quot;</span>)
+<span class="guide"> </span>   <span class="tok-kw">let</span> n = <span class="tok-kw">match</span> before { <span class="tok-ty">str</span> =&gt; before.to_int() + <span class="tok-num">1</span>, workers.<span class="tok-ty">NoSuchKey</span> =&gt; <span class="tok-num">1</span>, workers.<span class="tok-ty">WorkersError</span> =&gt; <span class="tok-kw">return</span> before }
+<span class="guide"> </span>   visits.put(<span class="tok-str">&quot;all&quot;</span>, <span class="tok-str">f&quot;{n}&quot;</span>)?
+<span class="guide"> </span>   <span class="tok-kw">return</span> n
+}
+
+<span class="tok-kw">struct</span> <span class="tok-ty">App</span> { db: workers.<span class="tok-ty">D1</span>, visits: workers.<span class="tok-ty">Kv</span> }
+
+<span class="tok-kw">impl</span> web.<span class="tok-ty">HttpHandler</span> <span class="tok-kw">for</span> <span class="tok-ty">App</span> {
+<span class="guide"> </span>   <span class="tok-kw">fn</span> handle(self, cx: web.<span class="tok-ty">Cx</span>) {
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">if</span> cx.get(<span class="tok-str">&quot;/huts&quot;</span>) {
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> db = self.db
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> huts = <span class="tok-mac">sql!</span>(db) { <span class="tok-kw">SELECT</span> * <span class="tok-kw">FROM</span> hut <span class="tok-kw">ORDER</span> <span class="tok-kw">BY</span> id }
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">if</span> db.error() != <span class="tok-str">&quot;&quot;</span> { cx.status(<span class="tok-num">500</span>).text(db.error()); <span class="tok-kw">return</span> }
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   cx.json(huts)
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">return</span>
+<span class="guide"> </span>   <span class="guide"> </span>   }
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">if</span> cx.post(<span class="tok-str">&quot;/huts&quot;</span>) {
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> hut = json.read&lt;<span class="tok-ty">NewHut</span>&gt;(cx.body())
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">if</span> hut <span class="tok-kw">is_a</span> json.<span class="tok-ty">DataError</span> { cx.bad_request(hut.message()); <span class="tok-kw">return</span> }
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> db = self.db
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> (name, price) = (hut.name, hut.price)
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> made = <span class="tok-mac">sql!</span>(db) { <span class="tok-kw">INSERT</span> <span class="tok-kw">INTO</span> hut (<span class="tok-ty">name</span>, price) <span class="tok-kw">VALUES</span> (<span class="tok-attr">$name</span>, <span class="tok-attr">$price</span>) <span class="tok-kw">RETURNING</span> * }
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">if</span> db.error() != <span class="tok-str">&quot;&quot;</span> { cx.bad_request(db.error()); <span class="tok-kw">return</span> }
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   cx.created(made)
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">return</span>
+<span class="guide"> </span>   <span class="guide"> </span>   }
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">if</span> cx.get(<span class="tok-str">&quot;/visits&quot;</span>) {
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> n = count_visit(self.visits)
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   cx.text(<span class="tok-kw">if</span> n <span class="tok-kw">is_a</span> <span class="tok-ty">i64</span> { <span class="tok-str">f&quot;visit {n}&quot;</span> } <span class="tok-kw">else</span> { n.message() })
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">return</span>
+<span class="guide"> </span>   <span class="guide"> </span>   }
+<span class="guide"> </span>   }
+}
+
+<span class="tok-kw">fn</span> main(args: <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">str</span>&gt;) {
+<span class="guide"> </span>   <span class="tok-kw">let</span> server = web.listen(web.<span class="tok-ty">Config</span>.from_args(args, <span class="tok-num">8080</span>))
+<span class="guide"> </span>   <span class="tok-kw">if</span> server <span class="tok-kw">is_a</span> web.<span class="tok-ty">CannotListen</span> { eprintln(server.message()); <span class="tok-kw">return</span> }
+<span class="guide"> </span>   web.serve(server, <span class="tok-ty">App</span> { db: workers.d1(<span class="tok-str">&quot;DB&quot;</span>), visits: workers.kv(<span class="tok-str">&quot;VISITS&quot;</span>) })
+}
+</code></pre></div>
+<h2 id="tutorial-cloudflare-workers-what-is-different-from-a-server"><a class="header" href="#tutorial-cloudflare-workers-what-is-different-from-a-server">What is different from a server</a></h2>
+<ul><li><strong>Fresh memory per request:</strong> each request starts the program anew with its own memory. One request cannot see data from another, all memory is freed when the request finishes, and a handler that fails returns status 500 without harming other requests.</li>
+<li><strong>Persistent state:</strong> anything that must outlive a single request belongs in KV or D1, not in a struct field.</li>
+<li><strong>Streaming:</strong> <code>cx.stream</code> works just as on Linux.</li>
+<li><strong>Tasks on WebAssembly:</strong> tasks run one after the other when waited on (<code>ParPool</code> and <code>ThreadPool</code> use one worker, and a full <code>Channel</code> grows instead of waiting). A task waiting for another task that waits for it stops with exit code <code>107</code>.</li>
+</ul>
+<hr>
 <h1 id="tutorial-verified-dataflow-tutorial-building-verified-parallel-pipelines-with-flow"><a class="header" href="#tutorial-verified-dataflow-tutorial-building-verified-parallel-pipelines-with-flow">Tutorial: Building verified parallel pipelines with <code>flow!</code></a></h1>
 <p>This tutorial introduces <code>ext/flow@0.1.0</code>, Rama's verified dataflow extension. You will write a fused sequential pipeline, scale it across OS threads with chunked parallel reduction, prove a custom algebraic monoid in Rama's proof kernel, and collect results in deterministic input order using <code>foldcat</code>.</p>
 <h2 id="tutorial-verified-dataflow-fuse-a-multi-stage-stream-with-zero-intermediate-allocations"><a class="header" href="#tutorial-verified-dataflow-fuse-a-multi-stage-stream-with-zero-intermediate-allocations">Fuse a multi-stage stream with zero intermediate allocations</a></h2>
@@ -701,7 +862,7 @@ rama run
 <p>The file holds a few constants:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">const</span> <span class="tok-ty">NAME</span> = <span class="tok-str">&quot;huts&quot;</span>
 <span class="tok-kw">const</span> <span class="tok-ty">VERSION</span> = <span class="tok-str">&quot;0.1.0&quot;</span>
-<span class="tok-kw">const</span> <span class="tok-ty">RAMA</span> = <span class="tok-str">&quot;0.1.14&quot;</span>
+<span class="tok-kw">const</span> <span class="tok-ty">RAMA</span> = <span class="tok-str">&quot;0.1.15&quot;</span>
 </code></pre></div>
 <div class="table-wrapper"><table><thead><tr><th>Constant</th><th>Meaning</th></tr></thead><tbody><tr><td><code>NAME</code></td><td>The name of the program in <code>build/</code>. Without it, the name of the folder</td></tr>
 <tr><td><code>VERSION</code></td><td>The version of your program</td></tr>
@@ -1152,6 +1313,7 @@ count += <span class="tok-num">1</span>
 <tr><td>Exit code <code>104</code></td><td>An index outside of a list or a text, or <code>pop()</code> on an empty list. The program stops and says where: <code>FAIL trips.rama:12: index 10 is outside of the list, which has 3 items</code></td></tr>
 <tr><td>Exit code <code>105</code></td><td>Asking for memory of a negative size, or for more than there is</td></tr>
 <tr><td>Exit code <code>106</code></td><td>A computed value that does not fit in <code>u8</code>, <code>i8</code>, <code>u16</code>, <code>i16</code>, <code>u32</code>, or <code>i32</code>, such as <code>FAIL file.rama:2: </code>a<code> holds 0 to 255, not 260</code></td></tr>
+<tr><td>Exit code <code>107</code></td><td>On WebAssembly, a task waits for another task that waits for it (<code>FAIL: the program waits for a task that waits for it. On this system, tasks run one after the other.</code>)</td></tr>
 </tbody></table></div>
 <hr>
 <h1 id="ch03-03-regions-arenas-regions-and-checkfree-fn"><a class="header" href="#ch03-03-regions-arenas-regions-and-checkfree-fn">Arenas, regions, and <code>checkfree fn</code></a></h1>

@@ -1,9 +1,9 @@
 ---
 name: rama
-description: Idiomatic Rama programming language reference (0.1.6), compiler CLI and targets, memory safety and effects, standard library modules, OpenCode oc-2 web UI shell, AVX2+FMA SIMD and Blackwell f32 PTX builtins, 51-package verified scientific suite, versioned extensions, dependent proofs, and testing workflow. Use whenever writing, reviewing, proving, testing, or formatting `.rama` files.
+description: Idiomatic Rama programming language reference (0.1.7), compiler CLI and targets, memory safety and effects, standard library modules, OpenCode oc-2 web UI shell, AVX2+FMA SIMD and Blackwell f32 PTX builtins, 51-package verified scientific suite, versioned extensions, dependent proofs, and testing workflow. Use whenever writing, reviewing, proving, testing, or formatting `.rama` files.
 ---
 
-# Rama language skill (0.1.6)
+# Rama language skill (0.1.7)
 
 Rama is a minimal-core, self-hosting, memory-safe, formally verified systems and scientific programming language. It compiles directly to native machine code without an external assembler, linker, or C compiler in the build loop. Keep this skill updated in lockstep whenever syntax, compiler flags, targets, standard library modules, or extensions change.
 
@@ -170,6 +170,7 @@ Import standard modules with `use std/name` (`std/prelude.rama` loads automatica
 | `std/math.rama` | Pure-Rama zero-libc IEEE-754 scientific math (`fabs`, `fmin`, `fmax`, `floor_f64`, `exp_f64`, `log_f64`, `sin_f64`, `cos_f64`, `atan2_f64`, `tanh_f64`, `erfc_f64`, `pow_f64`, `f32_to_bits`, `bits_to_f32`) with 19 proofs |
 | `std/stm.rama` | Clojure-style optimistic MVCC `StmRef`, `StmTx`, deadlock-free address-ordered `stm_transfer`, 10 zero-axiom proofs |
 | `std/pds.rama` | Flat-arena persistent collections (`PdsArena`, 4-way radix `PVec`, hash-trie `PMap`) with O(1) snapshots and 13 proofs |
+| `std/deflate.rama` | `deflate(bytes)`, `inflate(bytes, most)`, and `PackedFile`: `#embed("ui/page.html").text()` is a file of the project inside of the program, `.bytes()` for others |
 | `std/gpu.rama` | Runs `@gpu fn` kernels on NVIDIA GPUs through the driver (`libcuda.so.1`), without C: `Gpu.open`, `load(#gpu_code())`, `kernel(name)`, `queue.run`, recorded graphs (`record`, `finish`, `replay`), copies between host and GPU memory (`queue.write`, `queue.read`, `queue.copy`), pinned host memory |
 | `std/linalg.rama` | Row-major `Mat` over packed `Vec<f64>` (`zeros`, `eye`, `add`, `scale`, `transpose`, `matmul`, `matvec`, `frobenius`, `solve_linear`) with 13 proofs |
 | `std/df.rama` | Columnar SoA `DataFrame` (`add_col`, `col`, `sum`, `mean`, `min_val`, `max_val`, `filter_gt`) with 9 proofs |
@@ -252,7 +253,7 @@ fn main() {
 }
 ```
 
-- `#gpu_code()` is the text of every kernel in the program. A `@gpu fn` without a result is a kernel, unless another `@gpu fn` calls it. A call to another `@gpu fn` is expanded in place, so a fused kernel is a function that calls its stages. Constant arguments stay constants there, and an `if` on a constant compiles only the chosen branch.
+- `#gpu_code()` is the text of every kernel in the program, packed; `.text()` with `use std/deflate` shows it. A `@gpu fn` without a result is a kernel, unless another `@gpu fn` calls it. A call to another `@gpu fn` is expanded in place, so a fused kernel is a function that calls its stages. Constant arguments stay constants there, and an `if` on a constant compiles only the chosen branch.
 - `let (a, b) = (x, y)` binds several names.
 - Values: `i32`, `i64`, `f32`, `bool`, and groups with a fixed size (`[0.0, 0.0]`, `i32x4`, `f32x4`, and `Vec<f32>.zeros(64)` or `Vec<i32>.zeros(64)` with up to 256 numbers in registers), indexed by constants. A `@gpu fn` can return a group such as `i32x4`. Nothing converts on its own except constants: `.to_f32()`, `.to_i32()` (nearest), `.to_i64()`, `.bits()`, `.as_f32()`.
 - A `Vec<T>` parameter is the address of its first element, and indexes are not checked. Elements: `f32`, `f16`, `i64`, `i32`, `i16`, `u16`, `i8`, `u8`, `i32x2`, `i32x4`, `f32x2`, `f32x4`. `x[from..]` is a slice, `Vec<i32x4>.of(x)` is the same memory with other elements, and `Vec<f32>.shared(64)` is memory shared by one group.

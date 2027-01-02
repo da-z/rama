@@ -317,7 +317,7 @@ enum {
     ARM_FLAG_BOOL           = 1 << 0,
 };
 
-#define RAMA_VERSION "0.1.6" // the same as in `spec/version.rama`
+#define RAMA_VERSION "0.1.7" // the same as in `spec/version.rama`
 
 typedef enum {
     VAR_FLAG_MUT   = 1 << 0,

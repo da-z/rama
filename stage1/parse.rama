@@ -123,6 +123,7 @@ struct S1Ast {
     kids: ptr, // Vec of i64 child node indices
     had_err: i64,
     has_dsl: i64,
+    embeds: bool, // parts of the program depend on more than its code
     is_static: bool, // C libraries become a part of the program
     capture_diags: i64,
     block_line: i64, // the line of the extension block while its generated code is parsed, otherwise 0
@@ -142,6 +143,7 @@ pub fn s1_ast_new(pool: S1Pool) -> S1Ast {
         kids: vec_new(),
         had_err: 0,
         has_dsl: 0,
+        embeds: false,
         is_static: false,
         capture_diags: 0,
         block_line: 0,
@@ -815,7 +817,7 @@ trusted fn p_primary(p: S1Parser) -> i64 {
         p_adv(p)
         let word = p_ident(p)
         // `same` is a name that programs use, so this primitive keeps its `#`
-        let nm = if word == s1_intern(p.ast.pool, "same") { s1_intern(p.ast.pool, "#same") } else { word }
+        let nm = if word == s1_intern(p.ast.pool, "same") { s1_intern(p.ast.pool, "#same") } else if word == s1_intern(p.ast.pool, "embed") { s1_intern(p.ast.pool, "#embed") } else { word }
         if k == TK_AT { s1_err(p.ast, ln, "at_primitive", f"raw primitives are written '#{s1_sym_str(p.ast.pool, word)}(..)'; '@' only labels declarations") }
         p_expect(p, TK_LPAREN, "(")
         let args = vec_new()

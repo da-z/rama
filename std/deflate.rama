@@ -1,0 +1,579 @@
+//! `deflate`, the compression of gzip, zlib, PNG, and zip files (RFC 1951), and the files inside of a program.
+//!
+//!     let small = deflate(text.to_bytes())
+//!     let back = inflate(small, text.len())
+//!
+//! A program built with `-O2` holds its GPU code and embedded files in this form:
+//!
+//!     let page = #embed("ui/page.html").text()
+
+/// What `#embed("FILE")` and `#gpu_code()` give. The packed bytes follow this record.
+pub struct PackedFile { size: i64, packed: i64 }
+
+impl PackedFile {
+    /// Size of the file itself
+    pub fn len(self) -> i64 = self.size
+
+    pub fn bytes(self) -> Vec<u8> {
+        let out = Vec<u8>.zeros(self.size)
+        self.unpack(out)
+        return out
+    }
+
+    pub fn text(self) -> str = self.bytes().to_str()
+
+    /// Writes the file to an address with room for `len()` bytes.
+    pub trusted fn unpack_at(self, at: ptr) { self.unpack(bytes_at(at, self.size)) }
+
+    trusted fn unpack(self, out: Vec<u8>) {
+        let p: ptr = self
+        unpack_into(bytes_at(p + 16, self.packed), 0, out)
+    }
+}
+
+/// The `n` bytes at an address as a list
+trusted fn bytes_at(p: ptr, n: i64) -> Vec<u8> {
+    let list: Vec<u8> = []
+    list.data = p
+    list.len = n
+    list.cap = 0
+    return list
+}
+
+const MOST_BITS = 15 // of a code
+const FAST_BITS = 10
+const BLOCK = 32768 // letters and copies that share their codes
+const WINDOW = 32768 // how far back a copy can reach
+const TRIES = 24 // places that are compared for each copy
+const LONGEST = 258
+
+fn size_order() -> Vec<i64> = [16, 17, 18, 0, 8, 7, 9, 6, 10, 5, 11, 4, 12, 3, 13, 2, 14, 1, 15]
+
+/// The shortest copy of each of the 29 kinds of length, and the bits that follow it
+fn length_kinds(base: Vec<i64>, bits: Vec<i64>) {
+    mut at = 3
+    for i in 0..29 {
+        let more = if i < 8 || i == 28 { 0 } else { i / 4 - 1 }
+        base.push(if i == 28 { LONGEST } else { at })
+        bits.push(more)
+        at += 1 << more
+    }
+}
+
+/// The same for the 30 kinds of distance
+fn distance_kinds(base: Vec<i64>, bits: Vec<i64>) {
+    mut at = 1
+    for i in 0..30 {
+        let more = if i < 4 { 0 } else { i / 2 - 1 }
+        base.push(at)
+        bits.push(more)
+        at += 1 << more
+    }
+}
+
+fn mirror(code: i64, size: i64) -> i64 {
+    mut out = 0
+    for i in 0..size { out = (out << 1) | ((code >> i) & 1) }
+    return out
+}
+
+// --- Packing ---
+
+struct Packer { out: Vec<u8>, bits: i64, n: i64 }
+
+impl Packer {
+    fn put(self, value: i64, size: i64) {
+        self.bits = self.bits | (value << self.n)
+        self.n += size
+        while self.n >= 8 {
+            self.out.push(self.bits & 255)
+            self.bits = self.bits >> 8
+            self.n -= 8
+        }
+    }
+
+    fn fill_byte(self) { if self.n > 0 { self.put(0, 8 - self.n) } }
+}
+
+/// Lengths of the codes for symbols that occur so often. No code is longer than `most` bits.
+fn code_sizes(often: Vec<i64>, most: i64) -> Vec<i64> {
+    let sizes = Vec<i64>.zeros(often.len())
+    let order: Vec<i64> = [] // the rarest first
+    for s in 0..often.len() { if often[s] > 0 { order.push(s) } }
+    let n = order.len()
+    if n == 0 { return sizes }
+    if n == 1 { sizes[order[0]] = 1; return sizes }
+    mut gap = n / 2
+    while gap > 0 {
+        for i in gap..n {
+            let s = order[i]
+            mut k = i
+            while k >= gap && often[order[k - gap]] > often[s] { order[k] = order[k - gap]; k -= gap }
+            order[k] = s
+        }
+        gap = gap / 2
+    }
+    // Joins the two rarest groups again and again. Joined groups come in rising order too, so two lists are enough.
+    let weight = Vec<i64>.zeros(2 * n)
+    let parent = Vec<i64>.zeros(2 * n)
+    for i in 0..n { weight[i] = often[order[i]] }
+    mut leaf = 0
+    mut joined = n
+    for to in n..2 * n - 1 {
+        mut sum = 0
+        for _ in 0..2 {
+            mut from = joined
+            if leaf < n && (joined >= to || weight[leaf] <= weight[joined]) { from = leaf; leaf += 1 } else { joined += 1 }
+            sum += weight[from]
+            parent[from] = to
+        }
+        weight[to] = sum
+    }
+    let depth = Vec<i64>.zeros(2 * n)
+    let count = Vec<i64>.zeros(most + 1)
+    mut i = 2 * n - 3
+    while i >= 0 {
+        depth[i] = depth[parent[i]] + 1
+        if i < n { let d = min(depth[i], most); count[d] = count[d] + 1 }
+        i -= 1
+    }
+    // Codes that were cut need room: others get longer for them.
+    mut used = 0
+    for d in 1..most + 1 { used += count[d] << (most - d) }
+    while used > (1 << most) {
+        count[most] = count[most] - 1
+        mut d = most - 1
+        while count[d] == 0 { d -= 1 }
+        count[d] = count[d] - 1
+        count[d + 1] = count[d + 1] + 2
+        used -= 1
+    }
+    mut at = 0
+    mut d = most
+    while d > 0 {
+        for _ in 0..count[d] { sizes[order[at]] = d; at += 1 }
+        d -= 1
+    }
+    return sizes
+}
+
+/// The codes that belong to these lengths, with the first bit lowest
+fn codes_of(sizes: Vec<i64>) -> Vec<i64> {
+    let count = Vec<i64>.zeros(MOST_BITS + 1)
+    for s in sizes { if s > 0 { count[s] = count[s] + 1 } }
+    let next = Vec<i64>.zeros(MOST_BITS + 1)
+    for d in 1..MOST_BITS + 1 { next[d] = (next[d - 1] + count[d - 1]) << 1 }
+    let out = Vec<i64>.zeros(sizes.len())
+    for i in 0..sizes.len() {
+        let size = sizes[i]
+        if size == 0 { continue }
+        out[i] = mirror(next[size], size)
+        next[size] = next[size] + 1
+    }
+    return out
+}
+
+/// Tables from a length and from a distance to its kind. Distances above 256 are looked up by their upper bits.
+struct Kinds { length: Vec<i64>, near: Vec<i64>, far: Vec<i64>, length_base: Vec<i64>, length_bits: Vec<i64>, distance_base: Vec<i64>, distance_bits: Vec<i64> }
+
+fn new_kinds() -> Kinds {
+    let k = Kinds { length: Vec<i64>.zeros(LONGEST + 1), near: Vec<i64>.zeros(257), far: Vec<i64>.zeros(257), length_base: [], length_bits: [], distance_base: [], distance_bits: [] }
+    length_kinds(k.length_base, k.length_bits)
+    distance_kinds(k.distance_base, k.distance_bits)
+    mut kind = 0
+    for n in 3..LONGEST + 1 {
+        while kind < 28 && n >= k.length_base[kind + 1] { kind += 1 }
+        k.length[n] = kind
+    }
+    kind = 0
+    for n in 1..257 {
+        while kind < 29 && n >= k.distance_base[kind + 1] { kind += 1 }
+        k.near[n] = kind
+    }
+    for n in 1..256 {
+        while kind < 29 && (n << 7) >= k.distance_base[kind + 1] - 1 { kind += 1 }
+        k.far[n] = kind
+    }
+    return k
+}
+
+fn distance_kind(k: Kinds, d: i64) -> i64 = if d <= 256 { k.near[d] } else { k.far[(d - 1) >> 7] }
+
+/// Equal bytes from `a` and `b` on, at most `most`
+trusted fn same_bytes(p: ptr, a: i64, b: i64, most: i64) -> i64 {
+    mut n = 0
+    while n + 8 <= most && load64(p, a + n) == load64(p, b + n) { n += 8 }
+    while n < most && load8(p, a + n) == load8(p, b + n) { n += 1 }
+    return n
+}
+
+/// Places of earlier bytes, by the next four: `last` has the newest for each hash, `before` the one before each place
+struct Places { last: Vec<i64>, before: Vec<i64> }
+
+trusted fn hash_at(p: ptr, at: i64) -> i64 = ((load32(p, at) & 0xFFFFFFFF) * 2654435761 & 0xFFFFFFFF) >> 16
+
+fn note_place(places: Places, hash: i64, at: i64) {
+    places.before[at & (WINDOW - 1)] = places.last[hash]
+    places.last[hash] = at
+}
+
+/// The best copy for the bytes at `at`, as `length << 16 | distance`, or 0
+trusted fn find_copy(places: Places, p: ptr, at: i64, size: i64) -> i64 {
+    let most = min(LONGEST, size - at)
+    mut place = places.last[hash_at(p, at)]
+    mut best = 3
+    mut found = 0
+    for _ in 0..TRIES {
+        if place < 0 || at - place > WINDOW { break }
+        if load8(p, place + best) == load8(p, at + best) {
+            let n = same_bytes(p, place, at, most)
+            if n > best { best = n; found = (n << 16) | (at - place); if n == most { break } }
+        }
+        let next = places.before[place & (WINDOW - 1)]
+        if next >= place { break }
+        place = next
+    }
+    return found
+}
+
+/// Packs bytes so that `inflate` gives them back
+pub trusted fn deflate(data: Vec<u8>) -> Vec<u8> {
+    let size = data.len()
+    let p = data.data
+    let w = Packer { out: Vec<u8>.with_cap(size / 4 + 64), bits: 0, n: 0 }
+    let kinds = new_kinds()
+    let places = Places { last: Vec<i64>.fill(65536, -1), before: Vec<i64>.fill(WINDOW, -1) }
+    let items = Vec<i64>.with_cap(BLOCK) // a byte, or a copy as in `find_copy`
+    mut at = 0
+    mut start = 0
+    while at < size {
+        mut copy = 0
+        if at + 4 < size {
+            copy = find_copy(places, p, at, size)
+            note_place(places, hash_at(p, at), at)
+        }
+        if copy == 0 {
+            items.push(load8(p, at))
+            at += 1
+        } else {
+            items.push(copy)
+            let end = at + (copy >> 16)
+            at += 1
+            while at < end {
+                if at + 4 < size { note_place(places, hash_at(p, at), at) }
+                at += 1
+            }
+        }
+        if items.len() == BLOCK && at < size {
+            write_block(w, data, start, at, items, kinds, 0)
+            items.clear()
+            start = at
+        }
+    }
+    write_block(w, data, start, size, items, kinds, 1)
+    w.fill_byte()
+    return w.out
+}
+
+/// Writes bytes without packing them, which takes no time. `inflate` reads this too.
+pub fn deflate_stored(data: Vec<u8>) -> Vec<u8> {
+    let w = Packer { out: Vec<u8>.with_cap(data.len() + data.len() / 65535 * 5 + 16), bits: 0, n: 0 }
+    store_block(w, data, 0, data.len(), 1)
+    return w.out
+}
+
+fn store_block(w: Packer, data: Vec<u8>, from: i64, end: i64, last: i64) {
+    mut at = from
+    loop {
+        let n = min(65535, end - at)
+        w.put(if at + n == end { last } else { 0 }, 3)
+        w.fill_byte()
+        w.put(n, 16)
+        w.put(n ^ 65535, 16)
+        for i in at..at + n { w.out.push(data[i]) }
+        at += n
+        if at == end { break }
+    }
+}
+
+/// Writes one block. `items` stand for the bytes from `start` to `end`.
+fn write_block(w: Packer, data: Vec<u8>, start: i64, end: i64, items: Vec<i64>, kinds: Kinds, last: i64) {
+    let often = Vec<i64>.zeros(286)
+    let often_far = Vec<i64>.zeros(30)
+    often[256] = 1
+    for item in items {
+        if item < 256 { often[item] = often[item] + 1; continue }
+        let s = 257 + kinds.length[item >> 16]
+        let d = distance_kind(kinds, item & 65535)
+        often[s] = often[s] + 1
+        often_far[d] = often_far[d] + 1
+    }
+    let sizes = code_sizes(often, MOST_BITS)
+    let sizes_far = code_sizes(often_far, MOST_BITS)
+    mut cost = 2400
+    for s in 0..286 { cost += often[s] * (sizes[s] + (if s > 256 { kinds.length_bits[s - 257] } else { 0 })) }
+    for d in 0..30 { cost += often_far[d] * (sizes_far[d] + kinds.distance_bits[d]) }
+    if cost / 8 > end - start { store_block(w, data, start, end, last); return }
+
+    w.put(last | 4, 3)
+    write_sizes(w, sizes, sizes_far)
+    let codes = codes_of(sizes)
+    let codes_far = codes_of(sizes_far)
+    for item in items {
+        if item < 256 { w.put(codes[item], sizes[item]); continue }
+        let (length, distance) = (item >> 16, item & 65535)
+        let s = kinds.length[length]
+        w.put(codes[257 + s] | ((length - kinds.length_base[s]) << sizes[257 + s]), sizes[257 + s] + kinds.length_bits[s])
+        let d = distance_kind(kinds, distance)
+        w.put(codes_far[d] | ((distance - kinds.distance_base[d]) << sizes_far[d]), sizes_far[d] + kinds.distance_bits[d])
+    }
+    w.put(codes[256], sizes[256])
+}
+
+/// Writes the lengths of all codes, packed with codes of their own. Runs of equal lengths become one symbol.
+fn write_sizes(w: Packer, sizes: Vec<i64>, sizes_far: Vec<i64>) {
+    let all: Vec<i64> = []
+    for s in sizes { all.push(s) }
+    for s in sizes_far { all.push(s) }
+    let runs: Vec<i64> = [] // symbol, and what follows it times 32
+    mut i = 0
+    while i < all.len() {
+        let size = all[i]
+        mut n = 1
+        while i + n < all.len() && all[i + n] == size { n += 1 }
+        i += n
+        if size != 0 { runs.push(size); n -= 1 }
+        while n >= 3 {
+            let part = min(n, if size == 0 { 138 } else { 6 })
+            runs.push(if size != 0 { 16 | ((part - 3) << 5) } else if part < 11 { 17 | ((part - 3) << 5) } else { 18 | ((part - 11) << 5) })
+            n -= part
+        }
+        for _ in 0..n { runs.push(size) }
+    }
+    let often = Vec<i64>.zeros(19)
+    for r in runs { often[r & 31] = often[r & 31] + 1 }
+    let own = code_sizes(often, 7)
+    let codes = codes_of(own)
+    let order = size_order()
+    mut given = 19
+    while given > 4 && own[order[given - 1]] == 0 { given -= 1 }
+    w.put(286 - 257, 5)
+    w.put(30 - 1, 5)
+    w.put(given - 4, 4)
+    for k in 0..given { w.put(own[order[k]], 3) }
+    for r in runs {
+        let s = r & 31
+        w.put(codes[s], own[s])
+        if s >= 16 { w.put(r >> 5, if s == 16 { 2 } else if s == 17 { 3 } else { 7 }) }
+    }
+}
+
+// --- Unpacking ---
+
+const FAST_CODES = 1024
+
+/// Codes of up to 16 bits. `fast` has an entry for every value of the next 10 bits: `symbol << 4 | length`, or 0 when
+/// the code is longer or unknown. Such codes are found with `count`, the number of codes of each length, and `symbols`.
+/// `next` is where the next symbol of each length goes.
+struct Codes { fast: Vec<i64>, count: Vec<i64>, symbols: Vec<i64>, next: Vec<i64> }
+
+fn new_codes() -> Codes = Codes { fast: Vec<i64>.zeros(FAST_CODES), count: Vec<i64>.zeros(17), symbols: Vec<i64>.zeros(288), next: Vec<i64>.zeros(17) }
+
+/// Fills `fast`; false if there are more codes than fit.
+fn fill_fast(codes: Codes) -> bool {
+    for i in 0..FAST_CODES { codes.fast[i] = 0 }
+    mut code = 0
+    mut n = 0
+    for size in 1..17 {
+        code = code << 1
+        if code + codes.count[size] > (1 << size) { return false }
+        for _ in 0..codes.count[size] {
+            if size <= FAST_BITS {
+                let entry = (codes.symbols[n] << 4) | size
+                mut at = mirror(code, size)
+                for _ in 0..1 << (FAST_BITS - size) { codes.fast[at] = entry; at += 1 << size }
+            }
+            code += 1
+            n += 1
+        }
+    }
+    return true
+}
+
+/// Compressed bytes and the next bits of them: `bits` holds `n` bits, the next one is the lowest
+struct Inflate { from: Vec<u8>, size: i64, at: i64, bits: i64, n: i64, out: Vec<u8>, done: i64, most: i64, lengths: Vec<i64>, order: Vec<i64>, own: Vec<Codes>, fixed: Vec<Codes>, symbols: Codes, distances: Codes, length_base: Vec<i64>, length_bits: Vec<i64>, distance_base: Vec<i64> }
+
+/// The next `k` bits, at most 16, without taking them. After the end of the data they are zeros.
+fn next_bits(s: Inflate, k: i64) -> i64 {
+    while s.n < k {
+        if s.at < s.size { s.bits = s.bits | (s.from[s.at] << s.n) }
+        s.at += 1
+        s.n += 8
+    }
+    return s.bits & ((1 << k) - 1)
+}
+
+fn take_low(s: Inflate, k: i64) -> i64 {
+    let value = next_bits(s, k)
+    s.bits = s.bits >> k
+    s.n -= k
+    return value
+}
+
+/// Whether more was read than there is
+fn past_end(s: Inflate) -> bool = s.at - s.n / 8 > s.size
+
+/// The symbol of a code of more than 10 bits at the start of `bits`, as `symbol << 4 | length`, or 0
+fn long_code(codes: Codes, bits: i64) -> i64 {
+    mut code = 0
+    mut first = 0
+    mut before = 0
+    for size in 1..16 {
+        code = code | ((bits >> (size - 1)) & 1)
+        let count = codes.count[size]
+        if code - first < count { return (codes.symbols[before + code - first] << 4) | size }
+        before += count
+        first = (first + count) << 1
+        code = code << 1
+    }
+    return 0
+}
+
+/// Makes the codes for the `n` lengths from `lengths[from]` on
+fn codes_from_lengths(codes: Codes, lengths: Vec<i64>, from: i64, n: i64) -> bool {
+    for i in 0..17 { codes.count[i] = 0 }
+    for i in from..from + n { codes.count[lengths[i]] = codes.count[lengths[i]] + 1 }
+    codes.count[0] = 0
+    let next = codes.next
+    for size in 1..17 { next[size] = next[size - 1] + codes.count[size - 1] }
+    for i in 0..n {
+        let size = lengths[from + i]
+        if size > 0 { codes.symbols[next[size]] = i; next[size] = next[size] + 1 }
+    }
+    return fill_fast(codes)
+}
+
+/// The codes that a block brings along
+fn read_block_codes(s: Inflate) -> bool {
+    s.symbols = s.own[0]
+    s.distances = s.own[1]
+    let symbols = take_low(s, 5) + 257
+    let distances = take_low(s, 5) + 1
+    let given = take_low(s, 4) + 4
+    if symbols > 286 || distances > 30 { return false }
+    for i in 0..19 { s.lengths[s.order[i]] = if i < given { take_low(s, 3) } else { 0 } }
+    if !codes_from_lengths(s.symbols, s.lengths, 0, 19) { return false }
+    mut i = 0
+    while i < symbols + distances {
+        let code = s.symbols.fast[next_bits(s, 7)]
+        if code == 0 { return false }
+        take_low(s, code & 15)
+        let symbol = code >> 4
+        if symbol < 16 { s.lengths[i] = symbol; i += 1; continue }
+        if symbol == 16 && i == 0 { return false }
+        let value = if symbol == 16 { s.lengths[i - 1] } else { 0 }
+        let times = if symbol == 16 { take_low(s, 2) + 3 } else if symbol == 17 { take_low(s, 3) + 3 } else { take_low(s, 7) + 11 }
+        if i + times > symbols + distances { return false }
+        for _ in 0..times { s.lengths[i] = value; i += 1 }
+    }
+    return codes_from_lengths(s.symbols, s.lengths, 0, symbols) && codes_from_lengths(s.distances, s.lengths, symbols, distances)
+}
+
+/// The codes that every reader knows. They are made once, because a file can have many small blocks.
+fn use_fixed_codes(s: Inflate) -> bool {
+    if s.fixed.len() == 0 {
+        for i in 0..288 { s.lengths[i] = if i < 144 { 8 } else if i < 256 { 9 } else if i < 280 { 7 } else { 8 } }
+        for i in 288..318 { s.lengths[i] = 5 }
+        s.fixed.push(new_codes())
+        s.fixed.push(new_codes())
+        codes_from_lengths(s.fixed[0], s.lengths, 0, 288)
+        codes_from_lengths(s.fixed[1], s.lengths, 288, 30)
+    }
+    s.symbols = s.fixed[0]
+    s.distances = s.fixed[1]
+    return true
+}
+
+fn copy_stored(s: Inflate) -> bool {
+    take_low(s, s.n % 8)
+    let size = take_low(s, 16)
+    if take_low(s, 16) != (size ^ 0xffff) { return false }
+    for _ in 0..min(size, s.most - s.done) { s.out[s.done] = take_low(s, 8); s.done += 1 }
+    return true
+}
+
+/// Unpacks a block with codes. The state is in local variables, because this loop takes most of the time.
+fn inflate_block(s: Inflate) -> bool {
+    // No tuples here: each one takes memory, and a hostile file has millions of blocks.
+    let from = s.from
+    let size = s.size
+    let out = s.out
+    let most = s.most
+    let fast = s.symbols.fast
+    let far = s.distances.fast
+    mut at = s.at
+    mut bits = s.bits
+    mut n = s.n
+    mut done = s.done
+    mut good = true
+    while done < most {
+        // The longest length and distance take 48 bits.
+        while n < 48 {
+            if at < size { bits = bits | (from[at] << n) }
+            at += 1
+            n += 8
+        }
+        mut code = fast[bits & 1023]
+        if code == 0 { code = long_code(s.symbols, bits) }
+        if code == 0 { good = false; break }
+        bits = bits >> (code & 15)
+        n -= code & 15
+        let symbol = code >> 4
+        if symbol < 256 { out[done] = symbol; done += 1; continue }
+        if symbol == 256 { break }
+        if symbol > 285 { good = false; break }
+        let more = s.length_bits[symbol - 257]
+        let length = s.length_base[symbol - 257] + (bits & ((1 << more) - 1))
+        bits = bits >> more
+        n -= more
+        code = far[bits & 1023]
+        if code == 0 { code = long_code(s.distances, bits) }
+        if code == 0 { good = false; break }
+        bits = bits >> (code & 15)
+        let rest = max((code >> 5) - 1, 0)
+        let distance = s.distance_base[code >> 4] + (bits & ((1 << rest) - 1))
+        bits = bits >> rest
+        n -= (code & 15) + rest
+        if distance > done { good = false; break }
+        let end = min(done + length, most)
+        while done < end { out[done] = out[done - distance]; done += 1 }
+    }
+    s.at = at
+    s.bits = bits
+    s.n = n
+    s.done = done
+    return good
+}
+
+/// Unpacks bytes, at most `most` of them. An empty list means that they are damaged, or that there were none.
+pub fn inflate(from: Vec<u8>, most: i64) -> Vec<u8> {
+    let out = Vec<u8>.zeros(most)
+    let n = unpack_into(from, 0, out)
+    return out[..max(n, 0)]
+}
+
+/// Unpacks what is in `from` from `at` on, until `out` is full, and returns the number of bytes, or -1 when they are damaged
+pub fn unpack_into(from: Vec<u8>, at: i64, out: Vec<u8>) -> i64 {
+    let own = [new_codes(), new_codes()]
+    let s = Inflate { from, size: from.len(), at, bits: 0, n: 0, out, done: 0, most: out.len(), lengths: Vec<i64>.zeros(320), order: size_order(), own, fixed: [], symbols: own[0], distances: own[1], length_base: [], length_bits: [], distance_base: [] }
+    length_kinds(s.length_base, s.length_bits)
+    distance_kinds(s.distance_base, [])
+    while s.done < s.most {
+        let last = take_low(s, 1)
+        let kind = take_low(s, 2)
+        let good = if kind == 0 { copy_stored(s) } else if kind == 1 { use_fixed_codes(s) && inflate_block(s) } else if kind == 2 { read_block_codes(s) && inflate_block(s) } else { false }
+        if !good || past_end(s) { return -1 }
+        if last == 1 { break }
+    }
+    return s.done
+}

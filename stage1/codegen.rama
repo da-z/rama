@@ -3,6 +3,7 @@
 // Emitter (Written in Pure Rama)
 // =============================================================================
 
+use std/deflate
 use stage1/cache
 use stage1/compiler
 use stage1/ext
@@ -336,6 +337,7 @@ struct S1Cg {
     ir: ptr, // lists of `ir.rama`, used again for each function
     code: ptr,
     rodata: ptr,
+    gpu_text: str, // the kernels once they are compiled
     str_syms: ptr,
     str_offs: ptr,
     call_pos: ptr,
@@ -413,26 +415,54 @@ struct S1Cg {
     tre_active: i64
 }
 
-pub trusted fn cg1_add_str(g: S1Cg, sm: i64) -> i64 {
+// The constant with this name, or -1
+trusted fn cg1_find_str(g: S1Cg, sm: i64) -> i64 {
     mut hi = (sm * 2654435761) & g.str_hmask
     loop {
         let cur = load64(g.str_ht, hi * 8)
-        if cur == 0 { break }
-        let id = cur - 1
-        if vec_get(g.str_syms, id) == sm { return id }
+        if cur == 0 { return -1 }
+        if vec_get(g.str_syms, cur - 1) == sm { return cur - 1 }
         hi = (hi + 1) & g.str_hmask
     }
+}
+
+// Names the constant that starts at `off`
+trusted fn cg1_note_str(g: S1Cg, sm: i64, off: i64) -> i64 {
+    mut hi = (sm * 2654435761) & g.str_hmask
+    while load64(g.str_ht, hi * 8) != 0 { hi = (hi + 1) & g.str_hmask }
+    let idx = vec_len(g.str_syms)
+    vec_push(g.str_syms, sm)
+    vec_push(g.str_offs, off)
+    store64(g.str_ht, hi * 8, idx + 1)
+    return idx
+}
+
+// Puts a file into the program as a `PackedFile` of `std/deflate`, and its address into a register
+fn cg1_emit_packed(g: S1Cg, dst: i64, name: str, data: Vec<u8>) {
+    let sm = s1_intern(g.ast.pool, f"#file {name}")
+    mut idx = cg1_find_str(g, sm)
+    if idx < 0 {
+        let packed = if g.opt_lvl >= 2 { deflate(data) } else { deflate_stored(data) }
+        let ro: Vec<u8> = g.rodata
+        while ro.len() % 8 != 0 { ro.push(0) }
+        idx = cg1_note_str(g, sm, ro.len())
+        for n in [data.len(), packed.len()] { for k in 0..8 { ro.push((n >> (k * 8)) & 255) } }
+        ro.append_bytes(packed)
+    }
+    vec_push(g.str_pos, x1_lea_rip(g.code, dst))
+    vec_push(g.str_idx, idx)
+}
+
+pub trusted fn cg1_add_str(g: S1Cg, sm: i64) -> i64 {
+    let known = cg1_find_str(g, sm)
+    if known >= 0 { return known }
     let off = bytes_len(g.rodata)
     let s = s1_sym_str(g.ast.pool, sm)
     let ln = s1_sym_len(g.ast.pool, sm)
     mut j = 0
     while j < ln { bytes_push(g.rodata, load8(s, j)); j += 1 }
     bytes_push(g.rodata, 0)
-    let idx = vec_len(g.str_syms)
-    vec_push(g.str_syms, sm)
-    vec_push(g.str_offs, off)
-    store64(g.str_ht, hi * 8, idx + 1)
-    return idx
+    return cg1_note_str(g, sm, off)
 }
 
 trusted fn cg1_reg_bi(g: S1Cg, name: str, bid: i64) -> i64 {
@@ -2650,7 +2680,12 @@ trusted fn cg1_try_builtin(g: S1Cg, nd: i64) -> i64 {
             e4(cb, 0xF3, 0x0F, 0x7F, 0x00)
             return 1
         }
-        if bid == 64 && na == 0 { cg1_emit_str_lit_reg(g, R_RAX, cg1_gpu_code(g)); return 1 }
+        if bid == 64 && na == 0 { cg1_emit_packed(g, R_RAX, "gpu code", cg1_gpu_code(g).to_bytes()); return 1 }
+        if bid == 67 && na == 1 {
+            let path = s1_embedded_path(a, nd)
+            if path != "" { cg1_emit_packed(g, R_RAX, path, read_file(path)) }
+            return 1
+        }
         if bid == 66 && na == 2 {
             cg1_expr(g, nd_kid(a, nd, 0)); x1_push_rax(cb)
             cg1_expr(g, nd_kid(a, nd, 1)); x1_mov_rr(cb, R_RSI, R_RAX)
@@ -5045,6 +5080,7 @@ pub trusted fn s1_codegen_elf_inc(ast: S1Ast, items: ptr, out_path: str, opt_lvl
         ir: 0,
         code: bytes_new(65536),
         rodata: bytes_new(8192),
+        gpu_text: "",
         str_syms: vec_new(),
         str_offs: vec_new(),
         call_pos: vec_new(),
@@ -5145,7 +5181,7 @@ pub trusted fn s1_codegen_elf_inc(ast: S1Ast, items: ptr, out_path: str, opt_lvl
     cg1_reg_bi(g, "simd_f64_sum", 59); cg1_reg_bi(g, "simd_f64_axpy", 60)
     cg1_reg_bi(g, "simd_f32_dot", 61); cg1_reg_bi(g, "simd_f32_axpy", 62)
     cg1_reg_bi(g, "simd_f32_sum", 63); cg1_reg_bi(g, "gpu_code", 64)
-    cg1_reg_bi(g, "probe", 65); cg1_reg_bi(g, "wait_change", 66)
+    cg1_reg_bi(g, "probe", 65); cg1_reg_bi(g, "wait_change", 66); cg1_reg_bi(g, "#embed", 67)
 
     // Collect metadata
     mut i = 0

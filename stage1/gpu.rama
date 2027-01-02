@@ -1,6 +1,6 @@
 //! GPU kernels: compiles the `@gpu` functions of a program to one PTX module.
 //!
-//! `#gpu_code()` in the host program is the text of that module. A `@gpu fn` without a result is a kernel
+//! `#gpu_code()` in the host program is the text of that module, packed by `std/deflate`. A `@gpu fn` without a result is a kernel
 //! that the host can launch; any `@gpu fn` can also be called from another one and is then expanded in place,
 //! so a fused kernel is a function that calls its stages.
 
@@ -1174,6 +1174,11 @@ fn gp_has(names: Vec<i64>, name: i64) -> bool {
 
 // The PTX text of every kernel in the program: functions without a result that no other kernel calls
 pub fn cg1_gpu_code(g: S1Cg) -> str {
+    if g.gpu_text == "" { g.gpu_text = gp_module(g) }
+    return g.gpu_text
+}
+
+fn gp_module(g: S1Cg) -> str {
     let a = g.ast
     let module: Vec<u8> = []
     let called: Vec<i64> = []

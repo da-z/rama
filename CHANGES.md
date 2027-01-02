@@ -2,6 +2,17 @@
 
 Rama is an alpha project: every version can change the language. Updates count up the last number: 0.1.1, 0.1.2, and so on. Each version below lists what is new and, under "Upgrade", what to change in your code. `rama --version` prints the version you have.
 
+## 0.1.7
+
+- **Files inside of a program:** `#embed("ui/page.html")` puts a file of the project into the program, so that an app with a web page is one file. `.text()` and `.bytes()` of `std/deflate` give it back.
+- **Smaller GPU programs:** with `-O2`, embedded files and GPU code are packed. `llama.rama` went from 10.2 MB to 3.0 MB with its web page inside. Kernels are also compiled only once for each build, which then takes 0.4 seconds instead of 0.7.
+- **`std/deflate`:** `deflate` and `inflate`, the compression of gzip, zlib, and PNG, written in Rama. Packing runs at about 75 MB/s, unpacking at 400 MB/s.
+- **Book:** code in headings has the font and size of the heading, and only its own color.
+
+### Upgrade
+
+- `#gpu_code()` gives a `PackedFile` instead of a text. `gpu.load(#gpu_code())` stays as it is. To see the text, add `use std/deflate` and write `#gpu_code().text()`.
+
 ## 0.1.6
 
 - **Long texts decode fast:** `base64_decode`, `hex_decode`, `pct_encode`, and `pct_decode` of `std/encoding`, and `url_decode` of `apps/web`, took time with the square of the length. A base64 text of 530 KB needs 2 milliseconds instead of 27 seconds.

@@ -5,6 +5,7 @@
 // and exhaustive match checking.
 // =============================================================================
 
+use stage1/ext
 use stage1/lex
 use stage1/modules
 use stage1/parse
@@ -678,7 +679,8 @@ fn s1_infer_ty(s: S1Sema, nd: i64) -> i64 {
             }
         }
         let cn = s1_sym_str(a.pool, nd_sym(a, nd))
-        if cn == "argv" || cn == "gpu_code" { return sym_str }
+        if cn == "argv" { return sym_str }
+        if cn == "gpu_code" || cn == "#embed" { return s1_intern(a.pool, "PackedFile") }
         if cn == "#same" { return sym_bool }
         if str_eq(cn, "to_f64") || str_eq(cn, "sqrt") || str_eq(cn, "bits_to_f64") ||
         str_eq(cn, "simd_f64_dot") || str_eq(cn, "load_f32") || str_eq(cn, "store_f32") ||
@@ -940,7 +942,7 @@ fn s1_sema_is_intrinsic_name(fnm: str) -> bool {
     fnm == "syscall2" || fnm == "syscall3" ||
     fnm == "syscall4" || fnm == "syscall5" ||
     fnm == "syscall6" || fnm == "gpu_dispatch" ||
-    fnm == "gpu_device_name" || fnm == "gpu_code" || fnm == "probe" || fnm == "wait_change" ||
+    fnm == "gpu_device_name" || fnm == "gpu_code" || fnm == "#embed" || fnm == "probe" || fnm == "wait_change" ||
     fnm == "cpu_dispatch" || fnm == "vec_add4" ||
     fnm == "popcnt64" || fnm == "clz64" || fnm == "ctz64" ||
     fnm == "load_f32" || fnm == "store_f32" || fnm == "fma_f64" ||
@@ -2133,6 +2135,8 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
         if (nd_flags(a, nd) & 128) != 0 && !s1_sema_is_intrinsic_name(call_fn_name) {
             s1_err(a, ln, "unknown_intrinsic", f"unknown compiler intrinsic '#{call_fn_name}'")
         }
+        if call_fn_name == "#embed" { s1_embedded_path(a, nd); a.embeds = true }
+        if call_fn_name == "gpu_code" { a.embeds = true }
         if s.cur_trusted == 0 && (nd_flags(a, nd) & CALL1_FLAG_TRY) == 0 && nm_contains(s.raw_ops, nd_sym(a, nd)) {
             if call_fn_name == "argc" || call_fn_name == "argv" { s1_err(a, ln, "unsafe_op", "`main` gets the words of the command line: `fn main(args: Vec<str>)`") }
             else { s1_err(a, ln, "unsafe_op", f"`#{call_fn_name}` is a raw operation, which the compiler cannot check: use it only in a `trusted fn`") }

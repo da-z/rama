@@ -113,6 +113,23 @@ pub fn s1_find_std(rel: str, user: str, main_dir: str) -> str {
     return ""
 }
 
+// The file of `#embed("ui/page.html")`, which is looked for like the files of `use`, or "" after an error
+pub fn s1_embedded_path(a: S1Ast, nd: i64) -> str {
+    let ln = nd_line(a, nd)
+    if nd_klen(a, nd) != 1 || nd_kind(a, nd_kid(a, nd, 0)) != ND1_STR {
+        s1_err(a, ln, "embed_path", "`#embed` takes the path of a file as a text in quotes, such as `#embed(\"ui/page.html\")`")
+        return ""
+    }
+    let rel = s1_sym_str(a.pool, nd_sym(a, nd_kid(a, nd, 0)))
+    if rel.starts_with("/") || f"/{rel}/".contains("/../") {
+        s1_err(a, ln, "embed_path", "`#embed` takes only files inside of the project: write the path from its folder on, without `..`")
+        return ""
+    }
+    let path = s1_find_std(rel, s1_line_file(a, ln), s1_main_dir(a))
+    if path == "" { s1_err(a, ln, "embed_missing", f"there is no file `{rel}` in the folder of the project") }
+    return path
+}
+
 pub fn s1_find_prelude_path(main_path: str) -> str = s1_find_std("std/prelude.rama", main_path, path_dirname(main_path))
 
 pub fn s1_parse_semver_part(s: str, part: i64) -> i64 {

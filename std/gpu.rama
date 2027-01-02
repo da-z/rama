@@ -17,7 +17,9 @@
 //! }
 //! ```
 
+use std/deflate
 use std/gpu_trace
+use std/sync
 
 extern "libcuda.so.1" {
     fn cuInit(flags: i64) -> i64
@@ -127,8 +129,8 @@ impl Gpu {
         return Gpu { name, queue: GpuQueue { stream: #load64(box, 0) }, dev, ctx }
     }
 
-    /// Compiles PTX text, such as `#gpu_code()`, for this GPU.
-    pub trusted fn load(self, code: str) -> GpuModule {
+    /// Compiles PTX text, which is what `#gpu_code()` holds, for this GPU.
+    pub trusted fn load(self, code: PackedFile) -> GpuModule {
         let log = #alloc(16384)
         #store8(log, 0, 0)
         let options = #alloc(8)
@@ -138,7 +140,10 @@ impl Gpu {
         #store64(values, 0, log)
         #store64(values, 8, 16384)
         let box = #alloc(8)
-        let result = cuModuleLoadDataEx(box, code, 2, options, values)
+        let text = sync_mmap(code.len() + 1) // ends with a zero
+        code.unpack_at(text)
+        let result = cuModuleLoadDataEx(box, text, 2, options, values)
+        sync_munmap(text, code.len() + 1)
         if #load8(log, 0) != 0 { eprintln(log) }
         gpu_check(result, "compile the kernels")
         return GpuModule { mod_h: #load64(box, 0) }

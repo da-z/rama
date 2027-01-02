@@ -1252,7 +1252,7 @@ def run_gpu_kernel_tests(s1_bin, td):
         "a flag is an i32 or an i64, not f32": "x.atomic_store(0, 1.0)",
     }
     for want, body in bad.items():
-        with open(path, "w") as f: f.write(f"fn helper() {{}}\n\n@gpu fn k(x: Vec<f32>) {{\n    {body}\n}}\n\nfn main() {{ println(#gpu_code()) }}\n")
+        with open(path, "w") as f: f.write(f"use std/deflate\n\nfn helper() {{}}\n\n@gpu fn k(x: Vec<f32>) {{\n    {body}\n}}\n\nfn main() {{ println(#gpu_code().text()) }}\n")
         r = run([s1_bin, "build", "--allow-unformatted", path, "-o", os.path.join(td, "k")], cwd=RAMA_DIR)
         assert r.returncode != 0 and want in r.stdout + r.stderr, f"gpu {want}: {r.stdout} {r.stderr}"
     try: import numpy as np
@@ -3211,6 +3211,78 @@ def run_long_text_tests(s1_bin):
     r = run([s1_bin, "run", "-O2", "tests/long_texts.rama"], cwd=RAMA_DIR)
     assert r.returncode == 0 and r.stdout == "true true true\ntrue true\ntrue\n", r.stdout + r.stderr
     ok("std/encoding: texts of a million bytes decode fast, and give back what was encoded")
+
+
+def run_deflate_tests(s1_bin, td):
+    """`std/deflate` against zlib in both directions, and damaged data, which must not crash."""
+    import random, zlib
+    tool, src, out, back = (os.path.join(td, n) for n in ("deflate_tool", "plain", "packed", "back"))
+    assert run([s1_bin, "build", "-O2", "tests/deflate_tool.rama", "-o", tool], cwd=RAMA_DIR).returncode == 0
+    rng = random.Random(5)
+    with open(os.path.join(RAMA_DIR, "std/prelude.rama"), "rb") as f: cases = [b"", b"x", bytes(300000), rng.randbytes(70000), f.read()]
+    fib = [1, 1]
+    while len(fib) < 24: fib.append(fib[-1] + fib[-2])
+    rare = [k for k, n in enumerate(fib) for _ in range(n)] # needs codes of more than 15 bits
+    rng.shuffle(rare)
+    cases.append(bytes(rare))
+    for _ in range(12):
+        words = [rng.randbytes(rng.randrange(1, 40)) for _ in range(8)]
+        cases.append(b"".join(rng.choice(words) if rng.random() < 0.6 else rng.randbytes(1) for _ in range(rng.randrange(400))))
+    def step(kind, *args):
+        r = run([tool, kind, *args])
+        assert r.returncode == 0, (kind, r.returncode, r.stderr)
+    def write(path, data):
+        with open(path, "wb") as f: f.write(data)
+    def read(path):
+        with open(path, "rb") as f: return f.read()
+    for data in cases:
+        write(src, data)
+        for kind in ("store", "pack"):
+            step(kind, src, out)
+            assert zlib.decompress(read(out), -15) == data, (kind, len(data))
+        assert len(read(out)) <= len(data) + 64
+        for level in (1, 9):
+            z = zlib.compressobj(level, zlib.DEFLATED, -15)
+            write(out, z.compress(data) + z.flush())
+            step("unpack", out, back, str(len(data)))
+            assert read(back) == data, (level, len(data))
+    good = zlib.compress(cases[4][:20000], 9)[2:-4]
+    for _ in range(60):
+        bad = bytearray(good)
+        for _ in range(3): bad[rng.randrange(len(bad))] = rng.randrange(256)
+        write(out, bytes(bad[:rng.randrange(1, len(bad))]))
+        step("unpack", out, back, "20000")
+    ok(f"std/deflate: {len(cases)} files packed and unpacked like zlib, 60 damaged ones without a crash")
+
+
+def run_embed_tests(s1_bin, td):
+    """`#embed` puts a file of the project into the program, and refuses files outside of it."""
+    d = os.path.join(td, "embed_app")
+    os.makedirs(os.path.join(d, "src")); os.makedirs(os.path.join(d, "ui"))
+    with open(os.path.join(d, "project.rama"), "w") as f: f.write('project embed_app { version = "0.1.0" }\n')
+    data = bytes(range(256)) * 300
+    with open(os.path.join(d, "ui/all.bin"), "wb") as f: f.write(data)
+    with open(os.path.join(d, "ui/page.html"), "w") as f: f.write("<p>Hüt</p>")
+    main, out = os.path.join(d, "src/main.rama"), os.path.join(d, "app")
+    head = "use std/deflate\n\nfn embed(x: i64) -> i64 = x + 1\n\n"
+    def build(body, *more):
+        with open(main, "w") as f: f.write(head + body)
+        return run([s1_bin, "build", "--allow-unformatted", *more, main, "-o", out], cwd=td)
+    sizes = []
+    for o in ("-O0", "-O2"):
+        r = build('fn main(args: Vec<str>) {\n    let page = #embed("ui/page.html").text()\n    println(f"{page} {embed(1)} {#embed("ui/page.html").len()}")\n    write_file(args[0], #embed("ui/all.bin").bytes())\n}\n', o)
+        assert r.returncode == 0, r.stderr
+        os.rename(os.path.join(d, "ui"), os.path.join(d, "gone"))
+        r = run([out, os.path.join(d, "back")])
+        os.rename(os.path.join(d, "gone"), os.path.join(d, "ui"))
+        assert r.returncode == 0 and r.stdout == "<p>Hüt</p> 2 11\n", r.stdout + r.stderr
+        with open(os.path.join(d, "back"), "rb") as f: assert f.read() == data
+        sizes.append(os.path.getsize(out))
+    assert sizes[1] < sizes[0] - 60000, sizes
+    for arg, code in (('"ui/none.html"', "embed_missing"), ('"../secret"', "embed_path"), ('"/etc/passwd"', "embed_path"), ("path", "embed_path")):
+        r = build(f'fn main() {{\n    let path = "ui/page.html"\n    println(f"{{path}} {{#embed({arg}).len()}}")\n}}\n')
+        assert r.returncode != 0 and f"error[{code}]" in r.stderr, (arg, r.stderr)
+    ok("#embed: files inside of the program, packed with -O2; missing files and paths outside of the project are errors")
 
 
 def run_fraction_tests(s1_bin, td):
@@ -5191,7 +5263,7 @@ fn inner(x: i64) -> i64 { return x * 10 }
 """}, ["6 12", "5 50"])
 
     # Functions of two modules in one kernel: the same code as in one file with two names
-    kernel = "@gpu fn k(x: Vec<i32>) { x[gpu.thread] = %s(gpu.thread) * %s(gpu.thread) }\n\nfn main() { println(#gpu_code()) }\n"
+    kernel = "use std/deflate\n\n@gpu fn k(x: Vec<i32>) { x[gpu.thread] = %s(gpu.thread) * %s(gpu.thread) }\n\nfn main() { println(#gpu_code().text()) }\n"
     step = "@gpu pub fn step%s(x: i32) -> i32 { return x + %d }\n"
     split = {"main.rama": 'use k1 as a\nuse k2 as b\n\n' + kernel % ("a.step", "b.step"),
              "k1.rama": step % ("", 1), "k2.rama": step % ("", 2)}
@@ -6205,6 +6277,8 @@ def main():
         run_fraction_tests(s1_bin, td)
         run_process_tests(s1_bin)
         run_long_text_tests(s1_bin)
+        run_deflate_tests(s1_bin, td)
+        run_embed_tests(s1_bin, td)
         run_change_tests(s1_bin, td)
         run_library_threads_tests(s1_bin, td)
         run_field_tests(s1_bin, td)
@@ -9378,7 +9452,7 @@ fn main() {
         s1_src = open(os.path.join(RAMA_DIR, "stage1/sema.rama")).read()
         s1_fn = s1_src[s1_src.index("fn s1_sema_is_intrinsic_name"):].split("\n}\n")[0]
         at_names = re.findall(r'fnm == "#?(\w+)"', s1_fn)
-        assert len(at_names) == 42, at_names
+        assert len(at_names) == 43, at_names
         attr_names = re.findall(r'if an == "(\w+)"', open(os.path.join(RAMA_DIR, "stage1/parse.rama")).read())
         assert len(attr_names) == 7, attr_names
         at_missing = [n for n in at_names + attr_names

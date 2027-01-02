@@ -7,6 +7,7 @@
 // and runs `ext_check` static checks.
 // =============================================================================
 
+use std/os/system
 use std/sys
 use stage1/codegen
 use stage1/compiler
@@ -71,7 +72,7 @@ pub trusted fn s1_rama_home() -> str {
 // contains `project.rama`, or the folder of the main file when there is none. `std` and `ext` come from the project when
 // it has them, and otherwise from the installation of the compiler. `use ext/json@0.1.0` is `ext/json/0.1.0/ext.rama`.
 
-pub fn s1_join_path(dir: str, rel: str) -> str = if dir == "." { rel } else if dir == "/" { f"/{rel}" } else { f"{dir}/{rel}" }
+pub fn s1_join_path(dir: str, rel: str) -> str = if dir == "." { rel } else if dir.ends_with("/") { f"{dir}{rel}" } else { f"{dir}/{rel}" }
 
 // A file, not a folder with the name of a file
 pub fn s1_is_file(path: str) -> bool = file_exists(path) && !is_dir(path)
@@ -91,7 +92,7 @@ pub fn s1_project_root(dir: str) -> str {
     mut d = if dir.contains("..") { s1_absolute_path(dir) } else if dir == "" { "." } else { dir }
     loop {
         if s1_is_file(s1_join_path(d, "project.rama")) { return d }
-        if d == "/" { return "" }
+        if d.ends_with("/") { return "" }
         d = if d == "." { s1_absolute_path(".") } else { path_dirname(d) }
     }
     return ""
@@ -126,7 +127,7 @@ pub fn s1_embedded_path(a: S1Ast, nd: i64) -> str {
         return ""
     }
     let rel = s1_sym_str(a.pool, nd_sym(a, nd_kid(a, nd, 0)))
-    if rel.starts_with("/") || f"/{rel}/".contains("/../") {
+    if os_is_full_path(rel) || f"/{rel}/".contains("/../") {
         s1_err(a, ln, "embed_path", "`#embed` takes only files inside of the project: write the path from its folder on, without `..`")
         return ""
     }
@@ -300,7 +301,7 @@ trusted fn s1_ext_cache_dir() -> str {
         return dir
     }
     let uid = os_user_id()
-    let fallback = str_concat("/tmp/rama-ext-", int_to_str(uid))
+    let fallback = f"{os_temporary()}/rama-ext-{uid}"
     mkdir_all(fallback)
     os_permit(fallback, 448)
     return fallback
@@ -501,8 +502,11 @@ pub trusted fn s1_ext_register(reg: S1ExtReg, src_path: str, hint: str, req_ver:
     chmod_exec(tmp_bin)
     if os_rename(tmp_bin, bin_path) != 0 {
         remove_file(tmp_bin)
-        s1_err(parent_ast, ln, "ext_cache", "failed to install compiled extension binary")
-        return -1
+        // Windows keeps a program that runs: another compiler has put the same one there in the meantime.
+        if !file_exists(bin_path) {
+            s1_err(parent_ast, ln, "ext_cache", "failed to install compiled extension binary")
+            return -1
+        }
     }
 
     mut dn = nm
@@ -636,7 +640,7 @@ pub trusted fn s1_ext_invoke_highlight(reg: S1ExtReg, ei: i64, body: str) -> str
 // Runs `ext_type` on structs with annotations, and returns the code that belongs next to each of them.
 trusted fn s1_ext_invoke_type(reg: S1ExtReg, ei: i64, decls: Vec<u8>) -> Vec<str> {
     reg.seq = reg.seq + 1
-    let tmp = f"/tmp/rama_s1_type_{getpid()}_{reg.seq}.tmp"
+    let tmp = f"{os_temporary()}/rama_s1_type_{getpid()}_{reg.seq}.tmp"
     let sent = write_file(tmp, decls)
     if sent is_a FileError { return [f"ERR:{sent.message()}\n"] }
     let (res, code) = exec_capture_rc(vec_get(reg.bin_paths, ei), "--type", tmp, "")
@@ -648,7 +652,7 @@ trusted fn s1_ext_invoke_type(reg: S1ExtReg, ei: i64, decls: Vec<u8>) -> Vec<str
 trusted fn s1_ext_invoke_dsl(reg: S1ExtReg, ei: i64, dname: str, source: str, types: str) -> str {
     let body = if reg.wants_types[ei] { f"{str_len(types)}\n{types}{source}" } else { source }
     reg.seq = reg.seq + 1
-    let tmp = f"/tmp/rama_s1_dsl_{getpid()}_{reg.seq}.tmp"
+    let tmp = f"{os_temporary()}/rama_s1_dsl_{getpid()}_{reg.seq}.tmp"
     let sent = write_file(tmp, str_to_bytes(body))
     if sent is_a FileError { return f"ERR:{sent.message()}\n" }
     let bin = vec_get(reg.bin_paths, ei)
@@ -796,7 +800,7 @@ pub trusted fn s1_ext_process_all(reg: S1ExtReg, ast: S1Ast, mi: i64, items: ptr
     }
     if any_chk != 0 && str_len(user_src) > 0 {
         reg.seq = reg.seq + 1
-        let tmp = f"/tmp/rama_s1_chk_{getpid()}_{reg.seq}.tmp"
+        let tmp = f"{os_temporary()}/rama_s1_chk_{getpid()}_{reg.seq}.tmp"
         let sent = write_file(tmp, str_to_bytes(user_src))
         if sent is_a FileError { eprintln(f"error: {sent.message()}"); return 1 }
         i = 0

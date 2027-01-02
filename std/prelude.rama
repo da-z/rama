@@ -169,22 +169,22 @@ pub trusted fn str_to_int(s: str) -> i64 {
 
 pub trusted fn print(s: str) -> i64 {
     let n = str_len(s)
-    return os_write(1, s, n)
+    return os_print(1, s, n)
 }
 
 pub trusted fn println(s: str) -> i64 {
     print(s)
-    return os_write(1, "\n", 1)
+    return os_print(1, "\n", 1)
 }
 
 pub trusted fn eprint(s: str) -> i64 {
     let n = str_len(s)
-    return os_write(2, s, n)
+    return os_print(2, s, n)
 }
 
 pub trusted fn eprintln(s: str) -> i64 {
     eprint(s)
-    return os_write(2, "\n", 1)
+    return os_print(2, "\n", 1)
 }
 
 pub fn print_int(n: i64) -> i64 {
@@ -1160,7 +1160,7 @@ trusted fn exec_words(bin: str, a1: str, a2: str, a3: str) -> ptr {
 pub trusted fn exec_status(bin: str, a1: str, a2: str, a3: str) -> i64 {
     let none = alloc(8)
     store64(none, 0, 0)
-    let nowhere = os_open("/dev/null", OS_READ_WRITE | OS_PRIVATE, 0)
+    let nowhere = os_open(OS_NOTHING, OS_READ_WRITE | OS_PRIVATE, 0)
     let pid = os_start(bin, exec_words(bin, a1, a2, a3), none, 0, nowhere, nowhere, false)
     os_close(nowhere)
     return if pid < 0 { -1 } else { os_wait(pid, none) }
@@ -1214,7 +1214,7 @@ pub trusted fn env_get(key: str) -> str {
         let setting: str = os_setting(i)
         if setting == 0 { return "" }
         mut j = 0
-        while j < klen && load8(setting, j) == load8(key, j) && load8(setting, j) != 0 { j += 1 }
+        while j < klen && os_is_same_letter(load8(setting, j), load8(key, j)) && load8(setting, j) != 0 { j += 1 }
         if j == klen && load8(setting, j) == '=' { return str_slice(setting, klen + 1, str_len(setting) - klen - 1) }
         i += 1
     }

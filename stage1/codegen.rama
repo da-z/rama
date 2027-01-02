@@ -18,6 +18,7 @@ use stage1/parse
 use stage1/sema
 use stage1/systems
 use stage1/vector
+use stage1/windows
 
 const R_RAX = 0
 const R_RCX = 1
@@ -413,7 +414,11 @@ struct S1Cg {
     ext_nodes: ptr,
     c: CCode, // C libraries that become a part of the program
     has_c: bool,
+    on_linux: bool,
     on_freebsd: bool,
+    on_windows: bool,
+    words_call: i64, // where a program for Windows asks for its arguments, or -1 when it has done so
+    places: Vec<i64>, // on Windows: each function of `ext_fns` that is used, in the order of their places before the globals
     rt_mistake: i64, // where the code starts that turns a mistake of FreeBSD into that of Linux
     // Names inside of inlined functions, the newest last. `env_known` is 1 where `env_vals` is the value in every run.
     env_syms: Vec<i64>,
@@ -1039,8 +1044,23 @@ trusted fn emit1_marked_alloc(g: S1Cg, ptr_off: i64, end_off: i64, res_off: i64)
 /// A system call that the compiler itself writes, with its number in Linux. The values are in their registers. In FreeBSD, a
 /// mistake is a positive number, and the carry flag tells it apart.
 trusted fn x1_system(g: S1Cg, number: i64) {
+    if g.on_windows { win_system(g, number); return }
     x1_mov_ri(g.code, R_RAX, if g.on_freebsd { s1_freebsd_number(number) } else { number })
     e2(g.code, 0x0F, 0x05)
+}
+
+/// C leaves anything above a small number that the function `efn` returns.
+pub trusted fn x1_small_result(g: S1Cg, efn: i64) {
+    let cb = g.code
+    match s1_sym_str(g.ast.pool, nd_sym2(g.ast, efn)) {
+        "i32" => e3(cb, 0x48, 0x63, 0xC0) // movsxd rax, eax
+        "u32" => e2(cb, 0x89, 0xC0) // mov eax, eax
+        "i16" => e4(cb, 0x48, 0x0F, 0xBF, 0xC0) // movsx rax, ax
+        "u16" => e3(cb, 0x0F, 0xB7, 0xC0) // movzx eax, ax
+        "i8" => e4(cb, 0x48, 0x0F, 0xBE, 0xC0) // movsx rax, al
+        "u8" | "bool" => e3(cb, 0x0F, 0xB6, 0xC0) // movzx eax, al
+        _ => 0
+    }
 }
 
 /// The system call of a program: its number and values are in their registers.
@@ -1052,6 +1072,7 @@ pub trusted fn x1_program_system(g: S1Cg) {
 /// The number that the system call `nd` really has, when `number` stands in the program: the files for other systems use
 /// their own numbers, and everything else those of Linux. -1 when there is none.
 pub trusted fn cg1_system_number(g: S1Cg, nd: i64, number: i64) -> i64 {
+    if g.on_windows { return -1 } // it has functions instead
     return if g.on_freebsd && !s1_line_file(g.ast, nd_line(g.ast, nd)).ends_with("std/os/freebsd.rama") { s1_freebsd_number(number) } else { number }
 }
 
@@ -1137,7 +1158,7 @@ trusted fn emit1_rt_alloc(g: S1Cg, ptr_off: i64, end_off: i64, res_off: i64) -> 
     patch_rel(cb, j_mapped, bytes_len(cb))
     x1_push(cb, R_RAX)
     x1_push(cb, R_RSI)
-    if ptr_off == 32 && !g.on_freebsd {
+    if ptr_off == 32 && g.on_linux {
         // Keep small data stacks small: a transparent huge page would use 2 MiB at once
         x1_mov_rr(cb, R_RDI, R_RAX)
         x1_mov_ri(cb, R_RDX, 15) // MADV_NOHUGEPAGE
@@ -1219,7 +1240,7 @@ trusted fn emit1_push_idle(cb: ptr) {
 }
 
 // Takes the whole idle list, keeps the first entry and puts the others back.
-trusted fn emit1_thread_memory_take(cb: ptr) {
+pub trusted fn emit1_thread_memory_take(cb: ptr) {
     x1_load64(cb, R_RCX, R_R15, 80)
     x1_mov_ri(cb, R_RAX, 0)
     e4(cb, 0x48, 0x87, 0x41, 120) // xchg [rcx + 120], rax
@@ -1241,7 +1262,7 @@ trusted fn emit1_thread_memory_take(cb: ptr) {
     patch_rel(cb, j_single, bytes_len(cb))
 }
 
-trusted fn emit1_thread_memory_give(cb: ptr, rt_alloc_off: i64) {
+pub trusted fn emit1_thread_memory_give(cb: ptr, rt_alloc_off: i64) {
     x1_load64(cb, R_RAX, R_R15, 48)
     x1_test_rr(cb, R_RAX, R_RAX)
     let j_have = x1_jcc(cb, 0x85)
@@ -1256,7 +1277,7 @@ trusted fn emit1_thread_memory_give(cb: ptr, rt_alloc_off: i64) {
 }
 
 // The place of function `name` of library `lib` in the table of imports
-trusted fn cg1_import(g: S1Cg, lib: str, name: str) -> i64 {
+pub trusted fn cg1_import(g: S1Cg, lib: str, name: str) -> i64 {
     let pool = g.ast.pool
     for i in 0..vec_len(g.ext_fns) { if s1_sym_str(pool, vec_get(g.ext_fns, i)) == name { return i } }
     vec_push(g.ext_libs, s1_intern(pool, lib))
@@ -2595,6 +2616,7 @@ trusted fn cg1_try_builtin(g: S1Cg, nd: i64) -> i64 {
             x1_store64(cb, R_RDX, 80, R_RAX)
             x1_mov_ri(cb, R_RAX, if g.on_freebsd { 2 } else { 1 })
             x1_store64(cb, R_RDX, 120, R_RAX) // alive: the system writes 0, or FreeBSD 1, after the thread has exited
+            if g.on_windows { win_spawn(g); return 1 }
             if vec_len(g.ext_fns) > 0 && !g.has_c { emit1_spawn_pthread(g); return 1 }
             if g.on_freebsd { emit1_spawn_freebsd(g); return 1 }
             e4(cb, 0x4C, 0x8D, 0x52, 120) // lea r10, [rdx + 120]
@@ -3021,6 +3043,11 @@ trusted fn cg1_try_builtin(g: S1Cg, nd: i64) -> i64 {
             e4(cb, 0x48, 0x89, 0x84, 0xCA); eu32(cb, 128)
             return 1
         }
+        if g.on_windows && (bid == 14 || bid == 15) && g.words_call >= 0 {
+            vec_push(g.call_pos, g.words_call)
+            vec_push(g.call_sym, s1_intern(a.pool, "os_words"))
+            g.words_call = -1
+        }
         if bid == 14 && na == 0 { x1_load64(cb, R_RAX, R_R15, 80); x1_load64(cb, R_RAX, R_RAX, 0); return 1 }
         if bid == 15 && na == 1 {
             cg1_expr(g, nd_kid(a, nd, 0))
@@ -3037,6 +3064,7 @@ trusted fn cg1_try_builtin(g: S1Cg, nd: i64) -> i64 {
                 mut j = k - 1
                 while j >= 0 { x1_pop_reg(cb, sys_reg(j)); j -= 1 }
                 x1_pop_reg(cb, R_RAX)
+                if g.on_windows { x1_mov_ri(cb, R_RAX, -38); return 1 }
                 if g.on_freebsd {
                     if cg1_eval_const_g(g, nd_kid(a, nd, 0), 0, g.const_box) == 0 { s1_err(a, nd_line(a, nd), "unsupported_on_target", "a system call needs a number that is known at compile time on FreeBSD") }
                     let number = cg1_system_number(g, nd, load64(g.const_box, 0))
@@ -3399,6 +3427,7 @@ trusted fn cg1_expr_at(g: S1Cg, nd: i64) -> i64 {
                     s1_err(a, nd_line(a, nd), "ffi_too_many_args", "extern FFI call exceeds 64-argument limit")
                     return 0
                 }
+                if g.on_windows { return win_call(g, nd, efn, ext_idx) }
                 let arg_cls = vec_new()
                 let arg_slot = vec_new()
                 mut n_gpr = 0
@@ -3467,18 +3496,7 @@ trusted fn cg1_expr_at(g: S1Cg, nd: i64) -> i64 {
                 if na > 0 { x1_add_ri(cb, R_RSP, na * 8) }
                 if nd_sym2(a, efn) == sym_f64 {
                     x1_movq_r_xmm(cb, R_RAX, 0)
-                } else {
-                    // C leaves anything above a small number
-                    match s1_sym_str(a.pool, nd_sym2(a, efn)) {
-                        "i32" => e3(cb, 0x48, 0x63, 0xC0) // movsxd rax, eax
-                        "u32" => e2(cb, 0x89, 0xC0) // mov eax, eax
-                        "i16" => e4(cb, 0x48, 0x0F, 0xBF, 0xC0) // movsx rax, ax
-                        "u16" => e3(cb, 0x0F, 0xB7, 0xC0) // movzx eax, ax
-                        "i8" => e4(cb, 0x48, 0x0F, 0xBE, 0xC0) // movsx rax, al
-                        "u8" | "bool" => e3(cb, 0x0F, 0xB6, 0xC0) // movzx eax, al
-                        _ => 0
-                    }
-                }
+                } else { x1_small_result(g, efn) }
                 if saves { f_keep_all(cb, true) }
                 return 0
             }
@@ -4990,6 +5008,13 @@ trusted fn cg1_emit_fn_code(g: S1Cg, fnd: i64) -> i64 {
     cg1_emit_epilogue(g)
     let fsz = ((g.max_slots * 8) + 31) & (0 - 16)
     patch32(cb, fpos, fsz)
+    if g.on_windows && win_needs_steps(fsz) { // instead of `sub rsp`, a way around to where the steps are
+        bytes_set(cb, fpos - 3, 0xE9)
+        patch32(cb, fpos - 2, bytes_len(cb) - (fpos + 2))
+        win_take_steps(cb, fsz)
+        x1_sub_ri(cb, R_RSP, fsz)
+        patch_rel(cb, x1_jmp(cb), fpos + 4)
+    }
     return 0
 }
 
@@ -5279,7 +5304,11 @@ pub trusted fn s1_cg_new(ast: S1Ast, items: ptr, opt_lvl: i64, is_inc: i64) -> S
         ext_nodes: vec_new(),
         c: CCode { code: [], data: [], zeros: 0, places: Map.new(), problem: "" },
         has_c: false,
+        on_linux: ast.system == "",
         on_freebsd: ast.system == "freebsd",
+        on_windows: ast.system == "windows",
+        words_call: -1,
+        places: [],
         rt_mistake: 0,
         env_syms: [],
         env_known: [],
@@ -5371,7 +5400,7 @@ pub trusted fn s1_cg_new(ast: S1Ast, items: ptr, opt_lvl: i64, is_inc: i64) -> S
 
 pub trusted fn s1_codegen_elf_inc(ast: S1Ast, items: ptr, out_path: str, opt_lvl: i64, is_inc: i64, show_stats: i64) -> i64 {
     let g = s1_cg_new(ast, items, opt_lvl, is_inc)
-    if ast.is_static && vec_len(g.ext_fns) > 0 && !cg1_link_c(g) { return 0 }
+    if ast.is_static && g.on_linux && vec_len(g.ext_fns) > 0 && !cg1_link_c(g) { return 0 }
 
     let cache_path = str_concat(out_path, ".ramacache")
     mut layout_hash = 0
@@ -5393,17 +5422,27 @@ pub trusted fn s1_codegen_elf_inc(ast: S1Ast, items: ptr, out_path: str, opt_lvl
     }
 
     let cb = g.code
-    if g.on_freebsd && ast.is_static && vec_len(g.ext_fns) > 0 { s1_err(ast, nd_line(ast, vec_get(g.ext_nodes, 0)), "unsupported_on_target", "C libraries inside the program (`--static`) do not work on FreeBSD yet"); return 0 }
+    if ast.is_static && !g.on_linux {
+        let system = if g.on_windows { "Windows" } else { "FreeBSD" }
+        for i in 0..vec_len(g.ext_nodes) {
+            let line = nd_line(ast, vec_get(g.ext_nodes, i))
+            if s1_line_file(ast, line).contains("std/os/") { continue }
+            s1_err(ast, line, "unsupported_on_target", f"C libraries inside the program (`--static`) do not work on {system} yet")
+            return 0
+        }
+    }
     // 1. Static ELF64 `_start`
     e2(cb, 0x49, 0xBF)
     let bss_imm_pos = bytes_len(cb)
     eu64(cb, 0)
     x1_store64(cb, R_R15, 80, R_R15)
-    let given = if g.on_freebsd { R_RDI } else { R_RSP } // here are the number of arguments and then the arguments
-    x1_load64(cb, R_RAX, given, 0)
-    x1_store64(cb, R_R15, 0, R_RAX)
-    if g.on_freebsd { x1_lea_disp(cb, R_RAX, given, 8) } else { e4(cb, 0x48, 0x8D, 0x44, 0x24); e1(cb, 8) }
-    x1_store64(cb, R_R15, 8, R_RAX)
+    if !g.on_windows {
+        let given = if g.on_freebsd { R_RDI } else { R_RSP } // here are the number of arguments and then the arguments
+        x1_load64(cb, R_RAX, given, 0)
+        x1_store64(cb, R_R15, 0, R_RAX)
+        if g.on_freebsd { x1_lea_disp(cb, R_RAX, given, 8) } else { e4(cb, 0x48, 0x8D, 0x44, 0x24); e1(cb, 8) }
+        x1_store64(cb, R_R15, 8, R_RAX)
+    }
     if g.on_freebsd && vec_len(g.ext_fns) > 0 {
         // The C library wants to find `__progname` and `environ` in the program
         x1_load64(cb, R_RCX, R_RAX, 0)
@@ -5413,6 +5452,9 @@ pub trusted fn s1_codegen_elf_inc(ast: S1Ast, items: ptr, out_path: str, opt_lvl
         x1_store64(cb, R_R15, BSS_BYTES + 8, R_RAX)
     }
     e4(cb, 0x48, 0x83, 0xE4, 0xF0)
+    let words_at = bytes_len(cb)
+    if g.on_windows { win_words(g) }
+    let words_end = bytes_len(cb)
     mut call_dl = 0
     if g.has_dl != 0 { call_dl = x1_call(cb) }
     let call_main = x1_call(cb)
@@ -5493,6 +5535,7 @@ pub trusted fn s1_codegen_elf_inc(ast: S1Ast, items: ptr, out_path: str, opt_lvl
     if ast.had_err != 0 { return 0 }
 
     // 4. Patch calls, fn_addrs, and rodata string literals
+    if g.words_call >= 0 { for i in words_at..words_end { bytes_set(cb, i, 0x90) } } // nobody asks for the arguments
     patch_rel(cb, call_main, vec_get(g.fn_offs, main_id))
     if call_end != 0 { patch_rel(cb, call_end, vec_get(g.fn_offs, cg1_find_fn(g, s1_intern(ast.pool, "gpu_trace_end")))) }
 
@@ -5514,6 +5557,7 @@ pub trusted fn s1_codegen_elf_inc(ast: S1Ast, items: ptr, out_path: str, opt_lvl
         ai += 1
     }
 
+    if g.on_windows { return pe1_write(g, out_path, bss_imm_pos) }
     if vec_len(g.ext_fns) > 0 && !g.has_c {
         s1_unlink_file(cache_path)
         return elf1_write_dynamic(g, out_path, bss_imm_pos, fn_lens)

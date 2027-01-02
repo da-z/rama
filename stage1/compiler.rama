@@ -35,6 +35,9 @@ use stage1/test_cmd
 use stage1/vector
 use stage1/worker
 
+/// What the name of a program for `target` ends with; "" is this system
+fn s1_program_end(target: str) -> str = if target == "" { OS_PROGRAM_END } else if target.ends_with("windows") { ".exe" } else { "" }
+
 pub trusted fn path_dirname(p: str) -> str {
     let n = str_len(p)
     mut last = 0 - 1
@@ -44,7 +47,7 @@ pub trusted fn path_dirname(p: str) -> str {
         i += 1
     }
     if last < 0 { return "." }
-    if last == 0 { return "/" }
+    if last == 0 || last == 2 && p[1] == ':' { return str_slice(p, 0, last + 1) } // `/`, or `C:/` on Windows
     return str_slice(p, 0, last)
 }
 
@@ -475,7 +478,7 @@ trusted fn is_expression(code: str) -> bool {
 
 // Writes the code of `rama -e CODE` to a file and returns its path
 fn eval_file(code: str) -> str {
-    let path = f"/tmp/rama_eval_{clock_ns()}.rama"
+    let path = f"{os_temporary()}/rama_eval_{clock_ns()}.rama"
     let show = r#"if result is_a str { println(result) } else if result is_a json.Data { println(json.write(result)) } else { eprintln("this value has no text form") }"#
     let text = if is_expression(code.trim()) { f"use ext/json@0.1.0 as json\nlet result = ({code})\n{show}\n" } else { f"{code}\n" }
     write_file(path, Vec<u8>.from_str(text)) else { } // then the compiler says that it cannot read the file
@@ -497,7 +500,7 @@ trusted fn main(args: Vec<str>) -> i64 {
         return 0
     }
     if str_eq(cmd, "doc") { return s1_cmd_doc(args) }
-    if str_eq(cmd, "lsp") { return s1_cmd_lsp() }
+    if str_eq(cmd, "lsp") { return s1_cmd_lsp(args) }
     if str_eq(cmd, "fmt") {
         mut chk = 0
         let paths = vec_new()
@@ -639,7 +642,7 @@ trusted fn main(args: Vec<str>) -> i64 {
     if input_path == "" {
         let project = find_project() else { return 2 }
         input_path = project.main_file() else { return 2 }
-        if is_build != 0 && out_path == "" { out_path = if target == "worker" { "worker" } else { project.program() } }
+        if is_build != 0 && out_path == "" { out_path = if target == "worker" { "worker" } else { f"{project.program()}{s1_program_end(target)}" } }
     }
     if is_profile != 0 && out_path != "" && !out_path.ends_with(".html") && !out_path.ends_with(".json") && !out_path.ends_with(".sums") { // the last one is for `profile_compare`
         eprintln(f"error: a report is a page or data, so its name ends with .html or .json: {out_path}")
@@ -650,7 +653,7 @@ trusted fn main(args: Vec<str>) -> i64 {
         let options = ["--rate", f"{watch.rate}", if opt_lvl == 0 { "-O0" } else { "-O2" }]
         return profile_compare(against, input_path, options, args[arg_start..])
     }
-    if out_path == "" && is_profile == 0 { out_path = if target == "worker" { "worker" } else { "a.out" } }
+    if out_path == "" && is_profile == 0 { out_path = if target == "worker" { "worker" } else if s1_program_end(target) != "" { "a.exe" } else { "a.out" } }
 
     if is_profile != 0 && OS_NAME != "linux" {
         eprintln(f"error[unsupported_on_target]: `rama profile` measures only on Linux so far, not on {OS_NAME}")
@@ -678,6 +681,7 @@ trusted fn main(args: Vec<str>) -> i64 {
     match target {
         "wasm" | "wasm32" | "worker" => ast.system = "wasi"
         "x86_64-freebsd" | "freebsd" => ast.system = "freebsd"
+        "x86_64-windows" | "windows" => ast.system = "windows"
         "" => {} // that of this machine
         _ => ast.system = ""
     }
@@ -715,7 +719,7 @@ trusted fn main(args: Vec<str>) -> i64 {
         print(int_to_str(load64(pstats, 16)))
         println(" hole(s)")
     } else if is_build != 0 {
-        if target != "" && target != "x86_64-linux" && ast.system != "freebsd" {
+        if target != "" && target != "x86_64-linux" && ast.system != "freebsd" && ast.system != "windows" {
             if target == "worker" {
                 out_path = s1_worker_folder(out_path, input_path)
                 if out_path == "" { return 1 }
@@ -726,14 +730,14 @@ trusted fn main(args: Vec<str>) -> i64 {
         }
     } else if is_run != 0 {
         let pid_s = int_to_str(os_process_id())
-        let tmp_bin = str_concat3("/tmp", f"/rama_s1_run_{pid_s}_", str_concat(int_to_str(clock_ns() & 1048575), ".bin"))
+        let tmp_bin = str_concat3(os_temporary(), f"/rama_s1_run_{pid_s}_", str_concat(int_to_str(clock_ns() & 1048575), ".bin"))
         if s1_codegen_elf(ast, items, tmp_bin, opt_lvl) == 0 { return 1 }
         chmod_exec(tmp_bin)
         rc = s1_exec_args(tmp_bin, args[arg_start..], false)
         remove_file(tmp_bin)
     } else if is_profile != 0 {
         let pid_s = int_to_str(os_process_id())
-        let tmp_bin = str_concat3("/tmp", f"/rama_s1_prof_{pid_s}_", str_concat(int_to_str(clock_ns() & 1048575), ".bin"))
+        let tmp_bin = str_concat3(os_temporary(), f"/rama_s1_prof_{pid_s}_", str_concat(int_to_str(clock_ns() & 1048575), ".bin"))
         if s1_codegen_elf(ast, items, tmp_bin, opt_lvl) == 0 { return 1 }
         chmod_exec(tmp_bin)
         rc = s1_profile(ast, input_path, tmp_bin, args[arg_start..], watch, out_path)

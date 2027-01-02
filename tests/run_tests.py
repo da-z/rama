@@ -5546,7 +5546,7 @@ def run_freebsd_tests(s1_bin, td):
             if not path.endswith(".rama"): continue
             os.makedirs(os.path.join(folder, "src", os.path.dirname(path)), exist_ok=True)
             shutil.copy(os.path.join(RAMA_DIR, path), os.path.join(folder, "src", path))
-        r = there("rm -rf rama-test && mkdir rama-test && tar xzf - -C rama-test", subprocess.run(["tar", "czf", "-", "-C", folder, "."], capture_output=True).stdout)
+        r = there("rm -rf rama-test && mkdir rama-test && tar xzf - -C rama-test", subprocess.run(["tar", "czf", "-", "--exclude=sys_*", "-C", folder, "."], capture_output=True).stdout)
         assert r.returncode == 0, r.stderr
         r = there("cd rama-test/src && RAMA_HOME=$PWD ../compiler build -O2 stage1/compiler.rama -o ../again 2>/dev/null; cmp ../compiler ../again")
         assert r.returncode == 0, f"the compiler that FreeBSD builds is another: {r.stdout}"
@@ -5556,6 +5556,208 @@ def run_freebsd_tests(s1_bin, td):
             assert r.returncode == want.returncode and norm(r.stdout.decode()) == norm(want.stdout + want.stderr), f"{name}: {r.returncode} {r.stdout.decode()[-600:]}"
         there("rm -rf rama-test")
     ok(f"FreeBSD: the compiler and {len(here)} programs build" + (", run there as on Linux, and the compiler builds itself there, byte for byte" if machine else " (not run: no RAMA_TEST_FREEBSD)"))
+
+def run_bits_and_line_ends_tests(s1_bin, td):
+    """`~x`, and files that Git for Windows gave other line ends."""
+    path, env = os.path.join(td, "bits.rama"), dict(os.environ, RAMA_HOME=RAMA_DIR)
+    text = ('const LOW = ~7\n\nstruct P { bits: i64 }\n\nfn clear(x: i64) -> i64 = x & ~7\n\nfn flip(x: u8) -> i64 = ~x\n\n'
+            'fn main() {\n    let p = P { bits: 6 }\n    println(f"{~7} {clear(21844)} {flip(5)} {LOW} {~p.bits} {~(1 | 4)} {~clear(9) + 1} {~~3} {-~3} {~-3}")\n'
+            '    let raw = """\n        one\n        two\n        """\n    println(f"{raw.len()}")\n}\n')
+    for end in ("\n", "\r\n"):
+        with open(path, "w", newline="") as f: f.write(text.replace("\n", end))
+        for level in ("-O0", "-O2"):
+            r = run([s1_bin, "run", level, path], cwd=RAMA_DIR, env=env)
+            assert r.stdout == "-8 21840 -6 -8 -7 -6 -8 3 4 2\n7\n", r.stdout + r.stderr
+        r = run([s1_bin, "fmt", "--check", path], cwd=RAMA_DIR, env=env)
+        assert r.returncode == 0, r.stderr
+        assert run([s1_bin, "fmt", path], cwd=RAMA_DIR, env=env).returncode == 0 and open(path, newline="").read() == text.replace("\n", end)
+    with open(path, "w", newline="") as f: f.write("fn main() {\r\n  println(\"a\")\r\n}\r\n")
+    assert run([s1_bin, "fmt", "--check", path], cwd=RAMA_DIR, env=env).returncode == 1
+    ok("~x flips all bits, and lines may end with CRLF")
+
+WINDOWS_SYSTEM = r"""use std/sys
+use std/sync
+
+trusted fn open_one(_n: i64) -> i64 { let s = os_socket(true); return if s < 0 { s } else { os_close(s) } }
+
+fn text(path: str) -> str { let t = read_file(path); return if t is_a FileError { t.message() } else { t.to_str() } }
+
+trusted fn main() {
+    let first: Vec<Task<i64>> = []
+    for _ in 0..4 { first.push(Task.spawn(open_one, 0)) }
+    for t in first { println(f"socket {t.join()}") }
+    os_make_folder("sys_sub", 493)
+    os_make_folder("sys_sub/inner", 493)
+    write_file("sys_sub/f.txt", "linked".to_bytes()) else { }
+    write_file("sys_sub/inner/g.txt", "deep".to_bytes()) else { }
+    println(f"link {os_make_link("sys_sub/f.txt", "sys_l1")} {os_make_link("inner", "sys_sub/l2")} {text("sys_l1")} {text("sys_sub/l2/g.txt")}")
+    write_file("sys_old", "old".to_bytes()) else { }
+    write_file("sys_new", "new".to_bytes()) else { }
+    let (old, b) = (os_open("sys_old", OS_READ, 0), #alloc(64))
+    println(f"rename {os_rename("sys_new", "sys_old")} {text("sys_old")} {file_exists("sys_new")} {os_read(old, b, 3)} {#load8(b, 0)} {os_close(old)}")
+    let log = os_open("sys_log", OS_WRITE | OS_APPEND | OS_CREATE, 438)
+    println(f"lock {os_lock(log, false)} {os_close(log)}")
+    let folder = os_open("sys_sub", OS_READ, 0)
+    println(f"folder {os_read(folder, b, 8)} {os_close(folder)}")
+    mut far = "sys_sub"
+    let folders = [far]
+    for _ in 0..5 {
+        far = f"{far}/a_rather_long_name_for_a_folder_as_build_tools_like_to_make_them"
+        folders.push(far)
+        os_make_folder(far, 493)
+    }
+    let at = f"{far}/x.txt"
+    write_file(at, "far away".to_bytes()) else { }
+    println(f"far {at.len()} {text(at)} {os_remove(at)}")
+    for i in 0..5 { os_remove_folder(folders[5 - i]) }
+    println(f"{file_exists(folders[1])}")
+    let (pair, watcher) = (os_socket_pair(b), os_watcher())
+    let (one, two) = (#load32(b, 0), #load32(b, 4))
+    #store64(b, 8, 0)
+    #store64(b, 16, 50000)
+    println(f"time {pair} {os_socket_set(one, OS_READ_TIME, b + 8, 16)} {os_read(one, b, 8)}")
+    os_watch(watcher, OS_WATCH_ADD, one, OS_CAN_READ, b)
+    os_write(two, "hello", 5)
+    println(f"event {os_watch_wait(watcher, b, 1, 1000)} {os_event_kind(b, 0)} {os_read(one, b, 8)}")
+    println(f"end {os_close(two)} {os_close(one)} {os_close(watcher)}")
+    for name in ["sys_sub/l2", "sys_l1"] { os_remove(name) }
+    os_remove_folder("sys_sub/l2") // a link to a folder is one itself in Windows
+}
+"""
+
+# Programs for Windows alone, and what they print there
+WINDOWS_ONLY = {"scripts": (r"""use std/process as process
+use std/sys
+
+extern "ws2_32.dll" { fn shutdown(socket: i64, how: i64) -> i32 }
+
+trusted fn main() {
+    write_file("some.cmd", "@echo got %1 %2\r\n".to_bytes()) else { }
+    let me = process.find("scripts")
+    let script = f"{me[..me.len() - "scripts.exe".len()]}some.cmd"
+    println(process.run(script, ["a b", "c-d!"], 1000).printed.to_str().trim())
+    for bad in ["x\"&echo INJECTED&\"", "%PATH%", "a&b"] { println(f"{process.run(script, [bad], 1000).code} {process.run(f"{script}. ", [bad], 1000).code}") }
+    let shell = f"{env_get("SystemRoot")}/System32/cmd.exe"
+    for code in ["0", "3", "256", "65536", "-1", "-1073741819"] { println(f"{code}: {process.run(shell, ["/c", f"exit {code}"], 1000).code}") }
+    println(f"{exec_status(shell, "/c", "echo hi", "")} {exec_capture(shell, "/c", "echo %SystemRoot%", "").trim().len() > 5}")
+    let (b, watcher) = (#alloc(64), os_watcher())
+    os_socket_pair(b)
+    let (one, two) = (#load32(b, 0), #load32(b, 4))
+    os_watch(watcher, OS_WATCH_ADD, one, OS_CAN_READ, b)
+    os_write(two, "hello", 5)
+    shutdown(two & 0x3fffffff, 1)
+    for _ in 0..2 { println(f"{os_watch_wait(watcher, b, 1, 1000)} {os_event_kind(b, 0) == OS_CAN_READ} {os_read(one, b, 8)}") }
+}
+""", 'got "a b" "c-d!"\n127 127\n127 127\n127 127\n0: 0\n3: 3\n256: 255\n65536: 255\n-1: 255\n-1073741819: 139\n0 true\n1 true 5\n1 true 0\n')}
+
+def run_windows_tests(s1_bin, td):
+    """`--target x86_64-windows`. The programs also run and must do what they do here, in Wine with `RAMA_TEST_WINE=FOLDER` (for its files),
+    or on a real machine with `RAMA_TEST_WINDOWS="ssh user@host"`."""
+    from fuzz_floats import Maker as Floats
+    from fuzz_safety import Maker as Safe
+    env = dict(os.environ, RAMA_HOME=RAMA_DIR)
+    build = lambda path, out, *more: run([s1_bin, "build", *(more or ["-O2"]), "--allow-unformatted", path, "-o", out], cwd=RAMA_DIR, env=env)
+    folder = os.path.join(td, "windows")
+    os.makedirs(folder)
+    ways = {
+        "words": "use std/process as process\nuse std/sys\n\nfn deep(n: i64) -> i64 = if n == -1 { 0 } else { deep(n + 1) + 1 }\n\ntrusted fn touch() -> i64 = #load64(16, 0)\n\n"
+                 "fn main(args: Vec<str>) {\n    let first = if args.is_empty() { \"\" } else { args[0] }\n"
+                 "    if first == \"deep\" { println(f\"{deep(0)}\") }\n    if first == \"zero\" { println(f\"{7 / (args.len() - 1)}\") }\n    if first == \"touch\" { println(f\"{touch()}\") }\n"
+                 "    if first == \"say\" { for a in args { println(f\"<{a}>\") } }\n    if first == \"end\" { exit_proc(7) }\n    if first != \"\" { return }\n"
+                 "    let me = process.find(\"words\")\n    for a in [\"deep\", \"zero\", \"touch\", \"end\", \"fine\"] { println(f\"{a} {process.run(me, [a], 1000).code}\") }\n"
+                 "    println(process.run(me, [\"say\", \"a b\", \"\", \"q\\\"uo\\\\te\\\\\", \"ü€\", \"\\\\\\\\\", \"x\\\\\\\"y\", \"*\"], 1000).printed.to_str())\n"
+                 "    println(f\"{process.run(\"no such program\", [], 10).code}\")\n}\n",
+        "files": "use std/sys\n\nfn main() {\n    let path = \"grüße 1.tmp\"\n    write_file(path, \"one\\ntwo ü\".to_bytes()) else { println(\"no\"); return }\n"
+                 "    let back = read_file(path) else { println(\"no\"); return }\n    println(back.to_str())\n"
+                 "    let names = list_dir(\".\") else { println(\"no\"); return }\n    println(f\"{names.contains_name(path)}\")\n    remove_file(path)\n"
+                 "    for p in [path, \"nowhere/x\"] { let gone = read_file(p); println(if gone is_a FileError { gone.message() } else { \"still there\" }) }\n"
+                 "    println(f\"{sys_tcp_connect(127, 0, 0, 1, 1, 2)}\")\n}\n\nimpl Vec<str> {\n    fn contains_name(self, name: str) -> bool {\n        for n in self { if n == name { return true } }\n        return false\n    }\n}\n",
+        "calls": 'use std/sync\n\nextern "libm.so.6" {\n    fn hypot(x: f64, y: f64) -> f64\n    fn ldexp(x: f64, n: i32) -> f64\n    fn frexp(x: f64, n: ptr) -> f64\n}\n\nextern "libc.so.6" {\n    fn abs(n: i32) -> i32\n'
+                 '    fn strtoul(s: str, end: ptr, base: i32) -> u32\n    fn memcmp(a: str, b: str, n: i64) -> i32\n    fn strtod(s: str, end: ptr) -> f64\n}\n\n'
+                 'trusted fn down(n: i64) -> i64 = if n == 0 { to_i64(hypot(3.0, 4.0)) } else { down(n - 1) + n % 2 }\n\n'
+                 'trusted fn main() {\n    let n = alloc(8)\n    store64(n, 0, 0)\n    println(f"{hypot(3.0, 4.0)} {ldexp(0.75, 5)} {frexp(40.0, n)} {load32(n, 0)} {abs(-5)} {memcmp("a", "b", 1) < 0}")\n'
+                 '    println(f"{strtoul("4000000000", 0, 10)} {strtod("2.5", 0)} {Task.spawn(down, 60000).join()}")\n}\n',
+    }
+    ways["system"] = WINDOWS_SYSTEM
+    programs = {name: (text, ["-O2"]) for name, text in [*ways.items(), *((n, t) for n, (t, _want) in WINDOWS_ONLY.items())]}
+    for n in range(24):
+        programs[f"safe{n}"] = (Safe(n).program(n % 4 == 3), [f"-O{n % 2 * 2}"])
+        programs[f"floats{n}"] = (Floats(n, n % 3 == 0).program(), [f"-O{n % 2 * 2}"])
+    paths = {"compiler": (os.path.join(RAMA_DIR, "stage1/compiler.rama"), ["-O2"])}
+    for name in sorted(os.listdir(os.path.join(RAMA_DIR, "tests"))):
+        path = os.path.join(RAMA_DIR, "tests", name)
+        # `test_intrinsics` calls Linux itself, and the SQL test needs SQLite
+        if name.startswith("test_") and name.endswith(".rama") and "fn main(" in open(path).read() and name not in ("test_gpu_homoiconic.rama", "test_intrinsics.rama", "test_sql_tx.rama", "test_polyglot_dsl.rama"): paths[name[:-5]] = (path, ["-O2"])
+    for name, (text, level) in programs.items():
+        paths[name] = (os.path.join(folder, name + ".rama"), level)
+        with open(paths[name][0], "w") as f: f.write(text)
+    here = {}
+    for name, (path, level) in paths.items():
+        if name != "compiler" and name not in WINDOWS_ONLY:
+            r = build(path, os.path.join(folder, name), *level)
+            if r.returncode != 0:
+                assert name.startswith("safe"), f"{name}: {r.stderr}" # the compiler finds some mistakes of random programs
+                continue
+            here[name] = run([os.path.join(folder, name)], cwd=folder, timeout=60, env=dict(env, PATH=folder))
+        r = build(path, os.path.join(folder, name + ".exe"), *level, "--target", "x86_64-windows")
+        assert r.returncode == 0, name + r.stderr
+        with open(os.path.join(folder, name + ".exe"), "rb") as f: data = f.read(1024)
+        assert data[:2] == b"MZ" and data[64:70] == b"PE\0\0\x64\x86", f"{name} is no program for Windows"
+    with open(os.path.join(td, "hi.rama"), "w") as f: f.write('fn main() {\n    println("Hello, world!")\n}\n')
+    assert build(os.path.join(td, "hi.rama"), os.path.join(td, "hi.exe"), "-O2", "--target", "windows").returncode == 0
+    size = os.path.getsize(os.path.join(td, "hi.exe"))
+    assert size <= 5632, size
+    for more, want in ((["run", "--target", "windows"], "works with `rama build`"), (["build", "--static", "--target", "windows"], "(`--static`)")):
+        out = ["-o", os.path.join(td, "no")] if more[0] == "build" else []
+        r = run([s1_bin, more[0], *more[1:], "tests/test_sql_tx.rama", *out], cwd=RAMA_DIR, env=env)
+        assert r.returncode != 0 and want in r.stderr, r.stderr
+
+    machine, prefix = os.environ.get("RAMA_TEST_WINDOWS", "").split(), os.environ.get("RAMA_TEST_WINE", "")
+    if not machine and not prefix:
+        ok(f"Windows: the compiler and {len(here)} programs build; Hello world has {size:,} bytes (not run: no RAMA_TEST_WINE or RAMA_TEST_WINDOWS)")
+        return
+    for path in run(["git", "ls-files", "-co", "--exclude-standard", "spec", "std", "stage1", "ext", "apps", "tests", "project.rama"], cwd=RAMA_DIR).stdout.split():
+        if not path.endswith(".rama") or not os.path.isfile(os.path.join(RAMA_DIR, path)): continue
+        os.makedirs(os.path.join(folder, "src", os.path.dirname(path)), exist_ok=True)
+        shutil.copy(os.path.join(RAMA_DIR, path), os.path.join(folder, "src", path))
+    if machine:
+        command = lambda text: subprocess.run([*machine, text], stdin=subprocess.DEVNULL, capture_output=True, timeout=900)
+        command("rmdir /s /q rama-test 2>nul & mkdir rama-test")
+        r = subprocess.run([*machine, "tar xzf - -C rama-test"], input=subprocess.run(["tar", "czf", "-", "--exclude=sys_*", "-C", folder, "."], capture_output=True).stdout, capture_output=True, timeout=900)
+        assert r.returncode == 0, r.stderr
+        there = lambda name, args="", at=".": command(f"set PATH=%CD%\\rama-test;%PATH%&& set RAMA_HOME=%CD%\\rama-test\\src&& cd rama-test/{at} && {name}.exe {args}")
+    else:
+        wine = dict(os.environ, WINEPREFIX=prefix, WINEDEBUG="-all", DISPLAY="", WAYLAND_DISPLAY="", WINEDLLOVERRIDES="mscoree,mshtml,winedbg.exe=", WINEPATH=f"Z:{folder}".replace("/", "\\"), RAMA_HOME=f"Z:{folder}/src")
+        there = lambda name, args="", at=".": subprocess.run(["wine", os.path.join(folder, name + ".exe"), *args.split()], cwd=os.path.join(folder, at), env=wine, stdin=subprocess.DEVNULL, capture_output=True, timeout=300)
+    r = there("compiler", "build -O2 stage1/compiler.rama -o ../again.exe", "src")
+    assert r.returncode == 0, r.stderr.decode()[-900:]
+    again = command("cd rama-test && fc /b compiler.exe again.exe >nul").returncode == 0 if machine else open(os.path.join(folder, "compiler.exe"), "rb").read() == open(os.path.join(folder, "again.exe"), "rb").read()
+    assert again, "the compiler that Windows builds is another"
+    norm = lambda s: re.sub(r"\d+\.?\d* ?(ns|us|ms|s|MB|KB|µs)\b", "T", s)
+    numbers = lambda s: [l if not l.lstrip("-").isdigit() or (int(l) >> 52) & 2047 != 2047 or not int(l) & ((1 << 52) - 1) else "nan" for l in s.split()]
+    for name, want in here.items():
+        r = there(name)
+        code = want.returncode if want.returncode >= 0 else 128 - want.returncode
+        got = norm(r.stdout.decode())
+        # Wine gives another number to calls that go too deep, and does not replace an open file
+        if not machine: got = got.replace("deep 1\n", "deep 139\n").replace("rename -13 old true", "rename 0 new false")
+        assert numbers(got) == numbers(norm(want.stdout)) and (r.returncode == code or code in (136, 139)), f"{name}: {r.returncode} {code}\n{got[-600:]}\n--- here:\n{want.stdout[-600:]}\n{r.stderr.decode()[-300:]}"
+    for name, (_text, want) in WINDOWS_ONLY.items():
+        r = there(name)
+        assert r.stdout.decode().replace("\r", "") == want, r.stdout.decode() + r.stderr.decode()
+    with open(os.path.join(folder, "some_test.rama"), "w") as f:
+        f.write('fn twice(n: i64) -> i64 = n * 2\n\ntest "fine" { assert_eq(twice(4), 8) }\n\ntest "wrong" { assert_eq(twice(4), 9) }\n\ntest "index" {\n    let v = [1, 2]\n    println("in the test")\n    assert(v[twice(1)] == 0)\n}\n\n'
+                'fuzz "small" (a: i64, b: i64) { assert(a < 1000 || b < 77) }\n\nfuzz "always" (a: i64) { assert(twice(a) % 2 == 0) }\n\ntest "last" { assert(true) }\n')
+    if machine: subprocess.run([*machine, "tar xzf - -C rama-test"], input=subprocess.run(["tar", "czf", "-", "-C", folder, "some_test.rama"], capture_output=True).stdout, capture_output=True, timeout=60)
+    want = run([s1_bin, "test", "some_test.rama"], cwd=folder, env=env)
+    r = there("compiler", "test some_test.rama")
+    assert (r.returncode, norm(r.stdout.decode())) == (want.returncode, norm(want.stdout)) and "3 passed, 3 failed" in want.stdout, r.stdout.decode() + r.stderr.decode()
+    if not machine:
+        with open(os.path.join(td, "rama-wine"), "w") as f: f.write(f'#!/bin/sh\nexec wine "{folder}/compiler.exe" "$@"\n')
+        os.chmod(os.path.join(td, "rama-wine"), 0o755)
+        r = run([sys.executable, "-B", "-I", os.path.join(RAMA_DIR, "tests/lsp_questions.py"), os.path.join(td, "rama-wine")], env={**wine, "RAMA_TEST_WINE": prefix}, timeout=300)
+        assert r.returncode == 0, r.stderr[-1500:]
+    ok(f"Windows: the compiler and {len(here)} programs run {'there' if machine else 'in Wine'} as on Linux, the compiler builds itself there, byte for byte, and Hello world has {size:,} bytes")
 
 def run_wasm_tests(s1_bin, td):
     """Programs must do the same on WebAssembly as on x86-64, and a web service must work as a Cloudflare Worker."""
@@ -7367,6 +7569,8 @@ def main():
         run_memory_tests(s1_bin, td)
         run_wasm_tests(s1_bin, td)
         run_freebsd_tests(s1_bin, td)
+        run_windows_tests(s1_bin, td)
+        run_bits_and_line_ends_tests(s1_bin, td)
         run_c_border_tests(s1_bin, td)
         run_unsupported_target_tests(s1_bin, td)
         run_riscv_execution_tests(s1_bin, td)

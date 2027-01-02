@@ -36,6 +36,7 @@ pub const OS_NOT_OWNER = -1
 pub const OS_NOT_THERE = -2
 pub const OS_NO_RIGHT = -13
 pub const OS_NO_FOLDER = -20 // a part of the path is something else
+pub const OS_IS_FOLDER = -21
 pub const OS_RUNNING = -26 // the program in this file runs
 pub const OS_DISK_FULL = -28
 pub const OS_READ_ONLY = -30
@@ -45,7 +46,7 @@ pub fn os_why(code: i64) -> str {
     if code == OS_NOT_THERE { return "there is no such file or folder" }
     if code == OS_NO_RIGHT || code == OS_NOT_OWNER { return "the system does not allow it" }
     if code == OS_NO_FOLDER { return "a part of the path is no folder" }
-    if code == -21 { return "it is a folder" }
+    if code == OS_IS_FOLDER { return "it is a folder" }
     if code == OS_RUNNING { return "it is a program that runs" }
     if code == OS_DISK_FULL || code == -122 { return "there is no space left" }
     if code == OS_READ_ONLY { return "it can only be read" }
@@ -66,6 +67,9 @@ pub trusted fn os_open_in(folder: i64, path: str, how: i64, mode: i64) -> i64 = 
 pub trusted fn os_read(file: i64, to: ptr, most: i64) -> i64 = #syscall3(0, file, to, most)
 
 pub trusted fn os_write(file: i64, from: ptr, n: i64) -> i64 = #syscall3(1, file, from, n)
+
+/// `os_write` for the files 1 and 2 that a program starts with
+pub trusted fn os_print(file: i64, from: ptr, n: i64) -> i64 = #syscall3(1, file, from, n)
 
 pub trusted fn os_write_at(file: i64, from: ptr, n: i64, at: i64) -> i64 = #syscall4(18, file, from, n, at)
 
@@ -156,11 +160,24 @@ pub trusted fn os_path_of(file: i64, out: ptr, most: i64) -> i64 = #syscall3(89,
 /// Opens a file or folder only to ask for its path; that needs no permission to read it
 pub const OS_ONLY_PATH = 2097152
 
+/// Is this a path from the root of the files, and not from the current folder?
+pub fn os_is_full_path(path: str) -> bool = path.starts_with("/")
+
+/// The folder for files that are soon gone
+pub fn os_temporary() -> str = "/tmp"
+
+/// What is between the folders in `PATH`, and what the names of programs end with
+pub const OS_BETWEEN_PATHS = ':'
+pub const OS_PROGRAM_END = ""
+
 // --- This process ---
 
 /// Setting `i` of the environment, such as `HOME=/home/ann`, or 0 after the last one. The system puts them behind the
 /// words of the command line.
 pub trusted fn os_setting(i: i64) -> ptr = #argv(#argc() + 1 + i)
+
+/// In the names of settings
+pub fn os_is_same_letter(a: i64, b: i64) -> bool = a == b
 
 /// Ends the program with all its tasks
 pub trusted fn os_exit(code: i64) -> i64 = #syscall1(231, code)
@@ -192,6 +209,20 @@ pub trusted fn os_silence(number: i64) -> i64 {
 
 /// A copy of this process, which goes on from here too. The copy gets 0, and this process the number of the copy.
 pub trusted fn os_copy() -> i64 = #syscall0(57)
+
+/// The same for a program that always goes the same way, such as the tests of a file, and for systems that cannot copy a process:
+/// there, the program starts again and goes the same way up to here, without printing. Use `os_take_shared` first.
+pub trusted fn os_copy_again() -> i64 = os_copy()
+
+/// `os_wait` for a process of `os_copy_again`
+pub trusted fn os_wait_again(pid: i64, out: ptr) -> i64 = os_wait(pid, out)
+
+/// Can a process start as a copy of this one? Otherwise `os_copy` fails, and there is `os_start_partner`.
+pub const OS_CAN_COPY = true
+
+/// Starts this program once more, for systems without `os_copy`. The new process reads from `input`, and `os_take_shared` and
+/// `os_new_turn` give it what the same calls gave this one. `argv` is as in `os_start`.
+pub trusted fn os_start_partner(argv: ptr, input: i64) -> i64 = -38
 
 /// Starts the program in the file `path`. `argv` and `envp` are lists of texts that end with 0. The new program gets the files
 /// `input`, `printed`, and `errors` as its first three. The other open files are closed in it, unless `keep_files`. Returns its
@@ -252,6 +283,9 @@ pub trusted fn os_pipe(out: ptr) -> i64 = #syscall2(293, out, OS_PRIVATE)
 pub trusted fn os_memory_file() -> i64 = #syscall2(319, "rama", 1)
 
 pub const OS_TURN_BYTES = 32
+
+/// Something for `os_take_turn`
+pub trusted fn os_new_turn() -> i64 = os_memory_file()
 
 /// Waits until no other process has a turn with this file. A turn lasts until `os_end_turn` or the end of the process, and
 /// processes started with `os_copy` have turns of their own, other than with `os_lock`. `scratch` has `OS_TURN_BYTES`.

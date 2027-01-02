@@ -1,0 +1,254 @@
+//! Programs for Windows on x86-64: calls of its functions, which take their values in other registers than everywhere else,
+//! tasks, and the file format of `.exe`.
+
+use stage1/codegen
+use stage1/output
+use stage1/parse
+use stage1/systems
+
+/// Loads the address of the function `index` of `ext_fns` into r11 and calls it. Windows wants 32 bytes of room on the stack.
+trusted fn win_call_place(g: S1Cg, index: i64) {
+    mut place = 0
+    while place < g.places.len() && g.places[place] != index { place += 1 }
+    if place == g.places.len() { g.places.push(index) }
+    x1_sub_ri(g.code, R_RSP, 32)
+    x1_load64(g.code, R_R11, R_R15, 80)
+    x1_load64(g.code, R_R11, R_R11, -8 - place * 8)
+    e3(g.code, 0x41, 0xFF, 0xD3) // call r11
+}
+
+trusted fn win_open_stack(cb: ptr) {
+    x1_push(cb, R_RBX)
+    x1_mov_rr(cb, R_RBX, R_RSP)
+    e4(cb, 0x48, 0x83, 0xE4, 0xF0) // and rsp, -16
+}
+
+trusted fn win_close_stack(cb: ptr) {
+    x1_mov_rr(cb, R_RSP, R_RBX)
+    x1_pop(cb, R_RBX)
+}
+
+/// Calls a function of Windows that the compiler itself needs; the values are in their registers.
+trusted fn win_run(g: S1Cg, library: str, name: str) {
+    win_open_stack(g.code)
+    win_call_place(g, cg1_import(g, library, name))
+    win_close_stack(g.code)
+}
+
+/// What the allocator and the end of a program ask of the system, with the values where Linux wants them
+pub trusted fn win_system(g: S1Cg, number: i64) {
+    let cb = g.code
+    if number == 231 {
+        x1_mov_rr(cb, R_RCX, R_RDI)
+        win_run(g, "kernel32.dll", "ExitProcess")
+        return
+    }
+    let is_new = number == 9 // otherwise, memory that has an address becomes usable
+    if is_new { x1_mov_ri(cb, R_RCX, 0) } else { x1_mov_rr(cb, R_RCX, R_RDI) }
+    x1_mov_rr(cb, R_RDX, R_RSI)
+    x1_mov_ri(cb, R_R8, if is_new { 0x2000 } else { 0x1000 })
+    x1_mov_ri(cb, R_R9, if is_new { 1 } else { 4 })
+    win_run(g, "kernel32.dll", "VirtualAlloc")
+    x1_test_rr(cb, R_RAX, R_RAX)
+    if is_new {
+        let j_fine = x1_jcc(cb, 0x85)
+        x1_mov_ri(cb, R_RAX, -12)
+        patch_rel(cb, j_fine, bytes_len(cb))
+    } else {
+        e3(cb, 0x0F, 0x94, 0xC0) // sete al
+        e3(cb, 0x0F, 0xB6, 0xC0) // movzx eax, al
+    }
+}
+
+/// Puts the number and the place of the arguments where `#argc` and `#argv` look for them. The caller leaves it out when
+/// nothing in the program does.
+pub trusted fn win_words(g: S1Cg) {
+    let cb = g.code
+    g.words_call = x1_call(cb)
+    x1_load64(cb, R_RCX, R_RAX, 0)
+    x1_store64(cb, R_R15, 0, R_RCX)
+    x1_add_ri(cb, R_RAX, 8)
+    x1_store64(cb, R_R15, 8, R_RAX)
+}
+
+/// The call `nd` of the outside function `efn`: the first four values in registers by their place, the others on the stack
+pub trusted fn win_call(g: S1Cg, nd: i64, efn: i64, index: i64) -> i64 {
+    let (a, cb) = (g.ast, g.code)
+    let n = nd_klen(a, nd)
+    let regs = [R_RCX, R_RDX, R_R8, R_R9]
+    for i in 0..n {
+        cg1_expr(g, nd_kid(a, nd, i))
+        x1_push_rax(cb)
+    }
+    win_open_stack(cb)
+    if n > 4 {
+        if n % 2 == 1 { x1_sub_ri(cb, R_RSP, 8) }
+        for i in 0..n - 4 {
+            x1_load64(cb, R_RAX, R_RBX, 8 + i * 8)
+            x1_push_rax(cb)
+        }
+    }
+    for i in 0..min(n, 4) {
+        x1_load64(cb, regs[i], R_RBX, 8 + (n - 1 - i) * 8)
+        if i < nd_klen(a, efn) && nd_sym2(a, nd_kid(a, efn, i)) == g.sym_f64 { x1_movq_xmm_r(cb, i, regs[i]) }
+    }
+    win_call_place(g, index)
+    win_close_stack(cb)
+    if n > 0 { x1_add_ri(cb, R_RSP, n * 8) }
+    if nd_sym2(a, efn) == g.sym_f64 { x1_movq_r_xmm(cb, R_RAX, 0) } else { x1_small_result(g, efn) }
+    return 0
+}
+
+// The stack grows when a program touches the next page below, and only then. So a function that wants more than a page at once
+// touches each page on the way.
+pub fn win_needs_steps(frame: i64) -> bool = frame > 4000
+
+pub trusted fn win_take_steps(cb: ptr, frame: i64) {
+    for i in 1..frame / 4096 + 1 { e3(cb, 0x85, 0x84, 0x24); eu32(cb, -4096 * i) } // test [rsp - 4096 * i], eax
+}
+
+/// Starts a task: rdi = function, rsi = its argument, rdx = the task's header. Windows makes the stack.
+pub trusted fn win_spawn(g: S1Cg) {
+    let cb = g.code
+    x1_store64(cb, R_RDX, -16, R_RDI)
+    x1_store64(cb, R_RDX, -8, R_RSI)
+    win_open_stack(cb)
+    x1_mov_rr(cb, R_R9, R_RDX)
+    x1_mov_ri(cb, R_RAX, 0)
+    x1_push(cb, R_RAX) // where the number of the task would go
+    x1_mov_ri(cb, R_RAX, 0x10000)
+    x1_push(cb, R_RAX) // the size is how far the stack may grow
+    x1_mov_ri(cb, R_RCX, 0)
+    x1_mov_ri(cb, R_RDX, STACK)
+    let start_ref = x1_lea_rip(cb, R_R8)
+    win_call_place(g, cg1_import(g, "kernel32.dll", "CreateThread"))
+    x1_mov_rr(cb, R_RCX, R_RAX)
+    x1_mov_ri(cb, R_RAX, -11)
+    x1_test_rr(cb, R_RCX, R_RCX)
+    let j_failed = x1_jcc(cb, 0x84)
+    win_call_place(g, cg1_import(g, "kernel32.dll", "CloseHandle"))
+    x1_mov_ri(cb, R_RAX, 0)
+    patch_rel(cb, j_failed, bytes_len(cb))
+    win_close_stack(cb)
+    let j_done = x1_jmp(cb)
+
+    patch_rel(cb, start_ref, bytes_len(cb)) // start(header in rcx)
+    x1_mov_rr(cb, R_R15, R_RCX)
+    x1_sub_ri(cb, R_RSP, 40)
+    emit1_thread_memory_take(cb)
+    x1_load64(cb, R_RAX, R_R15, -16)
+    x1_load64(cb, R_RDI, R_R15, -8)
+    e2(cb, 0xFF, 0xD0) // call rax
+    emit1_thread_memory_give(cb, g.rt_alloc_off)
+    x1_lea_disp(cb, R_RCX, R_R15, 120)
+    x1_load64(cb, R_R15, R_R15, 80) // after the next instruction, the header may be gone
+    x1_mov_ri(cb, R_RAX, 0)
+    e3(cb, 0x48, 0x87, 0x01) // xchg [rcx], rax
+    win_run(g, "api-ms-win-core-synch-l1-2-0.dll", "WakeByAddressAll")
+    x1_mov_ri(cb, R_RCX, 0)
+    win_run(g, "kernel32.dll", "ExitThread")
+    patch_rel(cb, j_done, bytes_len(cb))
+}
+
+const STACK = 8 << 20
+const PE_BASE = 0x140000000 // where Windows loads the program
+const PE_CODE = 0x1000 // after `PE_BASE`
+
+fn up(n: i64, step: i64) -> i64 = (n + step - 1) / step * step
+
+/// Writes the program: one part with the code, the constants, and the names of the functions it wants from Windows, and one
+/// with their places and the globals.
+pub trusted fn pe1_write(g: S1Cg, out_path: str, bss_imm_pos: i64) -> i64 {
+    let (cb, pool) = (g.code, g.ast.pool)
+    while bytes_len(cb) % 16 != 0 { bytes_push(cb, 0xCC) }
+    let texts = bytes_len(cb)
+    for i in 0..vec_len(g.str_pos) { patch_rel(cb, vec_get(g.str_pos, i), texts + vec_get(g.str_offs, vec_get(g.str_idx, i))) }
+    for i in 0..bytes_len(g.rodata) { bytes_push(cb, bytes_get(g.rodata, i)) }
+
+    // For each function: 20 bytes that name its library and its place, and 16 bytes that lead to its name
+    let n = g.places.len()
+    while bytes_len(cb) % 8 != 0 { bytes_push(cb, 0) }
+    let entries = bytes_len(cb)
+    let lists = up(entries + (n + 1) * 20, 8)
+    for _ in entries..lists + n * 16 { bytes_push(cb, 0) }
+    let (names, libraries) = ([0], [0])
+    names.pop()
+    libraries.pop()
+    for i in 0..n {
+        if bytes_len(cb) % 2 == 1 { bytes_push(cb, 0) }
+        names.push(PE_CODE + bytes_len(cb))
+        bytes_push(cb, 0); bytes_push(cb, 0)
+        bytes_push_str(cb, s1_sym_str(pool, vec_get(g.ext_fns, g.places[i])))
+        bytes_push(cb, 0)
+        mut same = 0
+        while same < i && vec_get(g.ext_libs, g.places[same]) != vec_get(g.ext_libs, g.places[i]) { same += 1 }
+        if same < i { libraries.push(libraries[same]); continue }
+        libraries.push(PE_CODE + bytes_len(cb))
+        bytes_push_str(cb, s1_windows_library(s1_sym_str(pool, vec_get(g.ext_libs, g.places[i]))))
+        bytes_push(cb, 0)
+    }
+    let size = bytes_len(cb)
+    let data = PE_CODE + up(size, 4096)
+    let places_size = up(n * 8, 16)
+    let globals = data + places_size
+    store64(bytes_ptr(cb), bss_imm_pos, PE_BASE + globals)
+    for i in 0..n {
+        let (entry, list) = (bytes_ptr(cb) + entries + i * 20, lists + i * 16)
+        store32(entry, 0, PE_CODE + list)
+        store32(entry, 12, libraries[i])
+        store32(entry, 16, globals - 8 - i * 8)
+        store64(bytes_ptr(cb), list, names[i])
+    }
+
+    let (code_size, data_size) = (up(size, 512), up(places_size, 512))
+    let file = Vec<u8>.zeros(512 + code_size + data_size)
+    let p = bytes_ptr(file)
+    store16(p, 0, 0x5A4D) // MZ
+    store32(p, 60, 64)
+    let head = p + 64
+    store32(head, 0, 0x4550) // PE
+    store16(head, 4, 0x8664)
+    store16(head, 6, 2)
+    store16(head, 20, 240)
+    store16(head, 22, 0x23) // a program with addresses above 2 GB that cannot move
+    let more = head + 24
+    store16(more, 0, 0x20B)
+    store32(more, 4, code_size)
+    store32(more, 8, data_size)
+    store32(more, 16, PE_CODE) // the first instruction
+    store32(more, 20, PE_CODE)
+    store64(more, 24, PE_BASE)
+    store32(more, 32, 4096)
+    store32(more, 36, 512)
+    store16(more, 40, 6) // with 10, as would be right, Windows refuses the program
+    store16(more, 48, 6)
+    store32(more, 56, data + up(places_size + BSS_BYTES, 4096))
+    store32(more, 60, 512)
+    store16(more, 68, 3) // a program for the console
+    store16(more, 70, 0x8100) // data does not run
+    store64(more, 72, STACK)
+    store64(more, 80, 4096)
+    store64(more, 88, 1 << 20)
+    store64(more, 96, 4096)
+    store32(more, 108, 16)
+    store32(more, 120, PE_CODE + entries)
+    store32(more, 124, (n + 1) * 20)
+    store32(more, 208, data)
+    store32(more, 212, places_size)
+    let parts = more + 240
+    let (code_name, data_name) = (".text", ".data")
+    for i in 0..5 { store8(parts, i, code_name[i]); store8(parts, 40 + i, data_name[i]) }
+    store32(parts, 8, size)
+    store32(parts, 12, PE_CODE)
+    store32(parts, 16, code_size)
+    store32(parts, 20, 512)
+    store32(parts, 36, 0x60000020)
+    store32(parts, 48, places_size + BSS_BYTES)
+    store32(parts, 52, data)
+    store32(parts, 56, data_size)
+    store32(parts, 60, 512 + code_size)
+    store32(parts, 76, 0xC0000040)
+    for i in 0..size { store8(p, 512 + i, bytes_get(cb, i)) }
+    for i in 0..n { store64(p, 512 + code_size + places_size - 8 - i * 8, names[i]) }
+    return if write_program(out_path, file) { 1 } else { 0 }
+}

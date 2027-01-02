@@ -323,6 +323,7 @@ struct S1Parser {
     cur: i64,
     no_struct_lit: i64, // 0, or 1 + the first token after `if`, `match`, or `with`: a `{` there starts the block
     pending_gt: i64,
+    quotes: i64, // how many quotes `'(..)` are around this place
     type_consts: Vec<i64> // `const` items found inside of an `impl`
 }
 
@@ -823,7 +824,7 @@ trusted fn p_primary(p: S1Parser) -> i64 {
                 i = end
                 let etoks = s1_lex(esrc, str_len(esrc), p.ast.pool)
                 for t in 0..vec_len(etoks.line) { vec_set(etoks.line, t, vec_get(etoks.line, t) + ln - 1) }
-                let ep = S1Parser { ast: p.ast, toks: etoks, cur: 0, no_struct_lit: 0, pending_gt: 0, type_consts: [] }
+                let ep = S1Parser { ast: p.ast, toks: etoks, cur: 0, no_struct_lit: 0, pending_gt: 0, quotes: 0, type_consts: [] }
                 mut en = p_expr(ep, 0)
                 if p_match(ep, TK_COLON) { // `:.2`, the digits after the point
                     mut colon = esrc.len() - 1
@@ -917,14 +918,26 @@ trusted fn p_primary(p: S1Parser) -> i64 {
     if k == TK_QUOTE {
         p_adv(p)
         mut inner = 0
+        p.quotes += 1
         if p_match(p, TK_LPAREN) {
             inner = p_expr(p, 0)
             p_expect(p, TK_RPAREN, ")")
         } else {
             inner = p_primary(p)
         }
+        p.quotes -= 1
         let nd = s1_nd_new(p.ast, ND1_QUOTE, ln)
         nd_set_a(p.ast, nd, inner)
+        return nd
+    }
+    if k == TK_TILDE && p.quotes == 0 { // all bits the other way round: `x ^ -1`
+        p_adv(p)
+        let ones = s1_nd_new(p.ast, ND1_INT, ln)
+        nd_set_ival(p.ast, ones, -1)
+        let nd = s1_nd_new(p.ast, ND1_BINOP, ln)
+        nd_set_op(p.ast, nd, TK_CARET)
+        nd_set_a(p.ast, nd, p_expr(p, 12))
+        nd_set_b(p.ast, nd, ones)
         return nd
     }
     if k == TK_TILDE {
@@ -2592,7 +2605,7 @@ trusted fn s1_take_main_args(ast: S1Ast, main: i64) {
 
 pub trusted fn s1_parse_items(ast: S1Ast, toks: S1Toks, out_items: ptr) -> i64 {
     if toks.had_err != 0 { ast.had_err = 1 }
-    let p = S1Parser { ast, toks, cur: 0, no_struct_lit: 0, pending_gt: 0, type_consts: [] }
+    let p = S1Parser { ast, toks, cur: 0, no_struct_lit: 0, pending_gt: 0, quotes: 0, type_consts: [] }
     let script_stmts = vec_new()
     mut has_main = 0
     let main_sym = s1_intern(ast.pool, "main")

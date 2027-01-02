@@ -2,9 +2,14 @@
 
     python3 -B -I tests/lsp_questions.py [COMPILER]
 """
-import json, os, random, select, signal, subprocess, sys, tempfile, time, urllib.parse
+import json, os, queue, random, select, signal, subprocess, sys, tempfile, threading, time, urllib.parse
 
+IN_WINE = "RAMA_TEST_WINE" in os.environ # COMPILER starts the one for Windows
+ON_WINDOWS = sys.platform == "win32"
 HOME = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+
+
+def address(path): return "file://" + ("/" if ON_WINDOWS else "") + path.replace(os.sep, "/")
 
 
 class Server:
@@ -27,11 +32,24 @@ class Server:
         self.p.stdin.write(b"Content-Length: %d\r\n\r\n" % len(body) + body)
         self.p.stdin.flush()
 
+    def some(self, most, seconds):
+        """Up to `most` bytes of the server, b"" at its end, or None when there are none in time."""
+        if not ON_WINDOWS: return os.read(self.p.stdout.fileno(), most) if select.select([self.p.stdout], [], [], seconds)[0] else None
+        if not hasattr(self, "parts"): # only files of the network can be waited for there
+            self.parts, self.left = queue.Queue(), b""
+            def listen():
+                while self.parts.put(part := os.read(self.p.stdout.fileno(), 1 << 20)) or part: pass
+            threading.Thread(target=listen, daemon=True).start()
+        try: self.left = self.left or self.parts.get(timeout=seconds)
+        except queue.Empty: return None
+        part, self.left = self.left[:most], self.left[most:]
+        return part
+
     def read(self, n):
         out = b""
         while len(out) < n:
-            assert select.select([self.p.stdout], [], [], 20)[0], "the language server does not answer"
-            part = os.read(self.p.stdout.fileno(), n - len(out))
+            part = self.some(n - len(out), 20)
+            assert part is not None, "the language server does not answer"
             assert part, "the language server ended"
             out += part
         return out
@@ -57,7 +75,7 @@ class Server:
         assert ("error" in m) == error, (params, m)
         return m["error"]["message"] if error else m["result"]
 
-    def uri(self, name): return "file://" + os.path.join(self.folder, name)
+    def uri(self, name): return address(os.path.join(self.folder, name))
 
     def units(self, text): return len(text.encode("utf-16-le")) // 2 if self.wide else len(text.encode())
 
@@ -363,7 +381,7 @@ def rename(s, files, mark, new, reason, folder):
     """Renames the name marked with | in main.rama, and compares what the program says before and after."""
     compiler = s.p.args[0]
     for name, text in files.items():
-        with open(os.path.join(folder, name), "w") as f: f.write(text)
+        with open(os.path.join(folder, name), "w", encoding="utf-8", newline="\n") as f: f.write(text)
         if s.texts.get(s.uri(name)) != text: s.show(name, text)
     said = run(compiler, "main.rama", files["main.rama"], folder)
     text = files["main.rama"]
@@ -373,7 +391,7 @@ def rename(s, files, mark, new, reason, folder):
     after = {name: s.apply(got["changes"].get(s.uri(name), []), text) for name, text in files.items()}
     assert after != files, mark
     for name, text in after.items():
-        with open(os.path.join(folder, name), "w") as f: f.write(text)
+        with open(os.path.join(folder, name), "w", encoding="utf-8", newline="\n") as f: f.write(text)
     assert run(compiler, "main.rama", after["main.rama"], folder) == said, mark
 
 
@@ -381,7 +399,7 @@ def unsaved(s, folder):
     """The files on the disk are older than those in the editor."""
     files = {"shop.rama": SHOP, "main.rama": MAIN}
     for name, text in files.items():
-        with open(os.path.join(folder, name), "w") as f: f.write(text)
+        with open(os.path.join(folder, name), "w", encoding="utf-8", newline="\n") as f: f.write(text)
     now = {"shop.rama": "// one\n// two\n\n" + SHOP.replace("price", "fee"), "main.rama": MAIN.replace("30 }\n", "30 }\n\n").replace("price", "fee")}
     for name, text in now.items(): s.show(name, text)
     edits = s.at("main.rama", now["main.rama"].replace("best.name", "best.na|me"), "rename", newName="fresh")["changes"]
@@ -398,7 +416,7 @@ def with_line(line): return MAIN.replace("    println(f\"{boat", "    " + line +
 
 
 def run(compiler, name, text, folder):
-    with open(os.path.join(folder, name), "w") as f: f.write(text)
+    with open(os.path.join(folder, name), "w", encoding="utf-8", newline="\n") as f: f.write(text)
     r = subprocess.run([compiler, "run", "--allow-unformatted", "main.rama"], cwd=folder, env={**os.environ, "RAMA_HOME": HOME}, capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
     assert r.returncode == 0, f"{r.stderr}\n{text}"
     return r.stdout
@@ -407,7 +425,7 @@ def run(compiler, name, text, folder):
 def ask_all(compiler, folder, wide):
     for name, text in [("project.rama", 'use std/project\n\npub const PROJECT = Project { name: "huts" }\n'), ("shop.rama", SHOP), ("main.rama", MAIN)]:
         if name != "project.rama":
-            with open(os.path.join(folder, name), "w") as f: f.write(text)
+            with open(os.path.join(folder, name), "w", encoding="utf-8", newline="\n") as f: f.write(text)
     s = Server(compiler, folder, wide)
     assert s.show("main.rama", MAIN) == []
 
@@ -479,10 +497,10 @@ def ask_all(compiler, folder, wide):
         edits = s.at(file, text, "rename", newName="Fresh" if old[0].isupper() else "fresh")["changes"]
         for name, before in [("main.rama", MAIN), ("shop.rama", SHOP)]:
             after = s.apply(edits.get(s.uri(name), []), before)
-            with open(os.path.join(folder, name), "w") as f: f.write(after)
+            with open(os.path.join(folder, name), "w", encoding="utf-8", newline="\n") as f: f.write(after)
         with open(os.path.join(folder, "main.rama")) as f: assert run(compiler, "main.rama", f.read(), folder) == said, (mark, old)
         for name, before in [("main.rama", MAIN), ("shop.rama", SHOP)]:
-            with open(os.path.join(folder, name), "w") as f: f.write(before)
+            with open(os.path.join(folder, name), "w", encoding="utf-8", newline="\n") as f: f.write(before)
     assert len(s.at("main.rama", MAIN.replace("let boat", "let bo|at"), "documentHighlight")) == 3
     assert "cannot be a name" in s.at("main.rama", MAIN.replace("let boat", "let bo|at"), "rename", error=True, newName="2x")
     assert "capital letter" in s.at("shop.rama", SHOP.replace("struct Hut", "struct H|ut"), "rename", error=True, newName="hut")
@@ -587,10 +605,16 @@ def ask_all(compiler, folder, wide):
 
 
 def processes(s):
+    if ON_WINDOWS:
+        r = subprocess.run(["wmic", "process", "where", f"ParentProcessId={s.p.pid}", "get", "ProcessId"], capture_output=True, text=True)
+        return [int(x) for x in r.stdout.split() if x.isdigit()]
     return [int(x) for x in subprocess.run(["pgrep", "-P", str(s.p.pid)], capture_output=True, text=True).stdout.split()]
 
 
 def size(s):
+    if ON_WINDOWS:
+        r = subprocess.run(["wmic", "process", "where", f"ProcessId={s.p.pid}", "get", "PrivatePageCount"], capture_output=True, text=True)
+        return int(r.stdout.split()[-1]) // 1024
     return int(subprocess.run(["ps", "-o", "rss=", "-p", str(s.p.pid)], capture_output=True, text=True).stdout)
 
 
@@ -626,17 +650,18 @@ def unusual(compiler, folder):
         if i % 50 == 0: ping()
     ping()
     grown = size(s) - before
-    assert grown < 150, f"{grown} KB stay behind after 3000 changes"
+    assert grown < (400 if IN_WINE or ON_WINDOWS else 150), f"{grown} KB stay behind after 3000 changes"
     s.show("main.rama", "// " + "\u00fc" * 200000 + "\n")
     s.show("main.rama", small)
     assert size(s) - before < 2500, size(s)
 
-    # a question whose process ends without an answer, while no other message comes
-    s.note("textDocument/didChange", {"textDocument": {"uri": u, "version": 2}, "contentChanges": [{"text": "fn main() {\n    let x = " + "(" * 200000 + "1" + ")" * 200000 + "\n}\n"}]})
-    answer = s.ask("textDocument/inlayHint", {"textDocument": {"uri": u}, "range": lines})
-    assert answer is None or sys.platform != "linux" # FreeBSD gives programs a stack that is large enough
-    time.sleep(0.3)
-    assert processes(s) == []
+    # a question whose process ends without an answer, while no other message comes; Wine cannot look into a pipe of Linux
+    if not IN_WINE:
+        s.note("textDocument/didChange", {"textDocument": {"uri": u, "version": 2}, "contentChanges": [{"text": "fn main() {\n    let x = " + "(" * 200000 + "1" + ")" * 200000 + "\n}\n"}]})
+        answer = s.ask("textDocument/inlayHint", {"textDocument": {"uri": u}, "range": lines})
+        assert answer is None or sys.platform != "linux" # FreeBSD gives programs a stack that is large enough
+        time.sleep(0.3)
+        assert processes(s) == []
 
     # saving changes no text, so hints stay
     s.show("main.rama", small)
@@ -651,32 +676,35 @@ def unusual(compiler, folder):
     inner = os.path.join(folder, "a+b \u00fc[1]")
     os.mkdir(inner)
     with open(os.path.join(inner, "shop.rama"), "w") as f: f.write(SHOP)
-    own = "file://" + urllib.parse.quote(os.path.join(inner, "main.rama"), safe="/")
+    quoted = lambda name, safe: address(urllib.parse.quote(os.path.join(inner, name).replace(os.sep, "/"), safe=safe))
+    own = quoted("main.rama", "/")
     s.note("textDocument/didOpen", {"textDocument": {"uri": own, "text": MAIN}})
-    plain = "file://" + os.path.join(inner, "main.rama")
+    plain = address(os.path.join(inner, "main.rama"))
     edits = s.ask("textDocument/rename", {"textDocument": {"uri": plain}, "position": s.pos(MAIN, MAIN.index("cheaper")), "newName": "fresh"})["changes"]
-    assert set(edits) == {own, "file://" + urllib.parse.quote(os.path.join(inner, "shop.rama"), safe="/+")}, edits
+    assert set(edits) == {own, quoted("shop.rama", "/+:")}, edits
 
     # a process that dies while it writes
     big = "".join(f"fn f{i}(x: i64) -> i64 {{ return x + {i} }}\n" for i in range(20000))
     s.note("textDocument/didOpen", {"textDocument": {"uri": s.uri("big.rama"), "text": big}})
     s.send({"jsonrpc": "2.0", "id": "colors", "method": "textDocument/semanticTokens/full", "params": {"textDocument": {"uri": s.uri("big.rama")}}})
     time.sleep(1)
-    for pid in processes(s): os.kill(pid, signal.SIGKILL)
+    for pid in processes(s): os.kill(pid, signal.SIGTERM if ON_WINDOWS else signal.SIGKILL)
     s.send({"jsonrpc": "2.0", "id": "after", "method": "textDocument/hover", "params": {"textDocument": {"uri": u}, "position": {"line": 1, "character": 8}}})
     out, end = b"", time.monotonic() + 10
     while b'"id":"after"' not in out:
         assert time.monotonic() < end, "the server waits for a process that is gone"
-        if select.select([s.p.stdout], [], [], 0.5)[0]: out += os.read(s.p.stdout.fileno(), 1 << 20)
+        out += s.some(1 << 20, 0.5) or b""
 
     # nothing goes on after the end
     s.note("textDocument/didChange", {"textDocument": {"uri": s.uri("big.rama"), "version": 2}, "contentChanges": [{"text": big * 3}]})
     s.ask("shutdown", None)
     left = processes(s)
     s.note("exit", None)
-    assert s.p.wait(5) == 0 and left != []
+    assert s.p.wait(5) == 0
+    if IN_WINE: return grown # its processes have other parents
+    assert left != []
     time.sleep(0.1)
-    assert subprocess.run(["ps", "-o", "pid=", "-p", ",".join(map(str, left))], capture_output=True, text=True).stdout.strip() == "", "a process goes on after the end"
+    assert (processes(s) if ON_WINDOWS else subprocess.run(["ps", "-o", "pid=", "-p", ",".join(map(str, left))], capture_output=True, text=True).stdout.split()) == [], "a process goes on after the end"
     return grown
 
 

@@ -1,15 +1,15 @@
 ---
 name: rama
-description: Idiomatic Rama programming language reference (0.1.17), compiler CLI and targets, memory safety and effects, standard library modules, OpenCode oc-2 web UI shell, AVX2+FMA SIMD and Blackwell f32 PTX builtins, 51-package verified scientific suite, versioned extensions, dependent proofs, and testing workflow. Use whenever writing, reviewing, proving, testing, or formatting `.rama` files.
+description: Idiomatic Rama programming language reference (0.1.18), compiler CLI and targets, memory safety and effects, standard library modules, OpenCode oc-2 web UI shell, AVX2+FMA SIMD and Blackwell f32 PTX builtins, 51-package verified scientific suite, versioned extensions, dependent proofs, and testing workflow. Use whenever writing, reviewing, proving, testing, or formatting `.rama` files.
 ---
 
-# Rama language skill (0.1.17)
+# Rama language skill (0.1.18)
 
 Rama is a minimal-core, self-hosting, memory-safe, formally verified systems and scientific programming language. It compiles directly to native machine code without an external assembler, linker, or C compiler in the build loop. Keep this skill updated in lockstep whenever syntax, compiler flags, targets, standard library modules, or extensions change.
 
 ## Setup
 
-Rama runs on Linux x86-64 and FreeBSD x86-64 (13.1+, tested on 15.2). On Linux, the compiler is part of the repository, so nothing has to be built:
+Rama runs on Linux x86-64, FreeBSD x86-64 (13.1+, tested on 15.2), and Windows x86-64 (10 1809+ / Server 2019+, tested on 1809 and Wine 11). On Linux, the compiler is part of the repository, so nothing has to be built:
 
 ```sh
 git clone --depth 1 https://github.com/da-z/rama ~/.rama
@@ -26,7 +26,15 @@ chmod +x ~/.rama/stage1/rama-freebsd
 mkdir -p ~/.local/bin && ln -sf ~/.rama/stage1/rama-freebsd ~/.local/bin/rama
 ```
 
-If `~/.rama` exists, update it with `git -C ~/.rama pull --ff-only` (and re-fetch `rama-freebsd` on FreeBSD). On another system, say so and stop: there is no compiler for it yet (Windows and macOS come next). Rama is an alpha project, so do not use it in production. `CHANGES.md` in the repository lists what each version changes.
+On Windows x86-64, in PowerShell (then open a new terminal and run `rama version`):
+
+```powershell
+git clone https://github.com/da-z/rama $HOME\.rama
+curl.exe -fLo $HOME\.rama\stage1\rama.exe https://da-z.github.io/rama/rama.exe
+[Environment]::SetEnvironmentVariable("PATH", "$HOME\.rama\stage1;" + [Environment]::GetEnvironmentVariable("PATH", "User"), "User")
+```
+
+If `~/.rama` exists, update it with `git -C ~/.rama pull --ff-only` (and re-fetch `rama-freebsd` on FreeBSD or `rama.exe` on Windows). On another system, say so and stop: there is no compiler for it yet (macOS comes next). Rama is an alpha project, so do not use it in production. `CHANGES.md` in the repository lists what each version changes.
 
 After an edit, run `rama fmt`, `rama check`, and `rama test`; each works on the whole project without a file name. `rama fmt` also sorts the `use` lines (`std`, `ext`, `apps`, own files).
 
@@ -65,6 +73,7 @@ python3 benchmarks/goose_antt_suite/run_suite.py --verify-only   # check the pro
 | --- | --- | --- |
 | `x86_64-linux` (default on Linux) | Static or dynamic Linux ELF64 (or JIT) | Linear-scan regalloc at `-O2`, SSE2 scalar `f64`, SSE2 `vec_add4`, `extern` dynamic FFI |
 | `x86_64-freebsd` / `freebsd` | Static or dynamic FreeBSD ELF64 (default on FreeBSD) | Zero-libc static ELF, `kqueue`, `std/os/freebsd.rama`, system C libraries (`libc.so.6`, `libm.so.6`, `libpthread.so.0` translated). Cross-compiles from Linux with nothing extra. Tested on 15.2 (for 13.1+); no `rama profile`, `--static` C libraries (`unsupported_on_target`), `--incremental`, GPU, or `rama lsp` memory limit yet |
+| `x86_64-windows` / `windows` | Standalone Windows x86-64 `.exe` (default on Windows) | No linker, libc, or Visual Studio; `std/os/windows.rama`; UTF-8 everywhere, `/` paths, `env_get("HOME")`, `extern "NAME.dll"` (`libc.so.6`/`libm.so.6` -> `ucrtbase.dll`, `libsqlite3.so.0` -> `sqlite3.dll`). Tested on 10 1809 and Wine 11 (for 10 1809+ / Server 2019+). No `rama profile`, `--static` C libraries (`unsupported_on_target`), `--incremental`, tested GPU, or ARM64; links need admin or developer mode |
 | `aarch64-linux` / `arm64` | Static Linux ARM64 ELF64 | Partial: integer functions, `if`, loops, `syscall0` to `syscall6`, `vec_add4`. Strings, floats, `Vec`, structs, and `#alloc` are reported as `unsupported_on_target` |
 | `riscv64-linux` / `riscv64` | Static Linux RV64IM LP64 ELF64 | Partial: the same subset as ARM64 |
 | `riscv64-embedded` | Bare-metal RISC-V 64 binary | Partial: straight-line integer code in `main` only |
@@ -112,7 +121,7 @@ Rama uses minimal syntax with inferred local types and one canonical formatter (
 - A struct without fields has no braces: `struct NotFound`, `return NotFound`
 - A function that clearly belongs to one type is a method: put it into `impl Hut`. A function outside of an `impl` can be called both ways, `describe(hut)` and `hut.describe()`; one inside needs the dot or the type, `Hut.describe(hut)`. This allows chains (`nums.qsort()`), and inline underscore lambdas (`nums.filter(_ % 2 == 0).map(_ * 10)`)
 - An `impl` can hold constants: `impl Hut { pub const most_beds = 12 }`, used as `Hut.most_beds`. An `impl` with a lowercase name needs no type and is a group: `impl prices { pub fn with_tax(..) }`, called as `prices.with_tax(200)`; it can go on in other files.
-- Repetition and broadcasting: `"Ho! " * 3`, `n.times(...)`, and Julia-style dotted broadcasting (`a .+ b .* 2.0`)
+- Repetition, bitwise NOT, and broadcasting: `"Ho! " * 3`, `n.times(...)`, `~x` (flips all bits of an integer, `~5 == -6`, binds as tightly as `-x`, e.g. `flags & ~4`; inside `'( .. )`, `~` still inserts a value), and Julia-style dotted broadcasting (`a .+ b .* 2.0`)
 
 ### Checked types
 
@@ -177,7 +186,7 @@ Rama enforces memory safety and side-effect boundaries without a garbage collect
 - **Tasks, locks, and deep copies (`std/sync`, `copy`)**: values given to `Task.spawn`, `Scope.spawn`, `ThreadPool.submit`, `Channel.send`, `Mutex.new`, and `Mutex.set` are deep-copied (`copy(x)` / `#copy(x)` makes a deep copy; numbers and strings are not copied; `Mutex<T>`, `Channel<T>`, and `AtomicInt` are shared; structs holding `ptr` fail with `not_copied` unless `trusted struct`). `Task<T>.join()` returns `T`. `Mutex<T>` owns its value (`Mutex.new(0)`, `with m.lock() as held { held.value += 1 }`, `m.get()`, `m.set(x)`); values cannot escape `with` (`leaves_lock`), shared values cannot enter (`enters_lock`), `lock()` requires `with` (`needs_with`), and `copy(held.value)` takes a copy out. `Channel<T>` has `send`, `recv() -> T | Closed`, `recv_or(x)`, `try_recv() -> T | Nothing`, and `close()`. `ParPool` and `par_for` need a `trusted fn` for now.
 - **Unused names** are warnings: a variable, parameter, loop variable, or pattern name that nothing reads. Start the name with `_` when that is intended (`for _ in 0..3`, `_reason`). Assigning to a variable does not count as reading it.
 - **Runtime trap exit codes**: `requires` violation exits with status `101`, `ensures` violation exits with `102`, `assert` failure exits with `103`, out-of-bounds access or `pop()` on an empty list exits with `104`, invalid or failed allocation exits with `105`, small integer out of range exits with `106`, and on WebAssembly a task waiting on a task that waits on it exits with `107`. Each prints `FAIL ...` with the reason.
-- **C libraries**: `extern "libm.so.6" { fn hypot(x: f64, y: f64) -> f64 }` loads the library of the system; calling any `extern` function requires a `trusted fn` (wrap it in a small `trusted fn` helper, or mark `trusted fn main`). On FreeBSD, `libc.so.6`, `libm.so.6`, and `libpthread.so.0` are translated to FreeBSD's own libraries, and system libraries such as `libsqlite3.so.0` work (`pkg install sqlite3`). `rama build --static` links `NAME.o` for `libNAME.so` from the folder of the file or `~/.cache/rama/c` (Linux x86-64 only, built with `-ffreestanding -fno-pic`, no missing functions; `unsupported_on_target` on FreeBSD). SQLite: run `sh tools/sqlite/build.sh` once. Libraries of the system hang or crash when several `Task`s call them.
+- **C libraries**: `extern "libm.so.6" { fn hypot(x: f64, y: f64) -> f64 }` loads the library of the system; calling any `extern` function requires a `trusted fn` (wrap it in a small `trusted fn` helper, or mark `trusted fn main`). On FreeBSD, `libc.so.6`, `libm.so.6`, and `libpthread.so.0` are translated to FreeBSD's own libraries, and system libraries such as `libsqlite3.so.0` work (`pkg install sqlite3`). On Windows, `extern "NAME.dll"` loads a DLL, `libc.so.6` and `libm.so.6` map to `ucrtbase.dll`, and `libsqlite3.so.0` maps to `sqlite3.dll` (in the program folder or `PATH`). `rama build --static` links `NAME.o` for `libNAME.so` from the folder of the file or `~/.cache/rama/c` (Linux x86-64 only, built with `-ffreestanding -fno-pic`, no missing functions; `unsupported_on_target` on FreeBSD and Windows). SQLite: run `sh tools/sqlite/build.sh` once. Libraries of the system hang or crash when several `Task`s call them.
 - **Capabilities and FFI**: Declare interfaces with `proto P { fn f(self) -> str }` and implement them with `impl P for T { .. }` for any type, also `str` or a type of another module; an `impl` must define exactly the functions of its `proto`. `impl T { .. }` adds functions to an existing type. `fn f<T: P>(x: T)` takes only types with an `impl P`, and methods can have type parameters too, called as `x.f(y)` or `x.f<T>(y)`. `impl<T: P> P for Vec<T> { .. }` covers all lists, and `Self` in a `proto` is the implementing type. `impl Data for T` without a body (`proto Data` of `std/data`, also `json.Data`) is written by the compiler for structs and enums: `to_data(self) -> Value` and `from_data(v: Value) -> Self | DataError`; fields with a default value may be missing. `x is_a T` and `x is_not_a T` ask for a type or a proto at compile time, and the branch that does not apply is left out. When a method of a `proto` says what it `needs`, an `impl` that needs more is the error `extra_need`. List requirements with `needs { ... }`, and bind providers lexically with `with Proto = Type { ... }` or `with resource as r { ... }` (which invokes `close()` on scope exit). Declare external C libraries with `extern "libname.so" { fn ... }`; calls to them add the `Ffi` capability, which is inferred everywhere, including `main`, so do not write it. `needs` is an optional promise: a written list (`needs {}` or `needs { Clock }`) rejects anything beyond it. C calls are rejected in `@pure`, `@checkfree`, and `@abortfree` functions.
 
 ## Standard library modules (`std/`)
@@ -191,7 +200,7 @@ Import standard modules with `use std/name` (`std/prelude.rama` loads automatica
 | `std/unicode.rama` | Characters as readers see them (Unicode 18): `text.chars()`, `.count_chars()`, `.first_chars(n)`, `.codes()` and `text_of(codes)`, `.is_emoji()`, `.columns()` in a terminal. `text.len()` counts bytes |
 | `std/process.rama` | `process.run(path, args, most)` gives `Finished { code, printed }`; `process.find("git")` looks in `PATH` |
 | `std/hash.rama` | `sha256(bytes)`, `hmac_sha256(key, message)`, `pbkdf2_sha256(password, salt, rounds)`; `sys_random(n)` of `std/sys` gives random bytes |
-| `std/sync.rama` | Zero-libc Linux and FreeBSD OS threads (`Task<T>.spawn`, `join`), deep-copied values, bounded MPMC `Channel<T>` (`send`, `recv`, `recv_or`, `try_recv`, `close`), `Scope`, `Mutex<T>` (`with m.lock() as held`, `get`, `set`), `AtomicInt`, `ThreadPool`, and `ParPool`/`par_for` (in `trusted fn`) |
+| `std/sync.rama` | Zero-libc Linux, FreeBSD, and Windows OS threads (`Task<T>.spawn`, `join`), deep-copied values, bounded MPMC `Channel<T>` (`send`, `recv`, `recv_or`, `try_recv`, `close`), `Scope`, `Mutex<T>` (`with m.lock() as held`, `get`, `set`), `AtomicInt`, `ThreadPool`, and `ParPool`/`par_for` (in `trusted fn`) |
 | `std/math.rama` | Pure-Rama zero-libc IEEE-754 scientific math (`fabs`, `fmin`, `fmax`, `floor_f64`, `exp_f64`, `log_f64`, `sin_f64`, `cos_f64`, `atan2_f64`, `tanh_f64`, `erfc_f64`, `pow_f64`, `f32_to_bits`, `bits_to_f32`) with 19 proofs |
 | `std/stm.rama` | Clojure-style optimistic MVCC `StmRef`, `StmTx`, deadlock-free address-ordered `stm_transfer`, 10 zero-axiom proofs |
 | `std/pds.rama` | Flat-arena persistent collections (`PdsArena`, 4-way radix `PVec`, hash-trie `PMap`) with O(1) snapshots and 13 proofs |
@@ -203,7 +212,7 @@ Import standard modules with `use std/name` (`std/prelude.rama` loads automatica
 | `std/float.rama` | `f64_read(text) -> f64 \| NotANumber`, exact. `f"{x}"` writes the shortest exact text of an `f64` (`0.1`, `5.0`, `1e+300`), `f"{x:.2}"` two digits after the point, and `text.to_float()` reads a number from the start of a text. Loaded without `use` |
 | `std/clock.rama` | `Clock` proto with `SystemClock` and deterministic `MockClock` |
 | `std/cli.rama` | Command-line flag parsing, `.env` loading, and `CliError`-based validation |
-| `std/os/system.rama` | All operating system calls in one file (`os_read`, `os_write`, `os_open`, `os_take`, `os_start`, `os_wait_while`/`os_wake`, sockets, `os_watcher`, and `OS_*` constants and errors); `#syscallN` lives only here (`std/os/freebsd.rama` overrides what differs on FreeBSD) |
+| `std/os/system.rama` | All operating system calls in one file (`os_read`, `os_write`, `os_open`, `os_take`, `os_start`, `os_wait_while`/`os_wake`, sockets, `os_watcher`, and `OS_*` constants and errors); `#syscallN` lives only here (`std/os/freebsd.rama` and `std/os/windows.rama` override what differs on FreeBSD and Windows) |
 | `std/sys.rama` / `std/test_rt.rama` | Files, processes, sockets, and watchers with Rama types (`sys_close`, `sys_wait`, `sys_watcher`, `sys_watch`, `sys_watch_wait`, `SysEvent`, `OS_*` constants) and `rama test` runtime |
 | `apps/web/ui_shell.rama` | Shared OpenCode `oc-2`-inspired web UI shell (dark/light tokens, 0.5px micro-elevation, resizable left rail, 44px header, theme-adaptive `RAMA` wordmark, 6 layout proofs) |
 | `apps/web/chart.rama` | Presentation-layer inline SVG bar chart renderer (`chart_bar_svg`) decoupled from `std/df.rama` |

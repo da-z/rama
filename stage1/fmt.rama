@@ -607,23 +607,20 @@ trusted fn s1_fmt_sort_imports(text: ptr) -> ptr {
     return out
 }
 
-trusted fn s1_fmt_bytes_eq(a: ptr, b: ptr) -> bool {
-    let la = bytes_len(a)
-    let lb = bytes_len(b)
-    if la != lb { return false }
-    let pa = bytes_ptr(a)
-    let pb = bytes_ptr(b)
+// Git for Windows may end lines with \r\n; that is no matter of format.
+fn is_formatted(text: Vec<u8>, formatted: Vec<u8>) -> bool {
     mut i = 0
-    while i < la {
-        if load8(pa, i) != load8(pb, i) { return false }
+    for c in formatted {
+        if c == '\n' && i + 1 < text.len() && text[i] == '\r' { i += 1 }
+        if i >= text.len() || text[i] != c { return false }
         i += 1
     }
-    return true
+    return i == text.len()
 }
 
 pub trusted fn s1_check_formatted(path: str, src_bytes: ptr) -> bool {
     let formatted = s1_format_source(bytes_ptr(src_bytes), bytes_len(src_bytes))
-    if !s1_fmt_bytes_eq(src_bytes, formatted) {
+    if !is_formatted(src_bytes, formatted) {
         eprint(path)
         eprintln(":1: error[unformatted]: file is not in canonical Rama format (run `rama fmt` or pass --allow-unformatted)")
         return false
@@ -637,7 +634,7 @@ pub trusted fn s1_fmt_file(path: str, check_only: i64, unfmt_cnt: ptr) -> i64 {
     let fb = read_file(path)
     if fb is_a FileError { eprintln(f"error: {fb.message()}"); return 1 }
     let formatted = s1_format_source(bytes_ptr(fb), bytes_len(fb))
-    if !s1_fmt_bytes_eq(fb, formatted) {
+    if !is_formatted(fb, formatted) {
         if check_only != 0 {
             eprint("unformatted: ")
             eprintln(path)

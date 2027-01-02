@@ -18,11 +18,12 @@ use stage1/projects
 use stage1/proof
 use stage1/sema
 
-trusted fn lsp_write_all(s: str) -> i64 {
-    let n = str_len(s)
+trusted fn lsp_write_all(s: str) -> i64 { return lsp_write_to(1, s, str_len(s)) }
+
+trusted fn lsp_write_to(file: i64, from: ptr, n: i64) -> i64 {
     mut done = 0
     while done < n {
-        let w = os_write(1, s + done, n - done)
+        let w = os_write(file, from + done, n - done)
         if w == OS_INTERRUPTED { continue }
         if w <= 0 { break }
         done += w
@@ -86,6 +87,12 @@ impl Room {
             let low = if high >= 0 { lsp_hex_val(#load8(self.at, i + 2)) } else { -1 }
             self.push(if low >= 0 { high * 16 + low } else { #load8(self.at, i) })
             i += if low >= 0 { 3 } else { 1 }
+        }
+        if OS_NAME == "windows" && self.n > 2 && #load8(self.at, 0) == '/' && #load8(self.at, 2) == ':' { // `/c:/a` is `C:/a`
+            for k in 1..self.n { #store8(self.at, k - 1, #load8(self.at, k)) }
+            self.n = self.n - 1
+            let drive = #load8(self.at, 0)
+            if drive >= 'a' && drive <= 'z' { #store8(self.at, 0, drive - 32) }
         }
         return self.text()
     }
@@ -2158,13 +2165,82 @@ trusted fn lsp_end_turn(st: LspState) { os_end_turn(st.turn, st.scratch) }
 // A copy of this process. The system ends it with this one, after 10 seconds of work, or when it wants more than 6 GB.
 trusted fn lsp_fork() -> i64 {
     let pid = os_copy()
-    if pid == 0 {
-        let scratch = #alloc(16)
-        os_end_with_parent()
-        os_limit(OS_MOST_WORK, 10, scratch)
-        os_limit(OS_MOST_MEMORY, 6 << 30, scratch)
-    }
+    if pid == 0 { lsp_set_limits() }
     return pid
+}
+
+trusted fn lsp_set_limits() {
+    let scratch = #alloc(16)
+    os_end_with_parent()
+    os_limit(OS_MOST_WORK, 10, scratch)
+    os_limit(OS_MOST_MEMORY, 6 << 30, scratch)
+}
+
+// The same for systems without copies: `rama lsp --work` gets the place for its mark in the shared memory, the kind of columns,
+// the message, and the open files. Nothing here takes memory that stays.
+trusted fn lsp_start_partner(st: LspState, slot: i64, j: Json) -> i64 {
+    region {
+        let (files, words, head) = (#ds_alloc(8), #ds_alloc(32), #ds_alloc(16))
+        if os_pipe(files) < 0 { return -1 }
+        #store64(words, 0, "rama")
+        #store64(words, 8, "lsp")
+        #store64(words, 16, "--work")
+        #store64(words, 24, 0)
+        let reads = #load32(files, 0)
+        let writes = #load32(files, 4)
+        let pid = os_start_partner(words, reads)
+        os_close(reads)
+        if pid > 0 {
+            #store64(head, 0, slot)
+            #store64(head, 8, if st.is_wide { 1 } else { 0 })
+            lsp_write_to(writes, head, 16)
+            lsp_hand_over(writes, head, j.s, j.n)
+            for d in st.docs {
+                let doc: Doc = d
+                lsp_hand_over(writes, head, doc.uri, doc.uri.len())
+                lsp_hand_over(writes, head, doc.text.text(), doc.text.n)
+            }
+        }
+        os_close(writes)
+        return pid
+    }
+}
+
+trusted fn lsp_hand_over(file: i64, head: ptr, from: ptr, n: i64) {
+    #store64(head, 0, n)
+    lsp_write_to(file, head, 8)
+    lsp_write_to(file, from, n)
+}
+
+trusted fn lsp_take_over(head: ptr) -> Room {
+    let room = Room.new()
+    if lsp_read(head, 0, 8) < 8 { return room }
+    let n = #load64(head, 0)
+    room.need(n + 1)
+    room.n = lsp_read(room.at, 0, n)
+    return room
+}
+
+// The other side of `lsp_start_partner`
+trusted fn lsp_work() -> i64 {
+    let (st, head) = (lsp_new_state(), #alloc(16))
+    lsp_set_limits()
+    if lsp_read(head, 0, 16) < 16 { return 1 }
+    let slot = #load64(head, 0)
+    st.is_wide = #load64(head, 8) == 1
+    let message = lsp_take_over(head)
+    loop {
+        let uri = lsp_take_over(head)
+        if uri.n == 0 { break }
+        st.docs.push(Doc { uri: uri.text(), path: lsp_uri_to_path(uri.text()), text: lsp_take_over(head) })
+    }
+    let j = Json { s: message.text(), n: message.n }
+    let params = j.get(0, "params")
+    let method = j.str(j.get(0, "method"))
+    if slot >= 0 { lsp_answer_and_end(st, method, st.id.copy(j, j.get(0, "id")), slot, j, params) }
+    let doc = lsp_doc(st, j, j.get(j.get(params, "textDocument"), "uri"))
+    if doc is_a Doc { lsp_publish_diagnostics(st, doc.uri, doc.path, View.of(doc.text.text(), st.is_wide)) }
+    return 0
 }
 
 trusted fn lsp_exit() { os_exit(0) }
@@ -2182,7 +2258,7 @@ trusted fn lsp_stop(st: LspState, pid: i64) {
 
 // Sends an answer from a process of its own, so that no memory stays behind in this one.
 fn lsp_say(st: LspState, id: str, code: i64, text: str) {
-    let pid = lsp_fork()
+    let pid = lsp_fork() // or a negative number, and this process answers itself
     if pid > 0 { lsp_wait(st, pid); return }
     lsp_send(st, lsp_reply(id, code, text))
     if pid == 0 { lsp_exit() }
@@ -2195,9 +2271,9 @@ fn lsp_send(st: LspState, message: str) {
 }
 
 // Looks for errors in a file, in a process of its own that the next change ends.
-fn lsp_start_check(st: LspState, doc: Doc) {
+fn lsp_start_check(st: LspState, doc: Doc, j: Json) {
     lsp_stop_check(st, doc)
-    let pid = lsp_fork()
+    let pid = if OS_CAN_COPY { lsp_fork() } else { lsp_start_partner(st, -1, j) }
     if pid < 0 { return }
     if pid > 0 { doc.check = pid; return }
     let v = View.of(doc.text.text(), st.is_wide)
@@ -2235,7 +2311,7 @@ trusted fn lsp_answer_and_end(st: LspState, method: str, id: str, slot: i64, j: 
 // Answers in a process of its own, and waits for it. When that one fails, the answer is that there is none.
 trusted fn lsp_ask(st: LspState, method: str, id: str, j: Json, params: i64) {
     #store8(st.shared, SLOTS, 0)
-    let pid = lsp_fork()
+    let pid = if OS_CAN_COPY { lsp_fork() } else { lsp_start_partner(st, SLOTS, j) }
     if pid == 0 { lsp_answer_and_end(st, method, id, SLOTS, j, params) }
     if pid > 0 { lsp_wait(st, pid) }
     if #load8(st.shared, SLOTS) != 0 { return }
@@ -2253,7 +2329,7 @@ trusted fn lsp_start_job(st: LspState, method: str, id: str, uri: i64, j: Json, 
     job.path.fill(j, uri)
     job.path.to_path()
     #store8(st.shared, slot, 0)
-    job.pid = lsp_fork()
+    job.pid = if OS_CAN_COPY { lsp_fork() } else { lsp_start_partner(st, slot, j) }
     if job.pid == 0 { lsp_answer_and_end(st, method, id, slot, j, params) }
     if job.pid < 0 { job.pid = 0; lsp_say(st, id, 0, "null") }
 }
@@ -2319,7 +2395,7 @@ trusted fn lsp_change(st: LspState, doc: Doc, j: Json, changes: i64) {
 
 trusted fn lsp_new_state() -> LspState {
     return LspState {
-        docs: [], is_wide: true, shutdown: false, turn: os_memory_file(), scratch: #alloc(OS_TURN_BYTES), jobs: [], shared: os_take_shared(4096),
+        docs: [], is_wide: true, shutdown: false, turn: os_new_turn(), scratch: #alloc(OS_TURN_BYTES), jobs: [], shared: os_take_shared(4096),
         spare: Room.new(), old: Code1 { s: "", n: 0 }, method: Room.new(), id: Room.new(), uri: Room.new()
     }
 }
@@ -2345,7 +2421,7 @@ fn lsp_note(st: LspState, method: str, j: Json, params: i64) {
     if method == "textDocument/didOpen" {
         let doc = lsp_open(st, j, j.get(td, "uri"))
         doc.text.fill(j, j.get(td, "text"))
-        lsp_start_check(st, doc)
+        lsp_start_check(st, doc, j)
         return
     }
     let doc = lsp_doc(st, j, j.get(td, "uri"))
@@ -2356,10 +2432,11 @@ fn lsp_note(st: LspState, method: str, j: Json, params: i64) {
         lsp_stop_check(st, doc)
         lsp_change(st, doc, j, j.get(params, "contentChanges"))
     }
-    lsp_start_check(st, doc)
+    lsp_start_check(st, doc, j)
 }
 
-pub trusted fn s1_cmd_lsp() -> i64 {
+pub trusted fn s1_cmd_lsp(args: Vec<str>) -> i64 {
+    if args.len() == 2 && args[1] == "--work" { return lsp_work() }
     let st = lsp_new_state()
     let line = Json { s: buffer(1024), n: 0 }
     let (room, j) = (Room.new(), Json { s: "", n: 0 })

@@ -1,0 +1,1238 @@
+//! What is different in Windows on x86-64 (10 version 1809 or later). The functions and constants here replace those with the
+//! same name in `system.rama`; the others, such as `os_copy`, answer that the system cannot do it (-38).
+//!
+//! A file number is the handle of Windows, with the mark `SOCKET` for sockets; 0, 1, and 2 are the first three files as on
+//! Linux. Paths have `/` in Rama, and names are UTF-8.
+
+extern "kernel32.dll" {
+    fn GetLastError() -> u32
+    fn GetStdHandle(which: i64) -> i64
+    fn GetConsoleMode(file: i64, out: ptr) -> i32
+    fn WriteConsoleW(file: i64, from: ptr, n: i64, done: ptr, zero: ptr) -> i32
+    fn ReadConsoleW(file: i64, to: ptr, n: i64, done: ptr, rules: ptr) -> i32
+    fn MultiByteToWideChar(page: i64, flags: i64, from: ptr, n: i64, to: ptr, most: i64) -> i32
+    fn WideCharToMultiByte(page: i64, flags: i64, from: ptr, n: i64, to: ptr, most: i64, other: ptr, used: ptr) -> i32
+    fn CreateFileW(path: ptr, access: i64, share: i64, rules: ptr, how: i64, flags: i64, like: i64) -> i64
+    fn ReadFile(file: i64, to: ptr, n: i64, done: ptr, place: ptr) -> i32
+    fn WriteFile(file: i64, from: ptr, n: i64, done: ptr, place: ptr) -> i32
+    fn CloseHandle(file: i64) -> i32
+    fn SetFilePointerEx(file: i64, at: i64, now: ptr, from: i64) -> i32
+    fn SetFileInformationByHandle(file: i64, what: i64, info: ptr, n: i64) -> i32
+    fn FlushFileBuffers(file: i64) -> i32
+    fn LockFileEx(file: i64, how: i64, zero: i64, n: i64, high: i64, place: ptr) -> i32
+    fn GetFileInformationByHandle(file: i64, out: ptr) -> i32
+    fn GetFileInformationByHandleEx(file: i64, what: i64, out: ptr, n: i64) -> i32
+    fn GetFileType(file: i64) -> i32
+    fn GetFinalPathNameByHandleW(file: i64, out: ptr, most: i64, how: i64) -> i32
+    fn CreateDirectoryW(path: ptr, rules: ptr) -> i32
+    fn RemoveDirectoryW(path: ptr) -> i32
+    fn DeleteFileW(path: ptr) -> i32
+    fn MoveFileExW(from: ptr, to: ptr, how: i64) -> i32
+    fn CreateSymbolicLinkW(path: ptr, to: ptr, how: i64) -> bool
+    fn GetFullPathNameW(path: ptr, most: i64, out: ptr, name: ptr) -> i32
+    fn GetCurrentDirectoryW(most: i64, out: ptr) -> i32
+    fn SetCurrentDirectoryW(path: ptr) -> i32
+    fn GetModuleFileNameW(module: i64, out: ptr, most: i64) -> i32
+    fn GetCurrentProcessId() -> u32
+    fn GetCurrentProcess() -> i64
+    fn GetCommandLineW() -> ptr
+    fn GetEnvironmentStringsW() -> ptr
+    fn SetErrorMode(how: i64) -> u32
+    fn ExitProcess(code: i64)
+    fn SetStdHandle(which: i64, file: i64) -> i32
+    fn DuplicateHandle(from: i64, file: i64, to: i64, out: ptr, access: i64, kept: i64, how: i64) -> i32
+    fn InitializeProcThreadAttributeList(list: ptr, n: i64, flags: i64, size: ptr) -> i32
+    fn UpdateProcThreadAttribute(list: ptr, flags: i64, what: i64, value: ptr, size: i64, old: ptr, new: ptr) -> i32
+    fn CreateProcessW(path: ptr, line: ptr, a: ptr, b: ptr, keeps: i64, flags: i64, settings: ptr, folder: ptr, info: ptr, out: ptr) -> i32
+    fn WaitForSingleObject(what: i64, ms: i64) -> u32
+    fn GetExitCodeProcess(process: i64, out: ptr) -> i32
+    fn TerminateProcess(process: i64, code: i64) -> i32
+    fn CreatePipe(reads: ptr, writes: ptr, rules: ptr, size: i64) -> i32
+    fn PeekNamedPipe(file: i64, out: ptr, n: i64, done: ptr, waiting: ptr, left: ptr) -> i32
+    fn GetSystemTimePreciseAsFileTime(out: ptr)
+    fn QueryPerformanceCounter(out: ptr) -> i32
+    fn QueryPerformanceFrequency(out: ptr) -> i32
+    fn CreateWaitableTimerExW(rules: ptr, name: ptr, flags: i64, access: i64) -> i64
+    fn SetWaitableTimer(timer: i64, time: ptr, period: i64, work: ptr, arg: ptr, wakes: i64) -> i32
+    fn Sleep(ms: i64)
+    fn VirtualAlloc(at: ptr, n: i64, how: i64, access: i64) -> ptr
+    fn VirtualFree(at: ptr, n: i64, how: i64) -> i32
+    fn VirtualProtect(at: ptr, n: i64, access: i64, old: ptr) -> i32
+    fn CreateFileMappingW(file: i64, rules: ptr, access: i64, high: i64, low: i64, name: ptr) -> i64
+    fn MapViewOfFile(map: i64, access: i64, high: i64, low: i64, n: i64) -> ptr
+    fn UnmapViewOfFile(at: ptr) -> i32
+    fn CreateMutexW(rules: ptr, mine: i64, name: ptr) -> i64
+    fn ReleaseMutex(turn: i64) -> i32
+    fn CreateJobObjectW(rules: ptr, name: ptr) -> i64
+    fn SetInformationJobObject(job: i64, what: i64, info: ptr, n: i64) -> i32
+    fn AssignProcessToJobObject(job: i64, process: i64) -> i32
+    fn OpenFileMappingW(access: i64, kept: i64, name: ptr) -> i64
+}
+
+extern "api-ms-win-core-synch-l1-2-0.dll" {
+    fn WaitOnAddress(at: ptr, value: ptr, n: i64, ms: i64) -> i32
+    fn WakeByAddressSingle(at: ptr)
+    fn WakeByAddressAll(at: ptr)
+}
+
+extern "bcrypt.dll" {
+    fn BCryptGenRandom(way: i64, out: ptr, n: i64, flags: i64) -> i32
+}
+
+extern "ws2_32.dll" {
+    fn WSAStartup(version: i64, out: ptr) -> i32
+    fn WSAGetLastError() -> i32
+    fn WSASocketW(family: i64, kind: i64, protocol: i64, info: ptr, group: i64, flags: i64) -> i64
+    fn WSAPoll(files: ptr, n: i64, ms: i64) -> i32
+    fn ioctlsocket(socket: i64, what: i64, value: ptr) -> i32
+    fn closesocket(socket: i64) -> i32
+    fn bind(socket: i64, address: ptr, n: i64) -> i32
+    fn listen(socket: i64, waiting: i64) -> i32
+    fn accept(socket: i64, address: ptr, n: ptr) -> i64
+    fn connect(socket: i64, address: ptr, n: i64) -> i32
+    fn getsockname(socket: i64, address: ptr, n: ptr) -> i32
+    fn setsockopt(socket: i64, level: i64, name: i64, value: ptr, n: i64) -> i32
+    fn getsockopt(socket: i64, level: i64, name: i64, value: ptr, n: ptr) -> i32
+    fn select(n: i64, reads: ptr, writes: ptr, fails: ptr, time: ptr) -> i32
+    fn send(socket: i64, from: ptr, n: i64, flags: i64) -> i32
+    fn recv(socket: i64, to: ptr, n: i64, flags: i64) -> i32
+}
+
+pub const OS_NAME = "windows"
+
+const UTF8 = 65001
+const SOCKET = 0x40000000 // in the number of a socket
+const WATCHER = 1 << 60 // in the number of an `os_watcher`, which is a place in memory
+const NO_WAIT = 0x8004667e // for `ioctlsocket`
+const MOST_BYTES = 0x40000000 // read or written at once
+
+const TYPED = 210 // `#bss_get` from here on; what someone typed and nobody read yet, in UTF-8
+const NET_READY = 211
+const WORDS = 212
+const SHARED = 213
+const COPIES = 214 // so many calls of `os_copy_again` so far
+const COPY_GOAL = 215 // the one that this process is for, and 1
+const PARTNER = 219 // what the setting `PARTNER_IS` says, or 0
+const FAMILY = 221
+const ME = 220 // the setting for processes that share the memory of this one
+const HEARD = 216 // the first three files, before they became silent
+const CONSOLES = 222 // 1 when file 0, 1, or 2 is a console, 2 when it is none, and 0 when nobody has looked
+
+// --- Mistakes, and names in UTF-16 ---
+
+/// The number that Linux has for the last mistake of Windows
+trusted fn os_mistake() -> i64 {
+    let code = GetLastError()
+    return match code {
+        1 => OS_IS_FOLDER // what nobody can do with a folder, such as reading it
+        2 | 3 | 123 | 161 => OS_NOT_THERE
+        4 => -24
+        5 | 1314 => OS_NO_RIGHT
+        6 => -9
+        8 | 14 | 1455 => -12
+        19 => OS_READ_ONLY
+        32 => OS_RUNNING
+        33 => OS_TRY_AGAIN
+        39 | 112 => OS_DISK_FULL
+        80 | 183 => OS_EXISTS
+        87 => OS_BAD_VALUE
+        109 | 232 | 233 => -32
+        145 => -39
+        206 => -36
+        267 => OS_NO_FOLDER
+        _ => -1000 - code
+    }
+}
+
+trusted fn os_net_mistake() -> i64 = os_net_number(WSAGetLastError())
+
+trusted fn os_net_number(code: i64) -> i64 {
+    return match code {
+        10004 => OS_INTERRUPTED
+        10013 => OS_NO_RIGHT
+        10022 => OS_BAD_VALUE
+        10024 => -24
+        10035 => OS_TRY_AGAIN
+        10036 => -115
+        10037 => -114
+        10038 => -88
+        10048 => -98
+        10049 => -99
+        10051 => -101
+        10053 => -103
+        10054 => -104
+        10055 => -105
+        10056 => -106
+        10057 => -107
+        10060 => -110
+        10061 => -111
+        10065 => -113
+        _ => -1000 - code
+    }
+}
+
+trusted fn os_done(worked: i64) -> i64 = if worked != 0 { 0 } else { os_mistake() }
+
+/// `text` in UTF-16 with a zero at the end, on the data stack of the caller's `region`
+trusted fn os_wide(text: ptr) -> ptr {
+    let most = MultiByteToWideChar(UTF8, 0, text, -1, 0, 0) + 1
+    let out = #ds_alloc(most * 2)
+    MultiByteToWideChar(UTF8, 0, text, -1, out, most)
+    return out
+}
+
+/// The same for a path. Windows takes more than 259 characters only for full paths with the mark `\\?\` at the start.
+trusted fn os_wide_path(text: ptr) -> ptr {
+    let wide = os_wide(text)
+    if os_wide_length(wide) < 240 || #load16(wide, 4) == '?' { return wide }
+    let out = #ds_alloc(65600)
+    let full = out + 16
+    let n = GetFullPathNameW(wide, 32767, full, 0)
+    if n == 0 || n > 32767 { return wide }
+    let is_far = #load16(full, 0) == '\\' && #load16(full, 2) == '\\' // `\\computer\..` becomes `\\?\UNC\computer\..`
+    let mark = if is_far { "\\\\?\\UNC" } else { "\\\\?\\" }
+    let start = full + (if is_far { 2 } else { 0 }) - mark.len() * 2
+    for i in 0..mark.len() { #store16(start, i * 2, mark[i]) }
+    return start
+}
+
+/// Puts `n` units of UTF-16 into `out` as UTF-8 with a zero at the end, and returns the length without it.
+trusted fn os_narrow(wide: ptr, n: i64, out: ptr, most: i64) -> i64 {
+    let length = WideCharToMultiByte(UTF8, 0, wide, n, out, most - 1, 0, 0)
+    if length == 0 && n > 0 { return os_mistake() }
+    #store8(out, length, 0)
+    return length
+}
+
+/// The same for a path: with `/`, and without the mark `\\?\` at its start
+trusted fn os_narrow_path(wide: ptr, n: i64, out: ptr, most: i64) -> i64 {
+    let is_marked = n > 4 && #load16(wide, 0) == '\\' && #load16(wide, 4) == '?'
+    let is_far = is_marked && n > 8 && #load16(wide, 8) == 'U' && #load16(wide, 14) == '\\' // `\\?\UNC\computer\..`
+    let skipped = if is_far { 6 } else if is_marked { 4 } else { 0 }
+    let length = os_narrow(wide + skipped * 2, n - skipped, out, most)
+    if is_far && length > 0 { #store8(out, 0, '/') }
+    for i in 0..length { if #load8(out, i) == '\\' { #store8(out, i, '/') } }
+    return length
+}
+
+trusted fn os_length(text: ptr) -> i64 {
+    mut n = 0
+    while #load8(text, n) != 0 { n += 1 }
+    return n
+}
+
+trusted fn os_wide_length(wide: ptr) -> i64 {
+    mut n = 0
+    while #load16(wide, n * 2) != 0 { n += 1 }
+    return n
+}
+
+// --- Files ---
+
+pub const OS_NOTHING = "NUL"
+
+trusted fn os_handle(file: i64) -> i64 = if file >= 0 && file < 3 { GetStdHandle(-10 - file) } else { file }
+
+pub trusted fn os_open(path: str, how: i64, mode: i64) -> i64 {
+    region {
+        let kind = how & 3
+        let reads = if kind != OS_WRITE { 0x80000000 } else { 0 }
+        let writes = if kind == OS_READ { 0 } else if (how & OS_APPEND) != 0 { 0x100085 } else { 0x40000000 } // `os_lock` needs the right to read
+        let makes = (how & OS_CREATE) != 0
+        let start = if makes && (how & OS_NEW) != 0 { 1 } else if (how & OS_EMPTY) != 0 { if makes { 2 } else { 5 } } else if makes { 4 } else { 3 }
+        // 0x02000000 also opens folders
+        let flags = 0x02000080 | (if (how & OS_NO_LINK) != 0 { 0x200000 } else { 0 })
+        let access = if (how & OS_ONLY_PATH) != 0 { 128 } else { reads | writes }
+        let file = CreateFileW(os_wide_path(path), access, 7, 0, start, flags, 0)
+        if file == -1 { return os_mistake() }
+        if (how & (OS_FOLDER | OS_NO_LINK)) != 0 {
+            let info = #ds_alloc(56)
+            GetFileInformationByHandle(file, info)
+            let kinds = #load32(info, 0)
+            if (how & OS_FOLDER) != 0 && (kinds & 16) == 0 { CloseHandle(file); return OS_NO_FOLDER }
+            if (how & OS_NO_LINK) != 0 && (kinds & 1024) != 0 { CloseHandle(file); return -40 }
+        }
+        return file
+    }
+}
+
+pub trusted fn os_open_in(folder: i64, path: str, how: i64, mode: i64) -> i64 {
+    if folder == OS_HERE { return os_open(path, how, mode) }
+    region {
+        let full = #ds_alloc(4096)
+        let n = os_path_of(folder, full, 3000)
+        if n < 0 { return n }
+        let base: str = full
+        return os_open(f"{base}/{path}", how, mode)
+    }
+}
+
+pub trusted fn os_read(file: i64, to: ptr, most: i64) -> i64 {
+    if (file & SOCKET) != 0 {
+        let n = recv(file & ~SOCKET, to, min(most, MOST_BYTES), 0)
+        if n >= 0 { return n }
+        let bad = os_net_mistake()
+        return if bad == -110 { OS_TRY_AGAIN } else { bad } // the time of `OS_RECEIVE_TIME` is over
+    }
+    if os_is_console(file) { return os_read_console(file, to, most) }
+    region {
+        let done = #ds_alloc(8)
+        #store64(done, 0, 0)
+        if ReadFile(os_handle(file), to, min(most, MOST_BYTES), done, 0) != 0 { return #load32(done, 0) }
+        let code = GetLastError()
+        return if code == 109 || code == 38 { 0 } else { os_mistake() } // the writer is gone, or the end
+    }
+}
+
+pub trusted fn os_write(file: i64, from: ptr, n: i64) -> i64 {
+    return if (file & SOCKET) != 0 { os_send(file, from, n) } else { os_print(file, from, n) }
+}
+
+pub trusted fn os_print(file: i64, from: ptr, n: i64) -> i64 {
+    if os_is_console(file) { return os_write_console(file, from, n) }
+    region {
+        let done = #ds_alloc(8)
+        #store64(done, 0, 0)
+        return if WriteFile(os_handle(file), from, min(n, MOST_BYTES), done, 0) != 0 { #load32(done, 0) } else { os_mistake() }
+    }
+}
+
+// A console works with UTF-16, whatever old set of characters it is set to.
+trusted fn os_is_console(file: i64) -> bool {
+    if file < 0 || file > 2 { return false }
+    if #bss_get(CONSOLES + file) == 0 {
+        region { #bss_set(CONSOLES + file, if GetConsoleMode(os_handle(file), #ds_alloc(8)) != 0 { 1 } else { 2 }) }
+    }
+    return #bss_get(CONSOLES + file) == 1
+}
+
+const CONSOLE_PART = 4096 // bytes at once
+
+trusted fn os_write_console(file: i64, from: ptr, n: i64) -> i64 {
+    region {
+        let (wide, done) = (#ds_alloc(CONSOLE_PART * 2), #ds_alloc(8))
+        mut at = 0
+        while at < n {
+            mut part = min(n - at, CONSOLE_PART)
+            if part < n - at { while part > CONSOLE_PART - 3 && (#load8(from, at + part) & 0xc0) == 0x80 { part -= 1 } } // not within a character
+            let units = MultiByteToWideChar(UTF8, 0, from + at, part, wide, CONSOLE_PART)
+            if WriteConsoleW(os_handle(file), wide, units, done, 0) == 0 { return os_mistake() }
+            at += part
+        }
+        return n
+    }
+}
+
+// `TYPED` has the place of the next byte, the end, and then the bytes of a line.
+trusted fn os_read_console(file: i64, to: ptr, most: i64) -> i64 {
+    if #bss_get(TYPED) == 0 {
+        let memory = os_take(16 + CONSOLE_PART * 3)
+        if memory < 0 { return memory }
+        #bss_set(TYPED, memory)
+    }
+    let typed = #bss_get(TYPED)
+    if #load64(typed, 0) == #load64(typed, 8) {
+        region {
+            let (wide, done) = (#ds_alloc(CONSOLE_PART * 2), #ds_alloc(8))
+            #store64(done, 0, 0)
+            if ReadConsoleW(os_handle(file), wide, CONSOLE_PART - 1, done, 0) == 0 { return os_mistake() }
+            mut units = #load32(done, 0)
+            if units > 0 && (#load16(wide, (units - 1) * 2) & 0xfc00) == 0xd800 { // half of a character
+                if ReadConsoleW(os_handle(file), wide + units * 2, 1, done, 0) != 0 { units += #load32(done, 0) }
+            }
+            let is_end = units > 0 && #load16(wide, 0) == 26 // Ctrl+Z
+            #store64(typed, 0, 0)
+            #store64(typed, 8, if is_end || units == 0 { 0 } else { WideCharToMultiByte(UTF8, 0, wide, units, typed + 16, CONSOLE_PART * 3, 0, 0) })
+        }
+    }
+    let (at, end) = (#load64(typed, 0), #load64(typed, 8))
+    let n = min(most, end - at)
+    for i in 0..n { #store8(to, i, #load8(typed, 16 + at + i)) }
+    #store64(typed, 0, at + n)
+    return n
+}
+
+pub trusted fn os_write_at(file: i64, from: ptr, n: i64, at: i64) -> i64 {
+    region {
+        let (done, place, here) = (#ds_alloc(8), #ds_alloc(32), #ds_alloc(8))
+        for i in 0..4 { #store64(place, i * 8, 0) }
+        #store64(done, 0, 0)
+        #store64(place, 16, at)
+        SetFilePointerEx(file, 0, here, 1)
+        let worked = WriteFile(file, from, min(n, MOST_BYTES), done, place)
+        let result = if worked != 0 { #load32(done, 0) } else { os_mistake() }
+        SetFilePointerEx(file, #load64(here, 0), 0, 0) // writing has moved it
+        return result
+    }
+}
+
+pub trusted fn os_close(file: i64) -> i64 {
+    if file >= WATCHER { return os_give_back(file - WATCHER, 0) }
+    if (file & SOCKET) != 0 { return if closesocket(file & ~SOCKET) == 0 { 0 } else { os_net_mistake() } }
+    return os_done(CloseHandle(os_handle(file)))
+}
+
+pub trusted fn os_seek(file: i64, at: i64, from: i64) -> i64 {
+    region {
+        let now = #ds_alloc(8)
+        return if SetFilePointerEx(os_handle(file), at, now, from) != 0 { #load64(now, 0) } else { os_mistake() }
+    }
+}
+
+pub trusted fn os_resize(file: i64, size: i64) -> i64 {
+    region {
+        let info = #ds_alloc(8)
+        #store64(info, 0, size)
+        return os_done(SetFileInformationByHandle(file, 6, info, 8))
+    }
+}
+
+pub trusted fn os_flush(file: i64) -> i64 = os_done(FlushFileBuffers(os_handle(file)))
+
+pub trusted fn os_lock(file: i64, wait: bool) -> i64 {
+    region {
+        let place = #ds_alloc(32)
+        for i in 0..4 { #store64(place, i * 8, 0) }
+        #store64(place, 16, 1 << 62) // a byte behind everything, since Windows does not let others read what is locked
+        return os_done(LockFileEx(file, if wait { 2 } else { 3 }, 0, 1, 0, place))
+    }
+}
+
+// Windows counts time in steps of 100 ns since 1601.
+trusted fn os_put_time(out: ptr, steps: i64) {
+    #store64(out, 0, steps / 10000000 - 11644473600)
+    #store64(out, 8, steps % 10000000 * 100)
+}
+
+trusted fn os_look_at(file: i64, out: ptr) -> i64 {
+    region {
+        for i in 0..10 { #store64(out, i * 8, 0) }
+        let info = #ds_alloc(56)
+        if GetFileInformationByHandle(file, info) == 0 {
+            let kind = GetFileType(file)
+            #store64(out, OS_LOOK_MODE, if kind == 3 { 4480 } else if kind == 2 { 8576 } else { 0 }) // a pipe or the console
+            return if kind == 2 || kind == 3 { 0 } else { os_mistake() }
+        }
+        let kinds = #load32(info, 0)
+        let kind = if (kinds & 1024) != 0 { OS_KIND_LINK } else if (kinds & 16) != 0 { OS_KIND_FOLDER } else { OS_KIND_FILE }
+        #store64(out, OS_LOOK_MODE, kind | (if (kinds & 1) != 0 { 365 } else { 493 })) // Windows does not tell which files are programs
+        #store64(out, OS_LOOK_SIZE, (#load32(info, 32) << 32) | #load32(info, 36))
+        os_put_time(out + OS_LOOK_CHANGED, (#load32(info, 24) << 32) | #load32(info, 20))
+        os_put_time(out + OS_LOOK_TOUCHED, (#load32(info, 24) << 32) | #load32(info, 20))
+        #store64(out, OS_LOOK_DEVICE, #load32(info, 28))
+        #store64(out, OS_LOOK_NUMBER, (#load32(info, 44) << 32) | #load32(info, 48))
+        return 0
+    }
+}
+
+trusted fn os_look_path(path: str, flags: i64, out: ptr) -> i64 {
+    region {
+        let file = CreateFileW(os_wide_path(path), 128, 7, 0, 3, flags, 0)
+        if file == -1 { return os_mistake() }
+        let result = os_look_at(file, out)
+        CloseHandle(file)
+        return result
+    }
+}
+
+pub trusted fn os_look(path: str, out: ptr) -> i64 = os_look_path(path, 0x02000000, out)
+
+pub trusted fn os_look_link(path: str, out: ptr) -> i64 = os_look_path(path, 0x02200000, out)
+
+pub trusted fn os_look_open(file: i64, out: ptr) -> i64 = os_look_at(os_handle(file), out)
+
+pub trusted fn os_make_folder(path: str, mode: i64) -> i64 { region { return os_done(CreateDirectoryW(os_wide_path(path), 0)) } }
+
+pub trusted fn os_remove(path: str) -> i64 { region { return os_done(DeleteFileW(os_wide_path(path))) } }
+
+pub trusted fn os_remove_folder(path: str) -> i64 { region { return os_done(RemoveDirectoryW(os_wide_path(path))) } }
+
+pub trusted fn os_rename(from: str, to: str) -> i64 {
+    region {
+        if MoveFileExW(os_wide_path(from), os_wide_path(to), 1) != 0 { return 0 }
+        let bad = os_mistake()
+        if bad != OS_NO_RIGHT && bad != OS_RUNNING { return bad }
+        // Someone has the old file `to` open. It goes away for everyone else, unless it is a running program.
+        let info = #ds_alloc(65600)
+        let n = GetFullPathNameW(os_wide(to), 32767, info + 20, 0)
+        if n == 0 || n > 32767 { return bad }
+        let file = CreateFileW(os_wide_path(from), 0x10000, 7, 0, 3, 0x02200000, 0)
+        if file == -1 { return bad }
+        #store64(info, 0, 0x43) // replace, as in POSIX, also what may only be read
+        #store64(info, 8, 0)
+        #store32(info, 16, n * 2)
+        let worked = SetFileInformationByHandle(file, 22, info, 22 + n * 2)
+        CloseHandle(file)
+        return if worked != 0 { 0 } else { bad }
+    }
+}
+
+/// Windows has other permissions, which files take over from their folder.
+pub trusted fn os_permit(path: str, mode: i64) -> i64 = 0
+
+/// Only administrators and computers in developer mode may make links.
+pub trusted fn os_make_link(to: str, path: str) -> i64 {
+    region {
+        let info = #ds_alloc(OS_LOOK_BYTES)
+        mut cut = path.len() // the folder of the link, from where `to` counts
+        while cut > 0 && path[cut - 1] != '/' && path[cut - 1] != '\\' { cut -= 1 }
+        let goal = if os_is_full_path(to) { to } else { f"{path[..cut]}{to}" }
+        let is_folder = os_look(goal, info) == 0 && (#load64(info, OS_LOOK_MODE) & OS_KIND) == OS_KIND_FOLDER
+        let wide = os_wide(to)
+        for i in 0..os_wide_length(wide) { if #load16(wide, i * 2) == '/' { #store16(wide, i * 2, '\\') } }
+        return if CreateSymbolicLinkW(os_wide_path(path), wide, if is_folder { 3 } else { 2 }) { 0 } else { os_mistake() }
+    }
+}
+
+// A name of `os_names` starts with the number of its bytes in all.
+pub trusted fn os_names(folder: i64, out: ptr, most: i64) -> i64 {
+    region {
+        let size = most / 3 * 2 & ~7 // three bytes of UTF-8 at most for two of UTF-16
+        let found = #ds_alloc(size)
+        if GetFileInformationByHandleEx(folder, 14, found, size) == 0 {
+            return if GetLastError() == 18 { 0 } else { os_mistake() }
+        }
+        mut (from, to) = (0, 0)
+        loop {
+            let n = os_narrow(found + from + 68, #load32(found, from + 60) / 2, out + to + 2, most - to - 2)
+            if n < 0 { return n }
+            #store16(out, to, n + 3)
+            to += n + 3
+            let step = #load32(found, from)
+            if step == 0 { return to }
+            from += step
+        }
+        return to
+    }
+}
+
+pub trusted fn os_name(out: ptr, at: i64) -> str = out + at + 2
+
+pub trusted fn os_name_after(out: ptr, at: i64) -> i64 = at + #load16(out, at)
+
+pub trusted fn os_path_of(file: i64, out: ptr, most: i64) -> i64 {
+    region {
+        let wide = #ds_alloc(65536)
+        let n = GetFinalPathNameByHandleW(os_handle(file), wide, 32767, 0)
+        return if n == 0 || n > 32767 { os_mistake() } else { os_narrow_path(wide, n, out, most) }
+    }
+}
+
+pub fn os_is_full_path(path: str) -> bool {
+    let first = if path.is_empty() { 0 } else { path[0] }
+    return first == '/' || first == '\\' || path.len() > 2 && path[1] == ':' && (path[2] == '/' || path[2] == '\\')
+}
+
+pub trusted fn os_temporary() -> str {
+    mut i = 0
+    while os_setting(i) != 0 && !os_starts(os_setting(i), "TEMP=") { i += 1 }
+    if os_setting(i) == 0 { return "C:/Windows/Temp" }
+    let (from, to) = (os_setting(i) + 5, #alloc(os_length(os_setting(i))))
+    for k in 0..os_length(from) + 1 { #store8(to, k, if #load8(from, k) == '\\' { '/' } else { #load8(from, k) }) }
+    return to
+}
+
+pub const OS_BETWEEN_PATHS = ';'
+pub const OS_PROGRAM_END = ".exe"
+
+// --- This process ---
+
+pub trusted fn os_exit(code: i64) -> i64 {
+    ExitProcess(code & 255)
+    return 0
+}
+
+pub trusted fn os_process_id() -> i64 = GetCurrentProcessId()
+
+pub trusted fn os_user_id() -> i64 = 0
+
+pub trusted fn os_folder(out: ptr, most: i64) -> i64 {
+    region {
+        let wide = #ds_alloc(65536)
+        let n = os_narrow_path(wide, GetCurrentDirectoryW(32767, wide), out, most)
+        return if n < 0 { n } else { n + 1 }
+    }
+}
+
+pub trusted fn os_go_to(path: str) -> i64 { region { return os_done(SetCurrentDirectoryW(os_wide(path))) } }
+
+pub trusted fn os_program(out: ptr, most: i64) -> i64 {
+    region {
+        let wide = #ds_alloc(65536)
+        return os_narrow_path(wide, GetModuleFileNameW(0, wide, 32767), out, most)
+    }
+}
+
+/// The words of the command line and the environment as Linux puts them: their number, the words, 0, the settings, and 0.
+/// Windows gives a program one text, and each program takes it apart itself.
+pub trusted fn os_words() -> ptr {
+    let old = #bss_get(WORDS)
+    if old != 0 { return old }
+    let line = os_own_text(GetCommandLineW())
+    let words = vec_new()
+    mut at = 0
+    while #load8(line, at) != 0 {
+        while #load8(line, at) == ' ' || #load8(line, at) == '\t' { at += 1 }
+        if #load8(line, at) == 0 { break }
+        let word = #alloc(os_length(line + at) + 1)
+        mut (n, quoted) = (0, false)
+        loop {
+            let c = #load8(line, at)
+            if c == 0 || !quoted && (c == ' ' || c == '\t') { break }
+            at += 1
+            if c == '"' && quoted && #load8(line, at) == '"' { #store8(word, n, '"'); n += 1; at += 1; continue }
+            if c == '"' { quoted = !quoted; continue }
+            if c != '\\' || vec_len(words) == 0 { #store8(word, n, c); n += 1; continue } // the program's own path has no such signs
+            mut slashes = 1
+            while #load8(line, at) == '\\' { slashes += 1; at += 1 }
+            let is_quote = #load8(line, at) == '"'
+            for _ in 0..(if is_quote { slashes / 2 } else { slashes }) { #store8(word, n, '\\'); n += 1 }
+            if is_quote && slashes % 2 == 1 { #store8(word, n, '"'); n += 1; at += 1 }
+        }
+        #store8(word, n, 0)
+        vec_push(words, word)
+    }
+    let settings = vec_new()
+    mut setting = GetEnvironmentStringsW()
+    mut (home, has_home) = (0, false)
+    while #load16(setting, 0) != 0 {
+        let text = os_own_text(setting)
+        if os_starts(text, "HOME=") { has_home = true }
+        if os_starts(text, "USERPROFILE=") { home = text }
+        if os_starts(text, PARTNER_IS) { #bss_set(PARTNER, text + PARTNER_IS.len()) } // not for programs that this one starts
+        else if #load8(text, 0) != '=' { vec_push(settings, text) } // such settings are folders of other drives
+        setting = setting + os_wide_length(setting) * 2 + 2
+    }
+    if !has_home && home != 0 { // programs look for it on every other system
+        let text = #alloc(os_length(home) + 1)
+        mut i = 0
+        while i == 0 || #load8(text, i - 1) != 0 {
+            let c = if i < 5 { #load8("HOME=", i) } else { #load8(home, i + 7) }
+            #store8(text, i, if c == '\\' { '/' } else { c })
+            i += 1
+        }
+        vec_push(settings, text)
+    }
+    let out = #alloc((vec_len(words) + vec_len(settings) + 3) * 8)
+    #store64(out, 0, vec_len(words))
+    for i in 0..vec_len(words) { #store64(out, 8 + i * 8, vec_get(words, i)) }
+    #store64(out, 8 + vec_len(words) * 8, 0)
+    let first = 16 + vec_len(words) * 8
+    for i in 0..vec_len(settings) { #store64(out, first + i * 8, vec_get(settings, i)) }
+    #store64(out, first + vec_len(settings) * 8, 0)
+    #bss_set(WORDS, out)
+    return out
+}
+
+/// `Path` is `PATH` in Windows.
+pub fn os_is_same_letter(a: i64, b: i64) -> bool = a == b || (a ^ b) == 32 && (a | 32) >= 'a' && (a | 32) <= 'z'
+
+trusted fn os_own_text(wide: ptr) -> ptr {
+    let n = os_wide_length(wide)
+    let out = #alloc(n * 3 + 1)
+    os_narrow(wide, n, out, n * 3 + 1)
+    return out
+}
+
+trusted fn os_starts(text: ptr, name: str) -> bool {
+    for i in 0..name.len() { if !os_is_same_letter(#load8(text, i), #load8(name, i)) { return false } }
+    return true
+}
+
+// --- Other processes ---
+
+const SIGNALED = 0x52000000 // and the signal: how a process ends that `os_signal` stops
+
+pub trusted fn os_silence(number: i64) -> i64 {
+    let nothing = os_open(OS_NOTHING, OS_WRITE, 0)
+    #bss_set(CONSOLES + number, 0)
+    return if nothing < 0 { nothing } else { os_done(SetStdHandle(-10 - number, nothing)) }
+}
+
+// Adds a word to a command line so that the started program gets it back as it is. Returns the new end.
+trusted fn os_quote(out: ptr, at: i64, word: ptr, always: bool) -> i64 {
+    mut (to, i) = (at, 0)
+    mut plain = #load8(word, 0) != 0 && !always
+    while #load8(word, i) != 0 { if #load8(word, i) <= ' ' || #load8(word, i) == '"' { plain = false }; i += 1 }
+    if !plain { #store8(out, to, '"'); to += 1 }
+    mut slashes = 0
+    i = 0
+    while #load8(word, i) != 0 {
+        let c = #load8(word, i)
+        if c == '"' { for _ in 0..slashes + 1 { #store8(out, to, '\\'); to += 1 } }
+        slashes = if c == '\\' { slashes + 1 } else { 0 }
+        #store8(out, to, if c == '/' && at == 0 { '\\' } else { c }) // `cmd.exe` takes a `/` in its own path for an option
+        to += 1
+        i += 1
+    }
+    if !plain {
+        for _ in 0..slashes { #store8(out, to, '\\'); to += 1 }
+        #store8(out, to, '"')
+        to += 1
+    }
+    return to
+}
+
+// Is it a `.bat` or `.cmd`? Windows leaves out dots and spaces at the end of a name.
+fn os_is_script(path: str) -> bool {
+    mut n = path.len()
+    while n > 0 && (path[n - 1] == '.' || path[n - 1] == ' ') { n -= 1 }
+    if n < 4 || path[n - 4] != '.' { return false }
+    for name in ["bat", "cmd"] {
+        mut same = true
+        for i in 0..3 { same = same && os_is_same_letter(path[n - 3 + i], name[i]) }
+        if same { return true }
+    }
+    return false
+}
+
+// `cmd.exe` runs scripts, and these characters can end a word there or begin another command.
+trusted fn os_is_safe_word(word: ptr) -> bool {
+    mut i = 0
+    while #load8(word, i) != 0 {
+        let c = #load8(word, i)
+        if c < ' ' || c == '"' || c == '%' || c == '&' || c == '|' || c == '<' || c == '>' || c == '^' { return false }
+        i += 1
+    }
+    return true
+}
+
+pub trusted fn os_start(path: str, argv: ptr, envp: ptr, input: i64, printed: i64, errors: i64, keep_files: bool) -> i64 {
+    let is_script = os_is_script(path)
+    region {
+        mut (n, room) = (0, 2)
+        while #load64(argv, n * 8) != 0 { room += os_length(#load64(argv, n * 8)) * 2 + 4; n += 1 }
+        let line = #ds_alloc(room)
+        mut at = 0
+        for i in 0..n {
+            if is_script && !os_is_safe_word(#load64(argv, i * 8)) { return OS_BAD_VALUE }
+            if i > 0 { #store8(line, at, ' '); at += 1 }
+            at = os_quote(line, at, #load64(argv, i * 8), is_script)
+        }
+        #store8(line, at, 0)
+        let words: str = line
+        let whole = if is_script { f"cmd.exe /e:on /v:off /d /c \"{words}\"" } else { words }
+
+        mut (count, size, needs_root) = (0, 300, true)
+        while #load64(envp, count * 8) != 0 {
+            if os_starts(#load64(envp, count * 8), "SystemRoot=") { needs_root = false }
+            size += os_length(#load64(envp, count * 8)) + 1
+            count += 1
+        }
+        let settings = #ds_alloc(size * 2)
+        mut units = 0
+        for i in 0..count { units += MultiByteToWideChar(UTF8, 0, #load64(envp, i * 8), -1, settings + units * 2, size - units) }
+        mut own = 0 // without this setting, libraries of Windows such as the one for the network do not start
+        while os_setting(own) != 0 && !os_starts(os_setting(own), "SystemRoot=") { own += 1 }
+        if needs_root && os_setting(own) != 0 { units += MultiByteToWideChar(UTF8, 0, os_setting(own), -1, settings + units * 2, size - units) }
+        #store16(settings, units * 2, 0)
+        if units == 0 { #store16(settings, 2, 0) }
+
+        // The new process gets three files and no other.
+        let (files, list_size, me) = (#ds_alloc(24), #ds_alloc(8), GetCurrentProcess())
+        for i in 0..3 { #store64(files, i * 8, 0) }
+        DuplicateHandle(me, os_handle(input), me, files, 0, 1, 2)
+        DuplicateHandle(me, os_handle(printed), me, files + 8, 0, 1, 2)
+        DuplicateHandle(me, os_handle(errors), me, files + 16, 0, 1, 2)
+        #store64(list_size, 0, 0)
+        InitializeProcThreadAttributeList(0, 1, 0, list_size)
+        let list = #ds_alloc(#load64(list_size, 0))
+        InitializeProcThreadAttributeList(list, 1, 0, list_size)
+        mut n_files = 0
+        let kept = #ds_alloc(24)
+        for i in 0..3 { if #load64(files, i * 8) != 0 { #store64(kept, n_files * 8, #load64(files, i * 8)); n_files += 1 } }
+        if n_files > 0 { UpdateProcThreadAttribute(list, 0, 0x20002, kept, n_files * 8, 0, 0) }
+
+        let (info, out) = (#ds_alloc(112), #ds_alloc(24))
+        for i in 0..14 { #store64(info, i * 8, 0) }
+        #store32(info, 0, 112)
+        #store32(info, 60, 0x100)
+        for i in 0..3 { #store64(info, 80 + i * 8, #load64(files, i * 8)) }
+        #store64(info, 104, list)
+        let root: str = if os_setting(own) != 0 { os_setting(own) + 11 } else { "C:/Windows" }
+        let program = if is_script { f"{root}/System32/cmd.exe" } else { path }
+        SetErrorMode(3) // a program that fails ends, without a window that says so
+        let worked = CreateProcessW(os_wide_path(program), os_wide(whole), 0, 0, 1, 0x80400, settings, 0, info, out)
+        let result = if worked != 0 { #load64(out, 0) } else { os_mistake() }
+        for i in 0..3 { if #load64(files, i * 8) != 0 { CloseHandle(#load64(files, i * 8)) } }
+        if worked != 0 { CloseHandle(#load64(out, 8)) }
+        return result
+    }
+}
+
+pub trusted fn os_has_ended(pid: i64) -> bool {
+    if WaitForSingleObject(pid, 0) != 0 { return false }
+    CloseHandle(pid)
+    return true
+}
+
+pub trusted fn os_wait(pid: i64, out: ptr) -> i64 {
+    if WaitForSingleObject(pid, 0xffffffff) != 0 { return os_mistake() }
+    GetExitCodeProcess(pid, out)
+    CloseHandle(pid)
+    let code = #load32(out, 0)
+    let signal = match code {
+        0xc0000005 | 0xc00000fd => 11 // other memory, or calls that go too deep
+        0xc0000094 | 0xc0000095 => 8 // a division by zero
+        0xc000001d => 4
+        0xc0000374 | 0xc0000409 => 6
+        0xc000013a => 2
+        _ => if (code & 0xffffff00) == SIGNALED { code & 255 } else { 0 }
+    }
+    #store64(out, 0, signal)
+    return if signal != 0 { 128 + signal } else if code != 0 && (code & 255) == 0 { 255 } else { code & 255 } // never 0 after a failure
+}
+
+pub trusted fn os_signal(pid: i64, signal: i64) -> i64 {
+    if signal == 0 { return if WaitForSingleObject(pid, 0) == 0x102 { 0 } else { -3 } }
+    if TerminateProcess(pid, SIGNALED | signal) != 0 { return 0 }
+    let bad = os_mistake()
+    return if WaitForSingleObject(pid, 0) == 0 { 0 } else { bad } // it has ended already
+}
+
+// Programs that go the same way again. The shared memory has room for the program itself, and then three numbers for each
+// process so far: what `os_wait` gave back, its `out`, and the first number of the memory at that time.
+
+const SHARED_BYTES = 4096
+const MOST_COPIES = 65536
+const PAST_COPY = 1 << 60 // and its number: a process that ended long ago
+const PARTNER_IS = "RAMA_PARTNER=" // the process whose memory this one shares, and the number of the copy it stands for
+
+/// Only for one piece of memory of at most 4,096 bytes
+pub trusted fn os_take_shared(bytes: i64) -> ptr {
+    if bytes > SHARED_BYTES || #bss_get(SHARED) != 0 { return -12 }
+    let size = SHARED_BYTES + MOST_COPIES * 24
+    os_words()
+    let partner = #bss_get(PARTNER)
+    region {
+        mut map = 0
+        if partner != 0 {
+            map = OpenFileMappingW(6, 0, os_wide(f"Local\\rama-{os_number(partner)}"))
+            mut at = 0
+            while #load8(partner, at) != 0 && #load8(partner, at) != ' ' { at += 1 }
+            if #load8(partner, at) == ' ' { // it goes the same way again, silently at first
+                #bss_set(COPY_GOAL, os_number(partner + at + 1) + 1)
+                for number in 1..3 {
+                    #bss_set(HEARD + number, GetStdHandle(-10 - number))
+                    os_silence(number)
+                }
+            }
+        } else { map = CreateFileMappingW(-1, 0, 4, 0, size, os_wide(f"Local\\rama-{GetCurrentProcessId()}")) }
+        let memory = if map == 0 { 0 } else { MapViewOfFile(map, 6, 0, 0, size) }
+        if memory == 0 { return os_mistake() }
+        #bss_set(SHARED, memory)
+        return memory
+    }
+}
+
+trusted fn os_number(text: ptr) -> i64 {
+    mut (n, i) = (0, 0)
+    while #load8(text, i) >= '0' && #load8(text, i) <= '9' { n = n * 10 + #load8(text, i) - '0'; i += 1 }
+    return n
+}
+
+pub const OS_CAN_COPY = false
+
+pub trusted fn os_start_partner(argv: ptr, input: i64) -> i64 {
+    if #bss_get(ME) == 0 { #bss_set(ME, f"{PARTNER_IS}{GetCurrentProcessId()}") }
+    let pid = os_start_self(argv, #bss_get(ME), input)
+    if pid > 0 { AssignProcessToJobObject(os_family(), pid) }
+    return pid
+}
+
+/// A group of processes that Windows ends with this one, which has the only handle of it
+trusted fn os_family() -> i64 {
+    if #bss_get(FAMILY) != 0 { return #bss_get(FAMILY) }
+    region {
+        let info = #ds_alloc(144)
+        for i in 0..18 { #store64(info, i * 8, 0) }
+        #store32(info, 16, 0x2000)
+        let job = CreateJobObjectW(0, 0)
+        SetInformationJobObject(job, 9, info, 144)
+        #bss_set(FAMILY, job)
+        return job
+    }
+}
+
+trusted fn os_start_self(argv: ptr, partner: str, input: i64) -> i64 {
+    region {
+        mut n = 0
+        while os_setting(n) != 0 { n += 1 }
+        let settings = #ds_alloc((n + 2) * 8)
+        for i in 0..n { #store64(settings, i * 8, os_setting(i)) }
+        #store64(settings, n * 8, partner)
+        #store64(settings, n * 8 + 8, 0)
+        let path = #ds_alloc(4096)
+        let length = os_program(path, 4095)
+        return if length < 0 { length } else { os_start(path, argv, settings, input, 1, 2, false) }
+    }
+}
+
+pub trusted fn os_copy_again() -> i64 {
+    let (n, goal) = (#bss_get(COPIES), #bss_get(COPY_GOAL) - 1)
+    if n == MOST_COPIES || #bss_get(SHARED) == 0 { return OS_TRY_AGAIN }
+    #bss_set(COPIES, n + 1)
+    if goal >= 0 {
+        if n < goal { return PAST_COPY + n }
+        for number in 1..3 { SetStdHandle(-10 - number, #bss_get(HEARD + number)); #bss_set(CONSOLES + number, 0) }
+        return 0
+    }
+    region {
+        let words = #ds_alloc((#argc() + 1) * 8)
+        for i in 0..#argc() + 1 { #store64(words, i * 8, #argv(i)) }
+        let pid = os_start_self(words, f"{PARTNER_IS}{GetCurrentProcessId()} {n}", 0)
+        return if pid < 0 { pid } else { pid + (n << 32) }
+    }
+}
+
+pub trusted fn os_wait_again(pid: i64, out: ptr) -> i64 {
+    let shared = #bss_get(SHARED)
+    if pid >= PAST_COPY {
+        let past = shared + SHARED_BYTES + (pid - PAST_COPY) * 24
+        #store64(out, 0, #load64(past, 8))
+        #store64(shared, 0, #load64(past, 16))
+        return #load64(past, 0)
+    }
+    let result = os_wait(pid & 0xffffffff, out)
+    let past = shared + SHARED_BYTES + (pid >> 32) * 24
+    #store64(past, 0, result)
+    #store64(past, 8, #load64(out, 0))
+    #store64(past, 16, #load64(shared, 0))
+    return result
+}
+
+pub trusted fn os_pipe(out: ptr) -> i64 {
+    region {
+        let files = #ds_alloc(16)
+        if CreatePipe(files, files + 8, 0, 65536) == 0 { return os_mistake() }
+        #store32(out, 0, #load64(files, 0))
+        #store32(out, 4, #load64(files, 8))
+        return 0
+    }
+}
+
+pub trusted fn os_new_turn() -> i64 {
+    os_words()
+    let id = if #bss_get(PARTNER) != 0 { os_number(#bss_get(PARTNER)) } else { GetCurrentProcessId() }
+    region { return CreateMutexW(0, 0, os_wide(f"Local\\rama-turn-{id}")) }
+}
+
+pub trusted fn os_take_turn(turn: i64, scratch: ptr) -> i64 = if WaitForSingleObject(turn, 0xffffffff) == 0xffffffff { os_mistake() } else { 0 }
+
+pub trusted fn os_end_turn(turn: i64, scratch: ptr) -> i64 = os_done(ReleaseMutex(turn))
+
+pub trusted fn os_limit(what: i64, most: i64, scratch: ptr) -> i64 {
+    region {
+        let info = #ds_alloc(144)
+        for i in 0..18 { #store64(info, i * 8, 0) }
+        if what == OS_MOST_WORK { #store64(info, 0, most * 10000000) } else { #store64(info, 112, most) }
+        #store32(info, 16, if what == OS_MOST_WORK { 2 } else { 256 })
+        let job = CreateJobObjectW(0, 0)
+        if SetInformationJobObject(job, 9, info, 144) == 0 { return os_mistake() }
+        return os_done(AssignProcessToJobObject(job, GetCurrentProcess()))
+    }
+}
+
+pub trusted fn os_can_read(file: i64, ms: i64, scratch: ptr) -> i64 {
+    if (file & SOCKET) != 0 {
+        region {
+            let one = #ds_alloc(16)
+            #store64(one, 0, file & ~SOCKET)
+            #store64(one, 8, 0x300)
+            return WSAPoll(one, 1, ms)
+        }
+    }
+    let handle = os_handle(file)
+    let kind = GetFileType(handle)
+    if kind == 2 { return if WaitForSingleObject(handle, ms) == 0 { 1 } else { 0 } }
+    if kind != 3 { return 1 }
+    region {
+        let (waiting, now) = (#ds_alloc(8), #ds_alloc(16))
+        os_clock(OS_CLOCK_STEADY, now)
+        let end = #load64(now, 0) * 1000 + #load64(now, 8) / 1000000 + ms
+        loop { // nothing in Windows waits for a pipe without taking bytes from it
+            #store64(waiting, 0, 0)
+            if PeekNamedPipe(handle, 0, 0, 0, waiting, 0) == 0 || #load32(waiting, 0) != 0 { return 1 }
+            os_clock(OS_CLOCK_STEADY, now)
+            if #load64(now, 0) * 1000 + #load64(now, 8) / 1000000 >= end { return 0 }
+            Sleep(1)
+        }
+        return 0
+    }
+}
+
+// --- Time, memory, and tasks ---
+
+pub trusted fn os_clock(clock: i64, out: ptr) -> i64 {
+    region {
+        let (now, each) = (#ds_alloc(8), #ds_alloc(8))
+        if clock == OS_CLOCK_DATE {
+            GetSystemTimePreciseAsFileTime(now)
+            os_put_time(out, #load64(now, 0))
+            return 0
+        }
+        QueryPerformanceCounter(now)
+        QueryPerformanceFrequency(each)
+        let (ticks, second) = (#load64(now, 0), #load64(each, 0))
+        #store64(out, 0, ticks / second)
+        #store64(out, 8, ticks % second * 1000000000 / second)
+        return 0
+    }
+}
+
+pub trusted fn os_sleep(time: ptr) -> i64 {
+    region {
+        let steps = #load64(time, 0) * 10000000 + (#load64(time, 8) + 99) / 100
+        #store64(time, 0, 0)
+        #store64(time, 8, 0)
+        if steps <= 0 { Sleep(0); return 0 }
+        let timer = CreateWaitableTimerExW(0, 0, 2, 0x1f0003) // `Sleep` alone is only exact to 15 ms
+        if timer == 0 { Sleep((steps + 9999) / 10000); return 0 }
+        let until = #ds_alloc(8)
+        #store64(until, 0, -steps)
+        SetWaitableTimer(timer, until, 0, 0, 0, 0)
+        WaitForSingleObject(timer, 0xffffffff)
+        CloseHandle(timer)
+        return 0
+    }
+}
+
+pub trusted fn os_take(bytes: i64) -> ptr {
+    let memory = VirtualAlloc(0, bytes, 0x3000, 4)
+    return if memory == 0 { -12 } else { memory }
+}
+
+pub trusted fn os_give_back(memory: ptr, bytes: i64) -> i64 {
+    if memory == #bss_get(SHARED) { return 0 } // it lasts as long as the process
+    if VirtualFree(memory, 0, 0x8000) != 0 { return 0 }
+    return os_done(UnmapViewOfFile(memory)) // it was a file
+}
+
+pub trusted fn os_map(file: i64, bytes: i64, writes: bool) -> ptr {
+    let map = CreateFileMappingW(file, 0, if writes { 4 } else { 2 }, 0, 0, 0)
+    if map == 0 { return os_mistake() }
+    let memory = MapViewOfFile(map, if writes { 2 } else { 4 }, 0, 0, bytes)
+    let result = if memory == 0 { os_mistake() } else { memory }
+    CloseHandle(map)
+    return result
+}
+
+pub trusted fn os_make_code(memory: ptr, bytes: i64) -> i64 {
+    region {
+        let old = #ds_alloc(8)
+        return os_done(VirtualProtect(memory, bytes, 0x20, old))
+    }
+}
+
+/// Windows makes the stack of a task itself. This memory only holds what Rama keeps for each task.
+pub trusted fn os_start_task(work: ptr, arg: ptr) -> ptr {
+    let place = os_take(4096)
+    if place > -4096 && place < 0 { return OS_BAD_VALUE }
+    if rt_spawn(work, arg, place + 4096) < 0 { os_give_back(place, 4096); return OS_BAD_VALUE }
+    return place
+}
+
+pub trusted fn os_join_task(place: ptr) {
+    let alive = place + 4096 - 8
+    while atomic_load(alive, 0) != 0 { os_wait_while(alive, 1) }
+    os_give_back(place, 4096)
+}
+
+pub trusted fn os_wait_while(at: ptr, value: i64) -> i64 {
+    region {
+        let now = #ds_alloc(8)
+        #store64(now, 0, value)
+        WaitOnAddress(at, now, 4, 0xffffffff)
+        return 0
+    }
+}
+
+pub trusted fn os_wake(at: ptr, tasks: i64) -> i64 {
+    if tasks == 1 { WakeByAddressSingle(at) } else { WakeByAddressAll(at) }
+    return 0
+}
+
+pub trusted fn os_random(out: ptr, n: i64) -> i64 = if BCryptGenRandom(0, out, n, 2) == 0 { n } else { -5 }
+
+// --- Network ---
+
+// The level in the upper and the setting in the lower 16 bits. Two programs can have the same port in Windows after
+// `SO_REUSEADDR`, which nobody wants, and a closed port is free at once without it.
+pub const OS_REUSE_ADDRESS = 0
+pub const OS_REUSE_PORT = 0
+pub const OS_KEEP_ALIVE = 0xffff0008
+pub const OS_READ_TIME = 0xffff1006
+pub const OS_SEND_TIME = 0xffff1005
+pub const OS_SEND_AT_ONCE = 0x60001
+
+trusted fn os_new_socket(socket: i64, wait: bool) -> i64 {
+    if socket == -1 { return os_net_mistake() }
+    region {
+        let value = #ds_alloc(8)
+        #store64(value, 0, if wait { 0 } else { 1 })
+        ioctlsocket(socket, NO_WAIT, value)
+        return socket | SOCKET
+    }
+}
+
+pub trusted fn os_socket(wait: bool) -> i64 {
+    if #bss_get(NET_READY) == 0 {
+        region { WSAStartup(0x202, #ds_alloc(512)) } // several tasks may do this at once
+        #bss_set(NET_READY, 1)
+    }
+    return os_new_socket(WSASocketW(2, 1, 6, 0, 0, 0x81), wait)
+}
+
+pub trusted fn os_bind(socket: i64, address: ptr) -> i64 = if bind(socket & ~SOCKET, address, OS_ADDRESS_BYTES) == 0 { 0 } else { os_net_mistake() }
+
+pub trusted fn os_listen(socket: i64, waiting: i64) -> i64 = if listen(socket & ~SOCKET, waiting) == 0 { 0 } else { os_net_mistake() }
+
+pub trusted fn os_accept(socket: i64, wait: bool) -> i64 = os_new_socket(accept(socket & ~SOCKET, 0, 0), wait)
+
+/// Stops after the time set with `OS_SEND_TIME`, which Windows itself does not look at here.
+pub trusted fn os_connect(socket: i64, address: ptr) -> i64 {
+    let s = socket & ~SOCKET
+    region {
+        let (value, size) = (#ds_alloc(8), #ds_alloc(8))
+        #store64(value, 0, 0)
+        #store32(size, 0, 4)
+        getsockopt(s, 0xffff, 0x1005, value, size)
+        let ms = #load32(value, 0)
+        if ms == 0 { return if connect(s, address, OS_ADDRESS_BYTES) == 0 { 0 } else { os_net_mistake() } }
+        #store32(value, 0, 1)
+        ioctlsocket(s, NO_WAIT, value)
+        mut result = if connect(s, address, OS_ADDRESS_BYTES) == 0 { 0 } else { os_net_mistake() }
+        if result == OS_TRY_AGAIN {
+            let (ready, failed, time) = (#ds_alloc(520), #ds_alloc(520), #ds_alloc(8)) // lists of one socket
+            #store64(ready, 0, 1)
+            #store64(ready, 8, s)
+            #store64(failed, 0, 1)
+            #store64(failed, 8, s)
+            #store32(time, 0, ms / 1000)
+            #store32(time, 4, ms % 1000 * 1000)
+            #store32(value, 0, 0)
+            let found = select(0, 0, ready, failed, time)
+            if found > 0 { getsockopt(s, 0xffff, 0x1007, value, size) }
+            result = if found < 0 { os_net_mistake() } else if found == 0 { -110 } else if #load32(value, 0) != 0 { os_net_number(#load32(value, 0)) } else { 0 }
+        }
+        #store32(value, 0, 0)
+        ioctlsocket(s, NO_WAIT, value)
+        return result
+    }
+}
+
+pub trusted fn os_connect_time(socket: i64, time: ptr) -> i64 = 0
+
+pub trusted fn os_socket_address(socket: i64, out: ptr) -> i64 {
+    #store32(out, 16, OS_ADDRESS_BYTES)
+    return if getsockname(socket & ~SOCKET, out, out + 16) == 0 { 0 } else { os_net_mistake() }
+}
+
+pub trusted fn os_socket_set(socket: i64, setting: i64, value: ptr, bytes: i64) -> i64 {
+    if setting == 0 { return 0 }
+    region {
+        let ms = #ds_alloc(8)
+        let is_time = setting == OS_READ_TIME || setting == OS_SEND_TIME
+        if is_time { #store64(ms, 0, #load64(value, 0) * 1000 + #load64(value, 8) / 1000) }
+        let worked = setsockopt(socket & ~SOCKET, setting >> 16, setting & 65535, if is_time { ms } else { value }, if is_time { 4 } else { bytes })
+        return if worked == 0 { 0 } else { os_net_mistake() }
+    }
+}
+
+pub trusted fn os_send(socket: i64, from: ptr, n: i64) -> i64 {
+    let sent = send(socket & ~SOCKET, from, min(n, MOST_BYTES), 0)
+    return if sent < 0 { os_net_mistake() } else { sent }
+}
+
+pub trusted fn os_peek(socket: i64, to: ptr, most: i64) -> i64 {
+    if os_can_read(socket, 0, 0) == 0 { return OS_TRY_AGAIN }
+    let n = recv(socket & ~SOCKET, to, min(most, MOST_BYTES), 2)
+    return if n < 0 { os_net_mistake() } else { n }
+}
+
+/// Windows has no such pair, so this is a connection of the computer with itself.
+pub trusted fn os_socket_pair(out: ptr) -> i64 {
+    region {
+        let address = #ds_alloc(24)
+        let (door, second) = (os_socket(true), os_socket(true))
+        os_address(address, 0x7f000001, 0)
+        mut bad = os_bind(door, address)
+        if bad == 0 { bad = os_listen(door, 1) }
+        if bad == 0 { bad = os_socket_address(door, address) }
+        if bad == 0 { bad = os_connect(second, address) }
+        let first = if bad == 0 { os_accept(door, false) } else { bad }
+        os_close(door)
+        if first < 0 { os_close(second); return first }
+        let one = #ds_alloc(8)
+        #store64(one, 0, 1)
+        os_socket_set(second, OS_SEND_AT_ONCE, one, 4)
+        #store32(out, 0, first)
+        #store32(out, 4, second)
+        return 0
+    }
+}
+
+// --- Waiting for many files at once ---
+//
+// The memory of a watcher: the number of its sockets, and from byte 16 on what `WSAPoll` wants for each, 16 bytes with the
+// socket, the wanted events at byte 8, and the found ones at byte 10. Only the task that waits may change it.
+
+const MOST_WATCHED = 65535
+
+pub trusted fn os_watcher() -> i64 {
+    let memory = os_take((MOST_WATCHED + 1) * 16)
+    return if memory < 0 { memory } else { memory + WATCHER }
+}
+
+pub trusted fn os_watch(number: i64, what: i64, file: i64, events: i64, scratch: ptr) -> i64 {
+    let watcher = number - WATCHER
+    let (n, socket) = (#load64(watcher, 0), file & ~SOCKET)
+    mut i = 0
+    while i < n && #load64(watcher, 16 + i * 16) != socket { i += 1 }
+    if what == OS_WATCH_ADD {
+        if i < n { return OS_EXISTS }
+        if n == MOST_WATCHED { return OS_DISK_FULL }
+        #store64(watcher, 16 + i * 16, socket)
+        #store64(watcher, 0, n + 1)
+    } else if i == n { return OS_NOT_THERE }
+    if what == OS_WATCH_REMOVE {
+        #store64(watcher, 16 + i * 16, #load64(watcher, 16 + (n - 1) * 16))
+        #store64(watcher, 24 + i * 16, #load64(watcher, 24 + (n - 1) * 16))
+        #store64(watcher, 0, n - 1)
+        return 0
+    }
+    let wanted = (if (events & OS_CAN_READ) != 0 { 0x100 } else { 0 }) | (if (events & OS_CAN_WRITE) != 0 { 0x10 } else { 0 })
+    #store64(watcher, 24 + i * 16, wanted)
+    return 0
+}
+
+pub const OS_EVENT_BYTES = 16
+
+pub trusted fn os_watch_wait(number: i64, out: ptr, most: i64, ms: i64) -> i64 {
+    let watcher = number - WATCHER
+    let n = #load64(watcher, 0)
+    if n == 0 { Sleep(ms); return 0 }
+    let ready = WSAPoll(watcher + 16, n, ms)
+    if ready < 0 { return os_net_mistake() }
+    mut (found, i) = (0, 0)
+    while i < n && found < most && found < ready {
+        mut seen = #load16(watcher, 26 + i * 16)
+        // The other side has stopped sending, but may still listen. Reading then says that this was all.
+        if (seen & 7) == 2 { seen = (seen & 0x10) | (#load16(watcher, 24 + i * 16) & 0x100) }
+        if seen != 0 {
+            let reads = if (seen & 0x300) != 0 { OS_CAN_READ } else { 0 }
+            let writes = if (seen & 0x10) != 0 { OS_CAN_WRITE } else { 0 }
+            let ends = (if (seen & 5) != 0 { OS_FAILED } else { 0 }) | (if (seen & 2) != 0 { OS_HUNG_UP } else { 0 })
+            #store64(out, found * 16, #load64(watcher, 16 + i * 16) | SOCKET)
+            #store64(out, found * 16 + 8, reads | writes | ends)
+            found += 1
+        }
+        i += 1
+    }
+    if found == 0 && ready > 0 { Sleep(1) } // only such sockets, and nobody wants to read now
+    return found
+}
+
+pub trusted fn os_event_file(out: ptr, i: i64) -> i64 = #load64(out, i * OS_EVENT_BYTES)
+
+pub trusted fn os_event_kind(out: ptr, i: i64) -> i64 = #load64(out, i * OS_EVENT_BYTES + 8)

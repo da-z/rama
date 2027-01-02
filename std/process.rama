@@ -6,6 +6,7 @@
 //!         let done = process.run(process.find("uname"), ["-s"], 1000)
 //!         println(f"{done.code} {done.printed.to_str()}") // 0 Linux
 //!     }
+use std/os/system
 use std/sys
 
 /// What a program printed and how it ended: its exit code, 128 and the signal that stopped it, or 127 when it did not start
@@ -13,9 +14,10 @@ pub struct Finished { code: i64, printed: Vec<u8> }
 
 /// The file of a program in the folders of `PATH`, or ""
 pub fn find(name: str) -> str {
-    for dir in env_get("PATH").split(':') {
-        let path = f"{dir}/{name}"
-        if dir.starts_with("/") && file_exists(path) { return path }
+    let file = if name.ends_with(OS_PROGRAM_END) { name } else { f"{name}{OS_PROGRAM_END}" }
+    for dir in env_get("PATH").split(OS_BETWEEN_PATHS) {
+        let path = f"{dir}/{file}"
+        if os_is_full_path(dir) && file_exists(path) { return path }
     }
     return ""
 }

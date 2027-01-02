@@ -11,6 +11,14 @@ pub fn s1_freebsd_library(linux: str) -> str {
     }
 }
 
+/// The name in Windows of a library with a name as on Linux: `libsqlite3.so.0` is `sqlite3.dll`. Others stay as they are.
+pub fn s1_windows_library(name: str) -> str {
+    if name == "libc.so.6" || name == "libm.so.6" { return "ucrtbase.dll" }
+    if name == "libcuda.so.1" { return "nvcuda.dll" }
+    let end = name.find(".so")
+    return if name.starts_with("lib") && end > 3 { f"{name[3..end]}.dll" } else { name }
+}
+
 /// The number in FreeBSD of a system call with this number in Linux, or -1 when it differs in more than its number
 pub fn s1_freebsd_number(linux: i64) -> i64 {
     return match linux {

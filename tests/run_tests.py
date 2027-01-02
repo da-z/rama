@@ -5516,6 +5516,35 @@ fn main() {
         assert bad.returncode == 2 and ".html or .json" in bad.stderr, bad.stderr
         ok("rama profile: time, memory, and waiting by function, line, and call")
 
+        # Reports while the program runs: the page says so, and the last one does not
+        src, page = os.path.join(td, "live.rama"), os.path.join(td, "live.html")
+        with open(src, "w") as f:
+            f.write("""fn work(n: i64) -> i64 {
+    mut x = 1
+    for i in 0..n { x = x * 31 + i }
+    return x
+}
+
+fn main() {
+    let t = clock_ns()
+    mut x = 0
+    while clock_ns() - t < 5000000000 { x += work(100000) }
+    println(f"{x & 1}")
+}
+""")
+        p = subprocess.Popen([s1_bin, "profile", "--live", "-o", page, src], cwd=RAMA_DIR, stdin=subprocess.DEVNULL, stdout=subprocess.DEVNULL, stderr=subprocess.PIPE)
+        early = ""
+        while p.poll() is None:
+            if not early and os.path.exists(page):
+                with open(page) as f: early = f.read()
+            time.sleep(0.05)
+        with open(page) as f: last = f.read()
+        assert p.returncode == 0 and 'data-live="1"' in early and '"work"' in early, f"no report while the program runs: {p.stderr.read()}"
+        assert 'data-live="1"' not in last and '"work"' in last and os.listdir(td).count("live.html.part") == 0
+        r = run([s1_bin, "profile", "--live", "--cpu", src], cwd=RAMA_DIR)
+        assert r.returncode == 0 and r.stderr.count("=== rama profile") >= 2 and "exit code" not in r.stderr, r.stdout + r.stderr
+        ok("rama profile --live: reports while the program runs")
+
 
 def main():
     print(f"=== Running Rama v0.4 Test Suite ({s1_bin}) ===")

@@ -315,20 +315,47 @@ trusted fn s1_env_with(envp: ptr, entry: str) -> ptr {
     return out
 }
 
+const LIVE_NS = 2000000000 // between two reports of `rama profile --live`
+
+/// Writes a report in one go, so that nobody reads half of it, and returns its size, or -1
+trusted fn s1_write_profile(p: Profile, title: str, report: str, live: bool) -> i64 {
+    let text = str_to_bytes(if report.ends_with(".json") { profile_data(p, title, false) } else { profile_page(p, title, live) })
+    let part = f"{report}.part"
+    if write_file(part, text) < 0 || #syscall2(82, part, report) < 0 { return -1 } // rename
+    return bytes_len(text)
+}
+
 /// Runs a program that was compiled with `marks` and tells where its time goes
 trusted fn s1_profile(ast: S1Ast, title: str, bin: str, args: Vec<str>, watch: Watch, report: str) -> i64 {
     let av = s1_argv(bin, args)
     let trace = trace_new(ast.marks)
-    if !trace_run(trace, bin, av, s1_env_with(s1_read_host_envp(), f"RAMA_GPU_TRACE={trace.gpu.fd}"), watch) {
+    let run = trace_start(trace, bin, av, s1_env_with(s1_read_host_envp(), f"RAMA_GPU_TRACE={trace.gpu.fd}"), watch)
+    if run.pid < 0 { eprintln("error: the system could not start the program"); return 1 }
+    mut (next, reporter) = (clock_ns() + LIVE_NS, 0)
+    while run.step() {
+        if !watch.live || clock_ns() < next { continue }
+        next = clock_ns() + LIVE_NS
+        if reporter > 0 && #syscall4(61, reporter, 0, 1, 0) == 0 { continue } // the last report is not ready yet
+        // A copy of this process writes the report, so the watching goes on meanwhile.
+        reporter = #syscall0(57)
+        if reporter == 0 {
+            run.so_far()
+            let p = profile_new(ast, trace)
+            if report == "" { eprint("\x1b[H\x1b[2J"); profile_print(p, title) } else { s1_write_profile(p, title, report, true) }
+            #syscall1(231, 0)
+        }
+    }
+    if reporter > 0 { #syscall4(61, reporter, 0, 0, 0) }
+    if !run.finish() {
         eprintln("error: the system does not allow to watch programs; as root: sysctl kernel.perf_event_paranoid=2")
         return if trace.status == 0 { 1 } else { trace.status }
     }
     let p = profile_new(ast, trace)
     if report == "" { profile_print(p, title); return trace.status }
     if report.ends_with(".sums") { return if write_file(report, str_to_bytes(profile_sums(p))) < 0 { 1 } else { trace.status } }
-    let text = if report.ends_with(".json") { profile_data(p, title, false) } else { profile_page(p, title) }
-    if write_file(report, str_to_bytes(text)) < 0 { eprintln(f"error: cannot write {report}"); return 1 }
-    eprintln(f"{report}: {bytes_len(str_to_bytes(text)) / 1024} KiB")
+    let size = s1_write_profile(p, title, report, false)
+    if size < 0 { eprintln(f"error: cannot write {report}"); return 1 }
+    eprintln(f"{report}: {size / 1024} KiB")
     return trace.status
 }
 
@@ -537,7 +564,7 @@ trusted fn main(args: Vec<str>) -> i64 {
     mut is_inc = 0
     mut is_static = false
     mut opt_lvl = 2
-    let watch = Watch { cpu: true, memory: true, gpu: true, chosen: false, rate: 3989 }
+    let watch = Watch { cpu: true, memory: true, gpu: true, chosen: false, rate: 3989, live: false }
     mut no_prelude = 0
     mut strict = 1
     mut show_stats = 0

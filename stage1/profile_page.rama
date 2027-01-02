@@ -164,7 +164,9 @@ if (d.gpu && d.gpu.work.length) {
 } else $('gpu').hidden = true
 
 // The source with the cost of each line
+let picked
 function show(f, move) {
+  if (move) picked = f.name
   const text = d.sources[f.file]; $('code').hidden = !text
   if (!text) return
   const cost = new Map(d.lines.filter(l => l.file === f.file).map(l => [l.line, l.own])), most = Math.max(...cost.values())
@@ -176,13 +178,19 @@ function show(f, move) {
 }
 const draw = () => { lanes(); pieces(); flame() }
 draw(); show(d.functions.find(f => d.sources[f.file]) || {})
+if (document.documentElement.dataset.live) { // the program still runs: show the next report, with the same choices
+  try { const s = JSON.parse(sessionStorage.live || '{}'); if (d.totals[s.kind]) { kind = s.kind; flame() } picked = s.name; const f = d.functions.find(f => f.name === s.name); if (f) show(f); scrollTo(0, s.y || 0) } catch {}
+  setInterval(() => { if (tip.style.display === 'block') return; try { sessionStorage.live = JSON.stringify({ kind, name: picked, y: scrollY }) } catch {} location.reload() }, 2000)
+}
 addEventListener('resize', draw); matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw)
 </script>
 </html>
 "##
 
-pub fn profile_page(p: Profile, title: str) -> str {
+/// With `live`, the page looks for the next report every two seconds.
+pub fn profile_page(p: Profile, title: str, live: bool) -> str {
     let at = str_find(PAGE, 0, MARK)
     let end = at + str_len(MARK)
-    return str_concat3(str_slice(PAGE, 0, at), profile_data(p, title, true), str_slice(PAGE, end, str_len(PAGE) - end))
+    let head = str_slice(PAGE, 0, at)
+    return str_concat3(if live { head.replace("<html lang=\"en\">", "<html lang=\"en\" data-live=\"1\">") } else { head }, profile_data(p, title, true), str_slice(PAGE, end, str_len(PAGE) - end))
 }

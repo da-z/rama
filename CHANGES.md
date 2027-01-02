@@ -2,6 +2,10 @@
 
 Rama is an alpha project: every version can change the language. Updates count up the last number: 0.1.1, 0.1.2, and so on. Each version below lists what is new and, under "Upgrade", what to change in your code. `rama --version` prints the version you have.
 
+## 0.1.5
+
+- **The profiler shows running programs:** `rama profile --live server.rama` renews its report every two seconds, in the terminal, or with `-o report.html` as a page that follows by itself. Use the program meanwhile and see what each step costs.
+
 ## 0.1.4
 
 - **Sorted imports:** `rama fmt` sorts the `use` lines at the start of a file: first `std`, then `ext`, then `apps`, then the files of the project, each by name. Two people who add the same import now add the same line at the same place. A comment stays where it is and divides the imports into blocks. Empty lines between imports and repeated imports go.

@@ -1,9 +1,9 @@
 ---
 name: rama
-description: Idiomatic Rama programming language reference (0.1.4), compiler CLI and targets, memory safety and effects, standard library modules, OpenCode oc-2 web UI shell, AVX2+FMA SIMD and Blackwell f32 PTX builtins, 51-package verified scientific suite, versioned extensions, dependent proofs, and testing workflow. Use whenever writing, reviewing, proving, testing, or formatting `.rama` files.
+description: Idiomatic Rama programming language reference (0.1.5), compiler CLI and targets, memory safety and effects, standard library modules, OpenCode oc-2 web UI shell, AVX2+FMA SIMD and Blackwell f32 PTX builtins, 51-package verified scientific suite, versioned extensions, dependent proofs, and testing workflow. Use whenever writing, reviewing, proving, testing, or formatting `.rama` files.
 ---
 
-# Rama language skill (0.1.4)
+# Rama language skill (0.1.5)
 
 Rama is a minimal-core, self-hosting, memory-safe, formally verified systems and scientific programming language. It compiles directly to native machine code without an external assembler, linker, or C compiler in the build loop. Keep this skill updated in lockstep whenever syntax, compiler flags, targets, standard library modules, or extensions change.
 
@@ -37,6 +37,7 @@ The commands below start with `./stage1/rama`, for work inside the repository of
 ./stage1/rama check app.rama                         # format, sema, and proof check
 ./stage1/rama test app.rama --seed 42 --json         # run tests, tables, and shrinking fuzzers
 ./stage1/rama profile app.rama -- arg1               # time by function, line, and call; waiting; memory; GPU kernels and memory
+./stage1/rama profile --live -o report.html server.rama # a report every two seconds while the program runs; without -o in the terminal
 ./stage1/rama profile --against old.rama app.rama     # both in turns: which is faster, and which functions changed
 ./stage1/rama profile -o report.html app.rama        # the same as a page (flame graph, time line, source), or -o report.json; --cpu, --memory, --gpu, --rate N
 ./stage1/rama prove spec/memory_safety.rama          # strict proof check (0 axioms, 0 holes)

@@ -1,6 +1,7 @@
 //! Watches a program from outside while it runs: samples of its threads through `perf_event_open`, and where they wait.
 //! Nothing is added to the program. Linux only.
 
+use std/clock
 use stage1/marks
 use stage1/perf_gpu
 
@@ -26,13 +27,15 @@ struct Watch {
     memory: bool,
     gpu: bool,
     chosen: bool, // only the named parts
-    rate: i64 // samples of each thread in a second
+    rate: i64, // samples of each thread in a second
+    live: bool // reports while the program runs
 }
 
 impl Watch {
     /// Reads an option of the command line. False when it is not one of these.
     pub fn option(self, name: str, value: str) -> bool {
         if name == "--rate" && str_to_int(value) > 0 { self.rate = str_to_int(value); return true }
+        if name == "--live" { self.live = true; return true }
         if name != "--cpu" && name != "--memory" && name != "--gpu" { return false }
         if !self.chosen { self.cpu = false; self.memory = false; self.gpu = false; self.chosen = true }
         if name == "--cpu" { self.cpu = true }
@@ -280,19 +283,20 @@ trusted fn perf_read(path: str) -> Vec<u8> {
 }
 
 /// Runs `path` and watches it until it ends. False when the system does not allow it.
-pub trusted fn trace_run(t: Trace, path: str, argv: ptr, envp: ptr, watch: Watch) -> bool {
+pub trusted fn trace_start(t: Trace, path: str, argv: ptr, envp: ptr, watch: Watch) -> Run {
+    let run = Run { trace: t, watch, pid: -1, rings: [], own: perf_peak(0), usage: #alloc(256), turn: 0 }
     let rate = if watch.cpu { watch.rate } else { 1 } // one counter stays, for the events of the other parts
-    let own = perf_peak(0)
     let gate = #alloc(8)
     #syscall2(293, gate, 0x80000) // pipe2
     let pid = #syscall0(57)
-    if pid < 0 { return false }
+    if pid < 0 { return run }
+    run.pid = pid
     if pid == 0 {
         #syscall3(0, #load32(gate, 0), gate, 1) // wait until the counters are ready
         #syscall3(59, path, argv, envp)
         #syscall1(231, 127)
     }
-    let rings: Vec<Ring> = []
+    let rings = run.rings
     let cpus = perf_cpus()
     for cpu in cpus {
         mut fd = -1
@@ -332,38 +336,65 @@ pub trusted fn trace_run(t: Trace, path: str, argv: ptr, envp: ptr, watch: Watch
     t.deaths.push(0)
     #syscall3(1, #load32(gate, 4), gate, 1)
     #syscall1(3, #load32(gate, 4))
-    let st = #alloc(8)
-    let usage = #alloc(256)
-    for i in 0..32 { #store64(usage, i * 8, 0) }
-    #store32(st, 0, 0)
-    let pause = #alloc(16)
-    #store64(pause, 0, 0)
-    #store64(pause, 8, PAUSE_MS * 1000000)
-    mut turn = 0
-    loop {
-        let r = #syscall4(61, pid, st, 1, usage)
-        for ring in rings { perf_drain(t, ring) }
-        t.gpu.drain(pid)
+    for i in 0..32 { #store64(run.usage, i * 8, 0) }
+    return run
+}
+
+/// A program that is being watched
+struct Run {
+    trace: Trace,
+    watch: Watch,
+    pid: i64,
+    rings: Vec<Ring>,
+    own: i64, // the most memory of the profiler when it started the program, in KiB
+    usage: ptr, // what the system says at the end: 32 numbers, the last one for how it ended
+    turn: i64
+}
+
+impl Run {
+    /// Takes what the system recorded since the last call, and waits a little. False once the program has ended.
+    pub trusted fn step(self) -> bool {
+        let t = self.trace
+        let r = #syscall4(61, self.pid, self.usage + 248, 1, self.usage)
+        for ring in self.rings { perf_drain(t, ring) }
+        t.gpu.drain(self.pid)
         t.gpu.read_sensors(clock_ns())
-        if r == pid || r < 0 && r != -4 { break }
-        turn += 1
-        if watch.cpu && turn % LOOK_EVERY == 0 {
+        if r == self.pid || r < 0 && r != -4 { return false }
+        self.turn += 1
+        if self.watch.cpu && self.turn % LOOK_EVERY == 0 {
             t.looks += 1
-            t.peak_kib = max(t.peak_kib, perf_peak(pid))
-            for i in 0..t.tids.len() { if t.deaths[i] == 0 && t.other(t.tids[i]) < 0 { perf_look(t, pid, t.tids[i]) } }
+            t.peak_kib = max(t.peak_kib, perf_peak(self.pid))
+            for i in 0..t.tids.len() { if t.deaths[i] == 0 && t.other(t.tids[i]) < 0 { perf_look(t, self.pid, t.tids[i]) } }
         }
-        #syscall2(35, pause, 0)
+        SystemClock.sleep_ns(PAUSE_MS * 1000000)
+        return true
     }
-    t.end = clock_ns()
-    for ring in rings { #syscall1(3, ring.fd) }
-    t.gpu.stop_sensors()
-    let sig = #load32(st, 0) & 127
-    t.status = if sig != 0 { 128 + sig } else { #load32(st, 0) >> 8 & 255 }
-    t.user_us = #load64(usage, 0) * 1000000 + #load64(usage, 8)
-    t.system_us = #load64(usage, 16) * 1000000 + #load64(usage, 24)
-    // The system starts this number with the memory of the process that started the program, which is the profiler
-    if #load64(usage, 32) > own { t.peak_kib = #load64(usage, 32) }
-    return rings.len() > 0
+
+    /// The state of the trace for a report before the end
+    pub fn so_far(self) {
+        let t = self.trace
+        t.end = clock_ns()
+        t.status = 0
+        t.peak_kib = max(t.peak_kib, perf_peak(self.pid))
+        let about = bytes_to_str(perf_read(f"/proc/{self.pid}/stat"))
+        let w = about[about.find(") ") + 2..].split(' ')
+        if w.len() > 12 { t.user_us = w[11].to_int() * 10000; t.system_us = w[12].to_int() * 10000 } // in hundredths of a second
+    }
+
+    /// The numbers at the end. False when the system did not allow to watch.
+    pub trusted fn finish(self) -> bool {
+        let (t, usage) = (self.trace, self.usage)
+        t.end = clock_ns()
+        for ring in self.rings { #syscall1(3, ring.fd) }
+        t.gpu.stop_sensors()
+        let status = #load32(usage, 248)
+        t.status = if status & 127 != 0 { 128 + (status & 127) } else { status >> 8 & 255 }
+        t.user_us = #load64(usage, 0) * 1000000 + #load64(usage, 8)
+        t.system_us = #load64(usage, 16) * 1000000 + #load64(usage, 24)
+        // The system starts this number with the memory of the process that started the program, which is the profiler
+        if #load64(usage, 32) > self.own { t.peak_kib = #load64(usage, 32) }
+        return self.rings.len() > 0
+    }
 }
 
 /// The most memory that a process had so far, in KiB; 0 stands for this one

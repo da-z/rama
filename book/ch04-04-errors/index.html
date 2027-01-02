@@ -16,7 +16,7 @@
                     h.classList.remove("sidebar-visible");
                 }
             })();
-            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.7</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
+            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.8</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
 <li class="chapter-item"><a href="/rama/whats-new/">What is new</a></li>
 <li class="chapter-item"><a href="/rama/book/ch00-00-introduction/">Introduction</a></li>
 <li class="chapter-item"><a href="/rama/tutorials/">Tutorials</a></li>
@@ -201,4 +201,44 @@
 <span class="guide"> </span>   assert_eq(label(<span class="tok-num">2</span>), <span class="tok-str">&quot;?&quot;</span>)
 }
 </code></pre></div>
+<p>The same holds after a block that leaves, and in the arms of a <code>match</code> on the variable:</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">fn</span> shout(s: <span class="tok-ty">str</span>) -&gt; <span class="tok-ty">str</span> = <span class="tok-str">f&quot;{s}!&quot;</span>
+
+<span class="tok-kw">fn</span> twice(x: <span class="tok-ty">str</span> | <span class="tok-ty">i64</span>) -&gt; <span class="tok-ty">str</span> {
+<span class="guide"> </span>   <span class="tok-kw">if</span> x <span class="tok-kw">is_not_a</span> <span class="tok-ty">str</span> { <span class="tok-kw">return</span> <span class="tok-str">f&quot;{x * 2}&quot;</span> } <span class="tok-com">// here `x` is an `i64`</span>
+<span class="guide"> </span>   <span class="tok-kw">return</span> shout(x) <span class="tok-com">// and from here on a `str`</span>
+}
+
+<span class="tok-kw">fn</span> short(x: <span class="tok-ty">str</span> | <span class="tok-ty">i64</span>) -&gt; <span class="tok-ty">str</span> = <span class="tok-kw">match</span> x { <span class="tok-ty">str</span> =&gt; shout(x), <span class="tok-ty">i64</span> =&gt; <span class="tok-str">f&quot;{x * 2}&quot;</span> }
+
+<span class="tok-kw">test</span> <span class="tok-str">&quot;the type of x&quot;</span> {
+<span class="guide"> </span>   assert_eq(twice(<span class="tok-str">&quot;a&quot;</span>), short(<span class="tok-str">&quot;a&quot;</span>))
+<span class="guide"> </span>   assert_eq(twice(<span class="tok-num">4</span>), <span class="tok-str">&quot;8&quot;</span>)
+}
+</code></pre></div>
+<p>A function that takes only a <code>str</code> does not take a <code>str | i64</code>, as it may be a number. One that takes <code>str | i64 | NotFound</code> does.</p>
+<h3 id="is-there-a-value"><a class="header" href="#is-there-a-value">Is there a value?</a></h3>
+<p>When all that a value can be besides its type is a struct without fields, such as <code>NotFound</code>, the value itself is a condition:</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">struct</span> <span class="tok-ty">Missing</span>
+<span class="tok-kw">struct</span> <span class="tok-ty">Hut</span> { name: <span class="tok-ty">str</span>, price: <span class="tok-ty">i64</span> }
+
+<span class="tok-kw">fn</span> find(name: <span class="tok-ty">str</span>) -&gt; <span class="tok-ty">Hut</span> | <span class="tok-ty">Missing</span> {
+<span class="guide"> </span>   <span class="tok-kw">if</span> name == <span class="tok-str">&quot;Reed&quot;</span> { <span class="tok-kw">return</span> <span class="tok-ty">Hut</span> { name, price: <span class="tok-num">28</span> } }
+<span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-ty">Missing</span>
+}
+
+<span class="tok-kw">fn</span> offer(name: <span class="tok-ty">str</span>, budget: <span class="tok-ty">i64</span>) -&gt; <span class="tok-ty">str</span> {
+<span class="guide"> </span>   <span class="tok-kw">let</span> hut = find(name)
+<span class="guide"> </span>   <span class="tok-kw">if</span> !hut { <span class="tok-kw">return</span> <span class="tok-str">&quot;no such hut&quot;</span> }
+<span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-str">f&quot;{hut.name} costs {hut.price}&quot;</span>
+}
+
+<span class="tok-kw">test</span> <span class="tok-str">&quot;offers&quot;</span> {
+<span class="guide"> </span>   assert_eq(offer(<span class="tok-str">&quot;Reed&quot;</span>, <span class="tok-num">30</span>), <span class="tok-str">&quot;Reed costs 28&quot;</span>)
+<span class="guide"> </span>   assert_eq(offer(<span class="tok-str">&quot;Moon&quot;</span>, <span class="tok-num">30</span>), <span class="tok-str">&quot;no such hut&quot;</span>)
+<span class="guide"> </span>   <span class="tok-kw">let</span> hut = find(<span class="tok-str">&quot;Reed&quot;</span>)
+<span class="guide"> </span>   assert(hut &amp;&amp; hut.price &lt; <span class="tok-num">30</span>) <span class="tok-com">// on the right of `&amp;&amp;` there is a hut</span>
+}
+</code></pre></div>
+<p>This does not work for an error, because <code>if</code> would hide what went wrong, and not for <code>bool | Missing</code>, where <code>false</code> and &quot;missing&quot; would look alike. Ask those with <code>is_a</code>, <code>match</code>, or <code>?</code>.</p>
 <nav class="chapter-footer-nav" aria-label="Chapter navigation"><a class="footer-nav-link prev" href="/rama/book/ch04-03-effects/"><span class="footer-nav-dir">← Previous</span><span class="footer-nav-title">Protos and algebraic effects</span></a><a class="footer-nav-link next" href="/rama/book/ch05-00-verification/"><span class="footer-nav-dir">Next →</span><span class="footer-nav-title">Formal verification &amp; proofs</span></a></nav></main><footer class="site-footer"><span>Built in pure Rama with <code>ext/html@0.1.0</code> and <code>rama-web</code></span><span><a href="/rama/tutorials/">Tutorials</a> · <a href="/rama/book/ch07-00-extensions/">Extensions</a> · <a href="/rama/spec/">Spec</a> · <a href="/rama/print/#print">Print Book</a></span></footer></div><nav class="nav-wide-wrapper" aria-label="Page navigation"><a rel="prev" href="/rama/book/ch04-03-effects/" class="nav-chapters previous" title="Previous: Protos and algebraic effects" aria-label="Previous: Protos and algebraic effects"><svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg></a><a rel="next" href="/rama/book/ch05-00-verification/" class="nav-chapters next" title="Next: Formal verification &amp; proofs" aria-label="Next: Formal verification &amp; proofs"><svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg></a></nav></div><div id="help-overlay" class="help-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="help-title"><div class="help-popup"><div class="help-header"><h2 id="help-title">Keyboard shortcuts</h2><button id="help-close" class="help-close" type="button" aria-label="Close keyboard shortcuts">Close</button></div><p><span>Previous / next page</span><span><kbd>←</kbd> <kbd>→</kbd></span></p><p><span>Search book, tutorials, and extensions</span><span><kbd>S</kbd> or <kbd>/</kbd></span></p><p><span>Show or hide this help</span><span><kbd>?</kbd></span></p><p><span>Close search, menu, or dialog</span><span><kbd>Esc</kbd></span></p></div></div><script src="/rama/assets/book.js"></script></body></html>

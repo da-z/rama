@@ -308,8 +308,7 @@ fn sf_apply_mutant(src: str, off: i64, old_len: i64, rep: str) -> str {
 }
 
 fn sf_audit_file(rama_bin: str, path: str, run_fuzz: bool, strict_lint: bool) -> i64 {
-    let fb: Vec<u8> = read_file(path)
-    if fb == 0 {
+    let fb = read_file(path) else {
         eprintln(f"[spec_fuzz] error: cannot read {path}")
         return 1
     }
@@ -377,7 +376,7 @@ fn sf_audit_file(rama_bin: str, path: str, run_fuzz: bool, strict_lint: bool) ->
             let rep: str = m_rep[mi]
             let desc: str = m_desc[mi]
             let mutated = sf_apply_mutant(src, m_off[mi], m_len[mi], rep)
-            write_file(tmp, str_to_bytes(mutated))
+            write_file(tmp, str_to_bytes(mutated)) else { eprintln(f"[spec_fuzz] error: cannot write {tmp}"); return 1 }
             let mrc = exec_status(rama_bin, "prove", tmp, "")
             if mrc != 0 {
                 killed_m += 1

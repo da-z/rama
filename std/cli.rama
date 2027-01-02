@@ -1,34 +1,39 @@
 //! # Rama CLI, Environment & Validation Toolkit (`std/cli.rama`)
 //!
 //! Zero-dependency flag/positional arg parsing, `.env` loading, env vars, and
-//! `Result`-based input validation (`?`-compatible).
+//! checks of the input that give a `CliError`, so `cli.int("port", 80)?` and `cli.int("port", 80) else { .. }` work.
+
+/// What is wrong with a flag or a variable of the environment
+pub struct CliError { text: str }
+
+impl Error for CliError { fn message(self) -> str = self.text }
 
 pub struct Cli {
     flags: Map,
     pos: Vec<str>
 }
 
-pub fn cli_parse_int_strict(s: str) -> Result {
+pub fn cli_parse_int_strict(s: str) -> i64 | CliError {
     let n = s.len()
-    if n == 0 { return Err("expected integer, got empty string") }
+    if n == 0 { return CliError { text: "expected integer, got empty string" } }
     mut i = 0
     mut neg = false
     if s[0] == '-' {
         neg = true
         i = 1
-        if n == 1 { return Err(f"invalid integer: '{s}'") }
+        if n == 1 { return CliError { text: f"invalid integer: '{s}'" } }
     } else if s[0] == '+' {
         i = 1
-        if n == 1 { return Err(f"invalid integer: '{s}'") }
+        if n == 1 { return CliError { text: f"invalid integer: '{s}'" } }
     }
     mut v = 0
     while i < n {
         let c = s[i]
-        if c < '0' || c > '9' { return Err(f"invalid integer: '{s}'") }
+        if c < '0' || c > '9' { return CliError { text: f"invalid integer: '{s}'" } }
         v = v * 10 + (c - '0')
         i += 1
     }
-    return Ok(if neg { -v } else { v })
+    return if neg { -v } else { v }
 }
 
 impl Cli {
@@ -80,24 +85,24 @@ impl Cli {
         return self.flags.get(name)
     }
 
-    pub fn req(self, name: str) -> Result {
-        if !self.flags.has(name) { return Err(f"missing required flag --{name}") }
+    pub fn req(self, name: str) -> str | CliError {
+        if !self.flags.has(name) { return CliError { text: f"missing required flag --{name}" } }
         let v = self.flags.get(name)
-        if v.is_empty() { return Err(f"flag --{name} cannot be empty") }
-        return Ok(v)
+        if v.is_empty() { return CliError { text: f"flag --{name} cannot be empty" } }
+        return v
     }
 
-    pub fn int(self, name: str, def: i64) -> Result {
-        if !self.flags.has(name) { return Ok(def) }
+    pub fn int(self, name: str, def: i64) -> i64 | CliError {
+        if !self.flags.has(name) { return def }
         return cli_parse_int_strict(self.flags.get(name))
     }
 
-    pub fn int_range(self, name: str, def: i64, lo: i64, hi: i64) -> Result {
+    pub fn int_range(self, name: str, def: i64, lo: i64, hi: i64) -> i64 | CliError {
         let v = self.int(name, def)?
         if v < lo || v > hi {
-            return Err(f"flag --{name} must be in [{lo}, {hi}], got {v}")
+            return CliError { text: f"flag --{name} must be in [{lo}, {hi}], got {v}" }
         }
-        return Ok(v)
+        return v
     }
 
     pub fn pos_len(self) -> i64 = self.pos.len()
@@ -147,8 +152,7 @@ impl Env {
     }
 
     pub fn load(path: str) -> Env {
-        let raw: Vec<u8> = read_file(path)
-        if #same(raw, 0) { return Env { vars: Map.new() } }
+        let raw = read_file(path) else { return Env { vars: Map.new() } }
         return Env.parse_dotenv(raw.to_str())
     }
 
@@ -159,15 +163,15 @@ impl Env {
         return def
     }
 
-    pub fn req(self, key: str) -> Result {
+    pub fn req(self, key: str) -> str | CliError {
         let v = self.get(key, "")
-        if v.is_empty() { return Err(f"missing required env var {key}") }
-        return Ok(v)
+        if v.is_empty() { return CliError { text: f"missing required env var {key}" } }
+        return v
     }
 
-    pub fn int(self, key: str, def: i64) -> Result {
+    pub fn int(self, key: str, def: i64) -> i64 | CliError {
         let v = self.get(key, "")
-        if v.is_empty() { return Ok(def) }
+        if v.is_empty() { return def }
         return cli_parse_int_strict(v)
     }
 }

@@ -181,14 +181,14 @@ trusted fn ir1_make(g: S1Cg) -> S1Ir {
     }
 }
 
-fn ir1_new_vreg(ir: S1Ir) -> i64 {
+trusted fn ir1_new_vreg(ir: S1Ir) -> i64 {
     if ir.n_vregs >= IR1_MAX_VREGS - 2 { ir.overflow = 1; return 0 }
     let v = ir.n_vregs
     ir.n_vregs = v + 1
     return v
 }
 
-fn ir1_new_label(ir: S1Ir) -> i64 {
+trusted fn ir1_new_label(ir: S1Ir) -> i64 {
     if ir.n_labels >= IR1_MAX_LABELS - 2 { ir.overflow = 1; return 0 }
     let l = ir.n_labels
     ir.n_labels = l + 1
@@ -323,7 +323,7 @@ pub fn ir1_log2_pow2(v: i64) -> i64 {
     return k
 }
 
-fn ir1_is_ext_or_var(g: S1Cg, sm: i64) -> bool {
+trusted fn ir1_is_ext_or_var(g: S1Cg, sm: i64) -> bool {
     mut i = 0
     while i < vec_len(g.ext_fns) {
         if vec_get(g.ext_fns, i) == sm { return true }
@@ -2090,7 +2090,7 @@ trusted fn ir1_emit_epilogue(ir: S1Ir, cb: ptr, frameless: bool, cs_offs: ptr) {
 }
 
 /// dst = the byte at base + idx
-fn ir1_load8_sib(cb: ptr, dst: i64, base: i64, idx: i64) {
+trusted fn ir1_load8_sib(cb: ptr, dst: i64, base: i64, idx: i64) {
     let md = if (base & 7) == 5 { 1 } else { 0 }
     e3(cb, rex_b(1, dst, idx, base), 0x0F, 0xB6)
     e1(cb, (md << 6) | ((dst & 7) << 3) | 4)
@@ -2098,7 +2098,7 @@ fn ir1_load8_sib(cb: ptr, dst: i64, base: i64, idx: i64) {
     if md == 1 { e1(cb, 0) }
 }
 
-fn ir1_store32_sib_disp(cb: ptr, base: i64, idx: i64, d8: i64, src: i64) {
+trusted fn ir1_store32_sib_disp(cb: ptr, base: i64, idx: i64, d8: i64, src: i64) {
     if d8 == 0 { x1_store32_sib(cb, base, idx, src); return }
     if src >= 8 || idx >= 8 || base >= 8 { e1(cb, rex_b(0, src, idx, base)) }
     e1(cb, 0x89)
@@ -2107,13 +2107,13 @@ fn ir1_store32_sib_disp(cb: ptr, base: i64, idx: i64, d8: i64, src: i64) {
     e1(cb, d8 & 255)
 }
 
-fn ir1_emit_zext32(cb: ptr, dr: i64, ra: i64) {
+trusted fn ir1_emit_zext32(cb: ptr, dr: i64, ra: i64) {
     let rx = (if ra >= 8 { 4 } else { 0 }) | (if dr >= 8 { 1 } else { 0 })
     if rx != 0 { e1(cb, 0x40 | rx) }
     e2(cb, 0x89, 0xC0 | ((ra & 7) << 3) | (dr & 7))
 }
 
-fn ir1_emit_ds_or_alloc(g: S1Cg, cb: ptr, is_ds: bool, sz: i64, frameless: bool) {
+trusted fn ir1_emit_ds_or_alloc(g: S1Cg, cb: ptr, is_ds: bool, sz: i64, frameless: bool) {
     let ptr_off = if is_ds { 32 } else { 16 }
     let end_off = if is_ds { 40 } else { 24 }
     let rt_off = if is_ds { g.rt_ds_off } else { g.rt_alloc_off }

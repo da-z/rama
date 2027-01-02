@@ -11,8 +11,7 @@
 //! 2. **Parallel `fold` and `foldcat`** (top-level `pipeline ... par N [chunk C]`) —
 //!    separating per-element `reducef` from monoidal cross-partition `combinef`, configurable
 //!    chunk granularity (default `chunk 512` — skips OS-thread spawning completely when
-//!    `n <= chunk`), order-preserving lock-free parallel `foldcat(expr)` backed by per-worker
-//!    `mmap` buffers (zero shared allocator contention), and kernel-verified `reduce monoid(M, x)`.
+//!    `n <= chunk`), parallel `foldcat(expr)` that keeps the order, and kernel-verified `reduce monoid(M, x)`.
 //!    Order-dependent stages (`take`, `drop`, `take_while`) and non-monoid sinks (`collect`,
 //!    combiner-free `fold`) are statically rejected under `par N`.
 //! 3. **Kernel-checked custom monoids** (top-level `monoid M(id = E) |a, b| = body`) — emits a
@@ -44,7 +43,7 @@
 //! | `reduce monoid(M, e)` | Kernel-proved user `monoid M` reduction | Yes |
 //! | `reduce fold(id = E, \|a, x\| step, combine = \|l, r\| comb)` | One step for each item, and `combine` for the results of two threads | Yes |
 //! | `reduce fold(init, \|a, x\| step)` | Sequential left fold | Sequential only (compile error under `par`) |
-//! | `foldcat(e)` | Order-preserving parallel concat (per-worker `mmap` + concat) | Yes |
+//! | `foldcat(e)` | Joins the lists of all tasks in order | Yes |
 //! | `collect(e)` / `group by k -> agg(v)` | Materialize `Vec` or `FlowMap` | Sequential only |
 //! | `tee { -> ... -> ... }` | Single-pass multi-sink fan-out returning tuple | Yes (all branches parallel-safe) |
 //!
@@ -55,7 +54,7 @@
 //! ```rama
 //! use ext/flow@0.1.0
 //!
-//! fn analyze(xs: ptr) -> (i64, i64, FlowMap) {
+//! fn analyze(xs: Vec<i64>) -> (i64, i64, FlowMap) {
 //!     // Single fused loop: zero intermediate vectors allocated!
 //!     return flow! {
 //!         from x in xs
@@ -71,7 +70,7 @@
 //!     }
 //! }
 //!
-//! fn first_five_squares() -> ptr {
+//! fn first_five_squares() -> Vec<i64> {
 //!     // Short-circuits after 5 items via `break` instead of scanning 1,000,000 elements!
 //!     return flow! {
 //!         from i in 0..1000000
@@ -94,7 +93,7 @@
 //!
 //!     // Parallel sum-of-squares with separate per-element `step` and cross-partition `combine`,
 //!     // plus a kernel-verified `add_m` reducer and order-preserving parallel `foldcat`!
-//!     pipeline par_analytics(n: i64) par 4 chunk 256 -> (i64, i64, ptr) {
+//!     pipeline par_analytics(n: i64) par 4 chunk 256 -> (i64, i64, Vec<i64>) {
 //!         from i in 0..n
 //!         remove (i % 5) == 0
 //!         tee {
@@ -148,6 +147,7 @@
 //! audited by `tools/rama_core.rama`.
 
 use std/os/system
+use std/sync as sync
 
 /// Inductive sequence modeling a finite dataflow stream or append-only depot log.
 inductive FlowList {
@@ -322,18 +322,17 @@ proof flow_foldcat_assoc(xs: FlowList, ys: FlowList, zs: FlowList)
     }
 }
 
-//! ## Section 2 — Runtime Engine (`FlowMap`, Chunked OS-Thread Scheduler & Lock-Free `foldcat` Buffers)
+//! ## Section 2 — What the generated code calls
 //!
-//! All parallel runtime helpers use direct Linux `clone`/`futex`/`mmap`/`munmap` syscalls with
-//! cache-line-padded (64-byte) per-worker slots. Worker threads never touch Rama's non-atomic
-//! bump allocator, guaranteeing zero data races and zero false sharing.
+//! A `pipeline .. par N` gives each of its tasks a copy of its parameters and of the list it reads, and a part of the range.
+//! Each task returns its results, which are then put together in order. So the tasks share nothing, and the generated code
+//! follows the same rules as code that you write.
 
-/// Flat open-addressed `i64 -> i64` materialized state & `group by` table.
+/// A table from `i64` to `i64`, for `state` and `group by`
 pub struct FlowMap {
-    keys: ptr,
-    vals: ptr,
-    used: ptr,
-    cap: i64,
+    keys: Vec<i64>,
+    vals: Vec<i64>,
+    used: Vec<bool>,
     len: i64
 }
 
@@ -344,90 +343,46 @@ pub fn fl_map_hash(k: i64) -> i64 {
     return if h < 0 { -h } else { h }
 }
 
-pub trusted fn fl_map_new(init_cap: i64) -> FlowMap {
-    mut c = 16
-    while c < init_cap { c = c * 2 }
-    let keys = alloc(c * 8)
-    let vals = alloc(c * 8)
-    let used = alloc(c * 8)
-    mut i = 0
-    while i < c {
-        store64(used, i * 8, 0)
-        i += 1
-    }
-    return FlowMap { keys, vals, used, cap: c, len: 0 }
+pub fn fl_map_new(at_least: i64) -> FlowMap {
+    mut room = 16
+    while room < at_least { room = room * 2 }
+    return FlowMap { keys: Vec.zeros(room), vals: Vec.zeros(room), used: Vec.zeros(room), len: 0 }
 }
 
-pub trusted fn fl_map_grow(m: FlowMap) {
-    let old_cap = m.cap
-    let old_k = m.keys
-    let old_v = m.vals
-    let old_u = m.used
-    let nc = old_cap * 2
-    let nk = alloc(nc * 8)
-    let nv = alloc(nc * 8)
-    let nu = alloc(nc * 8)
-    mut i = 0
-    while i < nc { store64(nu, i * 8, 0); i += 1 }
-    m.keys = nk
-    m.vals = nv
-    m.used = nu
-    m.cap = nc
+// Where `k` is, or the free place for it
+fn fl_map_at(m: FlowMap, k: i64) -> i64 {
+    let mask = m.used.len() - 1
+    mut at = fl_map_hash(k) & mask
+    while m.used[at] && m.keys[at] != k { at = (at + 1) & mask }
+    return at
+}
+
+fn fl_map_grow(m: FlowMap) {
+    let (keys, vals, used) = (m.keys, m.vals, m.used)
+    let bigger = fl_map_new(used.len() * 2)
+    m.keys = bigger.keys
+    m.vals = bigger.vals
+    m.used = bigger.used
     m.len = 0
-    let mask = nc - 1
-    i = 0
-    while i < old_cap {
-        if load64(old_u, i * 8) != 0 {
-            let k = load64(old_k, i * 8)
-            let v = load64(old_v, i * 8)
-            mut idx = fl_map_hash(k) & mask
-            while load64(nu, idx * 8) != 0 {
-                idx = (idx + 1) & mask
-            }
-            store64(nk, idx * 8, k)
-            store64(nv, idx * 8, v)
-            store64(nu, idx * 8, 1)
-            m.len = m.len + 1
-        }
-        i += 1
-    }
+    for i in 0..used.len() { if used[i] { fl_map_set(m, keys[i], vals[i]) } }
 }
 
-pub trusted fn fl_map_get(m: FlowMap, k: i64, def: i64) -> i64 {
-    let mask = m.cap - 1
-    mut idx = fl_map_hash(k) & mask
-    while load64(m.used, idx * 8) != 0 {
-        if load64(m.keys, idx * 8) == k { return load64(m.vals, idx * 8) }
-        idx = (idx + 1) & mask
-    }
-    return def
+pub fn fl_map_get(m: FlowMap, k: i64, def: i64) -> i64 {
+    let at = fl_map_at(m, k)
+    return if m.used[at] { m.vals[at] } else { def }
 }
 
-pub trusted fn fl_map_has(m: FlowMap, k: i64) -> bool {
-    let mask = m.cap - 1
-    mut idx = fl_map_hash(k) & mask
-    while load64(m.used, idx * 8) != 0 {
-        if load64(m.keys, idx * 8) == k { return true }
-        idx = (idx + 1) & mask
-    }
-    return false
-}
+pub fn fl_map_has(m: FlowMap, k: i64) -> bool = m.used[fl_map_at(m, k)]
 
-pub trusted fn fl_map_set(m: FlowMap, k: i64, v: i64) -> i64 {
-    if (m.len + 1) * 10 >= m.cap * 7 { fl_map_grow(m) }
-    let mask = m.cap - 1
-    mut idx = fl_map_hash(k) & mask
-    while load64(m.used, idx * 8) != 0 {
-        if load64(m.keys, idx * 8) == k {
-            store64(m.vals, idx * 8, v)
-            return v
-        }
-        idx = (idx + 1) & mask
+pub fn fl_map_set(m: FlowMap, k: i64, v: i64) -> i64 {
+    if (m.len + 1) * 10 >= m.used.len() * 7 { fl_map_grow(m) }
+    let at = fl_map_at(m, k)
+    if !m.used[at] {
+        m.used[at] = true
+        m.keys[at] = k
+        m.len += 1
     }
-    store64(m.keys, idx * 8, k)
-    store64(m.vals, idx * 8, v)
-    store64(m.used, idx * 8, 1)
-    m.len = m.len + 1
+    m.vals[at] = v
     return v
 }
 
@@ -447,143 +402,25 @@ pub fn fl_map_max(m: FlowMap, k: i64, v: i64) -> i64 {
     return if v > cur { fl_map_set(m, k, v) } else { cur }
 }
 
-pub trusted fn fl_map_clear(m: FlowMap) -> i64 {
-    mut i = 0
-    while i < m.cap {
-        store64(m.used, i * 8, 0)
-        i += 1
-    }
+pub fn fl_map_clear(m: FlowMap) {
+    for i in 0..m.used.len() { m.used[i] = false }
     m.len = 0
-    return 0
 }
 
 pub fn fl_map_len(m: FlowMap) -> i64 { return m.len }
 
-/// Zero-libc OS-thread trampoline for `flow!` `par N` workers.
-/// Slot layout (64 bytes, cache-line aligned):
-///   [0] start, [8] end, [16] tid, [24] ctx, [32] fn_ptr, [48] stack_ptr
-pub trusted fn fl_par_trampoline(slot: ptr) -> i64 {
-    let fp = load64(slot, 32)
-    fn_call1(fp, slot)
-    return 0
+/// Runs `work` for each of `parts` at the same time, and returns the results in the same order. The first part needs no task.
+pub trusted fn fl_run<A: Copied, R>(work: Fn<A, R>, parts: Vec<A>) -> Vec<R> {
+    let others: Vec<sync.Task<R>> = []
+    for i in 1..parts.len() { others.push(sync.Task.spawn(work, parts[i])) }
+    let out: Vec<R> = []
+    if parts.len() > 0 { out.push(fn_call1(work, parts[0])) }
+    for task in others { out.push(task.join()) }
+    return out
 }
 
-/// Thread-safe per-worker `mmap`-backed buffer push for parallel `foldcat(expr)`.
-/// `meta` layout (cache-line padded 64B per worker): `[0] data_ptr, [8] len, [16] cap`.
-/// Takes memory from the system, since tasks must not share the memory of lists.
-pub trusted fn fl_pbuf_push(meta: ptr, v: i64) -> i64 {
-    mut dp: ptr = load64(meta, 0)
-    let ln = load64(meta, 8)
-    let cp = load64(meta, 16)
-    if ln >= cp {
-        let nc = if cp == 0 { 512 } else { cp * 2 }
-        let nd: ptr = os_take(nc * 8)
-        mut i = 0
-        while i < ln {
-            store64(nd, i * 8, load64(dp, i * 8))
-            i += 1
-        }
-        if dp != 0 && cp > 0 {
-            os_give_back(dp, cp * 8)
-        }
-        dp = nd
-        store64(meta, 0, dp)
-        store64(meta, 16, nc)
-    }
-    store64(dp, ln * 8, v)
-    store64(meta, 8, ln + 1)
-    return ln + 1
-}
-
-/// Concatenate per-worker `foldcat` buffers in exact partition order `0..nt` into a Rama `Vec`,
-/// then give back every buffer.
-pub trusted fn fl_pbuf_concat_free(meta_arr: ptr, nt: i64) -> ptr {
-    let res = vec_new()
-    mut t = 0
-    while t < nt {
-        let meta = meta_arr + t * 64
-        let dp: ptr = load64(meta, 0)
-        let ln = load64(meta, 8)
-        let cp = load64(meta, 16)
-        mut i = 0
-        while i < ln {
-            vec_push(res, load64(dp, i * 8))
-            i += 1
-        }
-        if dp != 0 && cp > 0 {
-            os_give_back(dp, cp * 8)
-        }
-        store64(meta, 0, 0)
-        store64(meta, 8, 0)
-        store64(meta, 16, 0)
-        t += 1
-    }
-    return res
-}
-
-// What the code written by `flow!` uses to hand values to its threads and back. It stays
-// outside of `trusted`, so raw operations in an expression of the user remain errors.
-pub trusted fn fl_get(p: ptr, at: i64) -> i64 = load64(p, at)
-
-pub trusted fn fl_put(p: ptr, at: i64, value: i64) { store64(p, at, value) }
-
-pub trusted fn fl_room(bytes: i64) -> ptr = alloc(bytes)
-
-/// Partition `0..n` across at most `nt_in` OS threads in parts of `chunk_in`
-/// granularity: when `n <= chunk_in`, runs directly on the caller thread with zero thread spawns!
-pub trusted fn fl_par_run_chunked(n: i64, nt_in: i64, chunk_in: i64, worker_fn: i64, ctx: ptr) -> i64 {
-    if n <= 0 { return 0 }
-    let ch = if chunk_in < 1 { 1 } else { chunk_in }
-    let max_chunks = (n + ch - 1) / ch
-    mut nt = if nt_in < 1 { 1 } else { nt_in }
-    if nt > 64 { nt = 64 }
-    if nt > max_chunks { nt = max_chunks }
-    if nt > n { nt = n }
-    if nt < 1 { nt = 1 }
-    let slots = os_take(4096)
-    let base = n / nt
-    let rem = n % nt
-    mut cur = 0
-    mut t = 0
-    while t < nt {
-        let len = base + (if t < rem { 1 } else { 0 })
-        let sl = slots + t * 64
-        store64(sl, 0, cur)
-        store64(sl, 8, cur + len)
-        store64(sl, 16, t)
-        store64(sl, 24, ctx)
-        store64(sl, 32, worker_fn)
-        store64(sl, 48, 0)
-        cur += len
-        t += 1
-    }
-    // Spawn threads 1..nt-1 (none spawned when nt == 1!); run tid=0 directly on caller thread!
-    t = 1
-    while t < nt {
-        let sl = slots + t * 64
-        let stk = os_take(65536)
-        store64(sl, 48, stk)
-        rt_spawn(fl_par_trampoline, sl, stk + 65536)
-        t += 1
-    }
-    fn_call1(worker_fn, slots)
-    t = 1
-    while t < nt {
-        let sl = slots + t * 64
-        let stk = load64(sl, 48)
-        // `rt_spawn` keeps a flag in the last 8 bytes, which the kernel clears once the thread has exited
-        while atomic_load(stk + 65528, 0) != 0 { os_wait_task(stk + 65528, 1) }
-        os_give_back(stk, 65536)
-        t += 1
-    }
-    os_give_back(slots, 4096)
-    return nt
-}
-
-/// Partition `0..n` across `nt_in` OS threads with chunk size 1 (backwards-compatible wrapper).
-pub fn fl_par_run(n: i64, nt_in: i64, worker_fn: i64, ctx: ptr) -> i64 {
-    return fl_par_run_chunked(n, nt_in, 1, worker_fn, ctx)
-}
+/// How many tasks are worth it for `n` items in portions of `chunk`, with `most` at most
+pub fn fl_parts(n: i64, most: i64, chunk: i64) -> i64 = if n <= chunk { 1 } else { min(most, (n + chunk - 1) / chunk) }
 
 // =============================================================================
 // 3. Recursive-Descent Lexer, Static Analyzer & CPS Fusion Compiler (`comptime`)
@@ -630,7 +467,7 @@ struct FlParser {
     err: str
 }
 
-fn fl_lex(src: str) -> FlParser {
+trusted fn fl_lex(src: str) -> FlParser {
     let kinds = vec_new()
     let texts = vec_new()
     let vals = vec_new()
@@ -730,13 +567,13 @@ fn fl_lex(src: str) -> FlParser {
     }
 }
 
-fn fl_pk(p: FlParser) -> i64 { return vec_get(p.kinds, p.pos) }
-fn fl_pt(p: FlParser) -> str { return vec_get(p.texts, p.pos) }
-fn fl_pv(p: FlParser) -> i64 { return vec_get(p.vals, p.pos) }
-fn fl_pl(p: FlParser) -> i64 { return vec_get(p.lines, p.pos) }
-fn fl_adv(p: FlParser) { if p.pos < p.count { p.pos = p.pos + 1 } }
+trusted fn fl_pk(p: FlParser) -> i64 { return vec_get(p.kinds, p.pos) }
+trusted fn fl_pt(p: FlParser) -> str { return vec_get(p.texts, p.pos) }
+trusted fn fl_pv(p: FlParser) -> i64 { return vec_get(p.vals, p.pos) }
+trusted fn fl_pl(p: FlParser) -> i64 { return vec_get(p.lines, p.pos) }
+trusted fn fl_adv(p: FlParser) { if p.pos < p.count { p.pos = p.pos + 1 } }
 
-fn fl_fail(p: FlParser, msg: str) {
+trusted fn fl_fail(p: FlParser, msg: str) {
     if str_len(p.err) == 0 { p.err = f"ERR: line {fl_pl(p)}: {msg}" }
 }
 
@@ -764,6 +601,24 @@ fn fl_expect_ident(p: FlParser, what: str) -> str {
     return s
 }
 
+// The type of a parameter or of the result: a name, `Vec<i64>` and the like, or `(i64, str)`
+fn fl_expect_type(p: FlParser) -> str {
+    if fl_pk(p) == FL_LPAREN {
+        fl_adv(p)
+        mut all = fl_expect_type(p)
+        while fl_pk(p) == FL_COMMA { fl_adv(p); all = f"{all}, {fl_expect_type(p)}" }
+        fl_expect_k(p, FL_RPAREN, "')' closing the types of several values")
+        return f"({all})"
+    }
+    let name = fl_expect_ident(p, "parameter type")
+    if str_len(p.err) > 0 || fl_pt(p) != "<" { return name }
+    fl_adv(p)
+    let item = fl_expect_type(p)
+    if str_len(p.err) == 0 && fl_pt(p) != ">" { fl_fail(p, f"expected '>' after '{name}<{item}', found '{fl_pt(p)}'") }
+    fl_adv(p)
+    return f"{name}<{item}>"
+}
+
 fn fl_is_pipe_kw(w: str) -> bool {
     return w == "from" || w == "emit" || w == "where" || w == "remove" ||
     w == "take" || w == "drop" || w == "take_while" || w == "let" || w == "tee" ||
@@ -778,7 +633,7 @@ fn fl_is_svc_kw(w: str) -> bool {
 /// Parse a host Rama expression stopping at depth-0 flow delimiters.
 /// `mode`: 0 = pipeline clause expr; 1 = stop at `..` or pipeline kw; 2 = stop at `,`/`)`/`]`/`}`/`;`;
 /// 3 = stop at `->` or newline/stmt kw (derive/monoid RHS).
-fn fl_parse_expr(p: FlParser, mode: i64) -> str {
+trusted fn fl_parse_expr(p: FlParser, mode: i64) -> str {
     if str_len(p.err) > 0 { return "0" }
     let out = bytes_new(64)
     mut par = 0
@@ -885,7 +740,7 @@ struct FlBranch {
     acc_name: str
 }
 
-fn fl_branch_new() -> FlBranch {
+trusted fn fl_branch_new() -> FlBranch {
     return FlBranch {
         st_kinds: vec_new(),
         st_vars: vec_new(),
@@ -906,7 +761,7 @@ fn fl_branch_new() -> FlBranch {
     }
 }
 
-fn fl_parse_stages(p: FlParser, br: FlBranch) {
+trusted fn fl_parse_stages(p: FlParser, br: FlBranch) {
     while str_len(p.err) == 0 {
         while fl_pk(p) == FL_SEMI { fl_adv(p) }
         if fl_pk(p) == FL_ARROW { fl_adv(p); continue }
@@ -1020,7 +875,7 @@ fn fl_parse_stages(p: FlParser, br: FlBranch) {
     }
 }
 
-fn fl_parse_sink(p: FlParser, br: FlBranch, allow_upsert: bool) {
+trusted fn fl_parse_sink(p: FlParser, br: FlBranch, allow_upsert: bool) {
     if str_len(p.err) > 0 { return }
     if fl_pk(p) == FL_ARROW { fl_adv(p) }
     if fl_is_kw(p, "reduce") {
@@ -1184,7 +1039,7 @@ fn fl_sink_is_par_safe(k: i64) -> bool {
     k == SNK_FOLD_COMB || k == SNK_MONOID || k == SNK_FOLDCAT
 }
 
-fn fl_branch_has_seq_stage(br: FlBranch) -> bool {
+trusted fn fl_branch_has_seq_stage(br: FlBranch) -> bool {
     mut i = 0
     while i < vec_len(br.st_kinds) {
         let sk = vec_get(br.st_kinds, i)
@@ -1218,7 +1073,7 @@ fn fl_monoid_init_expr(br: FlBranch) -> str {
     return "0"
 }
 
-fn fl_emit_stage_inits(br: FlBranch, out: ptr, ind: str) {
+trusted fn fl_emit_stage_inits(br: FlBranch, out: ptr, ind: str) {
     mut i = 0
     while i < vec_len(br.st_kinds) {
         let sk = vec_get(br.st_kinds, i)
@@ -1232,7 +1087,14 @@ fn fl_emit_stage_inits(br: FlBranch, out: ptr, ind: str) {
     }
 }
 
-fn fl_emit_sink_init(br: FlBranch, is_par_worker: bool, br_idx: i64, out: ptr, ind: str) {
+// `name0`, or `(name0, name1)` for more than one
+fn fl_names(name: str, count: i64) -> str {
+    let out = bytes_new(32)
+    for i in 0..count { bytes_push_str(out, if i == 0 { f"{name}0" } else { f", {name}{i}" }) }
+    return if count == 1 { bytes_to_str(out) } else { f"({bytes_to_str(out)})" }
+}
+
+trusted fn fl_emit_sink_init(br: FlBranch, out: ptr, ind: str) {
     let a = br.acc_name
     let k = br.sink_kind
     if k == SNK_SUM || k == SNK_COUNT || k == SNK_MIN || k == SNK_MAX || k == SNK_XOR ||
@@ -1240,20 +1102,14 @@ fn fl_emit_sink_init(br: FlBranch, is_par_worker: bool, br_idx: i64, out: ptr, i
         bytes_push_str(out, f"{ind}mut {a} = {fl_monoid_init_expr(br)}\n")
     } else if k == SNK_FOLD {
         bytes_push_str(out, f"{ind}mut {a} = {br.sink_e1}\n")
-    } else if k == SNK_COLLECT {
-        bytes_push_str(out, f"{ind}let {a} = vec_new()\n")
-    } else if k == SNK_FOLDCAT {
-        if is_par_worker {
-            bytes_push_str(out, f"{ind}let {a}: ptr = fl_get(__fl_pbufs, {br_idx * 8}) + __fl_tid * 64\n")
-        } else {
-            bytes_push_str(out, f"{ind}let {a} = vec_new()\n")
-        }
+    } else if k == SNK_COLLECT || k == SNK_FOLDCAT {
+        bytes_push_str(out, f"{ind}let {a}: Vec<i64> = []\n")
     } else if k == SNK_GROUP {
         bytes_push_str(out, f"{ind}let {a} = fl_map_new(16)\n")
     }
 }
 
-fn fl_emit_sink_step(br: FlBranch, svc_var: str, is_par_worker: bool, out: ptr, ind: str) {
+trusted fn fl_emit_sink_step(br: FlBranch, svc_var: str, out: ptr, ind: str) {
     let a = br.acc_name
     let k = br.sink_kind
     if k == SNK_SUM {
@@ -1274,14 +1130,8 @@ fn fl_emit_sink_step(br: FlBranch, svc_var: str, is_par_worker: bool, out: ptr, 
         } else {
             bytes_push_str(out, f"{ind}{{ let {br.sink_acc} = {a}; {a} = ({br.sink_e2}) }}\n")
         }
-    } else if k == SNK_COLLECT {
-        bytes_push_str(out, f"{ind}vec_push({a}, {br.sink_e1})\n")
-    } else if k == SNK_FOLDCAT {
-        if is_par_worker {
-            bytes_push_str(out, f"{ind}fl_pbuf_push({a}, ({br.sink_e1}))\n")
-        } else {
-            bytes_push_str(out, f"{ind}vec_push({a}, {br.sink_e1})\n")
-        }
+    } else if k == SNK_COLLECT || k == SNK_FOLDCAT {
+        bytes_push_str(out, f"{ind}{a}.push({br.sink_e1})\n")
     } else if k == SNK_GROUP {
         if br.sink_sub == SNK_COUNT {
             bytes_push_str(out, f"{ind}fl_map_add({a}, {br.sink_e1}, 1)\n")
@@ -1306,7 +1156,7 @@ fn fl_emit_sink_step(br: FlBranch, svc_var: str, is_par_worker: bool, out: ptr, 
 
 /// Emit nested CPS stages starting at `idx`, invoking `leaf_code` inside the innermost stage!
 /// `can_break` is true ONLY in top-level single-branch stages before any inner `emit` loop.
-fn fl_emit_cps_stages(p: FlParser, br: FlBranch, idx: i64, can_break: bool, leaf_code: str, out: ptr, ind: str) {
+trusted fn fl_emit_cps_stages(p: FlParser, br: FlBranch, idx: i64, can_break: bool, leaf_code: str, out: ptr, ind: str) {
     let n = vec_len(br.st_kinds)
     if idx >= n {
         bytes_push_str(out, leaf_code)
@@ -1375,15 +1225,14 @@ fn fl_emit_cps_stages(p: FlParser, br: FlBranch, idx: i64, can_break: bool, leaf
     if sk == STG_EMIT_VEC {
         p.seq = p.seq + 1
         let vi = f"__fl_ev{p.seq}"
-        let ii = f"__fl_ei{p.seq}"
         bytes_push_str(out, f"{ind}let {vi} = {e1}\n")
-        bytes_push_str(out, f"{ind}for {ii} in 0..vec_len({vi}) {{\n{ind2}let {sv} = vec_get({vi}, {ii})\n{inner}{ind}}}\n")
+        bytes_push_str(out, f"{ind}for {sv} in {vi} {{\n{inner}{ind}}}\n")
         return
     }
 }
 
 /// Parse common stages + either single sink or `tee { -> ... }` into `branches` vec.
-fn fl_parse_body_branches(p: FlParser, common: FlBranch, branches: ptr, allow_upsert: bool) {
+trusted fn fl_parse_body_branches(p: FlParser, common: FlBranch, branches: ptr, allow_upsert: bool) {
     fl_parse_stages(p, common)
     if str_len(p.err) > 0 { return }
     if fl_is_kw(p, "tee") {
@@ -1408,7 +1257,7 @@ fn fl_parse_body_branches(p: FlParser, common: FlBranch, branches: ptr, allow_up
     vec_push(branches, b)
 }
 
-fn fl_emit_branches_leaf(p: FlParser, branches: ptr, svc_var: str, is_par_worker: bool, ind: str) -> str {
+trusted fn fl_emit_branches_leaf(p: FlParser, branches: ptr, svc_var: str, ind: str) -> str {
     let leaf = bytes_new(256)
     mut i = 0
     while i < vec_len(branches) {
@@ -1421,7 +1270,7 @@ fn fl_emit_branches_leaf(p: FlParser, branches: ptr, svc_var: str, is_par_worker
             if vec_get(b.st_kinds, k) != STG_LET { sind = str_concat(sind, "    ") }
             k += 1
         }
-        fl_emit_sink_step(b, svc_var, is_par_worker, sink_buf, sind)
+        fl_emit_sink_step(b, svc_var, sink_buf, sind)
         fl_emit_cps_stages(p, b, 0, false, bytes_to_str(sink_buf), leaf, ind)
         i += 1
     }
@@ -1433,7 +1282,7 @@ fn fl_emit_branches_leaf(p: FlParser, branches: ptr, svc_var: str, is_par_worker
 // =============================================================================
 
 /// Form 1: Inline CPS-fused expression `flow! { from x in src ... }`
-fn fl_compile_inline(p: FlParser) -> str {
+trusted fn fl_compile_inline(p: FlParser) -> str {
     fl_expect_kw(p, "from")
     let v = fl_expect_ident(p, "source variable")
     fl_expect_kw(p, "in")
@@ -1472,7 +1321,7 @@ fn fl_compile_inline(p: FlParser) -> str {
     bi = 0
     while bi < nb {
         fl_emit_stage_inits(vec_get(branches, bi), out, "    ")
-        fl_emit_sink_init(vec_get(branches, bi), false, bi, out, "    ")
+        fl_emit_sink_init(vec_get(branches, bi), out, "    ")
         bi += 1
     }
     mut cind = "        "
@@ -1481,14 +1330,14 @@ fn fl_compile_inline(p: FlParser) -> str {
         if vec_get(common.st_kinds, ci) != STG_LET { cind = str_concat(cind, "    ") }
         ci += 1
     }
-    let leaf = fl_emit_branches_leaf(p, branches, "", false, cind)
+    let leaf = fl_emit_branches_leaf(p, branches, "", cind)
     let body_buf = bytes_new(512)
     fl_emit_cps_stages(p, common, 0, nb == 1, leaf, body_buf, "        ")
     if is_range {
         bytes_push_str(out, f"    for {v} in ({e1})..({e2}) {{\n{bytes_to_str(body_buf)}    }}\n")
     } else {
         bytes_push_str(out, f"    let __fl_src = {e1}\n")
-        bytes_push_str(out, f"    for __fl_si in 0..vec_len(__fl_src) {{\n        let {v} = vec_get(__fl_src, __fl_si)\n{bytes_to_str(body_buf)}    }}\n")
+        bytes_push_str(out, f"    for {v} in __fl_src {{\n{bytes_to_str(body_buf)}    }}\n")
     }
     if nb == 1 {
         bytes_push_str(out, "    __fl_a0\n}")
@@ -1516,7 +1365,7 @@ trusted fn fl_compile_pipeline(p: FlParser, out: ptr) {
     while fl_pk(p) != FL_RPAREN && fl_pk(p) != FL_EOF && str_len(p.err) == 0 {
         let pn = fl_expect_ident(p, "parameter name")
         fl_expect_k(p, FL_COLON, "':' after parameter name")
-        let pt = fl_expect_ident(p, "parameter type")
+        let pt = fl_expect_type(p)
         vec_push(pnames, pn)
         vec_push(ptys, pt)
         if fl_pk(p) == FL_COMMA { fl_adv(p) } else { break }
@@ -1547,7 +1396,7 @@ trusted fn fl_compile_pipeline(p: FlParser, out: ptr) {
         }
     }
     fl_expect_k(p, FL_ARROW, "'->' before pipeline return type")
-    let ret_ty = fl_parse_expr(p, 0)
+    let ret_ty = fl_expect_type(p)
     fl_expect_k(p, FL_LBRACE, "'{' starting pipeline body")
     fl_expect_kw(p, "from")
     let v = fl_expect_ident(p, "source variable")
@@ -1589,28 +1438,27 @@ trusted fn fl_compile_pipeline(p: FlParser, out: ptr) {
             b.acc_name = f"__fl_a{bi}"
             bi += 1
         }
-        // Emit cache-line-aligned OS-thread worker (zero bump-allocator calls inside worker!)
+        // The part of one task: its range, the list, and a copy of each parameter
         let wnm = f"__fl_par_w_{pnm}"
-        bytes_push_str(out, f"fn {wnm}(slot: ptr) -> i64 {{\n")
-        bytes_push_str(out, "    let __fl_s = fl_get(slot, 0)\n")
-        bytes_push_str(out, "    let __fl_e = fl_get(slot, 8)\n")
-        bytes_push_str(out, "    let __fl_tid = fl_get(slot, 16)\n")
-        bytes_push_str(out, "    let __fl_ctx = fl_get(slot, 24)\n")
-        bytes_push_str(out, "    let __fl_out = fl_get(__fl_ctx, 0)\n")
-        bytes_push_str(out, "    let __fl_base = fl_get(__fl_ctx, 8)\n")
-        if has_foldcat {
-            bytes_push_str(out, "    let __fl_pbufs: ptr = fl_get(__fl_ctx, 16)\n")
+        bytes_push_str(out, f"struct FlPart__{pnm} {{\n    lo: i64,\n    hi: i64")
+        if !is_range { bytes_push_str(out, ",\n    src: Vec<i64>") }
+        for i in 0..vec_len(pnames) {
+            let name: str = vec_get(pnames, i)
+            let ty: str = vec_get(ptys, i)
+            bytes_push_str(out, f",\n    p_{name}: {ty}")
         }
+        bytes_push_str(out, "\n}\n\n")
+        bytes_push_str(out, f"fn {wnm}(__fl_p: FlPart__{pnm}) -> {ret_ty} {{\n")
         mut pi = 0
         while pi < vec_len(pnames) {
             let pni: str = vec_get(pnames, pi)
             let pti: str = vec_get(ptys, pi)
-            bytes_push_str(out, f"    let {pni}: {pti} = fl_get(__fl_ctx, {(pi + 3) * 8})\n")
+            bytes_push_str(out, f"    let {pni}: {pti} = __fl_p.p_{pni}\n")
             pi += 1
         }
         bi = 0
         while bi < nb {
-            fl_emit_sink_init(vec_get(branches, bi), true, bi, out, "    ")
+            fl_emit_sink_init(vec_get(branches, bi), out, "    ")
             bi += 1
         }
         mut cind = "        "
@@ -1619,25 +1467,17 @@ trusted fn fl_compile_pipeline(p: FlParser, out: ptr) {
             if vec_get(common.st_kinds, ci) != STG_LET { cind = str_concat(cind, "    ") }
             ci += 1
         }
-        let leaf = fl_emit_branches_leaf(p, branches, "", true, cind)
+        let leaf = fl_emit_branches_leaf(p, branches, "", cind)
         let body_buf = bytes_new(512)
         fl_emit_cps_stages(p, common, 0, false, leaf, body_buf, "        ")
         if is_range {
-            bytes_push_str(out, f"    for __fl_k in __fl_s..__fl_e {{\n        let {v} = __fl_base + __fl_k\n{bytes_to_str(body_buf)}    }}\n")
+            bytes_push_str(out, f"    for {v} in __fl_p.lo..__fl_p.hi {{\n{bytes_to_str(body_buf)}    }}\n")
         } else {
-            bytes_push_str(out, f"    for __fl_k in __fl_s..__fl_e {{\n        let {v} = vec_get(__fl_base, __fl_k)\n{bytes_to_str(body_buf)}    }}\n")
+            bytes_push_str(out, f"    for __fl_k in __fl_p.lo..__fl_p.hi {{\n        let {v} = __fl_p.src[__fl_k]\n{bytes_to_str(body_buf)}    }}\n")
         }
-        bi = 0
-        while bi < nb {
-            let b: FlBranch = vec_get(branches, bi)
-            if b.sink_kind != SNK_FOLDCAT {
-                bytes_push_str(out, f"    fl_put(__fl_out, __fl_tid * 64 + {bi * 8}, __fl_a{bi})\n")
-            }
-            bi += 1
-        }
-        bytes_push_str(out, "    return 0\n}\n\n")
+        bytes_push_str(out, f"    return {fl_names("__fl_a", nb)}\n}}\n\n")
 
-        // Emit entry function spawning `fl_par_run_chunked` + proved monoid/foldcat merge
+        // The function itself: it splits the range, and puts the results together
         bytes_push_str(out, f"fn {pnm}(")
         pi = 0
         while pi < vec_len(pnames) {
@@ -1648,80 +1488,28 @@ trusted fn fl_compile_pipeline(p: FlParser, out: ptr) {
             pi += 1
         }
         bytes_push_str(out, f") -> {ret_ty} {{\n")
-        bytes_push_str(out, f"    let __fl_out = fl_room({par_n * 64})\n")
-        bytes_push_str(out, f"    let __fl_ctx = fl_room({(vec_len(pnames) + 3) * 8})\n")
-        bytes_push_str(out, "    fl_put(__fl_ctx, 0, __fl_out)\n")
-        if is_range {
-            bytes_push_str(out, f"    let __fl_lo = ({e1})\n")
-            bytes_push_str(out, f"    let __fl_hi = ({e2})\n")
-            bytes_push_str(out, "    let __fl_n = __fl_hi - __fl_lo\n")
-            bytes_push_str(out, "    fl_put(__fl_ctx, 8, __fl_lo)\n")
-        } else {
-            bytes_push_str(out, f"    let __fl_src = ({e1})\n")
-            bytes_push_str(out, "    let __fl_n = vec_len(__fl_src)\n")
-            bytes_push_str(out, "    fl_put(__fl_ctx, 8, __fl_src)\n")
+        bytes_push_str(out, if is_range { f"    let (__fl_lo, __fl_hi) = (({e1}), ({e2}))\n" } else { f"    let __fl_src: Vec<i64> = ({e1})\n    let (__fl_lo, __fl_hi) = (0, __fl_src.len())\n" })
+        let own = bytes_new(64)
+        if !is_range { bytes_push_str(own, ", src: __fl_src") }
+        for name in pnames { let n: str = name; bytes_push_str(own, f", p_{n}: {n}") }
+        bytes_push_str(out, f"    let __fl_n = max(__fl_hi - __fl_lo, 0)\n    let __fl_nt = fl_parts(__fl_n, {par_n}, {chunk_n})\n    let __fl_ps: Vec<FlPart__{pnm}> = []\n")
+        bytes_push_str(out, f"    for __fl_t in 0..__fl_nt {{ __fl_ps.push(FlPart__{pnm} {{ lo: __fl_lo + __fl_n * __fl_t / __fl_nt, hi: __fl_lo + __fl_n * (__fl_t + 1) / __fl_nt{bytes_to_str(own)} }}) }}\n")
+        bi = 0
+        while bi < nb {
+            let b: FlBranch = vec_get(branches, bi)
+            bytes_push_str(out, if b.sink_kind == SNK_FOLDCAT { f"    let __fl_r{bi}: Vec<i64> = []\n" } else { f"    mut __fl_r{bi} = {fl_monoid_init_expr(b)}\n" })
+            bi += 1
         }
-        if has_foldcat {
-            bytes_push_str(out, f"    let __fl_pbufs = fl_room({nb * 8})\n")
-            bi = 0
-            while bi < nb {
-                let b: FlBranch = vec_get(branches, bi)
-                if b.sink_kind == SNK_FOLDCAT {
-                    bytes_push_str(out, f"    let __fl_pb{bi} = fl_room({par_n * 64})\n")
-                    bytes_push_str(out, f"    for __fl_z in 0..{par_n * 8} {{ fl_put(__fl_pb{bi}, __fl_z * 8, 0) }}\n")
-                    bytes_push_str(out, f"    fl_put(__fl_pbufs, {bi * 8}, __fl_pb{bi})\n")
-                }
-                bi += 1
-            }
-            bytes_push_str(out, "    fl_put(__fl_ctx, 16, __fl_pbufs)\n")
-        } else {
-            bytes_push_str(out, "    fl_put(__fl_ctx, 16, 0)\n")
-        }
-        pi = 0
-        while pi < vec_len(pnames) {
-            let pni: str = vec_get(pnames, pi)
-            bytes_push_str(out, f"    fl_put(__fl_ctx, {(pi + 3) * 8}, {pni})\n")
-            pi += 1
-        }
-        bytes_push_str(out, f"    let __fl_nt = fl_par_run_chunked(__fl_n, {par_n}, {chunk_n}, {wnm}, __fl_ctx)\n")
+        bytes_push_str(out, f"    for __fl_part in fl_run({wnm}, __fl_ps) {{\n        let {fl_names("__fl_v", nb)} = __fl_part\n")
         bi = 0
         while bi < nb {
             let b: FlBranch = vec_get(branches, bi)
             let k = b.sink_kind
-            if k == SNK_FOLDCAT {
-                bytes_push_str(out, f"    let __fl_r{bi} = fl_pbuf_concat_free(__fl_pb{bi}, __fl_nt)\n")
-            } else {
-                bytes_push_str(out, f"    mut __fl_r{bi} = {fl_monoid_init_expr(b)}\n")
-                bytes_push_str(out, f"    for __fl_t in 0..__fl_nt {{\n        let __fl_pv = fl_get(__fl_out, __fl_t * 64 + {bi * 8})\n")
-                if k == SNK_SUM || k == SNK_COUNT {
-                    bytes_push_str(out, f"        __fl_r{bi} += __fl_pv\n")
-                } else if k == SNK_MIN {
-                    bytes_push_str(out, f"        if __fl_pv < __fl_r{bi} {{ __fl_r{bi} = __fl_pv }}\n")
-                } else if k == SNK_MAX {
-                    bytes_push_str(out, f"        if __fl_pv > __fl_r{bi} {{ __fl_r{bi} = __fl_pv }}\n")
-                } else if k == SNK_XOR {
-                    bytes_push_str(out, f"        __fl_r{bi} = __fl_r{bi} ^ __fl_pv\n")
-                } else if k == SNK_MONOID {
-                    bytes_push_str(out, f"        __fl_r{bi} = {b.sink_acc}_run(__fl_r{bi}, __fl_pv)\n")
-                } else if k == SNK_FOLD_COMB {
-                    bytes_push_str(out, f"        let {b.sink_ca} = __fl_r{bi}; let {b.sink_cb} = __fl_pv; __fl_r{bi} = ({b.sink_e3})\n")
-                }
-                bytes_push_str(out, "    }\n")
-            }
+            let (r, v) = (f"__fl_r{bi}", f"__fl_v{bi}")
+            bytes_push_str(out, if k == SNK_FOLDCAT { f"        for __fl_x in {v} {{ {r}.push(__fl_x) }}\n" } else if k == SNK_MIN { f"        if {v} < {r} {{ {r} = {v} }}\n" } else if k == SNK_MAX { f"        if {v} > {r} {{ {r} = {v} }}\n" } else if k == SNK_XOR { f"        {r} = {r} ^ {v}\n" } else if k == SNK_MONOID { f"        {r} = {b.sink_acc}_run({r}, {v})\n" } else if k == SNK_FOLD_COMB { f"        {{ let {b.sink_ca} = {r}; let {b.sink_cb} = {v}; {r} = ({b.sink_e3}) }}\n" } else { f"        {r} += {v}\n" })
             bi += 1
         }
-        if nb == 1 {
-            bytes_push_str(out, "    return __fl_r0\n}\n\n")
-        } else {
-            bytes_push_str(out, "    return (")
-            bi = 0
-            while bi < nb {
-                if bi > 0 { bytes_push_str(out, ", ") }
-                bytes_push_str(out, f"__fl_r{bi}")
-                bi += 1
-            }
-            bytes_push_str(out, ")\n}\n\n")
-        }
+        bytes_push_str(out, f"    }}\n    return {fl_names("__fl_r", nb)}\n}}\n\n")
         return
     }
 
@@ -1746,7 +1534,7 @@ trusted fn fl_compile_pipeline(p: FlParser, out: ptr) {
     bi = 0
     while bi < nb {
         fl_emit_stage_inits(vec_get(branches, bi), out, "    ")
-        fl_emit_sink_init(vec_get(branches, bi), false, bi, out, "    ")
+        fl_emit_sink_init(vec_get(branches, bi), out, "    ")
         bi += 1
     }
     mut cind = "        "
@@ -1755,14 +1543,14 @@ trusted fn fl_compile_pipeline(p: FlParser, out: ptr) {
         if vec_get(common.st_kinds, ci) != STG_LET { cind = str_concat(cind, "    ") }
         ci += 1
     }
-    let leaf = fl_emit_branches_leaf(p, branches, "", false, cind)
+    let leaf = fl_emit_branches_leaf(p, branches, "", cind)
     let body_buf = bytes_new(512)
     fl_emit_cps_stages(p, common, 0, nb == 1, leaf, body_buf, "        ")
     if is_range {
         bytes_push_str(out, f"    for {v} in ({e1})..({e2}) {{\n{bytes_to_str(body_buf)}    }}\n")
     } else {
         bytes_push_str(out, f"    let __fl_src = ({e1})\n")
-        bytes_push_str(out, f"    for __fl_si in 0..vec_len(__fl_src) {{\n        let {v} = vec_get(__fl_src, __fl_si)\n{bytes_to_str(body_buf)}    }}\n")
+        bytes_push_str(out, f"    for {v} in __fl_src {{\n{bytes_to_str(body_buf)}    }}\n")
     }
     if nb == 1 {
         bytes_push_str(out, "    return __fl_a0\n}\n\n")
@@ -1780,7 +1568,7 @@ trusted fn fl_compile_pipeline(p: FlParser, out: ptr) {
 
 /// Form 3: Top-level kernel-verified custom commutative monoid:
 /// `monoid name(id = E) |a, b| = body` -> emits `total fn` + 4 real `proof` obligations checked by Rama!
-fn fl_compile_monoid(p: FlParser, out: ptr) {
+trusted fn fl_compile_monoid(p: FlParser, out: ptr) {
     fl_expect_kw(p, "monoid")
     let mnm = fl_expect_ident(p, "monoid name")
     fl_expect_k(p, FL_LPAREN, "'(' after monoid name")
@@ -1805,7 +1593,7 @@ fn fl_compile_monoid(p: FlParser, out: ptr) {
     bytes_push_str(out, f"proof {mnm}_comm(x: Int, y: Int) : Eq({mnm}_combine(x, y), {mnm}_combine(y, x)) {{ ring }}\n\n")
 }
 
-fn fl_vec_find_str(v: ptr, s: str) -> i64 {
+trusted fn fl_vec_find_str(v: ptr, s: str) -> i64 {
     mut i = 0
     while i < vec_len(v) {
         let cur: str = vec_get(v, i)
@@ -1817,7 +1605,7 @@ fn fl_vec_find_str(v: ptr, s: str) -> i64 {
 
 /// Form 4: Top-level event-sourced `depot -> state -> on -> derive -> replay` service!
 /// Enforces compile-time single-writer state ownership, arity safety, and DAG acyclicity!
-fn fl_compile_service(p: FlParser, out: ptr) {
+trusted fn fl_compile_service(p: FlParser, out: ptr) {
     fl_expect_kw(p, "service")
     let snm = fl_expect_ident(p, "service name")
     fl_expect_k(p, FL_LBRACE, "'{' starting service body")
@@ -2050,7 +1838,7 @@ fn fl_compile_service(p: FlParser, out: ptr) {
         while f < vec_len(fns) {
             if !first_f { bytes_push_str(out, ",\n") }
             first_f = false
-            bytes_push_str(out, f"    dep_{dnm}_{f}: ptr")
+            bytes_push_str(out, f"    dep_{dnm}_{f}: Vec<i64>")
             f += 1
         }
         i += 1
@@ -2076,7 +1864,7 @@ fn fl_compile_service(p: FlParser, out: ptr) {
         while f < vec_len(fns) {
             if !first_f { bytes_push_str(out, ",\n") }
             first_f = false
-            bytes_push_str(out, f"        dep_{dnm}_{f}: vec_new()")
+            bytes_push_str(out, f"        dep_{dnm}_{f}: []")
             f += 1
         }
         i += 1
@@ -2117,7 +1905,7 @@ fn fl_compile_service(p: FlParser, out: ptr) {
                 if vec_get(common.st_kinds, ci) != STG_LET { cind = str_concat(cind, "    ") }
                 ci += 1
             }
-            let leaf = fl_emit_branches_leaf(p, brs, "__fl_s", false, cind)
+            let leaf = fl_emit_branches_leaf(p, brs, "__fl_s", cind)
             fl_emit_stage_inits(common, out, "    ")
             mut bi_s = 0
             while bi_s < vec_len(brs) {
@@ -2141,7 +1929,7 @@ fn fl_compile_service(p: FlParser, out: ptr) {
         f = 0
         while f < vec_len(fns) {
             let fnm_i: str = vec_get(fns, f)
-            bytes_push_str(out, f"    vec_push(__fl_s.dep_{dnm}_{f}, {fnm_i})\n")
+            bytes_push_str(out, f"    __fl_s.dep_{dnm}_{f}.push({fnm_i})\n")
             f += 1
         }
         bytes_push_str(out, f"    {snm}_apply_{dnm}(__fl_s")
@@ -2182,7 +1970,7 @@ fn fl_compile_service(p: FlParser, out: ptr) {
         bytes_push_str(out, f"        {snm}_apply_{dnm}(__fl_s")
         mut f = 0
         while f < vec_len(fns) {
-            bytes_push_str(out, f", vec_get(__fl_s.dep_{dnm}_{f}, __fl_ri)")
+            bytes_push_str(out, f", __fl_s.dep_{dnm}_{f}[__fl_ri]")
             f += 1
         }
         bytes_push_str(out, ")\n    }\n")
@@ -2364,7 +2152,9 @@ pub comptime fn ext_highlight(body: str) -> str {
 
 /// Compile-time elaborator for both inline `flow! { from ... }` and top-level
 /// `flow! { pipeline ... | service ... | monoid ... }` declarations!
-pub comptime fn ext_dsl(_name: str, body: str) -> str {
+pub comptime fn ext_dsl(_name: str, body: str) -> str = fl_compile(body)
+
+trusted fn fl_compile(body: str) -> str {
     let p = fl_lex(body)
     if str_len(p.err) > 0 { return p.err }
     if fl_is_kw(p, "from") {

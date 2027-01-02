@@ -227,7 +227,7 @@ pub fn nm_builtin_names() -> Vec<str> {
     return [
     "len assert assert_eq alloc argc argv atomic_add atomic_cas atomic_load atomic_store bits_to_f64 bss_get bss_set",
     "clz64 cpu_dispatch ctz64 ds_alloc ds_mark ds_reset f64_bits fma_f64 fn_call1 gpu_code gpu_device_name #embed probe wait_change",
-    "gpu_dispatch load16 load32 load64 load8 load_f32 popcnt64 #same rt_spawn simd_f32_axpy simd_f32_dot simd_f32_sum",
+    "gpu_dispatch load16 load32 load64 load8 load_f32 popcnt64 #same #copy rt_spawn simd_f32_axpy simd_f32_dot simd_f32_sum",
     "simd_f64_axpy simd_f64_bcast_vs simd_f64_bcast_vv simd_f64_dot simd_f64_sum simd_i32_sum simd_i64_sum sqrt",
     "store16 store32 store64 store8 store_f32 syscall0 syscall1 syscall2 syscall3 syscall4 syscall5 syscall6 to_f64",
     "to_i64 vec_add4 vec_view absurd app bv_decide elim_exists exists fst grind inj inl inr match_or pair simp snd",
@@ -628,7 +628,7 @@ fn nm_type_part(r: S1Names, nd: i64, part: str) -> str {
     return if d >= 0 { nm_str(r, nm_def(r, d).name) } else { part }
 }
 
-fn nm_is_type_char(c: i64) -> bool = is_id_cont(c) || c == '.'
+pub fn nm_is_type_char(c: i64) -> bool = is_id_cont(c) || c == '.'
 
 trusted fn nm_type(r: S1Names, nd: i64, sm: i64) -> i64 {
     if sm == 0 { return 0 }
@@ -764,7 +764,7 @@ fn nm_field(r: S1Names, nd: i64, kinds: i64) {
 }
 
 // Makes a call of a plain name: `m.f(x)` becomes `f(x)`.
-fn nm_set_callee(r: S1Names, nd: i64, callee: i64, sm: i64) {
+trusted fn nm_set_callee(r: S1Names, nd: i64, callee: i64, sm: i64) {
     let a = r.ast
     let args: Vec = []
     for i in 0..nd_klen(a, nd) { if nd_kid(a, nd, i) != callee { args.push(nd_kid(a, nd, i)) } }
@@ -983,16 +983,25 @@ fn nm_walk(r: S1Names, nd: i64) {
         nd_set_sym(a, nd, nm_type(r, nd, nd_sym(a, nd)))
         for i in 0..nd_klen(a, nd) { nm_walk(r, nd_a(a, nd_kid(a, nd, i))) }
     } else if k == ND1_PROVIDE || k == ND1_STRUCT {
+        let params = r.type_params
+        let own = nm_type_params(r, nd)
+        if own.len() > 0 { r.type_params = own }
+        for b in a.mods.bounds { if b.fnd == nd { b.proto_sym = nm_type(r, nd, b.proto_sym) } }
         for i in 0..nd_klen(a, nd) {
             let f = nd_kid(a, nd, i)
             if k == ND1_PROVIDE { nd_set_sym(a, f, nm_type(r, f, nd_sym(a, f))) } else { nm_walk(r, nd_a(a, f)) } // the default value
             nd_set_sym2(a, f, nm_type(r, f, nd_sym2(a, f)))
         }
         nm_walk(r, nd_a(a, nd))
+        r.type_params = params
     } else if k == ND1_IMPL {
         nd_set_sym(a, nd, nm_type(r, nd, nd_sym(a, nd)))
         for b in a.mods.bounds { if b.fnd == nd { b.proto_sym = nm_type(r, nd, b.proto_sym) } }
-        if (nd_flags(a, nd) & FN1_FLAG_GENERIC) == 0 { nd_set_sym2(a, nd, nm_type(r, nd, nd_sym2(a, nd))) } // otherwise it is `Vec<T>`
+        let params = r.type_params
+        let own = nm_type_params(r, nd)
+        if own.len() > 0 { r.type_params = own }
+        nd_set_sym2(a, nd, nm_type(r, nd, nd_sym2(a, nd)))
+        r.type_params = params
         nm_kids(r, nd)
     } else if k != ND1_RULE { // the fields of a rule are symbols
         if k == ND1_CONST || k == ND1_IS_A { nd_set_sym2(a, nd, nm_type(r, nd, nd_sym2(a, nd))) }
@@ -1006,7 +1015,7 @@ fn nm_walk(r: S1Names, nd: i64) {
 // --- The pass ---
 
 // An imported `main` would replace the `main` of the program.
-fn nm_drop_imported_main(r: S1Names, items: ptr) {
+trusted fn nm_drop_imported_main(r: S1Names, items: ptr) {
     let a = r.ast
     let main = s1_intern(a.pool, "main")
     if nm_in_module(r, a.mods.main, main, DEF_FN) < 0 { return }
@@ -1022,7 +1031,7 @@ fn nm_drop_imported_main(r: S1Names, items: ptr) {
 
 fn nm_is_own(r: S1Names, nd: i64) -> bool = nm_contains(s1_module(r.ast, r.ast.mods.main).items, nd)
 
-fn nm_new(a: S1Ast) -> S1Names {
+trusted fn nm_new(a: S1Ast) -> S1Names {
     let nsyms = vec_len(a.pool.strs) + 256 // symbols added here have no definition
     let r = S1Names {
         ast: a, defs: [], first: Vec.zeros(nsyms), builtin: Vec.zeros(nsyms), groups: [], prelude: -1, floats: -1, reach: [],
@@ -1050,7 +1059,7 @@ fn nm_prelude_moves(r: S1Names) -> bool {
 }
 
 // Runs once, after all files are loaded and before the semantic checks.
-pub fn s1_modules_resolve(a: S1Ast, items: ptr) {
+pub trusted fn s1_modules_resolve(a: S1Ast, items: ptr) {
     if a.pool.has_floats { s1_load_floats(a, items) }
     s1_derive(a, items)
     if a.had_err != 0 { return }

@@ -148,7 +148,7 @@ struct Profile {
     sources: Vec<str>
 }
 
-pub fn profile_new(ast: S1Ast, trace: Trace) -> Profile {
+pub trusted fn profile_new(ast: S1Ast, trace: Trace) -> Profile {
     let p = Profile {
         ast, trace, names: [], heads: [], fn_ids: [], call_ids: [], known: map_new(),
         functions: tally_new(), lines: tally_new(), tree: tree_new(), shared: [], all: vec_fill(TALLY_VALUES, 0), texts: [], sources: []
@@ -165,7 +165,7 @@ pub fn profile_new(ast: S1Ast, trace: Trace) -> Profile {
 }
 
 /// Each processor has its own buffer, so the records of a thread that moved are not in order
-fn profile_order_switches(t: Trace) {
+trusted fn profile_order_switches(t: Trace) {
     let old = t.switches
     let times = tally_new()
     for i in 0..old.len() / 3 { times.add(i, 0, -old[i * 3]) }
@@ -175,7 +175,7 @@ fn profile_order_switches(t: Trace) {
 }
 
 impl Profile {
-    fn name(self, text: str, line: i64) -> i64 {
+    trusted fn name(self, text: str, line: i64) -> i64 {
         if map_has(self.known, text) { return str_to_int(map_get(self.known, text)) }
         self.names.push(text)
         self.heads.push(line)
@@ -394,8 +394,8 @@ impl Profile {
         if starts.len() == 0 {
             let path = s1_line_file(self.ast, line)
             starts.push(0)
-            if !file_exists(path) { return "" }
-            let text = bytes_to_str(read_file(path))
+            let bytes = read_file(path) else { return "" }
+            let text = bytes.to_str()
             self.sources[file] = text
             let n = str_len(text)
             for i in 0..n { if str_byte(text, i) == '\n' { starts.push(i + 1) } }

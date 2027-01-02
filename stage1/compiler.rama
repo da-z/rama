@@ -94,7 +94,7 @@ fn s1_keep_named(ast: S1Ast, nd: i64, names: Vec<i64>, fns: Vec<i64>) {
 }
 
 // Adds the other items of a module that only extensions used so far, and of the modules it uses.
-fn s1_load_rest(ast: S1Ast, mi: i64, out_items: ptr) {
+trusted fn s1_load_rest(ast: S1Ast, mi: i64, out_items: ptr) {
     let m = s1_module(ast, mi)
     if m.partial == 0 { return }
     m.partial = 0
@@ -106,13 +106,14 @@ fn s1_load_rest(ast: S1Ast, mi: i64, out_items: ptr) {
 }
 
 // The text of a file, as the editor shows it when the language server asks
-fn s1_source(ast: S1Ast, path: str) -> ptr {
+trusted fn s1_source(ast: S1Ast, path: str) -> ptr {
     for i in 0..ast.here.paths.len() { if ast.here.paths[i] == path { return str_to_bytes(ast.here.texts[i]) } }
-    return read_file(path)
+    let bytes = read_file(path) else { return 0 }
+    return bytes
 }
 
 // Loads module `mi` once. A file that another file uses as an extension adds only its runtime items.
-fn s1_load_module(ast: S1Ast, mi: i64, is_used: bool, out_items: ptr) -> bool {
+trusted fn s1_load_module(ast: S1Ast, mi: i64, is_used: bool, out_items: ptr) -> bool {
     let m = s1_module(ast, mi)
     if m.loaded != 0 {
         if ast.mods.in_ext == 0 { s1_load_rest(ast, mi, out_items) }
@@ -183,7 +184,7 @@ pub trusted fn s1_load_use(ast: S1Ast, mi: i64, nd: i64, out_items: ptr) -> i64 
     return target
 }
 
-fn load_parsed_into(ast: S1Ast, mi: i64, fb: ptr, raw: ptr, file_has_dsl: i64, out_items: ptr) {
+trusted fn load_parsed_into(ast: S1Ast, mi: i64, fb: ptr, raw: ptr, file_has_dsl: i64, out_items: ptr) {
     let local_items = vec_new()
     let m = s1_module(ast, mi)
     m.items = raw // for the files that this one uses, when they use this one too
@@ -205,7 +206,7 @@ fn load_parsed_into(ast: S1Ast, mi: i64, fb: ptr, raw: ptr, file_has_dsl: i64, o
     for nd in m.items { vec_push(out_items, nd) }
 }
 
-pub fn load_file_into(ast: S1Ast, path: str, out_items: ptr) {
+pub trusted fn load_file_into(ast: S1Ast, path: str, out_items: ptr) {
     let mi = s1_module_of(ast, path)
     ast.mods.main = mi
     if !s1_load_module(ast, mi, false, out_items) {
@@ -215,7 +216,7 @@ pub fn load_file_into(ast: S1Ast, path: str, out_items: ptr) {
 }
 
 // Loads `std/float`, which turns fractions into text and back. Programs without fractions build faster without it.
-pub fn s1_load_floats(ast: S1Ast, out_items: ptr) {
+pub trusted fn s1_load_floats(ast: S1Ast, out_items: ptr) {
     for m in ast.mods.list {
         let path = m.path
         if !path.ends_with("std/prelude.rama") { continue }
@@ -282,7 +283,8 @@ const LIVE_NS = 2000000000 // between two reports of `rama profile --live`
 trusted fn s1_write_profile(p: Profile, title: str, report: str, live: bool) -> i64 {
     let text = str_to_bytes(if report.ends_with(".json") { profile_data(p, title, false) } else { profile_page(p, title, live) })
     let part = f"{report}.part"
-    if write_file(part, text) < 0 || os_rename(part, report) < 0 { return -1 }
+    write_file(part, text) else { return -1 }
+    if os_rename(part, report) < 0 { return -1 }
     return bytes_len(text)
 }
 
@@ -313,21 +315,21 @@ trusted fn s1_profile(ast: S1Ast, title: str, bin: str, args: Vec<str>, watch: W
     }
     let p = profile_new(ast, trace)
     if report == "" { profile_print(p, title); return trace.status }
-    if report.ends_with(".sums") { return if write_file(report, str_to_bytes(profile_sums(p))) < 0 { 1 } else { trace.status } }
+    if report.ends_with(".sums") { write_file(report, str_to_bytes(profile_sums(p))) else { return 1 }; return trace.status }
     let size = s1_write_profile(p, title, report, false)
     if size < 0 { eprintln(f"error: cannot write {report}"); return 1 }
     eprintln(f"{report}: {size / 1024} KiB")
     return trace.status
 }
 
-fn s1_cmd_wiki(args: Vec<str>) -> i64 {
+trusted fn s1_cmd_wiki(args: Vec<str>) -> i64 {
     if args.len() < 2 {
         eprintln("Usage: rama wiki list | show <page>")
         return 2
     }
     let sub = args[1]
     if str_eq(sub, "list") {
-        let ents = list_dir("wiki")
+        let ents = list_dir("wiki") else { return 0 }
         mut i = 0
         while i < vec_len(ents) {
             let nm = vec_get(ents, i)
@@ -345,8 +347,7 @@ fn s1_cmd_wiki(args: Vec<str>) -> i64 {
             return 1
         }
         let path = if s1_ends_with(pg, ".md") { str_concat("wiki/", pg) } else { str_concat3("wiki/", pg, ".md") }
-        let fb = read_file(path)
-        if fb == 0 { eprintln("wiki page not found"); return 1 }
+        let fb = read_file(path) else { eprintln("wiki page not found"); return 1 }
         print(bytes_to_str(fb))
         return 0
     }
@@ -366,14 +367,14 @@ trusted fn s1_cmd_ticket(args: Vec<str>) -> i64 {
             eprintln("error: invalid ticket id")
             return 1
         }
-        let ents = list_dir("tickets")
+        let ents = list_dir("tickets") else { return 0 }
         mut i = 0
         while i < vec_len(ents) {
             let nm: str = vec_get(ents, i)
             let is_match = s1_ends_with(nm, ".txt") && (str_eq(nm, want) || str_starts_with(nm, str_concat(want, "-")))
             if is_match {
                 let fb = read_file(str_concat("tickets/", nm))
-                if fb != 0 {
+                if fb is_not_a FileError {
                     print(bytes_to_str(fb))
                     return 0
                 }
@@ -384,13 +385,13 @@ trusted fn s1_cmd_ticket(args: Vec<str>) -> i64 {
         return 1
     }
     if str_eq(sub, "list") {
-        let ents = list_dir("tickets")
+        let ents = list_dir("tickets") else { return 0 }
         mut i = 0
         while i < vec_len(ents) {
             let nm = vec_get(ents, i)
             if s1_ends_with(nm, ".txt") {
                 let fb = read_file(str_concat("tickets/", nm))
-                if fb != 0 {
+                if fb is_not_a FileError {
                     let s = bytes_to_str(fb)
                     mut id = ""
                     mut st = "open"
@@ -441,7 +442,7 @@ Without FILE, a command works on the project around the current folder.
 "#
 
 // Is `code` a single expression, whose value `rama -e` shows?
-fn is_expression(code: str) -> bool {
+trusted fn is_expression(code: str) -> bool {
     for name in ["print", "println", "eprint", "eprintln"] { if code.starts_with(f"{name}(") { return false } }
     let ast = s1_ast_new(s1_pool_new())
     ast.capture_diags = 1
@@ -456,7 +457,7 @@ fn eval_file(code: str) -> str {
     let path = f"/tmp/rama_eval_{clock_ns()}.rama"
     let show = r#"if result is_a str { println(result) } else if result is_a json.Data { println(json.write(result)) } else { eprintln("this value has no text form") }"#
     let text = if is_expression(code.trim()) { f"use ext/json@0.1.0 as json\nlet result = ({code})\n{show}\n" } else { f"{code}\n" }
-    write_file(path, Vec<u8>.from_str(text))
+    write_file(path, Vec<u8>.from_str(text)) else { } // then the compiler says that it cannot read the file
     return path
 }
 
@@ -492,11 +493,12 @@ trusted fn main(args: Vec<str>) -> i64 {
         }
         let cnt = alloc(8)
         store64(cnt, 0, 0)
+        mut failed = 0
         for p in paths {
             let path: str = p
-            for file in if is_dir(path) { files_in(path) } else { [path] } { s1_fmt_file(file, chk, cnt) }
+            for file in if is_dir(path) { files_in(path) } else { [path] } { failed += s1_fmt_file(file, chk, cnt) }
         }
-        if chk != 0 && load64(cnt, 0) > 0 { return 1 }
+        if failed > 0 || (chk != 0 && load64(cnt, 0) > 0) { return 1 }
         return 0
     }
     if str_eq(cmd, "wiki") { return s1_cmd_wiki(args) }
@@ -629,8 +631,7 @@ trusted fn main(args: Vec<str>) -> i64 {
     }
     if out_path == "" && is_profile == 0 { out_path = "a.out" }
 
-    let user_fb = read_file(input_path)
-    if user_fb == 0 {
+    let user_fb = read_file(input_path) else {
         eprint("error: cannot read ")
         eprintln(input_path)
         return 1

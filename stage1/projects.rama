@@ -4,7 +4,7 @@
 //!
 //!     const NAME = "huts"
 //!     const VERSION = "0.1.0"
-//!     const RAMA = "0.1.13" // the version of Rama it was written for
+//!     const RAMA = "0.1.14" // the version of Rama it was written for
 //!     const MAIN = "main.rama" // may be left out
 //!
 //! `rama new` creates one. `rama build`, `run`, `check`, `test`, and `fmt` without a file name work on the project around
@@ -51,11 +51,12 @@ fn is_newer(a: str, b: str) -> bool {
 }
 
 // The project around the current folder
-pub fn find_project() -> Project | NoProject {
+pub trusted fn find_project() -> Project | NoProject {
     let root = s1_project_root(".")
     if root == "" { return no_project("there is no `project.rama` in this folder or above it; `rama new NAME` creates a project") }
     let path = s1_join_path(root, "project.rama")
-    let text: Vec<u8> = read_file(path)
+    let text = read_file(path)
+    if text is_a FileError { return no_project(text.message()) }
     let p = Project { root, name: file_name(s1_absolute_path(root)), version: "0.1.0", main: "main.rama" }
     let ast = s1_ast_new(s1_pool_new())
     ast.filename = path
@@ -109,7 +110,7 @@ pub fn files_in(dir: str) -> Vec<str> {
 
 // Adds the Rama files in `dir` and below, without hidden folders, `build`, and projects inside of this one
 fn add_files(dir: str, mut out: Vec<str>) {
-    let names: Vec<str> = list_dir(dir)
+    let names = list_dir(dir) else { return }
     for i in 1..names.len() {
         mut j = i
         while j > 0 && names[j - 1] > names[j] {
@@ -142,8 +143,10 @@ test "greeting" {
 // Writes a file of a new project. A file that exists already stays as it is.
 fn create_file(dir: str, name: str, text: str) -> bool {
     let path = s1_join_path(dir, name)
-    if file_exists(path) || write_file(path, Vec<u8>.from_str(text)) >= 0 { return true }
-    eprintln(f"error: cannot write {path}")
+    if file_exists(path) { return true }
+    let done = write_file(path, Vec<u8>.from_str(text))
+    if done is_not_a FileError { return true }
+    eprintln(f"error: {done.message()}")
     return false
 }
 

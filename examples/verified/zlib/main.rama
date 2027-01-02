@@ -177,7 +177,7 @@ struct DeflateTables {
     crc_tab: Vec
 }
 
-fn crc32_build_table() -> Vec {
+trusted fn crc32_build_table() -> Vec {
     let tab = vec_zeros(256)
     for i in 0..256 {
         mut c = i
@@ -223,7 +223,7 @@ pub fn deflate_tables_new() -> DeflateTables {
     }
 }
 
-pub fn huffman_count(lengths: Vec, target: i64) -> i64 {
+pub trusted fn huffman_count(lengths: Vec, target: i64) -> i64 {
     mut cnt = 0
     let n = vec_len(lengths)
     for i in 0..n {
@@ -234,7 +234,7 @@ pub fn huffman_count(lengths: Vec, target: i64) -> i64 {
     return cnt
 }
 
-pub fn huffman_used(lengths: Vec) -> i64 {
+pub trusted fn huffman_used(lengths: Vec) -> i64 {
     mut acc = 0
     let n = vec_len(lengths)
     for i in 0..n {
@@ -264,7 +264,7 @@ pub fn huffman_is_empty(lengths: Vec) -> bool {
 // =============================================================================
 
 /// Compute RFC 1950 Adler-32 with NMAX=5552 deferred modulo reduction.
-pub fn adler32(data: Vec<u8>) -> i64 {
+pub trusted fn adler32(data: Vec<u8>) -> i64 {
     let n = bytes_len(data)
     mut s1 = 1
     mut s2 = 0
@@ -296,7 +296,7 @@ pub fn adler32_trailer(data: Vec<u8>) -> Vec<u8> {
 }
 
 /// Compute ISO 3309 / RFC 1952 IEEE CRC-32 using a 256-entry lookup table.
-pub fn crc32(data: Vec<u8>, crc_tab: Vec) -> i64 {
+pub trusted fn crc32(data: Vec<u8>, crc_tab: Vec) -> i64 {
     let n = bytes_len(data)
     mut c = 0xFFFFFFFF
     for i in 0..n {
@@ -323,7 +323,7 @@ pub fn stored_block_header(final_block: bool, block_len: i64) -> Vec<u8> {
     return hdr
 }
 
-pub fn zlib_encode_stored(data: Vec<u8>) -> Vec<u8> {
+pub trusted fn zlib_encode_stored(data: Vec<u8>) -> Vec<u8> {
     let n = bytes_len(data)
     let out = bytes_new(zlib_stored_size(n))
     bytes_push(out, 0x78)
@@ -390,7 +390,7 @@ impl BitReader {
         return BitReader { data, len: bytes_len(data), pos: start_pos, buf: 0, cnt: 0 }
     }
 
-    fn ensure(self, nbits: i64) {
+    trusted fn ensure(self, nbits: i64) {
         while self.cnt < nbits && self.pos < self.len {
             self.buf = self.buf | (bytes_get(self.data, self.pos) << self.cnt)
             self.pos = self.pos + 1
@@ -488,7 +488,7 @@ fn emit_fixed_match(bw: BitWriter, mlen: i64, dist: i64) {
     }
 }
 
-fn lz77_hash3(data: Vec<u8>, pos: i64) -> i64 {
+trusted fn lz77_hash3(data: Vec<u8>, pos: i64) -> i64 {
     let b0 = bytes_get(data, pos)
     let b1 = bytes_get(data, pos + 1)
     let b2 = bytes_get(data, pos + 2)
@@ -496,7 +496,7 @@ fn lz77_hash3(data: Vec<u8>, pos: i64) -> i64 {
 }
 
 /// Compress `data` into a valid RFC 1950 zlib stream with fixed-Huffman LZ77 (BTYPE=01).
-pub fn zlib_compress_fixed(data: Vec<u8>) -> Vec<u8> {
+pub trusted fn zlib_compress_fixed(data: Vec<u8>) -> Vec<u8> {
     let n = bytes_len(data)
     let bw = BitWriter.new(n + 32)
     // RFC 1950 header: CMF=0x78 (32K DEFLATE), FLG=0x9C (default level, valid FCHECK).
@@ -568,7 +568,7 @@ fn decode_stored_block(br: BitReader, out: Vec<u8>) {
     }
 }
 
-fn decode_fixed_block(br: BitReader, tabs: DeflateTables, out: Vec<u8>) {
+trusted fn decode_fixed_block(br: BitReader, tabs: DeflateTables, out: Vec<u8>) {
     loop {
         let lit = decode_fixed_litlen(br)
         if lit < 256 {
@@ -592,7 +592,7 @@ fn decode_fixed_block(br: BitReader, tabs: DeflateTables, out: Vec<u8>) {
 }
 
 /// Decompress an RFC 1950 zlib stream (stored + fixed-Huffman blocks) and verify Adler-32.
-pub fn zlib_decompress(stream: Vec<u8>, tabs: DeflateTables) -> Vec<u8> {
+pub trusted fn zlib_decompress(stream: Vec<u8>, tabs: DeflateTables) -> Vec<u8> {
     let slen = bytes_len(stream)
     assert(slen >= 6)
     let cmf = bytes_get(stream, 0)
@@ -623,7 +623,7 @@ pub fn zlib_decompress(stream: Vec<u8>, tabs: DeflateTables) -> Vec<u8> {
 // 6. RFC 1950 / 1951 Verification Suite & Throughput Benchmark
 // =============================================================================
 
-fn bytes_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
+trusted fn bytes_equal(a: Vec<u8>, b: Vec<u8>) -> bool {
     let n = bytes_len(a)
     if n != bytes_len(b) { return false }
     for i in 0..n {
@@ -719,7 +719,7 @@ struct ZlibBenchCtx {
     crcs: Vec
 }
 
-fn zlib_bench_worker(r: ParRange) -> i64 {
+trusted fn zlib_bench_worker(r: ParRange) -> i64 {
     let ctx: ZlibBenchCtx = r.ctx
     let payload = ctx.payload
     let tabs = ctx.tabs
@@ -737,7 +737,7 @@ fn zlib_bench_worker(r: ParRange) -> i64 {
     return 0
 }
 
-fn run_bench(args: Vec<str>, tabs: DeflateTables) -> i64 {
+trusted fn run_bench(args: Vec<str>, tabs: DeflateTables) -> i64 {
     let threads = bench_detect_threads(args, 1, 32)
     let blk_bytes = 65536
     let iters = 32

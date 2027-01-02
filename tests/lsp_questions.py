@@ -327,7 +327,7 @@ LIBRARY = """extern "libm.so.6" {
     fn hypot(x: f64, y: f64) -> f64
 }
 
-fn main() { println(f"{hypot(3.0, 4.0)}") }
+trusted fn main() { println(f"{hypot(3.0, 4.0)}") }
 """
 
 # A program, the place of a name, its new name, and a part of the reason when the name has to stay. Otherwise, the program
@@ -574,9 +574,12 @@ def ask_all(compiler, folder, wide):
     assert s.ask("textDocument/never_heard_of", {"textDocument": {"uri": u}}) is None
     assert s.show("main.rama", MAIN) == []
     s.ask("textDocument/hover", {"textDocument": {"uri": u}, "position": {"line": 1, "character": 8}})
-    time.sleep(0.05)
-    s.ask("textDocument/hover", {"textDocument": {"uri": u}, "position": {"line": 1, "character": 8}})
-    with open(f"/proc/{s.p.pid}/task/{s.p.pid}/children") as f: assert f.read() == "", "a process stays behind"
+    for _ in range(100): # a busy computer needs longer until the last process has ended
+        time.sleep(0.05)
+        s.ask("textDocument/hover", {"textDocument": {"uri": u}, "position": {"line": 1, "character": 8}})
+        with open(f"/proc/{s.p.pid}/task/{s.p.pid}/children") as f: left = f.read()
+        if left == "": break
+    assert left == "", "a process stays behind"
     with open(f"/proc/{s.p.pid}/status") as f: memory = int(f.read().split("VmRSS:")[1].split()[0])
     assert memory < 20000, f"the language server keeps {memory} KB"
     s.close()

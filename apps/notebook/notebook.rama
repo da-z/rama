@@ -162,7 +162,8 @@ trusted fn nb_eval_code(src: str) -> json.Value {
     let id = clock_ns() & 1048575
     let path = f"{base}/rama_nb_{id}.rama"
     let full = f"fn main() -> i64 {{\n{src}\n    return 0\n}}\n"
-    write_file(path, str_to_bytes(full))
+    let saved = write_file(path, str_to_bytes(full))
+    if saved is_a FileError { return json! { "ok": false, "ms": 0, "stdout": saved.message() } }
     let bin = "./stage1/rama"
     let t0 = clock_ns()
     let (txt, rc) = exec_capture_rc(bin, "run", "--allow-unformatted", path)
@@ -230,7 +231,8 @@ fn main(args: Vec<str>) -> i64 {
         return nb_self_test()
     }
     if args.len() >= 2 && args[0] == "--dump-html" {
-        write_file(args[1], str_to_bytes(nb_render_home()))
+        let done = write_file(args[1], str_to_bytes(nb_render_home()))
+        if done is_a FileError { eprintln(done.message()); return 1 }
         return 0
     }
     let server = web.listen(web.Config.from_args(args, 8088)) else { eprintln("rama-notebook: the port is already in use"); return 1 }

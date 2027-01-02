@@ -46,50 +46,50 @@ pub fn rex_b(w: i64, r: i64, x: i64, b: i64) -> i64 {
     return v
 }
 
-pub fn e1(cb: ptr, a: i64) -> i64 { bytes_push(cb, a); return 0 }
-pub fn e2(cb: ptr, a: i64, b: i64) -> i64 { bytes_push(cb, a); bytes_push(cb, b); return 0 }
-pub fn e3(cb: ptr, a: i64, b: i64, c: i64) -> i64 { bytes_push(cb, a); bytes_push(cb, b); bytes_push(cb, c); return 0 }
-pub fn e4(cb: ptr, a: i64, b: i64, c: i64, d: i64) -> i64 { bytes_push(cb, a); bytes_push(cb, b); bytes_push(cb, c); bytes_push(cb, d); return 0 }
-pub fn eu32(cb: ptr, v: i64) -> i64 { bytes_push_u32(cb, v); return 0 }
-fn eu64(cb: ptr, v: i64) -> i64 { bytes_push_u64(cb, v); return 0 }
+pub trusted fn e1(cb: ptr, a: i64) -> i64 { bytes_push(cb, a); return 0 }
+pub trusted fn e2(cb: ptr, a: i64, b: i64) -> i64 { bytes_push(cb, a); bytes_push(cb, b); return 0 }
+pub trusted fn e3(cb: ptr, a: i64, b: i64, c: i64) -> i64 { bytes_push(cb, a); bytes_push(cb, b); bytes_push(cb, c); return 0 }
+pub trusted fn e4(cb: ptr, a: i64, b: i64, c: i64, d: i64) -> i64 { bytes_push(cb, a); bytes_push(cb, b); bytes_push(cb, c); bytes_push(cb, d); return 0 }
+pub trusted fn eu32(cb: ptr, v: i64) -> i64 { bytes_push_u32(cb, v); return 0 }
+trusted fn eu64(cb: ptr, v: i64) -> i64 { bytes_push_u64(cb, v); return 0 }
 
 trusted fn patch32(cb: ptr, off: i64, v: i64) -> i64 {
     store32(bytes_ptr(cb), off, v)
     return 0
 }
 
-pub fn patch_rel(cb: ptr, disp_pos: i64, target: i64) -> i64 {
+pub trusted fn patch_rel(cb: ptr, disp_pos: i64, target: i64) -> i64 {
     patch32(cb, disp_pos, target - (disp_pos + 4))
     return 0
 }
 
-pub fn x1_push(cb: ptr, r: i64) -> i64 {
+pub trusted fn x1_push(cb: ptr, r: i64) -> i64 {
     if r >= 8 { e1(cb, 0x41) }
     e1(cb, 0x50 + (r & 7))
     return 0
 }
 
-pub fn x1_pop(cb: ptr, r: i64) -> i64 {
+pub trusted fn x1_pop(cb: ptr, r: i64) -> i64 {
     if r >= 8 { e1(cb, 0x41) }
     e1(cb, 0x58 + (r & 7))
     return 0
 }
 
-pub fn x1_mov_rr(cb: ptr, dst: i64, src: i64) -> i64 {
+pub trusted fn x1_mov_rr(cb: ptr, dst: i64, src: i64) -> i64 {
     if dst == src { return 0 }
     e3(cb, rex_b(1, src, 0, dst), 0x89, 0xC0 | ((src & 7) << 3) | (dst & 7))
     return 0
 }
 
-fn x1_push_rax(cb: ptr) -> i64 { return x1_push(cb, R_RAX) }
+trusted fn x1_push_rax(cb: ptr) -> i64 { return x1_push(cb, R_RAX) }
 
 // Always emit real `pop r`: never inspect raw trailing byte 0x50 (which also ends
 // displacement 80 = 0x50 in instructions like `mov [rcx + 0x50], rax`).
-fn x1_pop_reg(cb: ptr, r: i64) -> i64 {
+trusted fn x1_pop_reg(cb: ptr, r: i64) -> i64 {
     return x1_pop(cb, r)
 }
 
-pub fn x1_mov_ri(cb: ptr, dst: i64, imm: i64) -> i64 {
+pub trusted fn x1_mov_ri(cb: ptr, dst: i64, imm: i64) -> i64 {
     if imm == 0 {
         if dst >= 8 { e1(cb, rex_b(0, dst, 0, dst)) }
         e2(cb, 0x31, 0xC0 | ((dst & 7) << 3) | (dst & 7))
@@ -111,7 +111,7 @@ pub fn x1_mov_ri(cb: ptr, dst: i64, imm: i64) -> i64 {
     return 0
 }
 
-pub fn x1_mem(cb: ptr, rf: i64, base: i64, disp: i64) -> i64 {
+pub trusted fn x1_mem(cb: ptr, rf: i64, base: i64, disp: i64) -> i64 {
     let b = base & 7
     if disp == 0 && b != 5 {
         e1(cb, (rf << 3) | b)
@@ -128,17 +128,17 @@ pub fn x1_mem(cb: ptr, rf: i64, base: i64, disp: i64) -> i64 {
     return 0
 }
 
-pub fn x1_load64(cb: ptr, dst: i64, base: i64, disp: i64) -> i64 {
+pub trusted fn x1_load64(cb: ptr, dst: i64, base: i64, disp: i64) -> i64 {
     e2(cb, rex_b(1, dst, 0, base), 0x8B)
     return x1_mem(cb, dst & 7, base, disp)
 }
 
-pub fn x1_store64(cb: ptr, base: i64, disp: i64, src: i64) -> i64 {
+pub trusted fn x1_store64(cb: ptr, base: i64, disp: i64, src: i64) -> i64 {
     e2(cb, rex_b(1, src, 0, base), 0x89)
     return x1_mem(cb, src & 7, base, disp)
 }
 
-pub fn x1_load64_sib(cb: ptr, dst: i64, base: i64, idx: i64, scale_bits: i64) -> i64 {
+pub trusted fn x1_load64_sib(cb: ptr, dst: i64, base: i64, idx: i64, scale_bits: i64) -> i64 {
     let md = if (base & 7) == 5 { 1 } else { 0 }
     e2(cb, rex_b(1, dst, idx, base), 0x8B)
     e1(cb, (md << 6) | ((dst & 7) << 3) | 4)
@@ -147,7 +147,7 @@ pub fn x1_load64_sib(cb: ptr, dst: i64, base: i64, idx: i64, scale_bits: i64) ->
     return 0
 }
 
-pub fn x1_store64_sib(cb: ptr, base: i64, idx: i64, scale_bits: i64, src: i64) -> i64 {
+pub trusted fn x1_store64_sib(cb: ptr, base: i64, idx: i64, scale_bits: i64, src: i64) -> i64 {
     let md = if (base & 7) == 5 { 1 } else { 0 }
     e2(cb, rex_b(1, src, idx, base), 0x89)
     e1(cb, (md << 6) | ((src & 7) << 3) | 4)
@@ -156,7 +156,7 @@ pub fn x1_store64_sib(cb: ptr, base: i64, idx: i64, scale_bits: i64, src: i64) -
     return 0
 }
 
-pub fn x1_store8_sib(cb: ptr, base: i64, idx: i64, src: i64) -> i64 {
+pub trusted fn x1_store8_sib(cb: ptr, base: i64, idx: i64, src: i64) -> i64 {
     let md = if (base & 7) == 5 { 1 } else { 0 }
     if src >= 4 || idx >= 8 || base >= 8 { e1(cb, rex_b(0, src, idx, base)) }
     e1(cb, 0x88)
@@ -166,7 +166,7 @@ pub fn x1_store8_sib(cb: ptr, base: i64, idx: i64, src: i64) -> i64 {
     return 0
 }
 
-pub fn x1_load32s_sib(cb: ptr, dst: i64, base: i64, idx: i64) -> i64 {
+pub trusted fn x1_load32s_sib(cb: ptr, dst: i64, base: i64, idx: i64) -> i64 {
     let md = if (base & 7) == 5 { 1 } else { 0 }
     e2(cb, rex_b(1, dst, idx, base), 0x63)
     e1(cb, (md << 6) | ((dst & 7) << 3) | 4)
@@ -175,7 +175,7 @@ pub fn x1_load32s_sib(cb: ptr, dst: i64, base: i64, idx: i64) -> i64 {
     return 0
 }
 
-pub fn x1_store32_sib(cb: ptr, base: i64, idx: i64, src: i64) -> i64 {
+pub trusted fn x1_store32_sib(cb: ptr, base: i64, idx: i64, src: i64) -> i64 {
     let md = if (base & 7) == 5 { 1 } else { 0 }
     if src >= 8 || idx >= 8 || base >= 8 { e1(cb, rex_b(0, src, idx, base)) }
     e1(cb, 0x89)
@@ -185,111 +185,111 @@ pub fn x1_store32_sib(cb: ptr, base: i64, idx: i64, src: i64) -> i64 {
     return 0
 }
 
-pub fn x1_movq_xmm_r(cb: ptr, xmm: i64, r: i64) -> i64 {
+pub trusted fn x1_movq_xmm_r(cb: ptr, xmm: i64, r: i64) -> i64 {
     e4(cb, 0x66, rex_b(1, xmm, 0, r), 0x0F, 0x6E)
     e1(cb, 0xC0 | ((xmm & 7) << 3) | (r & 7))
     return 0
 }
 
-pub fn x1_movq_r_xmm(cb: ptr, r: i64, xmm: i64) -> i64 {
+pub trusted fn x1_movq_r_xmm(cb: ptr, r: i64, xmm: i64) -> i64 {
     e4(cb, 0x66, rex_b(1, xmm, 0, r), 0x0F, 0x7E)
     e1(cb, 0xC0 | ((xmm & 7) << 3) | (r & 7))
     return 0
 }
 
-fn x1_sd_rr(cb: ptr, op: i64, dst: i64, src: i64) -> i64 {
+trusted fn x1_sd_rr(cb: ptr, op: i64, dst: i64, src: i64) -> i64 {
     e4(cb, 0xF2, 0x0F, op, 0xC0 | ((dst & 7) << 3) | (src & 7))
     return 0
 }
 
-fn x1_ucomisd(cb: ptr, a: i64, b: i64) -> i64 {
+trusted fn x1_ucomisd(cb: ptr, a: i64, b: i64) -> i64 {
     e4(cb, 0x66, 0x0F, 0x2E, 0xC0 | ((a & 7) << 3) | (b & 7))
     return 0
 }
 
-fn x1_cvtsi2sd(cb: ptr, xmm: i64, r: i64) -> i64 {
+trusted fn x1_cvtsi2sd(cb: ptr, xmm: i64, r: i64) -> i64 {
     e4(cb, 0xF2, rex_b(1, xmm, 0, r), 0x0F, 0x2A)
     e1(cb, 0xC0 | ((xmm & 7) << 3) | (r & 7))
     return 0
 }
 
-fn x1_cvttsd2si(cb: ptr, r: i64, xmm: i64) -> i64 {
+trusted fn x1_cvttsd2si(cb: ptr, r: i64, xmm: i64) -> i64 {
     e4(cb, 0xF2, rex_b(1, r, 0, xmm), 0x0F, 0x2C)
     e1(cb, 0xC0 | ((r & 7) << 3) | (xmm & 7))
     return 0
 }
 
-pub fn x1_lea_rip(cb: ptr, dst: i64) -> i64 {
+pub trusted fn x1_lea_rip(cb: ptr, dst: i64) -> i64 {
     e3(cb, rex_b(1, dst, 0, 0), 0x8D, ((dst & 7) << 3) | 5)
     let pos = bytes_len(cb)
     eu32(cb, 0)
     return pos
 }
 
-pub fn x1_lea_disp(cb: ptr, dst: i64, base: i64, disp: i64) -> i64 {
+pub trusted fn x1_lea_disp(cb: ptr, dst: i64, base: i64, disp: i64) -> i64 {
     e2(cb, rex_b(1, dst, 0, base), 0x8D)
     return x1_mem(cb, dst & 7, base, disp)
 }
 
-fn x1_cmovcc_rr(cb: ptr, cc: i64, dst: i64, src: i64) -> i64 {
+trusted fn x1_cmovcc_rr(cb: ptr, cc: i64, dst: i64, src: i64) -> i64 {
     e4(cb, rex_b(1, dst, 0, src), 0x0F, cc, 0xC0 | ((dst & 7) << 3) | (src & 7))
     return 0
 }
 
-pub fn x1_add_rr(cb: ptr, d: i64, s: i64) -> i64 { e3(cb, rex_b(1, s, 0, d), 0x01, 0xC0 | ((s & 7) << 3) | (d & 7)); return 0 }
-pub fn x1_sub_rr(cb: ptr, d: i64, s: i64) -> i64 { e3(cb, rex_b(1, s, 0, d), 0x29, 0xC0 | ((s & 7) << 3) | (d & 7)); return 0 }
-pub fn x1_imul_rr(cb: ptr, d: i64, s: i64) -> i64 { e4(cb, rex_b(1, d, 0, s), 0x0F, 0xAF, 0xC0 | ((d & 7) << 3) | (s & 7)); return 0 }
-pub fn x1_and_rr(cb: ptr, d: i64, s: i64) -> i64 { e3(cb, rex_b(1, s, 0, d), 0x21, 0xC0 | ((s & 7) << 3) | (d & 7)); return 0 }
-pub fn x1_or_rr(cb: ptr, d: i64, s: i64) -> i64 { e3(cb, rex_b(1, s, 0, d), 0x09, 0xC0 | ((s & 7) << 3) | (d & 7)); return 0 }
-pub fn x1_xor_rr(cb: ptr, d: i64, s: i64) -> i64 { e3(cb, rex_b(1, s, 0, d), 0x31, 0xC0 | ((s & 7) << 3) | (d & 7)); return 0 }
-pub fn x1_cmp_rr(cb: ptr, a: i64, b: i64) -> i64 { e3(cb, rex_b(1, b, 0, a), 0x39, 0xC0 | ((b & 7) << 3) | (a & 7)); return 0 }
-pub fn x1_test_rr(cb: ptr, a: i64, b: i64) -> i64 { e3(cb, rex_b(1, b, 0, a), 0x85, 0xC0 | ((b & 7) << 3) | (a & 7)); return 0 }
+pub trusted fn x1_add_rr(cb: ptr, d: i64, s: i64) -> i64 { e3(cb, rex_b(1, s, 0, d), 0x01, 0xC0 | ((s & 7) << 3) | (d & 7)); return 0 }
+pub trusted fn x1_sub_rr(cb: ptr, d: i64, s: i64) -> i64 { e3(cb, rex_b(1, s, 0, d), 0x29, 0xC0 | ((s & 7) << 3) | (d & 7)); return 0 }
+pub trusted fn x1_imul_rr(cb: ptr, d: i64, s: i64) -> i64 { e4(cb, rex_b(1, d, 0, s), 0x0F, 0xAF, 0xC0 | ((d & 7) << 3) | (s & 7)); return 0 }
+pub trusted fn x1_and_rr(cb: ptr, d: i64, s: i64) -> i64 { e3(cb, rex_b(1, s, 0, d), 0x21, 0xC0 | ((s & 7) << 3) | (d & 7)); return 0 }
+pub trusted fn x1_or_rr(cb: ptr, d: i64, s: i64) -> i64 { e3(cb, rex_b(1, s, 0, d), 0x09, 0xC0 | ((s & 7) << 3) | (d & 7)); return 0 }
+pub trusted fn x1_xor_rr(cb: ptr, d: i64, s: i64) -> i64 { e3(cb, rex_b(1, s, 0, d), 0x31, 0xC0 | ((s & 7) << 3) | (d & 7)); return 0 }
+pub trusted fn x1_cmp_rr(cb: ptr, a: i64, b: i64) -> i64 { e3(cb, rex_b(1, b, 0, a), 0x39, 0xC0 | ((b & 7) << 3) | (a & 7)); return 0 }
+pub trusted fn x1_test_rr(cb: ptr, a: i64, b: i64) -> i64 { e3(cb, rex_b(1, b, 0, a), 0x85, 0xC0 | ((b & 7) << 3) | (a & 7)); return 0 }
 
 pub fn x1_is_i8(v: i64) -> bool { return v >= 0 - 128 && v <= 127 }
 pub fn x1_is_i32(v: i64) -> bool { return v >= 0 - 2147483648 && v <= 2147483647 }
 
-pub fn x1_load8(cb: ptr, dst: i64, base: i64, disp: i64) -> i64 {
+pub trusted fn x1_load8(cb: ptr, dst: i64, base: i64, disp: i64) -> i64 {
     e3(cb, rex_b(1, dst, 0, base), 0x0F, 0xB6)
     return x1_mem(cb, dst & 7, base, disp)
 }
 
-pub fn x1_load16(cb: ptr, dst: i64, base: i64, disp: i64) -> i64 {
+pub trusted fn x1_load16(cb: ptr, dst: i64, base: i64, disp: i64) -> i64 {
     e3(cb, rex_b(1, dst, 0, base), 0x0F, 0xB7)
     return x1_mem(cb, dst & 7, base, disp)
 }
 
-pub fn x1_load32(cb: ptr, dst: i64, base: i64, disp: i64) -> i64 {
+pub trusted fn x1_load32(cb: ptr, dst: i64, base: i64, disp: i64) -> i64 {
     if dst >= 8 || base >= 8 { e1(cb, rex_b(0, dst, 0, base)) }
     e1(cb, 0x8B)
     return x1_mem(cb, dst & 7, base, disp)
 }
 
-pub fn x1_store8(cb: ptr, base: i64, disp: i64, src: i64) -> i64 {
+pub trusted fn x1_store8(cb: ptr, base: i64, disp: i64, src: i64) -> i64 {
     if src >= 4 || base >= 8 { e1(cb, rex_b(0, src, 0, base)) }
     e1(cb, 0x88)
     return x1_mem(cb, src & 7, base, disp)
 }
 
-pub fn x1_store16(cb: ptr, base: i64, disp: i64, src: i64) -> i64 {
+pub trusted fn x1_store16(cb: ptr, base: i64, disp: i64, src: i64) -> i64 {
     e1(cb, 0x66)
     if src >= 8 || base >= 8 { e1(cb, rex_b(0, src, 0, base)) }
     e1(cb, 0x89)
     return x1_mem(cb, src & 7, base, disp)
 }
 
-pub fn x1_store32(cb: ptr, base: i64, disp: i64, src: i64) -> i64 {
+pub trusted fn x1_store32(cb: ptr, base: i64, disp: i64, src: i64) -> i64 {
     if src >= 8 || base >= 8 { e1(cb, rex_b(0, src, 0, base)) }
     e1(cb, 0x89)
     return x1_mem(cb, src & 7, base, disp)
 }
 
-pub fn x1_alu_ri(cb: ptr, ext: i64, d: i64, imm: i64) -> i64 {
+pub trusted fn x1_alu_ri(cb: ptr, ext: i64, d: i64, imm: i64) -> i64 {
     if x1_is_i8(imm) { e4(cb, rex_b(1, 0, 0, d), 0x83, 0xC0 | (ext << 3) | (d & 7), imm & 255) }
     else { e3(cb, rex_b(1, 0, 0, d), 0x81, 0xC0 | (ext << 3) | (d & 7)); eu32(cb, imm) }
     return 0
 }
 
-fn x1_alu_mi(cb: ptr, ext: i64, base: i64, disp: i64, imm: i64) -> i64 {
+trusted fn x1_alu_mi(cb: ptr, ext: i64, base: i64, disp: i64, imm: i64) -> i64 {
     if x1_is_i8(imm) {
         e2(cb, rex_b(1, 0, 0, base), 0x83)
         x1_mem(cb, ext, base, disp)
@@ -302,13 +302,13 @@ fn x1_alu_mi(cb: ptr, ext: i64, base: i64, disp: i64, imm: i64) -> i64 {
     return 0
 }
 
-pub fn x1_imul_ri(cb: ptr, d: i64, s: i64, imm: i64) -> i64 {
+pub trusted fn x1_imul_ri(cb: ptr, d: i64, s: i64, imm: i64) -> i64 {
     if x1_is_i8(imm) { e4(cb, rex_b(1, d, 0, s), 0x6B, 0xC0 | ((d & 7) << 3) | (s & 7), imm & 255) }
     else { e3(cb, rex_b(1, d, 0, s), 0x69, 0xC0 | ((d & 7) << 3) | (s & 7)); eu32(cb, imm) }
     return 0
 }
 
-pub fn x1_shift_ri(cb: ptr, ext: i64, d: i64, amt: i64) -> i64 {
+pub trusted fn x1_shift_ri(cb: ptr, ext: i64, d: i64, amt: i64) -> i64 {
     let sh = amt & 63
     if sh == 0 { return 0 }
     if sh == 1 { e3(cb, rex_b(1, 0, 0, d), 0xD1, 0xC0 | (ext << 3) | (d & 7)) }
@@ -316,18 +316,18 @@ pub fn x1_shift_ri(cb: ptr, ext: i64, d: i64, amt: i64) -> i64 {
     return 0
 }
 
-pub fn x1_add_ri(cb: ptr, d: i64, imm: i64) -> i64 { return x1_alu_ri(cb, 0, d, imm) }
-pub fn x1_sub_ri(cb: ptr, d: i64, imm: i64) -> i64 { return x1_alu_ri(cb, 5, d, imm) }
+pub trusted fn x1_add_ri(cb: ptr, d: i64, imm: i64) -> i64 { return x1_alu_ri(cb, 0, d, imm) }
+pub trusted fn x1_sub_ri(cb: ptr, d: i64, imm: i64) -> i64 { return x1_alu_ri(cb, 5, d, imm) }
 
-pub fn x1_setcc(cb: ptr, cc: i64) -> i64 {
+pub trusted fn x1_setcc(cb: ptr, cc: i64) -> i64 {
     e3(cb, 0x0F, cc, 0xC0)
     e4(cb, 0x48, 0x0F, 0xB6, 0xC0)
     return 0
 }
 
-pub fn x1_jmp(cb: ptr) -> i64 { e1(cb, 0xE9); let p = bytes_len(cb); eu32(cb, 0); return p }
-pub fn x1_jcc(cb: ptr, cc: i64) -> i64 { e2(cb, 0x0F, cc); let p = bytes_len(cb); eu32(cb, 0); return p }
-pub fn x1_call(cb: ptr) -> i64 { e1(cb, 0xE8); let p = bytes_len(cb); eu32(cb, 0); return p }
+pub trusted fn x1_jmp(cb: ptr) -> i64 { e1(cb, 0xE9); let p = bytes_len(cb); eu32(cb, 0); return p }
+pub trusted fn x1_jcc(cb: ptr, cc: i64) -> i64 { e2(cb, 0x0F, cc); let p = bytes_len(cb); eu32(cb, 0); return p }
+pub trusted fn x1_call(cb: ptr) -> i64 { e1(cb, 0xE8); let p = bytes_len(cb); eu32(cb, 0); return p }
 
 // =============================================================================
 // Stage-1 Codegen State (O(1) Function Hash Table)
@@ -441,7 +441,7 @@ trusted fn cg1_note_str(g: S1Cg, sm: i64, off: i64) -> i64 {
 }
 
 // Puts a file into the program as a `PackedFile` of `std/deflate`, and its address into a register
-fn cg1_emit_packed(g: S1Cg, dst: i64, name: str, data: Vec<u8>) {
+trusted fn cg1_emit_packed(g: S1Cg, dst: i64, name: str, data: Vec<u8>) {
     let sm = s1_intern(g.ast.pool, f"#file {name}")
     mut idx = cg1_find_str(g, sm)
     if idx < 0 {
@@ -512,7 +512,7 @@ pub trusted fn cg1_const_value(g: S1Cg, sm: i64, out: ptr) -> bool {
     return false
 }
 
-fn cg1_find_loc(g: S1Cg, sm: i64) -> i64 {
+trusted fn cg1_find_loc(g: S1Cg, sm: i64) -> i64 {
     mut i = vec_len(g.loc_syms) - 1
     while i >= g.loc_base {
         if vec_get(g.loc_syms, i) == sm { return i }
@@ -521,22 +521,22 @@ fn cg1_find_loc(g: S1Cg, sm: i64) -> i64 {
     return 0 - 1
 }
 
-fn cg1_load_loc(cb: ptr, dst: i64, off: i64) -> i64 {
+trusted fn cg1_load_loc(cb: ptr, dst: i64, off: i64) -> i64 {
     if off > 0 { return x1_mov_rr(cb, dst, off) }
     return x1_load64(cb, dst, R_RBP, off)
 }
 
-fn cg1_store_loc(cb: ptr, off: i64, src: i64) -> i64 {
+trusted fn cg1_store_loc(cb: ptr, off: i64, src: i64) -> i64 {
     if off > 0 { return x1_mov_rr(cb, off, src) }
     return x1_store64(cb, R_RBP, off, src)
 }
 
-fn cg1_alu_loc_imm(cb: ptr, ext: i64, off: i64, imm: i64) -> i64 {
+trusted fn cg1_alu_loc_imm(cb: ptr, ext: i64, off: i64, imm: i64) -> i64 {
     if off > 0 { return x1_alu_ri(cb, ext, off, imm) }
     return x1_alu_mi(cb, ext, R_RBP, off, imm)
 }
 
-fn cg1_alloc_loc(g: S1Cg, sm: i64, ty: i64) -> i64 {
+trusted fn cg1_alloc_loc(g: S1Cg, sm: i64, ty: i64) -> i64 {
     if sm != 0 && g.inline_depth == 0 {
         mut k = 0
         while k < vec_len(g.ra_syms) {
@@ -559,7 +559,7 @@ fn cg1_alloc_loc(g: S1Cg, sm: i64, ty: i64) -> i64 {
     return off
 }
 
-fn ra1_slot(syms: ptr, decls: ptr, scores: ptr, sm: i64) -> i64 {
+trusted fn ra1_slot(syms: ptr, decls: ptr, scores: ptr, sm: i64) -> i64 {
     if sm == 0 { return 0 - 1 }
     mut i = 0
     while i < vec_len(syms) {
@@ -572,7 +572,7 @@ fn ra1_slot(syms: ptr, decls: ptr, scores: ptr, sm: i64) -> i64 {
     return idx
 }
 
-fn ra1_scan(a: S1Ast, nd: i64, syms: ptr, decls: ptr, scores: ptr, w: i64) -> i64 {
+trusted fn ra1_scan(a: S1Ast, nd: i64, syms: ptr, decls: ptr, scores: ptr, w: i64) -> i64 {
     if nd == 0 { return 0 }
     let k = nd_kind(a, nd)
     if k == ND1_IDENT {
@@ -643,7 +643,7 @@ fn ra1_scan(a: S1Ast, nd: i64, syms: ptr, decls: ptr, scores: ptr, w: i64) -> i6
     return 0
 }
 
-fn cg1_plan_regalloc(g: S1Cg, fnd: i64) -> i64 {
+trusted fn cg1_plan_regalloc(g: S1Cg, fnd: i64) -> i64 {
     while vec_len(g.ra_syms) > 0 { vec_pop(g.ra_syms); vec_pop(g.ra_regs); vec_pop(g.ra_saves) }
     if g.opt_lvl < 2 { return 0 }
     let a = g.ast
@@ -733,7 +733,7 @@ fn cg1_sym_mutated_in(a: S1Ast, nd: i64, sm: i64) -> i64 {
     return 0
 }
 
-fn cg1_emit_epilogue(g: S1Cg) -> i64 {
+trusted fn cg1_emit_epilogue(g: S1Cg) -> i64 {
     let cb = g.code
     mut k = 0
     while k < vec_len(g.ra_regs) {
@@ -744,14 +744,14 @@ fn cg1_emit_epilogue(g: S1Cg) -> i64 {
     return 0
 }
 
-pub fn cg1_pop_locs(g: S1Cg, saved: i64) -> i64 {
+pub trusted fn cg1_pop_locs(g: S1Cg, saved: i64) -> i64 {
     while vec_len(g.loc_syms) > saved {
         vec_pop(g.loc_syms); vec_pop(g.loc_offs); vec_pop(g.loc_tys)
     }
     return 0
 }
 
-fn cg1_find_struct_idx(g: S1Cg, ty_hint: i64) -> i64 {
+trusted fn cg1_find_struct_idx(g: S1Cg, ty_hint: i64) -> i64 {
     if ty_hint == 0 { return -1 }
     mut i = 0
     while i < vec_len(g.st_names) {
@@ -771,7 +771,7 @@ fn cg1_find_struct_idx(g: S1Cg, ty_hint: i64) -> i64 {
     return -1
 }
 
-pub fn cg1_field_off(g: S1Cg, ty_hint: i64, fld: i64, ln: i64) -> i64 {
+pub trusted fn cg1_field_off(g: S1Cg, ty_hint: i64, fld: i64, ln: i64) -> i64 {
     let si = cg1_find_struct_idx(g, ty_hint)
     if si >= 0 {
         let snd = vec_get(g.st_nodes, si)
@@ -787,7 +787,7 @@ pub fn cg1_field_off(g: S1Cg, ty_hint: i64, fld: i64, ln: i64) -> i64 {
     return 0
 }
 
-fn cg1_infer_expr_ty(g: S1Cg, nd: i64) -> i64 {
+trusted fn cg1_infer_expr_ty(g: S1Cg, nd: i64) -> i64 {
     if nd == 0 { return 0 }
     let a = g.ast
     let k = nd_kind(a, nd)
@@ -821,21 +821,21 @@ fn cg1_infer_expr_ty(g: S1Cg, nd: i64) -> i64 {
     return 0
 }
 
-fn cg1_push_cleanup(g: S1Cg, ck: i64, ca: i64, cbv: i64) -> i64 {
+trusted fn cg1_push_cleanup(g: S1Cg, ck: i64, ca: i64, cbv: i64) -> i64 {
     vec_push(g.cl_kind, ck)
     vec_push(g.cl_a, ca)
     vec_push(g.cl_b, cbv)
     return 0
 }
 
-fn cg1_pop_cleanups(g: S1Cg, saved: i64) -> i64 {
+trusted fn cg1_pop_cleanups(g: S1Cg, saved: i64) -> i64 {
     while vec_len(g.cl_kind) > saved {
         vec_pop(g.cl_kind); vec_pop(g.cl_a); vec_pop(g.cl_b)
     }
     return 0
 }
 
-fn cg1_emit_cleanups(g: S1Cg, from_cnt: i64) -> i64 {
+trusted fn cg1_emit_cleanups(g: S1Cg, from_cnt: i64) -> i64 {
     let cb = g.code
     mut i = vec_len(g.cl_kind) - 1
     while i >= from_cnt {
@@ -857,7 +857,7 @@ fn cg1_emit_cleanups(g: S1Cg, from_cnt: i64) -> i64 {
     return 0
 }
 
-fn cg1_emit_contract_trap(g: S1Cg, cond_nd: i64, code: i64) -> i64 {
+trusted fn cg1_emit_contract_trap(g: S1Cg, cond_nd: i64, code: i64) -> i64 {
     let cb = g.code
     cg1_expr(g, cond_nd)
     x1_test_rr(cb, R_RAX, R_RAX)
@@ -873,7 +873,7 @@ fn cg1_emit_contract_trap(g: S1Cg, cond_nd: i64, code: i64) -> i64 {
     return 0
 }
 
-fn cg1_find_var_in(g: S1Cg, enum_sm: i64, sm: i64) -> i64 {
+trusted fn cg1_find_var_in(g: S1Cg, enum_sm: i64, sm: i64) -> i64 {
     mut i = 0
     while i < vec_len(g.var_syms) {
         if (enum_sm == 0 || vec_get(g.var_enums, i) == enum_sm) && vec_get(g.var_syms, i) == sm {
@@ -888,7 +888,7 @@ fn cg1_find_var(g: S1Cg, sm: i64) -> i64 {
     return cg1_find_var_in(g, 0, sm)
 }
 
-fn cg1_find_srv_slot(g: S1Cg, srv: i64, meth: i64) -> i64 {
+trusted fn cg1_find_srv_slot(g: S1Cg, srv: i64, meth: i64) -> i64 {
     mut i = 0
     while i < vec_len(g.srv_srvs) {
         if vec_get(g.srv_srvs, i) == srv && vec_get(g.srv_meths, i) == meth { return i }
@@ -901,7 +901,7 @@ const ARENA_RESERVE = 68719476736 // addresses reserved at a time; only touched 
 const ARENA_COMMIT = 1048576 // pages become usable in steps of this size
 
 // Rounds rsi up to a multiple of ARENA_COMMIT.
-fn emit1_round_commit(cb: ptr) {
+trusted fn emit1_round_commit(cb: ptr) {
     x1_add_ri(cb, R_RSI, ARENA_COMMIT - 1)
     e4(cb, 0x48, 0x81, 0xE6, 0x00); e3(cb, 0x00, 0xF0, 0xFF) // and rsi, -ARENA_COMMIT
 }
@@ -915,7 +915,7 @@ fn emit1_round_commit(cb: ptr) {
 //   cmp [rdi], rsi; jne out; rdtsc; add eax, 200000; adc edx, 0; mov ecx, 1; umwait ecx; out: pop rbx; done: mov rax, [rdi]
 const WAIT_CHANGE = "41b864000000488b074839f07571f39041ffc875f153b8010000800fa2f7c10000002074234889f831c931d20f01fa483937754ab8f0000000b902000000bb801a06000f01fbeb3631c00fa283f807722db80700000031c90fa2f7c120000000741cf30faef748393775130f3105400d030083d200b901000000f20faef15b488b07"
 
-fn emit1_wait_change(cb: ptr) {
+trusted fn emit1_wait_change(cb: ptr) {
     for i in 0..str_len(WAIT_CHANGE) / 2 { e1(cb, hex_val(str_byte(WAIT_CHANGE, i * 2)) * 16 + hex_val(str_byte(WAIT_CHANGE, i * 2 + 1))) }
 }
 
@@ -924,10 +924,10 @@ fn emit1_wait_change(cb: ptr) {
 // of the range as a multiple of ARENA_COMMIT.
 
 // rax = rax / MARK_STEP; changes rdx and needs the step in r8
-fn emit1_div_step(cb: ptr) { e2(cb, 0x31, 0xD2); e3(cb, 0x49, 0xF7, 0xF0) }
+trusted fn emit1_div_step(cb: ptr) { e2(cb, 0x31, 0xD2); e3(cb, 0x49, 0xF7, 0xF0) }
 
 // Replaces the end of the usable pages by the next multiple. The newest request is rdi bytes at the top of the stack.
-fn emit1_mark_end(cb: ptr, ptr_off: i64, end_off: i64) {
+trusted fn emit1_mark_end(cb: ptr, ptr_off: i64, end_off: i64) {
     x1_mov_ri(cb, R_R8, MARK_STEP)
     x1_load64(cb, R_RAX, R_R15, ptr_off)
     x1_load64(cb, R_RSI, R_RSP, 0)
@@ -936,7 +936,7 @@ fn emit1_mark_end(cb: ptr, ptr_off: i64, end_off: i64) {
 }
 
 // end = min((rax / MARK_STEP + 1) * MARK_STEP, true end), which is in the slot already
-fn emit1_next_mark(cb: ptr, end_off: i64) {
+trusted fn emit1_next_mark(cb: ptr, end_off: i64) {
     emit1_div_step(cb)
     x1_add_ri(cb, R_RAX, 1)
     x1_imul_rr(cb, R_RAX, R_R8)
@@ -948,7 +948,7 @@ fn emit1_next_mark(cb: ptr, end_off: i64) {
 
 // The slow way of the allocator begins here: rax = address, rdx = its end, rcx = the next mark.
 // At `marks.probe`, rcx is the number of marks inside of the new memory.
-fn emit1_marked_alloc(g: S1Cg, ptr_off: i64, end_off: i64, res_off: i64) {
+trusted fn emit1_marked_alloc(g: S1Cg, ptr_off: i64, end_off: i64, res_off: i64) {
     let cb = g.code
     let over = x1_jmp(cb)
     let probe = bytes_len(cb)
@@ -997,7 +997,7 @@ fn emit1_marked_alloc(g: S1Cg, ptr_off: i64, end_off: i64, res_off: i64) {
 // Emit the position-independent bump allocator `rt_alloc(rdi = size) -> rax`.
 // It reserves one large address range and makes pages usable in steps, so the newest buffer can grow
 // without moving. Every major system offers these two steps (`VirtualAlloc` on Windows).
-fn emit1_rt_alloc(g: S1Cg, ptr_off: i64, end_off: i64, res_off: i64) -> i64 {
+trusted fn emit1_rt_alloc(g: S1Cg, ptr_off: i64, end_off: i64, res_off: i64) -> i64 {
     let cb = g.code
     let start = bytes_len(cb)
     // Guard against negative or overflow-prone sizes (unsigned >= 0x7FFFFFFFFFFFF000 -> OOM trap 105)
@@ -1123,7 +1123,7 @@ fn emit1_rt_alloc(g: S1Cg, ptr_off: i64, end_off: i64, res_off: i64) -> i64 {
 
 // Resets the data stack to the mark in rcx. If the stack has since moved to a newer range, everything
 // in that range is newer than the mark, so the reset goes to the start of the range instead.
-fn emit1_ds_reset(cb: ptr) {
+trusted fn emit1_ds_reset(cb: ptr) {
     e4(cb, 0x49, 0x3B, 0x4F, 112) // cmp rcx, [r15 + 112]
     let j_below = x1_jcc(cb, 0x82)
     e4(cb, 0x49, 0x3B, 0x4F, 40) // cmp rcx, [r15 + 40]
@@ -1138,7 +1138,7 @@ fn emit1_ds_reset(cb: ptr) {
 // byte. Values the finished thread returned stay valid, and starting many threads in turn uses no new
 // addresses. Entry: [0] next, [8..64) seven slots. Slot 120 of the shared block holds the list, and slot 48
 // of a thread holds its entry.
-fn emit1_thread_memory_copy(cb: ptr, to_entry: bool) {
+trusted fn emit1_thread_memory_copy(cb: ptr, to_entry: bool) {
     let slots = [16, 24, 96, 32, 40, 104, 112]
     for i in 0..7 {
         if to_entry {
@@ -1152,7 +1152,7 @@ fn emit1_thread_memory_copy(cb: ptr, to_entry: bool) {
 }
 
 // Pushes the list rdx..r8 (first..last entry) onto the idle list in the shared block at rcx.
-fn emit1_push_idle(cb: ptr) {
+trusted fn emit1_push_idle(cb: ptr) {
     x1_load64(cb, R_RAX, R_RCX, 120)
     let retry = bytes_len(cb)
     x1_store64(cb, R_R8, 0, R_RAX)
@@ -1161,7 +1161,7 @@ fn emit1_push_idle(cb: ptr) {
 }
 
 // Takes the whole idle list, keeps the first entry and puts the others back.
-fn emit1_thread_memory_take(cb: ptr) {
+trusted fn emit1_thread_memory_take(cb: ptr) {
     x1_load64(cb, R_RCX, R_R15, 80)
     x1_mov_ri(cb, R_RAX, 0)
     e4(cb, 0x48, 0x87, 0x41, 120) // xchg [rcx + 120], rax
@@ -1183,7 +1183,7 @@ fn emit1_thread_memory_take(cb: ptr) {
     patch_rel(cb, j_single, bytes_len(cb))
 }
 
-fn emit1_thread_memory_give(cb: ptr, rt_alloc_off: i64) {
+trusted fn emit1_thread_memory_give(cb: ptr, rt_alloc_off: i64) {
     x1_load64(cb, R_RAX, R_R15, 48)
     x1_test_rr(cb, R_RAX, R_RAX)
     let j_have = x1_jcc(cb, 0x85)
@@ -1198,7 +1198,7 @@ fn emit1_thread_memory_give(cb: ptr, rt_alloc_off: i64) {
 }
 
 // The place of function `name` of library `lib` in the table of imports
-fn cg1_import(g: S1Cg, lib: str, name: str) -> i64 {
+trusted fn cg1_import(g: S1Cg, lib: str, name: str) -> i64 {
     let pool = g.ast.pool
     for i in 0..vec_len(g.ext_fns) { if s1_sym_str(pool, vec_get(g.ext_fns, i)) == name { return i } }
     vec_push(g.ext_libs, s1_intern(pool, lib))
@@ -1207,7 +1207,7 @@ fn cg1_import(g: S1Cg, lib: str, name: str) -> i64 {
     return vec_len(g.ext_fns) - 1
 }
 
-fn emit1_call_import(g: S1Cg, index: i64) {
+trusted fn emit1_call_import(g: S1Cg, index: i64) {
     x1_load64(g.code, R_R11, R_R15, 80)
     x1_load64(g.code, R_R11, R_R11, 3072 + index * 8)
     e3(g.code, 0x41, 0xFF, 0xD3) // call r11
@@ -1215,7 +1215,7 @@ fn emit1_call_import(g: S1Cg, index: i64) {
 
 // Starts a thread in a program that uses libraries of the system. They need the data that `pthread_create` sets up for
 // every thread, which a bare `clone` lacks. rdi = function, rsi = its argument, rdx = the thread's header.
-fn emit1_spawn_pthread(g: S1Cg) {
+trusted fn emit1_spawn_pthread(g: S1Cg) {
     let cb = g.code
     let create = cg1_import(g, "libc.so.6", "pthread_create")
     let detach = cg1_import(g, "libc.so.6", "pthread_detach")
@@ -1263,7 +1263,7 @@ fn emit1_spawn_pthread(g: S1Cg) {
 }
 
 // Line of the first call to `sm`, for errors found after code generation.
-fn cg1_call_line(a: S1Ast, sm: i64) -> i64 {
+trusted fn cg1_call_line(a: S1Ast, sm: i64) -> i64 {
     for i in 0..vec_len(a.nodes) {
         if nd_kind(a, i) == ND1_CALL && nd_sym(a, i) == sm { return nd_line(a, i) }
     }
@@ -1313,14 +1313,14 @@ pub fn cg1_env_push(g: S1Cg, sm: i64, known: i64, value: i64) {
 }
 
 /// Starts the names of an inlined function: the ones from `from` on are its parameters. Gives back what `cg1_env_leave` needs.
-pub fn cg1_env_enter(g: S1Cg, from: i64) -> i64 {
+pub trusted fn cg1_env_enter(g: S1Cg, from: i64) -> i64 {
     let before = g.env_base
     g.env_base = from
     g.inline_depth = g.inline_depth + 1
     return before
 }
 
-pub fn cg1_env_leave(g: S1Cg, from: i64, before: i64) {
+pub trusted fn cg1_env_leave(g: S1Cg, from: i64, before: i64) {
     while g.env_syms.len() > from { g.env_syms.pop(); g.env_known.pop(); g.env_vals.pop() }
     g.env_base = before
     g.inline_depth = g.inline_depth - 1
@@ -1390,7 +1390,7 @@ fn cg1_log2_pow2(v: i64) -> i64 {
     return k
 }
 
-fn cg1_is_simple(g: S1Cg, nd: i64) -> i64 {
+trusted fn cg1_is_simple(g: S1Cg, nd: i64) -> i64 {
     if nd == 0 { return 1 }
     let a = g.ast
     let k = nd_kind(a, nd)
@@ -1714,7 +1714,7 @@ trusted fn cg1_emit_cmp(g: S1Cg, lhs: i64, rhs: i64) -> i64 {
     return 0
 }
 
-fn cg1_jcc_false(g: S1Cg, cond: i64) -> i64 {
+trusted fn cg1_jcc_false(g: S1Cg, cond: i64) -> i64 {
     let cb = g.code
     let a = g.ast
     if g.opt_lvl >= 2 && cond != 0 {
@@ -1744,7 +1744,7 @@ fn cg1_jcc_false(g: S1Cg, cond: i64) -> i64 {
     return x1_jcc(cb, 0x84)
 }
 
-fn cg1_emit_code_node(g: S1Cg, nd: i64) -> i64 {
+trusted fn cg1_emit_code_node(g: S1Cg, nd: i64) -> i64 {
     let cb = g.code
     let a = g.ast
     let k = nd_kind(a, nd)
@@ -1810,7 +1810,7 @@ fn cg1_emit_code_node(g: S1Cg, nd: i64) -> i64 {
     return 0
 }
 
-fn cg1_emit_pat_test(g: S1Cg, pat: i64, sc_o: i64, sym_str_eq: i64, jump_on_match: i64) -> i64 {
+trusted fn cg1_emit_pat_test(g: S1Cg, pat: i64, sc_o: i64, sym_str_eq: i64, jump_on_match: i64) -> i64 {
     let a = g.ast
     let cb = g.code
     if nd_op(a, pat) == 1 {
@@ -1865,7 +1865,7 @@ trusted fn cg1_try_scaled8_loc(g: S1Cg, nd: i64) -> i64 {
     return 0 - 1
 }
 
-fn cg1_emit_str_lit_reg(g: S1Cg, dst: i64, s: str) -> i64 {
+trusted fn cg1_emit_str_lit_reg(g: S1Cg, dst: i64, s: str) -> i64 {
     let sm = s1_intern(g.ast.pool, s)
     let sidx = cg1_add_str(g, sm)
     let pos = x1_lea_rip(g.code, dst)
@@ -1874,7 +1874,7 @@ fn cg1_emit_str_lit_reg(g: S1Cg, dst: i64, s: str) -> i64 {
     return 0
 }
 
-fn cg1_emit_assert_fail_call(g: S1Cg, ln: i64, op_s: str, oa: i64, ob: i64, kind: i64, msg_nd: i64) -> i64 {
+trusted fn cg1_emit_assert_fail_call(g: S1Cg, ln: i64, op_s: str, oa: i64, ob: i64, kind: i64, msg_nd: i64) -> i64 {
     let cb = g.code
     let sym_fail = s1_intern(g.ast.pool, "__rama_assert_fail")
     if cg1_find_fn(g, sym_fail) < 0 {
@@ -1904,7 +1904,7 @@ fn cg1_emit_assert_fail_call(g: S1Cg, ln: i64, op_s: str, oa: i64, ob: i64, kind
     return 0
 }
 
-fn cg1_emit_assert(g: S1Cg, nd: i64, is_eq: i64) -> i64 {
+trusted fn cg1_emit_assert(g: S1Cg, nd: i64, is_eq: i64) -> i64 {
     let cb = g.code
     let a = g.ast
     let na = nd_klen(a, nd)
@@ -1998,7 +1998,7 @@ fn cg1_emit_assert(g: S1Cg, nd: i64, is_eq: i64) -> i64 {
     return 1
 }
 
-fn cg1_try_hw_scalar_builtin(g: S1Cg, nd: i64, bid: i64, na: i64) -> i64 {
+trusted fn cg1_try_hw_scalar_builtin(g: S1Cg, nd: i64, bid: i64, na: i64) -> i64 {
     let cb = g.code
     let a = g.ast
     if bid == 53 && na == 1 {
@@ -2047,7 +2047,7 @@ fn cg1_try_hw_scalar_builtin(g: S1Cg, nd: i64, bid: i64, na: i64) -> i64 {
     return 0
 }
 
-fn cg1_try_hw_simd_builtin(g: S1Cg, nd: i64, bid: i64, na: i64) -> i64 {
+trusted fn cg1_try_hw_simd_builtin(g: S1Cg, nd: i64, bid: i64, na: i64) -> i64 {
     let cb = g.code
     let a = g.ast
     if bid == 59 && na == 2 {
@@ -2700,7 +2700,10 @@ trusted fn cg1_try_builtin(g: S1Cg, nd: i64) -> i64 {
         if bid == 64 && na == 0 { cg1_emit_packed(g, R_RAX, "gpu code", cg1_gpu_code(g).to_bytes()); return 1 }
         if bid == 67 && na == 1 {
             let path = s1_embedded_path(a, nd)
-            if path != "" { cg1_emit_packed(g, R_RAX, path, read_file(path)) }
+            if path != "" {
+                let bytes = read_file(path)
+                cg1_emit_packed(g, R_RAX, path, if bytes is_a FileError { [] } else { bytes })
+            }
             return 1
         }
         if bid == 66 && na == 2 {
@@ -2837,19 +2840,20 @@ trusted fn cg1_try_builtin(g: S1Cg, nd: i64) -> i64 {
                         x1_mov_rr(cb, R_RDX, R_R8)
                         patch_rel(cb, j_hl, bytes_len(cb))
                     }
-                    x1_load64(cb, R_RAX, R_R15, 32)
+                    // Not in the data stack: a slice may be used after the `region` around it
+                    x1_load64(cb, R_RAX, R_R15, 16)
                     x1_mov_rr(cb, R_R9, R_RAX)
                     x1_add_ri(cb, R_R9, 24)
-                    x1_load64(cb, R_RDI, R_R15, 40)
+                    x1_load64(cb, R_RDI, R_R15, 24)
                     x1_cmp_rr(cb, R_R9, R_RDI)
                     let j_dok = x1_jcc(cb, 0x86)
                     x1_push(cb, R_RSI); x1_push(cb, R_RCX); x1_push(cb, R_RDX)
                     x1_mov_ri(cb, R_RDI, 24)
-                    patch_rel(cb, x1_call(cb), g.rt_ds_off)
+                    patch_rel(cb, x1_call(cb), g.rt_alloc_off)
                     x1_pop(cb, R_RDX); x1_pop(cb, R_RCX); x1_pop(cb, R_RSI)
                     let j_dd = x1_jmp(cb)
                     patch_rel(cb, j_dok, bytes_len(cb))
-                    x1_store64(cb, R_R15, 32, R_R9)
+                    x1_store64(cb, R_R15, 16, R_R9)
                     patch_rel(cb, j_dd, bytes_len(cb))
                     if lo_zero == 0 { x1_sub_rr(cb, R_RDX, R_RCX) }
                     x1_store64(cb, R_RAX, 8, R_RDX)
@@ -4450,12 +4454,12 @@ pub fn cg1_check_fails(g: S1Cg, condition: i64, index: i64, list: i64, kind: i64
     cg1_check_fails_at(g, condition, index, list, kind, nd_line(g.ast, nd))
 }
 
-pub fn cg1_check_fails_at(g: S1Cg, condition: i64, index: i64, list: i64, kind: i64, line: i64) {
+pub trusted fn cg1_check_fails_at(g: S1Cg, condition: i64, index: i64, list: i64, kind: i64, line: i64) {
     for x in [x1_jcc(g.code, condition), index, list, kind, line] { g.fails.push(x) }
 }
 
 /// Is there a byte number rax in the text at rcx? Counts the bytes in rdx.
-fn cg1_text_check(g: S1Cg, nd: i64) {
+trusted fn cg1_text_check(g: S1Cg, nd: i64) {
     let cb = g.code
     e2(cb, 0x31, 0xD2) // xor edx, edx
     x1_test_rr(cb, R_RAX, R_RAX)
@@ -4470,7 +4474,7 @@ fn cg1_text_check(g: S1Cg, nd: i64) {
 }
 
 /// Calls `__rama_index_fail` for each failed check of the function
-fn cg1_emit_fails(g: S1Cg) {
+trusted fn cg1_emit_fails(g: S1Cg) {
     let cb = g.code
     let f = g.fails
     for k in 0..f.len() / FAIL_FIELDS {
@@ -4502,7 +4506,7 @@ fn cg1_shown_file(g: S1Cg, line: i64) -> str {
     return g.shown_files[file]
 }
 
-fn cg1_emit_fn_body(g: S1Cg, fnd: i64) {
+trusted fn cg1_emit_fn_body(g: S1Cg, fnd: i64) {
     g.fails = []
     g.cur_fn = nd_sym(g.ast, fnd)
     cg1_emit_fn_code(g, fnd)
@@ -4936,7 +4940,7 @@ trusted fn cg1_try_inc_patch(g: S1Cg, cache: S1Cache, layout_hash: i64, opt_lvl:
     return 1
 }
 
-fn cg1_save_inc_cache(g: S1Cg, layout_hash: i64, opt_lvl: i64, elf_size: i64, elf_text_off: i64, ro_rel: i64, fn_lens: ptr, fn_caps: ptr, cache_path: str) -> i64 {
+trusted fn cg1_save_inc_cache(g: S1Cg, layout_hash: i64, opt_lvl: i64, elf_size: i64, elf_text_off: i64, ro_rel: i64, fn_lens: ptr, fn_caps: ptr, cache_path: str) -> i64 {
     let ast = g.ast
     let nc = S1Cache {
         loaded: 1,
@@ -5000,7 +5004,7 @@ fn cg1_object_of(lib: str, asked_by: str) -> str {
 }
 
 // Links the C libraries of all `extern` blocks.
-fn cg1_link_c(g: S1Cg) -> bool {
+trusted fn cg1_link_c(g: S1Cg) -> bool {
     let ast = g.ast
     let paths: Vec<str> = []
     let names: Vec<str> = []
@@ -5713,6 +5717,6 @@ trusted fn elf1_write_dynamic(g: S1Cg, out_path: str, bss_imm_pos: i64, fn_lens:
     return if write_program(out_path, img) { 1 } else { 0 }
 }
 
-pub fn s1_codegen_elf(ast: S1Ast, items: ptr, out_path: str, opt_lvl: i64) -> i64 {
+pub trusted fn s1_codegen_elf(ast: S1Ast, items: ptr, out_path: str, opt_lvl: i64) -> i64 {
     return s1_codegen_elf_inc(ast, items, out_path, opt_lvl, 0, 0)
 }

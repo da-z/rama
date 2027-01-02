@@ -178,7 +178,7 @@ trusted fn pk_arr_set(a: ptr, i: i64, v: i64) -> i64 {
     return 0
 }
 
-fn pk_vec_contains(v: ptr, x: i64) -> bool {
+trusted fn pk_vec_contains(v: ptr, x: i64) -> bool {
     let n = vec_len(v)
     mut i = 0
     while i < n {
@@ -188,7 +188,7 @@ fn pk_vec_contains(v: ptr, x: i64) -> bool {
     return false
 }
 
-fn pk_vec_clone_trunc(v: ptr, cap: i64) -> ptr {
+trusted fn pk_vec_clone_trunc(v: ptr, cap: i64) -> ptr {
     let out = vec_new()
     let n = vec_len(v)
     mut i = 0
@@ -199,12 +199,12 @@ fn pk_vec_clone_trunc(v: ptr, cap: i64) -> ptr {
     return out
 }
 
-fn pk_vec_truncate(v: ptr, n: i64) -> i64 {
+trusted fn pk_vec_truncate(v: ptr, n: i64) -> i64 {
     while vec_len(v) > n { vec_pop(v) }
     return 0
 }
 
-fn pk_vec_clear(v: ptr) -> i64 {
+trusted fn pk_vec_clear(v: ptr) -> i64 {
     while vec_len(v) > 0 { vec_pop(v) }
     return 0
 }
@@ -238,43 +238,43 @@ trusted fn pt1_arg(t: ptr, i: i64) -> ptr {
     return vec_get(v, i)
 }
 
-fn pt1_var(sm: i64) -> ptr { return pt1_new(PT1_VAR, sm, 0, 0, 0, 0) }
-fn pt1_int_ty(v: i64, ty: i64) -> ptr { return pt1_new(PT1_INT, 0, ty, 0, v, 0) }
+trusted fn pt1_var(sm: i64) -> ptr { return pt1_new(PT1_VAR, sm, 0, 0, 0, 0) }
+trusted fn pt1_int_ty(v: i64, ty: i64) -> ptr { return pt1_new(PT1_INT, 0, ty, 0, v, 0) }
 fn pt1_int(v: i64) -> ptr { return pt1_int_ty(v, 0) }
-fn pt1_bool(v: i64) -> ptr {
+trusted fn pt1_bool(v: i64) -> ptr {
     return pt1_new(PT1_BOOL, 0, 0, 0, if v != 0 { 1 } else { 0 }, 0)
 }
-fn pt1_true() -> ptr { return pt1_new(PT1_TRUE, 0, 0, 0, 0, 0) }
-fn pt1_false() -> ptr { return pt1_new(PT1_FALSE, 0, 0, 0, 0, 0) }
+trusted fn pt1_true() -> ptr { return pt1_new(PT1_TRUE, 0, 0, 0, 0, 0) }
+trusted fn pt1_false() -> ptr { return pt1_new(PT1_FALSE, 0, 0, 0, 0, 0) }
 
-fn pt1_call(k: i64, sm: i64, args: ptr) -> ptr {
+trusted fn pt1_call(k: i64, sm: i64, args: ptr) -> ptr {
     return pt1_new(k, sm, 0, 0, 0, args)
 }
 
-fn pt1_call1(k: i64, sm: i64, a: ptr) -> ptr {
+trusted fn pt1_call1(k: i64, sm: i64, a: ptr) -> ptr {
     let v = vec_new()
     vec_push(v, a)
     return pt1_new(k, sm, 0, 0, 0, v)
 }
 
-fn pt1_bin(k: i64, op: i64, a: ptr, b: ptr) -> ptr {
+trusted fn pt1_bin(k: i64, op: i64, a: ptr, b: ptr) -> ptr {
     let v = vec_new()
     vec_push(v, a)
     vec_push(v, b)
     return pt1_new(k, 0, 0, op, 0, v)
 }
 
-fn pt1_quant(k: i64, var: i64, ty: i64, body: ptr) -> ptr {
+trusted fn pt1_quant(k: i64, var: i64, ty: i64, body: ptr) -> ptr {
     let v = vec_new()
     vec_push(v, body)
     return pt1_new(k, var, ty, 0, 0, v)
 }
 
-fn pt1_copy_with(t: ptr, nv: ptr) -> ptr {
+trusted fn pt1_copy_with(t: ptr, nv: ptr) -> ptr {
     return pt1_new(pt1_k(t), pt1_s(t), pt1_ty(t), pt1_op(t), pt1_iv(t), nv)
 }
 
-fn pt1_eq(a: ptr, b: ptr) -> bool {
+trusted fn pt1_eq(a: ptr, b: ptr) -> bool {
     if a == 0 || b == 0 { return false }
     if a == b { return true }
     if pt1_k(a) != pt1_k(b) || pt1_s(a) != pt1_s(b) || pt1_ty(a) != pt1_ty(b) ||
@@ -320,7 +320,7 @@ fn pk_ty_sym_is_univ(pk: S1ProofK, ty_sym: i64) -> bool {
     return pk_univ_level(pk, ty_sym) >= 1
 }
 
-fn pk_ty_sym_subst_all(pk: S1ProofK, ty_sym: i64, vars: ptr, reps: ptr, is_ty: ptr) -> i64 {
+trusted fn pk_ty_sym_subst_all(pk: S1ProofK, ty_sym: i64, vars: ptr, reps: ptr, is_ty: ptr) -> i64 {
     if ty_sym == 0 || vec_len(vars) == 0 { return ty_sym }
     let n0 = vec_len(vars)
     mut i = 0
@@ -346,7 +346,7 @@ fn pk_ty_sym_subst_all(pk: S1ProofK, ty_sym: i64, vars: ptr, reps: ptr, is_ty: p
     return ty_sym
 }
 
-fn pt1_has_free_var(pk: S1ProofK, t: ptr, var: i64) -> bool {
+trusted fn pt1_has_free_var(pk: S1ProofK, t: ptr, var: i64) -> bool {
     if t == 0 { return false }
     let k = pt1_k(t)
     if k == PT1_VAR { return pt1_s(t) == var }
@@ -363,7 +363,7 @@ fn pt1_has_free_var(pk: S1ProofK, t: ptr, var: i64) -> bool {
     return false
 }
 
-fn pk_pt_alpha_eq(pk: S1ProofK, a: ptr, b: ptr) -> bool {
+trusted fn pk_pt_alpha_eq(pk: S1ProofK, a: ptr, b: ptr) -> bool {
     if a == 0 || b == 0 { return false }
     if a == b { return true }
     if pt1_k(a) != pt1_k(b) { return false }
@@ -393,7 +393,7 @@ fn pk_pt_alpha_eq(pk: S1ProofK, a: ptr, b: ptr) -> bool {
     return true
 }
 
-fn pk_pt_subst_ex(pk: S1ProofK, t: ptr, var: i64, rep: ptr, is_ty: i64) -> ptr {
+trusted fn pk_pt_subst_ex(pk: S1ProofK, t: ptr, var: i64, rep: ptr, is_ty: i64) -> ptr {
     if t == 0 { return 0 }
     let k = pt1_k(t)
     if k == PT1_VAR && pt1_s(t) == var { return rep }
@@ -442,11 +442,11 @@ fn pk_pt_subst_ex(pk: S1ProofK, t: ptr, var: i64, rep: ptr, is_ty: i64) -> ptr {
     return pt1_copy_with(t, nv)
 }
 
-fn pk_pt_subst(pk: S1ProofK, t: ptr, var: i64, rep: ptr) -> ptr {
+trusted fn pk_pt_subst(pk: S1ProofK, t: ptr, var: i64, rep: ptr) -> ptr {
     return pk_pt_subst_ex(pk, t, var, rep, 0)
 }
 
-fn pk_pt_subst_all_ex(pk: S1ProofK, t: ptr, vars: ptr, reps: ptr, is_ty: ptr) -> ptr {
+trusted fn pk_pt_subst_all_ex(pk: S1ProofK, t: ptr, vars: ptr, reps: ptr, is_ty: ptr) -> ptr {
     if t == 0 { return 0 }
     let k = pt1_k(t)
     if k == PT1_VAR {
@@ -518,7 +518,7 @@ fn pk_pt_subst_all_ex(pk: S1ProofK, t: ptr, vars: ptr, reps: ptr, is_ty: ptr) ->
     return pt1_copy_with(t, nv)
 }
 
-fn pt1_rewrite(pk: S1ProofK, t: ptr, from: ptr, to: ptr) -> ptr {
+trusted fn pt1_rewrite(pk: S1ProofK, t: ptr, from: ptr, to: ptr) -> ptr {
     if t == 0 { return 0 }
     if pt1_eq(t, from) { return to }
     let k = pt1_k(t)
@@ -545,7 +545,7 @@ fn pt1_rewrite(pk: S1ProofK, t: ptr, from: ptr, to: ptr) -> ptr {
     return pt1_copy_with(t, nv)
 }
 
-fn pt1_is_div_free(t: ptr) -> bool {
+trusted fn pt1_is_div_free(t: ptr) -> bool {
     if t == 0 { return false }
     if pt1_k(t) == PT1_BINOP {
         let op = pt1_op(t)
@@ -567,7 +567,7 @@ fn pt1_is_div_free(t: ptr) -> bool {
 
 // --- Allocation helpers for kernel metadata ---
 
-fn s1_oc_zero() -> S1OmegaCert {
+trusted fn s1_oc_zero() -> S1OmegaCert {
     return S1OmegaCert {
         n_init: 0,
         n_vars: 0,
@@ -581,7 +581,7 @@ fn s1_oc_zero() -> S1OmegaCert {
     }
 }
 
-fn pk_ind_new() -> S1Ind {
+trusted fn pk_ind_new() -> S1Ind {
     return S1Ind {
         name: 0,
         node: 0,
@@ -599,7 +599,7 @@ fn pk_ind_new() -> S1Ind {
     }
 }
 
-fn pk_tfn_new() -> S1Tfn {
+trusted fn pk_tfn_new() -> S1Tfn {
     return S1Tfn {
         name: 0,
         node: 0,
@@ -614,7 +614,7 @@ fn pk_tfn_new() -> S1Tfn {
     }
 }
 
-fn pk_thm_new() -> S1Thm {
+trusted fn pk_thm_new() -> S1Thm {
     return S1Thm {
         name: 0,
         node: 0,
@@ -626,7 +626,7 @@ fn pk_thm_new() -> S1Thm {
     }
 }
 
-fn pk_ring_cert_new() -> S1RingCert {
+trusted fn pk_ring_cert_new() -> S1RingCert {
     return S1RingCert {
         n_steps: 0,
         nvars: 0,
@@ -636,7 +636,7 @@ fn pk_ring_cert_new() -> S1RingCert {
     }
 }
 
-fn pk_iu_new() -> S1IdxUnif {
+trusted fn pk_iu_new() -> S1IdxUnif {
     return S1IdxUnif {
         vars: vec_new(),
         vals: vec_new(),
@@ -646,7 +646,7 @@ fn pk_iu_new() -> S1IdxUnif {
     }
 }
 
-fn pk_err(pk: S1ProofK, ln: i64, code: str, msg: str) -> i64 {
+trusted fn pk_err(pk: S1ProofK, ln: i64, code: str, msg: str) -> i64 {
     if pk.trial_diag != 0 {
         pk.trial_error = 1
         return 0
@@ -656,7 +656,7 @@ fn pk_err(pk: S1ProofK, ln: i64, code: str, msg: str) -> i64 {
 
 // --- Registry lookups ---
 
-fn pk_find_ind(pk: S1ProofK, nm: i64) -> S1Ind {
+trusted fn pk_find_ind(pk: S1ProofK, nm: i64) -> S1Ind {
     if nm == 0 { return 0 }
     let n = vec_len(pk.inds)
     mut i = 0
@@ -668,7 +668,7 @@ fn pk_find_ind(pk: S1ProofK, nm: i64) -> S1Ind {
     return 0
 }
 
-fn pk_find_tfn(pk: S1ProofK, nm: i64) -> S1Tfn {
+trusted fn pk_find_tfn(pk: S1ProofK, nm: i64) -> S1Tfn {
     if nm == 0 { return 0 }
     let n = vec_len(pk.fns)
     mut i = 0
@@ -680,7 +680,7 @@ fn pk_find_tfn(pk: S1ProofK, nm: i64) -> S1Tfn {
     return 0
 }
 
-fn pk_find_thm(pk: S1ProofK, nm: i64) -> S1Thm {
+trusted fn pk_find_thm(pk: S1ProofK, nm: i64) -> S1Thm {
     if nm == 0 { return 0 }
     let n = vec_len(pk.thms)
     mut i = 0
@@ -692,7 +692,7 @@ fn pk_find_thm(pk: S1ProofK, nm: i64) -> S1Thm {
     return 0
 }
 
-fn pk_ctor_ind(pk: S1ProofK, symv: i64) -> S1Ind {
+trusted fn pk_ctor_ind(pk: S1ProofK, symv: i64) -> S1Ind {
     if symv == 0 { return 0 }
     let ni = vec_len(pk.inds)
     mut i = 0
@@ -711,7 +711,7 @@ fn pk_ctor_ind(pk: S1ProofK, symv: i64) -> S1Ind {
     return 0
 }
 
-fn pk_ctor_vidx(ind: S1Ind, symv: i64) -> i64 {
+trusted fn pk_ctor_vidx(ind: S1Ind, symv: i64) -> i64 {
     let nv = ind.var_count
     mut v = 0
     while v < nv {
@@ -721,7 +721,7 @@ fn pk_ctor_vidx(ind: S1Ind, symv: i64) -> i64 {
     return -1
 }
 
-fn pk_is_ctor(pk: S1ProofK, symv: i64) -> bool {
+trusted fn pk_is_ctor(pk: S1ProofK, symv: i64) -> bool {
     return pk_ctor_ind(pk, symv) != 0
 }
 
@@ -783,7 +783,7 @@ trusted fn pk_split_fn_ty(pk: S1ProofK, ty: i64) -> S1FnSplit {
     }
 }
 
-fn pk_ctx_is_ty_var(pk: S1ProofK, ty: i64) -> bool {
+trusted fn pk_ctx_is_ty_var(pk: S1ProofK, ty: i64) -> bool {
     let n = vec_len(pk.ctx_var)
     mut i = n - 1
     while i >= 0 {
@@ -795,7 +795,7 @@ fn pk_ctx_is_ty_var(pk: S1ProofK, ty: i64) -> bool {
     return false
 }
 
-fn pk_is_valid_value_ty(pk: S1ProofK, ty: i64) -> bool {
+trusted fn pk_is_valid_value_ty(pk: S1ProofK, ty: i64) -> bool {
     if ty == 0 { return false }
     if ty == pk.sym_i64 || ty == pk.sym_Int || ty == pk.sym_bool { return true }
     if pk_univ_level(pk, ty) >= 0 { return true }
@@ -836,12 +836,12 @@ trusted fn pk_is_reserved_type_name(pk: S1ProofK, symv: i64) -> bool {
     s == "Forall" || s == "__num_lit" || s == "_"
 }
 
-fn pk_is_bad_binder(pk: S1ProofK, symv: i64) -> bool {
+trusted fn pk_is_bad_binder(pk: S1ProofK, symv: i64) -> bool {
     if symv == 0 { return true }
     return pk_is_reserved_type_name(pk, symv) || pk_find_ind(pk, symv) != 0 || pk_is_ctor(pk, symv)
 }
 
-fn pk_find_ind_idx(pk: S1ProofK, nm: i64) -> i64 {
+trusted fn pk_find_ind_idx(pk: S1ProofK, nm: i64) -> i64 {
     if nm == 0 { return -1 }
     let n = vec_len(pk.inds)
     mut i = 0
@@ -865,7 +865,7 @@ fn pk_check_no_forward_ty(pk: S1ProofK, max_idx: i64, ty: i64) -> bool {
     return true
 }
 
-fn pk_check_no_forward_prop(pk: S1ProofK, max_idx: i64, p: ptr) -> bool {
+trusted fn pk_check_no_forward_prop(pk: S1ProofK, max_idx: i64, p: ptr) -> bool {
     if p == 0 { return true }
     let k = pt1_k(p)
     if k == PT1_FAM {
@@ -895,7 +895,7 @@ fn pk_check_strict_pos_ty(pk: S1ProofK, ind_name: i64, ty: i64, in_neg: bool) ->
     return true
 }
 
-fn pk_check_strict_pos_prop(pk: S1ProofK, ind_name: i64, p: ptr, in_neg: bool) -> bool {
+trusted fn pk_check_strict_pos_prop(pk: S1ProofK, ind_name: i64, p: ptr, in_neg: bool) -> bool {
     if p == 0 { return true }
     let k = pt1_k(p)
     if k == PT1_FAM && pt1_s(p) == ind_name { return !in_neg }
@@ -919,7 +919,7 @@ fn pk_check_strict_pos_prop(pk: S1ProofK, ind_name: i64, p: ptr, in_neg: bool) -
     return true
 }
 
-fn pk_check_univ_ty(pk: S1ProofK, target_lvl: i64, ty: i64) -> bool {
+trusted fn pk_check_univ_ty(pk: S1ProofK, target_lvl: i64, ty: i64) -> bool {
     if ty == 0 { return true }
     let ul = pk_univ_level(pk, ty)
     if ul >= 0 { return ul < target_lvl }
@@ -933,7 +933,7 @@ fn pk_check_univ_ty(pk: S1ProofK, target_lvl: i64, ty: i64) -> bool {
     return true
 }
 
-fn pk_is_fn_unfolded(pk: S1ProofK, symv: i64) -> bool {
+trusted fn pk_is_fn_unfolded(pk: S1ProofK, symv: i64) -> bool {
     let n = vec_len(pk.unfolded)
     mut i = 0
     while i < n {
@@ -943,7 +943,7 @@ fn pk_is_fn_unfolded(pk: S1ProofK, symv: i64) -> bool {
     return false
 }
 
-fn pk_ctx_has_var(pk: S1ProofK, sm: i64) -> bool {
+trusted fn pk_ctx_has_var(pk: S1ProofK, sm: i64) -> bool {
     let n = vec_len(pk.ctx_var)
     mut i = 0
     while i < n {
@@ -955,27 +955,27 @@ fn pk_ctx_has_var(pk: S1ProofK, sm: i64) -> bool {
 
 // --- Certificate buffer helpers ---
 
-fn pk_subcb(cb: ptr) -> ptr {
+trusted fn pk_subcb(cb: ptr) -> ptr {
     if cb == 0 { return 0 }
     return bytes_new(64)
 }
 
-fn pk_cert_put(cb: ptr, s: str) -> i64 {
+trusted fn pk_cert_put(cb: ptr, s: str) -> i64 {
     if cb == 0 { return 0 }
     return bytes_push_str(cb, s)
 }
 
-fn pk_cert_i64(cb: ptr, v: i64) -> i64 {
+trusted fn pk_cert_i64(cb: ptr, v: i64) -> i64 {
     if cb == 0 { return 0 }
     return bytes_push_str(cb, int_to_str(v))
 }
 
-fn pk_cert_i128(cb: ptr, p: ptr) -> i64 {
+trusted fn pk_cert_i128(cb: ptr, p: ptr) -> i64 {
     if cb == 0 { return 0 }
     return bytes_push_str(cb, s1_i128_to_str(p))
 }
 
-fn pk_cert_append(cb: ptr, sub: ptr) -> i64 {
+trusted fn pk_cert_append(cb: ptr, sub: ptr) -> i64 {
     if cb == 0 || sub == 0 { return 0 }
     return bytes_push_bytes(cb, sub)
 }
@@ -1003,7 +1003,7 @@ fn pk_tok_op_name(op: i64) -> str {
     return "?"
 }
 
-fn emit_pterm_sexpr(pk: S1ProofK, b: ptr, t: ptr) -> i64 {
+trusted fn emit_pterm_sexpr(pk: S1ProofK, b: ptr, t: ptr) -> i64 {
     if b == 0 || t == 0 { return 0 }
     let k = pt1_k(t)
     if k == PT1_VAR {
@@ -1127,7 +1127,7 @@ trusted fn emit_omega_cert_sexpr(b: ptr, oc: S1OmegaCert) -> i64 {
 
 // --- Context management ---
 
-fn pk_ctx_push(pk: S1ProofK, var: i64, ty: i64, hyp: ptr, small: i64) -> i64 {
+trusted fn pk_ctx_push(pk: S1ProofK, var: i64, ty: i64, hyp: ptr, small: i64) -> i64 {
     vec_push(pk.ctx_var, var)
     vec_push(pk.ctx_ty, ty)
     vec_push(pk.ctx_hyp, hyp)
@@ -1135,11 +1135,11 @@ fn pk_ctx_push(pk: S1ProofK, var: i64, ty: i64, hyp: ptr, small: i64) -> i64 {
     return 0
 }
 
-fn pk_ctx_len(pk: S1ProofK) -> i64 {
+trusted fn pk_ctx_len(pk: S1ProofK) -> i64 {
     return vec_len(pk.ctx_var)
 }
 
-fn pk_ctx_pop(pk: S1ProofK, saved: i64) -> i64 {
+trusted fn pk_ctx_pop(pk: S1ProofK, saved: i64) -> i64 {
     while vec_len(pk.ctx_var) > saved {
         vec_pop(pk.ctx_var)
         vec_pop(pk.ctx_ty)
@@ -1151,7 +1151,7 @@ fn pk_ctx_pop(pk: S1ProofK, saved: i64) -> i64 {
 
 // --- Strict type inference for value PTerms ---
 
-fn pk_infer_term_ty(pk: S1ProofK, t: ptr) -> i64 {
+trusted fn pk_infer_term_ty(pk: S1ProofK, t: ptr) -> i64 {
     if t == 0 { return 0 }
     let k = pt1_k(t)
     if k == PT1_INT {
@@ -1273,7 +1273,7 @@ fn pk_infer_term_ty(pk: S1ProofK, t: ptr) -> i64 {
 
 // --- Proposition checking ---
 
-fn pk_check_prop(pk: S1ProofK, p: ptr, line: i64) -> bool {
+trusted fn pk_check_prop(pk: S1ProofK, p: ptr, line: i64) -> bool {
     if p == 0 {
         pk_err(pk, line, "proof_type_mismatch", "missing or invalid proposition term")
         return false
@@ -1379,7 +1379,7 @@ fn pk_check_prop(pk: S1ProofK, p: ptr, line: i64) -> bool {
 
 // --- AST expression/proposition -> kernel PTerm ---
 
-fn pk_ast_to_pterm(pk: S1ProofK, nd: i64) -> ptr {
+trusted fn pk_ast_to_pterm(pk: S1ProofK, nd: i64) -> ptr {
     if nd == 0 { return pt1_true() }
     let a = pk.ast
     let k = nd_kind(a, nd)
@@ -1558,7 +1558,7 @@ fn pk_ast_to_pterm(pk: S1ProofK, nd: i64) -> ptr {
 
 // Elaborate polymorphic numeric literals (`PT1_INT` with `ty_sym == 0`) into their exact
 // domain (`i64` vs `Int`), preserving domains across substitution, normalization, and certificates.
-fn pk_elab_domain(pk: S1ProofK, t: ptr, expected_ty: i64) -> ptr {
+trusted fn pk_elab_domain(pk: S1ProofK, t: ptr, expected_ty: i64) -> ptr {
     if t == 0 { return 0 }
     let k = pt1_k(t)
     if k == PT1_INT {
@@ -1748,7 +1748,7 @@ fn pk_elab_domain(pk: S1ProofK, t: ptr, expected_ty: i64) -> ptr {
 // Sound Pure Evaluator for Verified `total fn` Bodies + Normalization
 // =============================================================================
 
-fn pk_env_restore(env_s: ptr, env_v: ptr, saved: i64) -> i64 {
+trusted fn pk_env_restore(env_s: ptr, env_v: ptr, saved: i64) -> i64 {
     while vec_len(env_s) > saved {
         vec_pop(env_s)
         vec_pop(env_v)
@@ -1756,7 +1756,7 @@ fn pk_env_restore(env_s: ptr, env_v: ptr, saved: i64) -> i64 {
     return 0
 }
 
-fn pk_eval_body(pk: S1ProofK, nd: i64, env_s: ptr, env_v: ptr, expect_ty: i64, fuel: i64) -> ptr {
+trusted fn pk_eval_body(pk: S1ProofK, nd: i64, env_s: ptr, env_v: ptr, expect_ty: i64, fuel: i64) -> ptr {
     if nd == 0 || fuel <= 0 { return 0 }
     let a = pk.ast
     let k = nd_kind(a, nd)
@@ -2019,7 +2019,7 @@ trusted fn pk_i128_fits_i64(a: ptr) -> bool {
     return false
 }
 
-fn pk_norm(pk: S1ProofK, t: ptr, fuel: i64) -> ptr {
+trusted fn pk_norm(pk: S1ProofK, t: ptr, fuel: i64) -> ptr {
     if pk.steps >= PK_MOST_STEPS { return t }
     pk.steps = pk.steps + 1
     let r = pk_norm_plain(pk, t, fuel)
@@ -2031,12 +2031,12 @@ fn pk_norm(pk: S1ProofK, t: ptr, fuel: i64) -> ptr {
 }
 
 // Can a proof try both values of `c`? It must be a `bool` that always has one.
-fn pk_can_split(pk: S1ProofK, c: ptr) -> bool {
+trusted fn pk_can_split(pk: S1ProofK, c: ptr) -> bool {
     return pt1_is_div_free(c) && pk_infer_term_ty(pk, c) == pk.sym_bool
 }
 
 // The part of the condition `c` to decide first: `a` in `a && b`. 0 when it cannot be split.
-fn pk_split_atom(pk: S1ProofK, c: ptr) -> ptr {
+trusted fn pk_split_atom(pk: S1ProofK, c: ptr) -> ptr {
     mut t = c
     loop {
         if pt1_k(t) == PT1_NOT { t = pt1_arg(t, 0); continue }
@@ -2049,7 +2049,7 @@ fn pk_split_atom(pk: S1ProofK, c: ptr) -> ptr {
     return if pt1_k(t) != PT1_BOOL && pk_can_split(pk, t) { t } else { 0 }
 }
 
-fn pk_note_stuck(pk: S1ProofK, c: ptr) {
+trusted fn pk_note_stuck(pk: S1ProofK, c: ptr) {
     if pk.known_on && pk.stuck == 0 && c != 0 { pk.stuck = pk_split_atom(pk, c) }
 }
 
@@ -2293,15 +2293,15 @@ trusted fn pk_le_new() -> ptr {
     return e
 }
 
-fn pk_le_c(e: ptr, i: i64) -> ptr {
+trusted fn pk_le_c(e: ptr, i: i64) -> ptr {
     return e + i * 16
 }
 
-fn pk_le_const(e: ptr) -> ptr {
+trusted fn pk_le_const(e: ptr) -> ptr {
     return e + S1_LIA_MAX_VARS * 16
 }
 
-fn pk_le_is_const_expr(e: ptr) -> bool {
+trusted fn pk_le_is_const_expr(e: ptr) -> bool {
     mut i = 0
     while i < S1_LIA_MAX_VARS {
         if !s1_i128_is_zero(pk_le_c(e, i)) { return false }
@@ -2324,7 +2324,7 @@ trusted fn pk_test_get(pk: S1ProofK) -> ptr {
     return pk.test_buf
 }
 
-fn lin_atom_id(m: S1LinMap, t: ptr, ty: i64) -> i64 {
+trusted fn lin_atom_id(m: S1LinMap, t: ptr, ty: i64) -> i64 {
     let n = vec_len(m.atoms)
     mut i = 0
     while i < n {
@@ -2448,7 +2448,7 @@ trusted fn lin_make_le_row(lhs: ptr, rhs: ptr, extra_v: i64, rows: ptr, out_idx:
     return true
 }
 
-fn pt1_has_arith_op(t: ptr) -> bool {
+trusted fn pt1_has_arith_op(t: ptr) -> bool {
     if t == 0 { return false }
     if pt1_k(t) == PT1_BINOP {
         let op = pt1_op(t)
@@ -2502,7 +2502,7 @@ trusted fn pk_collect_i64_subs(pk: S1ProofK, t: ptr, out: ptr, max_n: i64, trunc
     return 0
 }
 
-fn pk_prop_uses_i64(pk: S1ProofK, p: ptr) -> bool {
+trusted fn pk_prop_uses_i64(pk: S1ProofK, p: ptr) -> bool {
     if p == 0 { return false }
     let k = pt1_k(p)
     if k == PT1_EQ || k == PT1_LE || k == PT1_LT {
@@ -2514,7 +2514,7 @@ fn pk_prop_uses_i64(pk: S1ProofK, p: ptr) -> bool {
     return false
 }
 
-fn pk_prove_i64_sub_no_overflow(pk: S1ProofK, sub: ptr, vm: S1LinMap,
+trusted fn pk_prove_i64_sub_no_overflow(pk: S1ProofK, sub: ptr, vm: S1LinMap,
 rows: ptr, n_active: i64, out_hi: S1OmegaCert, out_lo: S1OmegaCert) -> bool {
     let e = pk_le_new()
     if !extract_lin(pk, sub, vm, e) { return false }
@@ -2828,7 +2828,7 @@ out_ov_hyps: ptr, out_ov_goal: ptr) -> bool {
 // Strict `total fn` Purity, Type, Exhaustiveness & Structural Termination
 // =============================================================================
 
-fn pk_is_strict_subterm_of(pk: S1ProofK, symv: i64, target_param: i64) -> bool {
+trusted fn pk_is_strict_subterm_of(pk: S1ProofK, symv: i64, target_param: i64) -> bool {
     mut cur = symv
     mut depth = 0
     while depth < 16 {
@@ -2852,14 +2852,14 @@ fn pk_is_strict_subterm_of(pk: S1ProofK, symv: i64, target_param: i64) -> bool {
     return false
 }
 
-fn pk_nz_add(pk: S1ProofK, sm: i64) -> i64 {
+trusted fn pk_nz_add(pk: S1ProofK, sm: i64) -> i64 {
     if sm != 0 && !pk_vec_contains(pk.nz_vars, sm) {
         vec_push(pk.nz_vars, sm)
     }
     return 0
 }
 
-fn pk_nz_remove(pk: S1ProofK, sm: i64) -> i64 {
+trusted fn pk_nz_remove(pk: S1ProofK, sm: i64) -> i64 {
     let v = pk.nz_vars
     let n = vec_len(v)
     let keep = vec_new()
@@ -2878,7 +2878,7 @@ fn pk_nz_remove(pk: S1ProofK, sm: i64) -> i64 {
     return 0
 }
 
-fn pk_nz_copy(dst: ptr, src: ptr) -> i64 {
+trusted fn pk_nz_copy(dst: ptr, src: ptr) -> i64 {
     pk_vec_clear(dst)
     let n = vec_len(src)
     mut i = 0
@@ -3541,7 +3541,7 @@ trusted fn pk_exp_cmp(e1: ptr, e2: ptr) -> i64 {
     return 0
 }
 
-fn pk_poly_atom_id(atoms: ptr, t: ptr) -> i64 {
+trusted fn pk_poly_atom_id(atoms: ptr, t: ptr) -> i64 {
     let n = vec_len(atoms)
     mut i = 0
     while i < n {
@@ -3631,7 +3631,7 @@ trusted fn pk_poly_add_scaled_mono(dst: ptr, src: ptr, scale: ptr, mexp: ptr) ->
     return true
 }
 
-fn pk_poly_add_scaled(dst: ptr, src: ptr, scale: ptr) -> bool {
+trusted fn pk_poly_add_scaled(dst: ptr, src: ptr, scale: ptr) -> bool {
     let z = pk_zalloc_bytes(16)
     return pk_poly_add_scaled_mono(dst, src, scale, z)
 }
@@ -4271,7 +4271,7 @@ trusted fn emit_ast_expr_sexpr(pk: S1ProofK, b: ptr, nd: i64) -> i64 {
 // First-Order Syntactic Constructor Unifier for Indexed Family Inversion
 // =============================================================================
 
-fn pk_iu_in_list(v: ptr, s: i64) -> bool {
+trusted fn pk_iu_in_list(v: ptr, s: i64) -> bool {
     let n = vec_len(v)
     mut i = 0
     while i < n {
@@ -4281,7 +4281,7 @@ fn pk_iu_in_list(v: ptr, s: i64) -> bool {
     return false
 }
 
-fn pk_pt_is_rigid_ctor_ancestor(t: ptr, var: i64, under_ctor: i64) -> bool {
+trusted fn pk_pt_is_rigid_ctor_ancestor(t: ptr, var: i64, under_ctor: i64) -> bool {
     if t == 0 { return false }
     let k = pt1_k(t)
     if k == PT1_VAR { return under_ctor != 0 && pt1_s(t) == var }
@@ -4296,7 +4296,7 @@ fn pk_pt_is_rigid_ctor_ancestor(t: ptr, var: i64, under_ctor: i64) -> bool {
     return false
 }
 
-fn pk_iu_binder_is_ty(binders: ptr, binder_is_ty: ptr, s: i64) -> bool {
+trusted fn pk_iu_binder_is_ty(binders: ptr, binder_is_ty: ptr, s: i64) -> bool {
     if binder_is_ty == 0 { return false }
     let n = vec_len(binders)
     mut i = 0
@@ -4307,7 +4307,7 @@ fn pk_iu_binder_is_ty(binders: ptr, binder_is_ty: ptr, s: i64) -> bool {
     return false
 }
 
-fn pk_unify_one(pk: S1ProofK, a0: ptr, b0: ptr, binders: ptr, binder_is_ty: ptr, u: S1IdxUnif) -> i64 {
+trusted fn pk_unify_one(pk: S1ProofK, a0: ptr, b0: ptr, binders: ptr, binder_is_ty: ptr, u: S1IdxUnif) -> i64 {
     let sa = pk_pt_subst_all_ex(pk, a0, u.vars, u.vals, u.is_ty)
     let sb = pk_pt_subst_all_ex(pk, b0, u.vars, u.vals, u.is_ty)
     if sa == 0 || sb == 0 {
@@ -4388,7 +4388,7 @@ fn pk_unify_one(pk: S1ProofK, a0: ptr, b0: ptr, binders: ptr, binder_is_ty: ptr,
     return 1
 }
 
-fn pk_unify_indices(pk: S1ProofK, lhs: ptr, rhs: ptr, nidx: i64,
+trusted fn pk_unify_indices(pk: S1ProofK, lhs: ptr, rhs: ptr, nidx: i64,
 binders: ptr, binder_is_ty: ptr, u: S1IdxUnif) -> i64 {
     pk_vec_clear(u.vars)
     pk_vec_clear(u.vals)
@@ -4461,7 +4461,7 @@ binders: ptr, binder_is_ty: ptr, u: S1IdxUnif) -> i64 {
 // Kernel-Checked `simp` and `grind` Decision Tactics
 // =============================================================================
 
-fn pk_try_simp_close(pk: S1ProofK, goal0: ptr, cb: ptr) -> bool {
+trusted fn pk_try_simp_close(pk: S1ProofK, goal0: ptr, cb: ptr) -> bool {
     let goal = pk_norm(pk, goal0, 64)
     if pt1_k(goal) == PT1_TRUE {
         if cb != 0 { pk_cert_put(cb, "(REFL)") }
@@ -4494,7 +4494,7 @@ fn pk_try_simp_close(pk: S1ProofK, goal0: ptr, cb: ptr) -> bool {
     return false
 }
 
-fn pk_prop_well_typed_silent(pk: S1ProofK, p: ptr) -> bool {
+trusted fn pk_prop_well_typed_silent(pk: S1ProofK, p: ptr) -> bool {
     let save_td = pk.trial_diag
     let save_te = pk.trial_error
     pk.trial_diag = 1
@@ -4505,7 +4505,7 @@ fn pk_prop_well_typed_silent(pk: S1ProofK, p: ptr) -> bool {
     return ok
 }
 
-fn pk_try_simp(pk: S1ProofK, goal0: ptr, lemma_nds: ptr, n_lemmas: i64,
+trusted fn pk_try_simp(pk: S1ProofK, goal0: ptr, lemma_nds: ptr, n_lemmas: i64,
 cb: ptr, depth: i64) -> bool {
     let goal = pk_norm(pk, goal0, 64)
     if pk_try_simp_close(pk, goal, cb) { return true }
@@ -4572,7 +4572,7 @@ cb: ptr, depth: i64) -> bool {
     return false
 }
 
-fn pk_is_absurd_hyp(pk: S1ProofK, h0: ptr) -> bool {
+trusted fn pk_is_absurd_hyp(pk: S1ProofK, h0: ptr) -> bool {
     if h0 == 0 { return false }
     let h = pk_norm(pk, h0, 32)
     let k = pt1_k(h)
@@ -4596,7 +4596,7 @@ fn pk_is_absurd_hyp(pk: S1ProofK, h0: ptr) -> bool {
 }
 
 // A name that means nothing else here
-fn pk_fresh_name(pk: S1ProofK, goal: ptr, prefix: str) -> i64 {
+trusted fn pk_fresh_name(pk: S1ProofK, goal: ptr, prefix: str) -> i64 {
     loop {
         pk.alpha_seq = pk.alpha_seq + 1
         let vn = s1_intern(pk.ast.pool, str_concat(prefix, int_to_str(pk.alpha_seq)))
@@ -4607,7 +4607,7 @@ fn pk_fresh_name(pk: S1ProofK, goal: ptr, prefix: str) -> i64 {
 // --- Case splits on a condition ---
 
 // What the condition `c` says when it is true (`value` 1) or false (0), in the form that `omega` reads: `not (a < b)` is `b <= a`.
-fn pk_cond_prop(pk: S1ProofK, c: ptr, value: i64) -> ptr {
+trusted fn pk_cond_prop(pk: S1ProofK, c: ptr, value: i64) -> ptr {
     if pt1_k(c) == PT1_BINOP {
         let a = pt1_arg(c, 0)
         let b = pt1_arg(c, 1)
@@ -4628,7 +4628,7 @@ fn pk_cond_prop(pk: S1ProofK, c: ptr, value: i64) -> ptr {
 
 // Opens the case where `c` has this value: the goal and all hypotheses are evaluated with it, and it becomes a hypothesis itself.
 // Returns the new goal. `hyps` receives the old hypotheses for `pk_case_close`.
-fn pk_case_open(pk: S1ProofK, c: ptr, value: i64, goal: ptr, name: i64, hyps: ptr) -> ptr {
+trusted fn pk_case_open(pk: S1ProofK, c: ptr, value: i64, goal: ptr, name: i64, hyps: ptr) -> ptr {
     vec_push(pk.known_t, c)
     vec_push(pk.known_v, value)
     pk.known_on = true
@@ -4643,14 +4643,14 @@ fn pk_case_open(pk: S1ProofK, c: ptr, value: i64, goal: ptr, name: i64, hyps: pt
     return ng
 }
 
-fn pk_case_close(pk: S1ProofK, hyps: ptr) {
+trusted fn pk_case_close(pk: S1ProofK, hyps: ptr) {
     pk_ctx_pop(pk, vec_len(hyps))
     for i in 0..vec_len(hyps) { vec_set(pk.ctx_hyp, i, vec_get(hyps, i)) }
     pk_vec_truncate(pk.known_t, vec_len(pk.known_t) - 1)
     pk_vec_truncate(pk.known_v, vec_len(pk.known_v) - 1)
 }
 
-fn pk_cert_split(pk: S1ProofK, cb: ptr, c: ptr, name: i64, yes: ptr, no: ptr) {
+trusted fn pk_cert_split(pk: S1ProofK, cb: ptr, c: ptr, name: i64, yes: ptr, no: ptr) {
     if cb == 0 { return }
     pk_cert_put(cb, "(SPLIT ")
     emit_pterm_sexpr(pk, cb, c)
@@ -4664,7 +4664,7 @@ fn pk_cert_split(pk: S1ProofK, cb: ptr, c: ptr, name: i64, yes: ptr, no: ptr) {
 }
 
 // `Eq(a < b && c, true)` has the condition `a < b` to split on
-fn pk_note_bools(pk: S1ProofK, p: ptr) {
+trusted fn pk_note_bools(pk: S1ProofK, p: ptr) {
     if pt1_k(p) != PT1_EQ { return }
     for i in 0..2 {
         let side = pt1_arg(p, i)
@@ -4676,7 +4676,7 @@ fn pk_note_bools(pk: S1ProofK, p: ptr) {
 }
 
 // The first condition that keeps a `total fn` in the goal or in a hypothesis from being evaluated, or 0
-fn pk_find_split(pk: S1ProofK, goal: ptr) -> ptr {
+trusted fn pk_find_split(pk: S1ProofK, goal: ptr) -> ptr {
     pk.stuck = 0
     pk.known_on = true
     pk_note_bools(pk, pk_norm(pk, goal, 64))
@@ -4693,7 +4693,7 @@ const PK_DEEPEST_SPLIT = 32
 const PK_MOST_SPLITS = 1000 // in one `grind`
 const PK_MOST_STEPS = 5000000 // in one proof; the longest one in this repository needs 12,400
 
-fn pk_grind_split(pk: S1ProofK, goal: ptr, line: i64, cb: ptr, depth: i64, splits: i64) -> bool {
+trusted fn pk_grind_split(pk: S1ProofK, goal: ptr, line: i64, cb: ptr, depth: i64, splits: i64) -> bool {
     if splits == 0 || pk.splits_left == 0 || pk_ctx_len(pk) >= 256 { return false }
     pk.splits_left -= 1
     let c = pk_find_split(pk, goal)
@@ -4712,7 +4712,7 @@ fn pk_grind_split(pk: S1ProofK, goal: ptr, line: i64, cb: ptr, depth: i64, split
     return true
 }
 
-fn pk_ctx_has_hyp(pk: S1ProofK, p: ptr) -> bool {
+trusted fn pk_ctx_has_hyp(pk: S1ProofK, p: ptr) -> bool {
     for i in 0..pk_ctx_len(pk) {
         let h = vec_get(pk.ctx_hyp, i)
         if h != 0 && pk_pt_alpha_eq(pk, h, p) { return true }
@@ -4721,7 +4721,7 @@ fn pk_ctx_has_hyp(pk: S1ProofK, p: ptr) -> bool {
 }
 
 // Two numbers that differ: one of them is less. `omega` cannot use `a != b`, but it can use `a < b`.
-fn pk_grind_unequal(pk: S1ProofK, goal: ptr, line: i64, cb: ptr, depth: i64, splits: i64) -> bool {
+trusted fn pk_grind_unequal(pk: S1ProofK, goal: ptr, line: i64, cb: ptr, depth: i64, splits: i64) -> bool {
     for i in 0..pk_ctx_len(pk) {
         let h = vec_get(pk.ctx_hyp, i)
         let var = vec_get(pk.ctx_var, i)
@@ -4760,9 +4760,9 @@ fn pk_grind_unequal(pk: S1ProofK, goal: ptr, line: i64, cb: ptr, depth: i64, spl
 // What an `if` in a proof does: the proof `proof`, or when `cond` is not 0, one of two more such steps
 struct S1Case { cond: ptr, yes: ptr, no: ptr, proof: i64 }
 
-fn pk_case(cond: ptr, yes: ptr, no: ptr) -> S1Case = S1Case { cond, yes, no, proof: 0 }
+trusted fn pk_case(cond: ptr, yes: ptr, no: ptr) -> S1Case = S1Case { cond, yes, no, proof: 0 }
 
-fn pk_prove_case(pk: S1ProofK, step: S1Case, goal: ptr, cb: ptr, ln: i64) -> bool {
+trusted fn pk_prove_case(pk: S1ProofK, step: S1Case, goal: ptr, cb: ptr, ln: i64) -> bool {
     let c = step.cond
     if c == 0 { return pk_check_proof(pk, step.proof, goal, cb) }
     if pt1_k(c) == PT1_NOT { return pk_prove_case(pk, pk_case(pt1_arg(c, 0), step.no, step.yes), goal, cb, ln) }
@@ -4950,7 +4950,7 @@ trusted fn pk_try_grind(pk: S1ProofK, goal0: ptr, line: i64, cb: ptr, depth: i64
 // Proof Term Inference
 // =============================================================================
 
-fn pk_infer_proof(pk: S1ProofK, nd: i64, cb: ptr) -> ptr {
+trusted fn pk_infer_proof(pk: S1ProofK, nd: i64, cb: ptr) -> ptr {
     if nd == 0 { return 0 }
     let a = pk.ast
     let k = nd_kind(a, nd)
@@ -5431,7 +5431,7 @@ fn pk_infer_proof(pk: S1ProofK, nd: i64, cb: ptr) -> ptr {
 // Indexed Family Dependent Inversion (`IMATCH`) and Plain Inductive Match
 // =============================================================================
 
-fn pk_check_imatch(pk: S1ProofK, nd: i64, goal: ptr, scrut_sym: i64, sh: ptr, cb: ptr) -> bool {
+trusted fn pk_check_imatch(pk: S1ProofK, nd: i64, goal: ptr, scrut_sym: i64, sh: ptr, cb: ptr) -> bool {
     let a = pk.ast
     mut fam: S1Ind = 0
     if sh != 0 && pt1_k(sh) == PT1_FAM {
@@ -5750,7 +5750,7 @@ fn pk_check_imatch(pk: S1ProofK, nd: i64, goal: ptr, scrut_sym: i64, sh: ptr, cb
     return true
 }
 
-fn pk_check_plain_match(pk: S1ProofK, nd: i64, goal: ptr, scrut_ty: i64,
+trusted fn pk_check_plain_match(pk: S1ProofK, nd: i64, goal: ptr, scrut_ty: i64,
 scrut_sym: i64, cb: ptr) -> bool {
     let a = pk.ast
     let ind = if pk_ctx_is_ty_var(pk, scrut_ty) { 0 } else { pk_find_ind(pk, scrut_ty) }
@@ -7346,10 +7346,8 @@ pub trusted fn s1_proof_run_ex(ast: S1Ast, items: ptr, strict: i64, out_stats: p
 
     if do_cert != 0 && ast.had_err == 0 {
         pk_cert_put(cert, "END\n")
-        let w = write_file(cert_path, cert)
-        if w != bytes_len(cert) {
-            s1_err(ast, 1, "cert_io", "failed to write proof certificate file")
-        }
+        let done = write_file(cert_path, cert)
+        if done is_a FileError { s1_err(ast, 1, "cert_io", done.message()) }
     }
     if out_stats != 0 {
         store64(out_stats, 0, pk.checked)
@@ -7359,6 +7357,6 @@ pub trusted fn s1_proof_run_ex(ast: S1Ast, items: ptr, strict: i64, out_stats: p
     return if ast.had_err == 0 { 1 } else { 0 }
 }
 
-pub fn s1_proof_run(ast: S1Ast, items: ptr, strict: i64, out_stats: ptr) -> i64 {
+pub trusted fn s1_proof_run(ast: S1Ast, items: ptr, strict: i64, out_stats: ptr) -> i64 {
     return s1_proof_run_ex(ast, items, strict, out_stats, "")
 }

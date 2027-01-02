@@ -43,7 +43,7 @@ trusted fn byte_at(p: ptr, at: i64) -> i64 = #load8(p, at)
 trusted fn digit_at(p: ptr, at: i64) -> i64 = #load8(p, at) - 48
 
 /// How many bytes the code takes that starts at `at`, 1 for a byte that is no UTF-8
-fn code_size(p: ptr, at: i64, n: i64) -> i64 {
+trusted fn code_size(p: ptr, at: i64, n: i64) -> i64 {
     let a = byte_at(p, at)
     if a < 0xC2 || a > 0xF4 { return 1 }
     let size = if a < 0xE0 { 2 } else if a < 0xF0 { 3 } else { 4 }
@@ -55,7 +55,7 @@ fn code_size(p: ptr, at: i64, n: i64) -> i64 {
     return size
 }
 
-fn code_at(p: ptr, at: i64, size: i64) -> i64 {
+trusted fn code_at(p: ptr, at: i64, size: i64) -> i64 {
     let a = byte_at(p, at)
     if size == 1 { return if a < 0x80 { a } else { UNKNOWN } }
     mut code = a & (0x7F >> size)
@@ -63,7 +63,7 @@ fn code_at(p: ptr, at: i64, size: i64) -> i64 {
     return code
 }
 
-fn kind_of(code: i64) -> i64 {
+trusted fn kind_of(code: i64) -> i64 {
     if code >= 0x20 && code < 0x7F { return 0 }
     let p: ptr = KINDS
     mut low = 0
@@ -81,7 +81,7 @@ fn kind_of(code: i64) -> i64 {
 fn is_closed(code: i64) -> bool = (code - 0xAC00) % 28 != 0
 
 /// The end of the character that starts at `from`
-fn char_end(p: ptr, from: i64, n: i64) -> i64 {
+trusted fn char_end(p: ptr, from: i64, n: i64) -> i64 {
     let a = byte_at(p, from)
     if a >= 0x20 && a < 0x7F && (from + 1 == n || byte_at(p, from + 1) < 0x80) { return from + 1 }
     mut at = from + code_size(p, from, n)
@@ -116,7 +116,7 @@ fn char_end(p: ptr, from: i64, n: i64) -> i64 {
 }
 
 /// Is the character from `from` to `end` an emoji?
-fn is_picture(p: ptr, from: i64, end: i64) -> bool {
+trusted fn is_picture(p: ptr, from: i64, end: i64) -> bool {
     mut size = code_size(p, from, end)
     let kind = kind_of(code_at(p, from, size))
     if (kind & JOINING) == FLAG { return from + size < end }
@@ -135,7 +135,7 @@ fn is_picture(p: ptr, from: i64, end: i64) -> bool {
 impl str {
     /// The characters as readers see them, each as a text. An emoji with a skin tone, a flag, and a letter with accents are
     /// one character each.
-    pub fn chars(self) -> Vec<str> {
+    pub trusted fn chars(self) -> Vec<str> {
         let n = self.len()
         let out: Vec<str> = []
         mut at = 0
@@ -148,7 +148,7 @@ impl str {
     }
 
     /// How many characters a reader sees. `len()` counts bytes.
-    pub fn count_chars(self) -> i64 {
+    pub trusted fn count_chars(self) -> i64 {
         let n = self.len()
         mut at = 0
         mut count = 0
@@ -157,7 +157,7 @@ impl str {
     }
 
     /// The first `most` characters. Cutting with `text[..n]` can leave a part of a character.
-    pub fn first_chars(self, most: i64) -> str {
+    pub trusted fn first_chars(self, most: i64) -> str {
         let n = self.len()
         mut at = 0
         for _ in 0..most { if at < n { at = char_end(self, at, n) } }
@@ -165,7 +165,7 @@ impl str {
     }
 
     /// The numbers that Unicode gives to the parts of the text. A byte that is no UTF-8 becomes 0xFFFD.
-    pub fn codes(self) -> Vec<i64> {
+    pub trusted fn codes(self) -> Vec<i64> {
         let n = self.len()
         let out: Vec<i64> = []
         mut at = 0
@@ -178,13 +178,13 @@ impl str {
     }
 
     /// Is this one emoji, such as `"🚀"`, `"👍🏽"`, or `"🇷🇴"`?
-    pub fn is_emoji(self) -> bool {
+    pub trusted fn is_emoji(self) -> bool {
         let n = self.len()
         return n > 0 && char_end(self, 0, n) == n && is_picture(self, 0, n)
     }
 
     /// Columns that the text takes in a terminal: 2 for an emoji or a letter of Chinese, Japanese, and Korean
-    pub fn columns(self) -> i64 {
+    pub trusted fn columns(self) -> i64 {
         let n = self.len()
         mut at = 0
         mut sum = 0

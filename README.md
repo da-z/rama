@@ -75,7 +75,7 @@ fn main() { println(f"{factorial(10)}") }
 
 1. **Small, uniform core.** Rama keeps syntax noise low with one canonical formatter (`rama fmt`), inferred local types, slices (`a[lo..hi]`), parallel assignment (`a, b = b, a`), tuples, `?` error propagation, inline lambdas, and a small reusable standard library (`len()`, `str`, `Vec<u8>`, `Vec`, `Map`).
 2. **Formal correctness in proofs.** Inductive types, indexed families, `total fn`, and `proof` declarations live beside production code and erase to zero bytes at compile time. The proof kernel provides structural induction, `refl`, `omega` (128-bit LIA with overflow checks), `ring`, 64-bit `bv_decide`, `simp`, and `grind`, exporting `.ramacert` certificates replayed by the independent checker in [tools/rama_core.rama](tools/rama_core.rama).
-3. **Memory safety and effects without a GC.** Safety combines linear ownership (`own` and `move`), non-aliasing `mut` borrows, O(1) data-stack `region` arenas, `@safe` and `trusted fn` boundaries, `@checkfree` bounds-check elimination, and static capability services (`proto`, `needs`, `with`).
+3. **Memory safety and effects without a GC.** Outside of a `trusted fn`, a program cannot reach memory that does not belong to it: raw pointers and C calls stay in `trusted fn`, tasks receive deep copies of values, `Mutex<T>` owns its data, and indexes and small integers are checked. This combines with linear ownership (`own` and `move`), non-aliasing `mut` borrows, O(1) data-stack `region` arenas, `@checkfree` bounds-check elimination, and static capability services (`proto`, `needs`, `with`).
 4. **Versioned extensions.** They are written in Rama and apply per file. Domain tools such as `sql!`, `html!`, `xml!`, `json!`, and `flow!` live outside the core in `ext/<name>/<ver>/ext.rama`. Each extension is verified with zero axioms and zero holes before AST merge, and two files in one binary can pin different major versions (`@1.0.0` alongside `@2.0.0`).
 5. **Direct native compilation and self-hosting.** The compiler writes machine code itself, without LLVM. Linux on x86-64 is the only complete target today. ARM64 and RISC-V on Linux compile integer code, loops, and system calls, WebAssembly compiles straight-line integer code, and GPU kernels compile to SPIR-V and PTX. macOS, the BSDs, and Windows are planned. The self-hosted compiler (`stage1/rama`) compiles itself to a bit-identical 3-stage fixed point (`ramac2 == ramac3`) with zero libc dependency.
 
@@ -133,7 +133,7 @@ python3 tests/run_tests.py
 | --- | --- |
 | `stage0/` | Small C compiler that only builds `stage1/` |
 | `stage1/` | Self-hosted pure-Rama compiler, formatter, profiler, LSP, and `rama doc` |
-| `std/` | Zero-libc standard library (`prelude`, `sys`, `encoding`, `math`, `linalg`, `df`, `sync`, `stm`, `pds`, `gpu`, `cli`, `clock`) |
+| `std/` | Zero-libc standard library (`prelude`, `os/system`, `sys`, `process`, `encoding`, `math`, `linalg`, `df`, `sync`, `stm`, `pds`, `gpu`, `cli`, `clock`) |
 | `ext/` | Versioned pure-Rama extensions (`flow`, `sql`, `html`, `xml`, `json`, `atelier`, `clj`, `ml`, `quantum`, `accel`) |
 | `spec/`, `spec-self/` | Literate specification, canonical proofs, AnTT spec, and 109-theorem QTT metatheory |
 | `tools/` | Independent `rama_core.rama` certificate rechecker, `spec_fuzz.rama` mutation auditor, and `syntax_gen.rama` editor generator |
@@ -143,7 +143,7 @@ python3 tests/run_tests.py
 
 ## Current limitations
 
-Non-proof frontend type checking is being upgraded to full bidirectional structural checking. Standalone proofs inside extensions verify inductive models of their invariants rather than equivalence against imperative byte-level parsers. Contracts (`requires` and `ensures`) are enforced at runtime with exit codes 101 and 102 while static contract elision expands. Native self-hosting currently targets x86-64 Linux; ARM64 and RISC-V 64 backends compile ahead of time.
+Memory safety outside of `trusted fn` is tested with about 200 attack programs and about 10,000 generated random programs, not formally proved or reviewed by outside auditors yet, and heap data is freed only when its thread ends. Non-proof frontend type checking is being upgraded to full bidirectional structural checking. Standalone proofs inside extensions verify inductive models of their invariants rather than equivalence against imperative byte-level parsers. Contracts (`requires` and `ensures`) are enforced at runtime with exit codes 101 and 102 while static contract elision expands. Native self-hosting currently targets x86-64 Linux; ARM64 and RISC-V 64 backends compile ahead of time.
 
 ## License
 

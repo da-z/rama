@@ -156,8 +156,7 @@ pub trusted fn forge_publish(store_dir: str, pkg_name: str, ver: str, src_bytes:
     }
     let blob_path = f"{store_dir}/{dig}.rama"
     let tmp_path = f"{store_dir}/{dig}.tmp.{getpid()}"
-    let nw = write_file(tmp_path, src_bytes)
-    if nw != bytes_len(src_bytes) {
+    write_file(tmp_path, src_bytes) else {
         remove_file(tmp_path)
         return ""
     }
@@ -179,7 +178,7 @@ pub fn forge_fetch_verified(store_dir: str, sha256_hex: str) -> ForgeBlob {
     let sz = file_size(blob_path)
     if sz <= 0 || sz > FORGE_MAX_BLOB_BYTES { return forge_blob_err() }
     let blob = web.read_static(store_dir, rel, FORGE_MAX_BLOB_BYTES)
-    if blob == 0 || bytes_len(blob) == 0 { return forge_blob_err() }
+    if blob is_a web.NotServed || bytes_len(blob) == 0 { return forge_blob_err() }
     let got = forge_sha256_hex(blob)
     if !str_eq(got, sha256_hex) { return forge_blob_err() }
     return ForgeBlob { ok: true, data: blob }
@@ -306,7 +305,7 @@ pkg_count: i64
     } else {
         for i in 0..t_count {
             let title = tickets[i]
-            let sc = if ticket_statuses != 0 && i < ticket_statuses.len() { ticket_statuses[i] } else { FORGE_TICKET_OPEN }
+            let sc = if i < ticket_statuses.len() { ticket_statuses[i] } else { FORGE_TICKET_OPEN }
             let lbl = forge_status_label(sc)
             let cls = forge_status_chip_class(sc)
             let id_s = f"#{i + 1}"
@@ -607,7 +606,7 @@ fn forge_find_http_body_offset(wire: Vec<u8>) -> i64 {
     let n = bytes_len(wire)
     mut i = 0
     while i + 3 < n {
-        if bytes_get(wire, i) == '\r' && bytes_get(wire, i + 1) == '\n' && bytes_get(wire, i + 2) == '\r' && bytes_get(wire, i + 3) == '\n' {
+        if wire[i] == '\r' && wire[i + 1] == '\n' && wire[i + 2] == '\r' && wire[i + 3] == '\n' {
             return i + 4
         }
         i += 1
@@ -651,7 +650,7 @@ fn forge_test_binary_blob(st: ForgeState, sdir: str) -> str {
     assert(bin_res.ok)
     assert_eq(bytes_len(bin_res.data), 9)
     for i in 0..9 {
-        assert_eq(bytes_get(bin_res.data, i), bytes_get(bin_src, i))
+        assert_eq(bin_res.data[i], bin_src[i])
     }
 
     let r_bin_wire = forge_dispatch_local_bytes(f"GET /pkg/{bin_dig} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
@@ -664,7 +663,7 @@ fn forge_test_binary_blob(st: ForgeState, sdir: str) -> str {
     assert(r_bin_hdrs.contains(f"X-Content-SHA256: {bin_dig}"))
     assert_eq(bytes_len(r_bin_wire) - hdr_end, 9)
     for i in 0..9 {
-        assert_eq(bytes_get(r_bin_wire, hdr_end + i), bytes_get(bin_src, i))
+        assert_eq(r_bin_wire[hdr_end + i], bin_src[i])
     }
     return bin_dig
 }
@@ -726,7 +725,7 @@ trusted fn forge_self_test() -> i64 {
     // 1. Seed ForgeState, publish std/linalg.rama via st.publish_pkg, and verify exact fetch
     let st = forge_seed_state(sdir)
     let orig_bytes = read_file("std/linalg.rama")
-    assert(orig_bytes != 0 && bytes_len(orig_bytes) > 0)
+    if orig_bytes is_a FileError || orig_bytes.len() == 0 { println("cannot read std/linalg.rama"); return 1 }
     let orig_text = bytes_to_str(orig_bytes)
     let dig = st.publish_pkg("std/linalg.rama", "0.52.0", orig_bytes)
     assert(forge_hash_len_ok(str_len(dig)))
@@ -767,7 +766,7 @@ trusted fn forge_self_test() -> i64 {
 
     // 4. Tamper test: overwrite stored blob on disk -> fetch and HTTP CDN MUST reject!
     let blob_path = f"{sdir}/{dig}.rama"
-    write_file(blob_path, str_to_bytes("// tampered package payload\n"))
+    write_file(blob_path, str_to_bytes("// tampered package payload\n")) else { return 1 }
     let tampered = forge_fetch_verified(sdir, dig)
     assert(!tampered.ok)
 
@@ -802,15 +801,16 @@ fn main(args: Vec<str>) -> i64 {
     }
     if args.len() >= 2 && args[0] == "--dump-html" {
         let st = forge_seed_state("/tmp/rama_forge_preview")
-        if file_exists("std/linalg.rama") {
-            let b = read_file("std/linalg.rama")
+        let b = read_file("std/linalg.rama")
+        if b is_not_a FileError {
             st.pkg_names.push("std/linalg.rama"); st.pkg_vers.push("0.58.0"); st.pkg_hashes.push(forge_sha256_hex(b))
         }
-        if file_exists("std/stm.rama") {
-            let b2 = read_file("std/stm.rama")
+        let b2 = read_file("std/stm.rama")
+        if b2 is_not_a FileError {
             st.pkg_names.push("std/stm.rama"); st.pkg_vers.push("0.58.0"); st.pkg_hashes.push(forge_sha256_hex(b2))
         }
-        write_file(args[1], str_to_bytes(forge_render_state(st)))
+        let done = write_file(args[1], str_to_bytes(forge_render_state(st)))
+        if done is_a FileError { eprintln(done.message()); return 1 }
         return 0
     }
     mut port = FORGE_DEFAULT_PORT

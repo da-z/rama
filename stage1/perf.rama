@@ -371,7 +371,7 @@ impl Run {
     }
 
     /// The state of the trace for a report before the end
-    pub fn so_far(self) {
+    pub trusted fn so_far(self) {
         let t = self.trace
         t.end = clock_ns()
         t.status = 0
@@ -418,7 +418,7 @@ struct Words {
 
 impl Words {
     trusted fn get(self, i: i64) -> i64 = if i >= 0 && i < self.n { #load64(self.at, i * 8) } else { 0 }
-    fn part(self, from: i64, n: i64) -> Words = Words { at: self.at + from * 8, n: max(0, min(n, self.n - from)) }
+    trusted fn part(self, from: i64, n: i64) -> Words = Words { at: self.at + from * 8, n: max(0, min(n, self.n - from)) }
 }
 
 /// Takes all records out of the buffer of one processor
@@ -441,7 +441,7 @@ trusted fn perf_drain(t: Trace, ring: Ring) {
     #store64(ring.at, 1032, tail)
 }
 
-fn perf_record(t: Trace, r: Words, ids: Vec<i64>) {
+trusted fn perf_record(t: Trace, r: Words, ids: Vec<i64>) {
     let n = r.n
     match r.get(0) & 0xFFFFFFFF {
         9 => perf_sample(t, r, ids)

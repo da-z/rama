@@ -73,7 +73,7 @@ fn s1_is_builtin_name(name: str) -> bool {
 }
 
 // Adds what takes memory in `nd` to `found`, and the functions that it calls to `steps`.
-fn s1_noheap_walk(s: S1Sema, nd: i64, at: i64, steps: Vec<Step>, found: Vec<Taken>) {
+trusted fn s1_noheap_walk(s: S1Sema, nd: i64, at: i64, steps: Vec<Step>, found: Vec<Taken>) {
     if nd == 0 || found.len() > 0 { return }
     let a = s.ast
     let k = nd_kind(a, nd)
@@ -99,6 +99,9 @@ fn s1_noheap_walk(s: S1Sema, nd: i64, at: i64, steps: Vec<Step>, found: Vec<Take
             let written = (nd_flags(a, nd) & CALL1_FLAG_INTRINSIC) != 0
             found.push(Taken { what: if written { "`#alloc`" } else { "a new group, or a value of several types" }, line: ln })
             return
+        }
+        else if name == "fn_call1" && nd_klen(a, nd) > 0 && nd_kind(a, nd_kid(a, nd, 0)) == ND1_IDENT {
+            found.push(Taken { what: f"a call of `{s1_sym_str(a.pool, nd_sym(a, nd_kid(a, nd, 0)))}`, and it is not known here which function that is", line: ln })
         }
         else if name == "rt_spawn" { found.push(Taken { what: "the start of a thread", line: ln }); return }
         else if s1_variant_ty(s, sm) != 0 { found.push(Taken { what: f"a new `{name}`", line: ln }); return }

@@ -524,7 +524,7 @@ fn vs_method(v: S1Simd, nd: i64, want: i64) -> i64 {
 }
 
 // A @simd fn that returns a vector has no code of its own. It is expanded where it is called.
-fn vs_find_fn(v: S1Simd, sm: i64) -> i64 {
+trusted fn vs_find_fn(v: S1Simd, sm: i64) -> i64 {
     let id = cg1_find_fn(v.g, sm)
     if id < 0 { return 0 }
     let fnd = vec_get(v.g.fn_nodes, id)
@@ -899,7 +899,7 @@ fn vs_allocate(v: S1Simd, fnd: i64) {
 }
 
 // ModRM, SIB, and displacement. `unit` is the size that an EVEX 8-bit displacement counts in.
-fn vs_mem_bytes(cb: ptr, field: i64, base: i64, index: i64, scale: i64, disp: i64, unit: i64) {
+trusted fn vs_mem_bytes(cb: ptr, field: i64, base: i64, index: i64, scale: i64, disp: i64, unit: i64) {
     let short = disp % unit == 0 && x1_is_i8(disp / unit)
     let mode = if disp == 0 && (base & 7) != R_RBP { 0 } else if short { 64 } else { 128 }
     if index >= 0 || (base & 7) == R_RSP {
@@ -915,7 +915,7 @@ fn vs_mem_bytes(cb: ptr, field: i64, base: i64, index: i64, scale: i64, disp: i6
 // EVEX stores most register bits inverted.
 fn vs_inv(bit: i64) -> i64 = (bit ^ 1) & 1
 
-fn vs_emit_evex(cb: ptr, aux: i64, field: i64, vvvv: i64, rm: i64, base: i64, index: i64, scale: i64, disp: i64, imm: i64) {
+trusted fn vs_emit_evex(cb: ptr, aux: i64, field: i64, vvvv: i64, rm: i64, base: i64, index: i64, scale: i64, disp: i64, imm: i64) {
     let is_mem = base >= 0
     let b = if is_mem { base } else { rm }
     let x4 = if is_mem { if index >= 8 { 1 } else { 0 } } else { (rm >> 4) & 1 }
@@ -929,12 +929,12 @@ fn vs_emit_evex(cb: ptr, aux: i64, field: i64, vvvv: i64, rm: i64, base: i64, in
     if (aux & VE_IMM) != 0 { e1(cb, imm & 255) }
 }
 
-fn vs_rex_mem(cb: ptr, wide: i64, field: i64, base: i64, index: i64) {
+trusted fn vs_rex_mem(cb: ptr, wide: i64, field: i64, base: i64, index: i64) {
     let r = 64 | (wide << 3) | ((field >> 3) << 2) | ((if index >= 8 { 1 } else { 0 }) << 1) | (base >> 3)
     if r != 64 || wide != 0 { e1(cb, r) }
 }
 
-fn vs_emit_alu(cb: ptr, op: i64, d: i64, a: i64, b: i64) {
+trusted fn vs_emit_alu(cb: ptr, op: i64, d: i64, a: i64, b: i64) {
     // d = a <op> b, where d may be either operand; rax is free
     if op == 1 {
         x1_mov_rr(cb, R_RAX, a); x1_sub_rr(cb, R_RAX, b); x1_mov_rr(cb, d, R_RAX)
@@ -954,7 +954,7 @@ fn vs_phys(v: S1Simd, field: i64) -> i64 {
     return if r < 0 { r } else { v.reg[r] }
 }
 
-fn vs_generate(v: S1Simd) {
+trusted fn vs_generate(v: S1Simd) {
     let cb = v.g.code
     let saved: Vec<i64> = []
     mut uses_vec = false
@@ -1046,7 +1046,7 @@ fn vs_generate(v: S1Simd) {
     for i in 0..fix_pos.len() { patch_rel(cb, fix_pos[i], at[fix_lbl[i]]) }
 }
 
-fn vs_epilogue(cb: ptr, saved: Vec<i64>, uses_vec: bool) {
+trusted fn vs_epilogue(cb: ptr, saved: Vec<i64>, uses_vec: bool) {
     if uses_vec { e3(cb, 0xC5, 0xF8, 0x77) } // vzeroupper
     mut i = saved.len() - 1
     while i >= 0 { x1_pop(cb, saved[i]); i -= 1 }
@@ -1065,7 +1065,7 @@ fn vs_returns(a: S1Ast, nd: i64) -> bool {
     }
 }
 
-pub fn cg1_emit_simd_fn(g: S1Cg, fnd: i64) {
+pub trusted fn cg1_emit_simd_fn(g: S1Cg, fnd: i64) {
     let a = g.ast
     let v = S1Simd {
         g,

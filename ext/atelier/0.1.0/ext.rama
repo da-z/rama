@@ -326,7 +326,7 @@ pub fn at2_style_attrs(c: At2Canvas) -> str {
     return bytes_to_str(b)
 }
 
-pub fn at2_new() -> At2Canvas {
+pub trusted fn at2_new() -> At2Canvas {
     return At2Canvas {
         width: 800,
         height: 600,
@@ -350,19 +350,19 @@ pub fn at2_new() -> At2Canvas {
     }
 }
 
-pub fn at2_size(c: At2Canvas, w: i64, h: i64) -> i64 {
+pub trusted fn at2_size(c: At2Canvas, w: i64, h: i64) -> i64 {
     c.width = w
     c.height = h
     return 0
 }
 
-pub fn at2_backdrop(c: At2Canvas, col: str) -> i64 {
+pub trusted fn at2_backdrop(c: At2Canvas, col: str) -> i64 {
     if col == "none" || str_len(col) == 0 { return 0 }
     bytes_push_str(c.body, f"  <rect width=\"{c.width}\" height=\"{c.height}\" fill=\"{col}\"/>\n")
     return 0
 }
 
-pub fn at2_paper(c: At2Canvas, top_col: str, bot_col: str) -> i64 {
+pub trusted fn at2_paper(c: At2Canvas, top_col: str, bot_col: str) -> i64 {
     bytes_push_str(c.defs, "    <linearGradient id=\"at2-paper\" x1=\"0%\" y1=\"0%\" x2=\"100%\" y2=\"100%\">\n")
     bytes_push_str(c.defs, f"      <stop offset=\"0%\" stop-color=\"{top_col}\"/>\n")
     bytes_push_str(c.defs, f"      <stop offset=\"100%\" stop-color=\"{bot_col}\"/>\n")
@@ -377,7 +377,7 @@ pub fn at2_paper(c: At2Canvas, top_col: str, bot_col: str) -> i64 {
     return 0
 }
 
-pub fn at2_push(c: At2Canvas) -> i64 {
+pub trusted fn at2_push(c: At2Canvas) -> i64 {
     vec_push(c.stack, c.tx)
     vec_push(c.stack, c.ty)
     vec_push(c.stack, c.rot_mdeg)
@@ -385,7 +385,7 @@ pub fn at2_push(c: At2Canvas) -> i64 {
     return 0
 }
 
-pub fn at2_pop(c: At2Canvas) -> i64 {
+pub trusted fn at2_pop(c: At2Canvas) -> i64 {
     if vec_len(c.stack) < 4 { return 0 }
     c.clip_id = vec_pop(c.stack)
     c.rot_mdeg = vec_pop(c.stack)
@@ -394,18 +394,18 @@ pub fn at2_pop(c: At2Canvas) -> i64 {
     return 0
 }
 
-pub fn at2_translate(c: At2Canvas, dx: i64, dy: i64) -> i64 {
+pub trusted fn at2_translate(c: At2Canvas, dx: i64, dy: i64) -> i64 {
     c.tx = c.tx + dx
     c.ty = c.ty + dy
     return 0
 }
 
-pub fn at2_rotate(c: At2Canvas, deg: i64) -> i64 {
+pub trusted fn at2_rotate(c: At2Canvas, deg: i64) -> i64 {
     c.rot_mdeg = c.rot_mdeg + deg * 1000
     return 0
 }
 
-pub fn at2_clip(c: At2Canvas, x: i64, y: i64, w: i64, h: i64) -> i64 {
+pub trusted fn at2_clip(c: At2Canvas, x: i64, y: i64, w: i64, h: i64) -> i64 {
     c.clip_seq = c.clip_seq + 1
     let id = c.clip_seq
     let rx = c.tx + x
@@ -416,7 +416,7 @@ pub fn at2_clip(c: At2Canvas, x: i64, y: i64, w: i64, h: i64) -> i64 {
 }
 
 /// Reset per-element paint state before every declarative primitive.
-pub fn at2_reset_style(c: At2Canvas) -> i64 {
+pub trusted fn at2_reset_style(c: At2Canvas) -> i64 {
     c.fill_col = ""
     c.fill_op = 100
     c.stroke_col = ""
@@ -426,53 +426,53 @@ pub fn at2_reset_style(c: At2Canvas) -> i64 {
     return 0
 }
 
-pub fn at2_fill(c: At2Canvas, col: str, op: i64) -> i64 {
+pub trusted fn at2_fill(c: At2Canvas, col: str, op: i64) -> i64 {
     c.fill_col = col
     c.fill_op = op
     return 0
 }
 
-pub fn at2_stroke(c: At2Canvas, col: str, w10: i64, op: i64) -> i64 {
+pub trusted fn at2_stroke(c: At2Canvas, col: str, w10: i64, op: i64) -> i64 {
     c.stroke_col = col
     c.stroke_w10 = w10
     c.stroke_op = op
     return 0
 }
 
-pub fn at2_dash(c: At2Canvas, pat: str) -> i64 {
+pub trusted fn at2_dash(c: At2Canvas, pat: str) -> i64 {
     c.dash = pat
     return 0
 }
 
-pub fn at2_rect(c: At2Canvas, x: i64, y: i64, w: i64, h: i64) -> i64 {
+pub trusted fn at2_rect(c: At2Canvas, x: i64, y: i64, w: i64, h: i64) -> i64 {
     let px = at2_tx_x(c, x, y)
     let py = at2_tx_y(c, x, y)
     bytes_push_str(c.body, f"  <rect x=\"{px}\" y=\"{py}\" width=\"{w}\" height=\"{h}\"{at2_style_attrs(c)}/>\n")
     return 0
 }
 
-pub fn at2_circle(c: At2Canvas, x: i64, y: i64, r: i64) -> i64 {
+pub trusted fn at2_circle(c: At2Canvas, x: i64, y: i64, r: i64) -> i64 {
     let px = at2_tx_x(c, x, y)
     let py = at2_tx_y(c, x, y)
     bytes_push_str(c.body, f"  <circle cx=\"{px}\" cy=\"{py}\" r=\"{r}\"{at2_style_attrs(c)}/>\n")
     return 0
 }
 
-pub fn at2_circle10(c: At2Canvas, x10: i64, y10: i64, r10: i64) -> i64 {
+pub trusted fn at2_circle10(c: At2Canvas, x10: i64, y10: i64, r10: i64) -> i64 {
     let px10 = c.tx * 10 + x10
     let py10 = c.ty * 10 + y10
     bytes_push_str(c.body, f"  <circle cx=\"{at2_fmt10(px10)}\" cy=\"{at2_fmt10(py10)}\" r=\"{at2_fmt10(r10)}\"{at2_style_attrs(c)}/>\n")
     return 0
 }
 
-pub fn at2_ellipse(c: At2Canvas, x: i64, y: i64, rx: i64, ry: i64) -> i64 {
+pub trusted fn at2_ellipse(c: At2Canvas, x: i64, y: i64, rx: i64, ry: i64) -> i64 {
     let px = at2_tx_x(c, x, y)
     let py = at2_tx_y(c, x, y)
     bytes_push_str(c.body, f"  <ellipse cx=\"{px}\" cy=\"{py}\" rx=\"{rx}\" ry=\"{ry}\"{at2_style_attrs(c)}/>\n")
     return 0
 }
 
-pub fn at2_line(c: At2Canvas, x1: i64, y1: i64, x2: i64, y2: i64) -> i64 {
+pub trusted fn at2_line(c: At2Canvas, x1: i64, y1: i64, x2: i64, y2: i64) -> i64 {
     let p1x = at2_tx_x(c, x1, y1)
     let p1y = at2_tx_y(c, x1, y1)
     let p2x = at2_tx_x(c, x2, y2)
@@ -481,7 +481,7 @@ pub fn at2_line(c: At2Canvas, x1: i64, y1: i64, x2: i64, y2: i64) -> i64 {
     return 0
 }
 
-pub fn at2_arc(c: At2Canvas, x: i64, y: i64, r: i64, a0_deg: i64, a1_deg: i64) -> i64 {
+pub trusted fn at2_arc(c: At2Canvas, x: i64, y: i64, r: i64, a0_deg: i64, a1_deg: i64) -> i64 {
     let cx = at2_tx_x(c, x, y)
     let cy = at2_tx_y(c, x, y)
     let m0 = a0_deg * 1000 + c.rot_mdeg
@@ -495,7 +495,7 @@ pub fn at2_arc(c: At2Canvas, x: i64, y: i64, r: i64, a0_deg: i64, a1_deg: i64) -
     return 0
 }
 
-pub fn at2_ngon(c: At2Canvas, x: i64, y: i64, r: i64, sides: i64, rot_deg: i64) -> i64 {
+pub trusted fn at2_ngon(c: At2Canvas, x: i64, y: i64, r: i64, sides: i64, rot_deg: i64) -> i64 {
     if sides < 3 { return 0 }
     let cx = at2_tx_x(c, x, y)
     let cy = at2_tx_y(c, x, y)
@@ -513,13 +513,13 @@ pub fn at2_ngon(c: At2Canvas, x: i64, y: i64, r: i64, sides: i64, rot_deg: i64) 
     return 0
 }
 
-pub fn at2_poly_begin(c: At2Canvas) -> i64 {
+pub trusted fn at2_poly_begin(c: At2Canvas) -> i64 {
     c.poly_buf = bytes_new(128)
     c.poly_cnt = 0
     return 0
 }
 
-pub fn at2_poly_pt(c: At2Canvas, x: i64, y: i64) -> i64 {
+pub trusted fn at2_poly_pt(c: At2Canvas, x: i64, y: i64) -> i64 {
     let px = at2_tx_x(c, x, y)
     let py = at2_tx_y(c, x, y)
     if c.poly_cnt > 0 { bytes_push(c.poly_buf, ' ') }
@@ -528,31 +528,31 @@ pub fn at2_poly_pt(c: At2Canvas, x: i64, y: i64) -> i64 {
     return 0
 }
 
-pub fn at2_poly_end(c: At2Canvas) -> i64 {
+pub trusted fn at2_poly_end(c: At2Canvas) -> i64 {
     bytes_push_str(c.body, f"  <polygon points=\"{bytes_to_str(c.poly_buf)}\"{at2_style_attrs(c)}/>\n")
     return 0
 }
 
-pub fn at2_path_begin(c: At2Canvas) -> i64 {
+pub trusted fn at2_path_begin(c: At2Canvas) -> i64 {
     c.path_buf = bytes_new(256)
     return 0
 }
 
-pub fn at2_path_move(c: At2Canvas, x: i64, y: i64) -> i64 {
+pub trusted fn at2_path_move(c: At2Canvas, x: i64, y: i64) -> i64 {
     let px = at2_tx_x(c, x, y)
     let py = at2_tx_y(c, x, y)
     bytes_push_str(c.path_buf, f"M {px} {py} ")
     return 0
 }
 
-pub fn at2_path_line(c: At2Canvas, x: i64, y: i64) -> i64 {
+pub trusted fn at2_path_line(c: At2Canvas, x: i64, y: i64) -> i64 {
     let px = at2_tx_x(c, x, y)
     let py = at2_tx_y(c, x, y)
     bytes_push_str(c.path_buf, f"L {px} {py} ")
     return 0
 }
 
-pub fn at2_path_cubic(c: At2Canvas, c1x: i64, c1y: i64, c2x: i64, c2y: i64, x: i64, y: i64) -> i64 {
+pub trusted fn at2_path_cubic(c: At2Canvas, c1x: i64, c1y: i64, c2x: i64, c2y: i64, x: i64, y: i64) -> i64 {
     let m1x = at2_tx_x(c, c1x, c1y)
     let m1y = at2_tx_y(c, c1x, c1y)
     let m2x = at2_tx_x(c, c2x, c2y)
@@ -563,7 +563,7 @@ pub fn at2_path_cubic(c: At2Canvas, c1x: i64, c1y: i64, c2x: i64, c2y: i64, x: i
     return 0
 }
 
-pub fn at2_path_quad(c: At2Canvas, qx: i64, qy: i64, x: i64, y: i64) -> i64 {
+pub trusted fn at2_path_quad(c: At2Canvas, qx: i64, qy: i64, x: i64, y: i64) -> i64 {
     let mqx = at2_tx_x(c, qx, qy)
     let mqy = at2_tx_y(c, qx, qy)
     let px = at2_tx_x(c, x, y)
@@ -572,18 +572,18 @@ pub fn at2_path_quad(c: At2Canvas, qx: i64, qy: i64, x: i64, y: i64) -> i64 {
     return 0
 }
 
-pub fn at2_path_close(c: At2Canvas) -> i64 {
+pub trusted fn at2_path_close(c: At2Canvas) -> i64 {
     bytes_push_str(c.path_buf, "Z ")
     return 0
 }
 
-pub fn at2_path_end(c: At2Canvas) -> i64 {
+pub trusted fn at2_path_end(c: At2Canvas) -> i64 {
     let fr = if str_len(c.fill_col) > 0 { " fill-rule=\"evenodd\"" } else { "" }
     bytes_push_str(c.body, f"  <path d=\"{bytes_to_str(c.path_buf)}\"{fr}{at2_style_attrs(c)}/>\n")
     return 0
 }
 
-pub fn at2_label(c: At2Canvas, txt: str, x: i64, y: i64, font: str, sz: i64, style: str, align: str) -> i64 {
+pub trusted fn at2_label(c: At2Canvas, txt: str, x: i64, y: i64, font: str, sz: i64, style: str, align: str) -> i64 {
     let px = at2_tx_x(c, x, y)
     let py = at2_tx_y(c, x, y)
     mut ff = font
@@ -608,13 +608,13 @@ pub fn at2_label(c: At2Canvas, txt: str, x: i64, y: i64, font: str, sz: i64, sty
     return 0
 }
 
-pub fn at2_embed(c: At2Canvas, svg_frag: str) -> i64 {
+pub trusted fn at2_embed(c: At2Canvas, svg_frag: str) -> i64 {
     bytes_push_str(c.body, svg_frag)
     bytes_push(c.body, '\n')
     return 0
 }
 
-pub fn at2_finish(c: At2Canvas) -> str {
+pub trusted fn at2_finish(c: At2Canvas) -> str {
     let out = bytes_new(bytes_len(c.defs) + bytes_len(c.body) + 256)
     bytes_push_str(out, f"<svg xmlns=\"http://www.w3.org/2000/svg\" viewBox=\"0 0 {c.width} {c.height}\" width=\"{c.width}\" height=\"{c.height}\">\n")
     if bytes_len(c.defs) > 0 {
@@ -680,7 +680,7 @@ struct At2Parser {
     err: str
 }
 
-fn at2_lex(src: str) -> At2Parser {
+trusted fn at2_lex(src: str) -> At2Parser {
     let kinds = vec_new()
     let texts = vec_new()
     let vals = vec_new()
@@ -825,16 +825,16 @@ fn at2_lex(src: str) -> At2Parser {
     }
 }
 
-fn at2_pk(p: At2Parser) -> i64 { return vec_get(p.kinds, p.pos) }
-fn at2_pt(p: At2Parser) -> str { return vec_get(p.texts, p.pos) }
-fn at2_pv(p: At2Parser) -> i64 { return vec_get(p.vals, p.pos) }
-fn at2_pl(p: At2Parser) -> i64 { return vec_get(p.lines, p.pos) }
+trusted fn at2_pk(p: At2Parser) -> i64 { return vec_get(p.kinds, p.pos) }
+trusted fn at2_pt(p: At2Parser) -> str { return vec_get(p.texts, p.pos) }
+trusted fn at2_pv(p: At2Parser) -> i64 { return vec_get(p.vals, p.pos) }
+trusted fn at2_pl(p: At2Parser) -> i64 { return vec_get(p.lines, p.pos) }
 
-fn at2_adv(p: At2Parser) {
+trusted fn at2_adv(p: At2Parser) {
     if p.pos < p.count { p.pos = p.pos + 1 }
 }
 
-fn at2_fail(p: At2Parser, msg: str) {
+trusted fn at2_fail(p: At2Parser, msg: str) {
     if str_len(p.err) == 0 {
         p.err = f"ERR: line {at2_pl(p)}: {msg}"
     }
@@ -891,7 +891,7 @@ fn at2_is_clause_kw(w: str) -> bool {
 /// `stop_mode`: 0 = stop at clause/stmt/braces/commas/semis/domain ops; 1 = stop at `{` only (`if` cond);
 /// 2 = stop at `..` (`for` start); 3 = stop at `x` (`canvas` width); 4 = stop at `deg` (angle);
 /// 5 = stop at statement boundary (`let` RHS, allows inline `if ... { ... } else { ... }`).
-fn at2_parse_expr(p: At2Parser, stop_mode: i64) -> str {
+trusted fn at2_parse_expr(p: At2Parser, stop_mode: i64) -> str {
     if str_len(p.err) > 0 { return "0" }
     let out = bytes_new(64)
     mut par = 0
@@ -975,7 +975,7 @@ fn at2_parse_expr(p: At2Parser, stop_mode: i64) -> str {
 }
 
 /// Parse a 2D point: `(x, y)` or `polar(r, mdeg)`. Stores `[x_expr, y_expr]` into `out_xy`.
-fn at2_parse_pt(p: At2Parser, out_xy: ptr) {
+trusted fn at2_parse_pt(p: At2Parser, out_xy: ptr) {
     if str_len(p.err) > 0 { return }
     if at2_is_kw(p, "polar") {
         at2_adv(p)
@@ -1020,7 +1020,7 @@ fn at2_parse_color(p: At2Parser) -> str {
 }
 
 /// Parse `color[@op%]` into `out_co = [col_expr, op_expr]`.
-fn at2_parse_paint(p: At2Parser, out_co: ptr) {
+trusted fn at2_parse_paint(p: At2Parser, out_co: ptr) {
     let col = at2_parse_color(p)
     mut op = "100"
     if at2_pk(p) == AT2_AT {
@@ -1080,7 +1080,7 @@ fn at2_parse_weight10(p: At2Parser) -> str {
 }
 
 /// Parse inline declarative style clauses (`fill paint`, `stroke paint [weight] [dash expr]`).
-fn at2_parse_styles(p: At2Parser, out: ptr, indent: str) {
+trusted fn at2_parse_styles(p: At2Parser, out: ptr, indent: str) {
     bytes_push_str(out, f"{indent}at2_reset_style(__at)\n")
     let co = vec_new()
     vec_push(co, "")
@@ -1136,7 +1136,7 @@ fn at2_parse_styles(p: At2Parser, out: ptr, indent: str) {
 }
 
 /// Parse the Metafont/TikZ-style Bézier path mini-language inside `path ... { ... }`.
-fn at2_parse_path_body(p: At2Parser, out: ptr, indent: str) {
+trusted fn at2_parse_path_body(p: At2Parser, out: ptr, indent: str) {
     at2_expect_k(p, AT2_LBRACE, "'{' starting path commands")
     if str_len(p.err) > 0 { return }
     if at2_pk(p) == AT2_RBRACE {
@@ -1203,7 +1203,7 @@ fn at2_parse_path_body(p: At2Parser, out: ptr, indent: str) {
     bytes_push_str(out, f"{indent}at2_path_end(__at)\n")
 }
 
-fn at2_parse_block(p: At2Parser, out: ptr, indent: str) {
+trusted fn at2_parse_block(p: At2Parser, out: ptr, indent: str) {
     at2_expect_k(p, AT2_LBRACE, "'{'")
     while at2_pk(p) != AT2_RBRACE && at2_pk(p) != AT2_EOF && str_len(p.err) == 0 {
         at2_parse_stmt(p, out, indent)
@@ -1211,7 +1211,7 @@ fn at2_parse_block(p: At2Parser, out: ptr, indent: str) {
     at2_expect_k(p, AT2_RBRACE, "'}'")
 }
 
-fn at2_parse_stmt(p: At2Parser, out: ptr, indent: str) {
+trusted fn at2_parse_stmt(p: At2Parser, out: ptr, indent: str) {
     if str_len(p.err) > 0 { return }
     while at2_pk(p) == AT2_SEMI { at2_adv(p) }
     if at2_pk(p) == AT2_EOF || at2_pk(p) == AT2_RBRACE { return }
@@ -1677,7 +1677,9 @@ pub comptime fn ext_highlight(body: str) -> str {
 }
 
 /// Compile-time declarative elaborator for `atelier! { ... }` 2.0 scenes.
-pub comptime fn ext_dsl(_name: str, body: str) -> str {
+pub comptime fn ext_dsl(_name: str, body: str) -> str = at2_compile(body)
+
+trusted fn at2_compile(body: str) -> str {
     let p = at2_lex(body)
     if str_len(p.err) > 0 { return p.err }
     let out = bytes_new(str_len(body) * 3 + 256)

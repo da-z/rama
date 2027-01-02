@@ -13,7 +13,7 @@ use stage1/lex
 use stage1/output
 use stage1/parse
 
-fn t1_uleb(buf: ptr, v_in: i64) -> i64 {
+trusted fn t1_uleb(buf: ptr, v_in: i64) -> i64 {
     mut v = v_in
     loop {
         mut b = v & 127
@@ -25,7 +25,7 @@ fn t1_uleb(buf: ptr, v_in: i64) -> i64 {
     return 0
 }
 
-fn t1_sleb(buf: ptr, v_in: i64) -> i64 {
+trusted fn t1_sleb(buf: ptr, v_in: i64) -> i64 {
     mut v = v_in
     loop {
         mut b = v & 127
@@ -65,7 +65,7 @@ pub trusted fn t1_write_generic_elf64(path: str, e_machine: i64, base_vaddr: i64
     return if write_program(path, img) { 1 } else { 0 }
 }
 
-fn t1_find_main(ast: S1Ast, items: ptr) -> i64 {
+trusted fn t1_find_main(ast: S1Ast, items: ptr) -> i64 {
     let msym = s1_intern(ast.pool, "main")
     mut i = 0
     while i < vec_len(items) {
@@ -78,7 +78,7 @@ fn t1_find_main(ast: S1Ast, items: ptr) -> i64 {
 
 // --- 2. Bare-Metal RISC-V RV64I ELF64 (EM_RISCV = 243) ---
 
-fn t1_rv_imm32(cb: ptr, rd: i64, v: i64) -> i64 {
+trusted fn t1_rv_imm32(cb: ptr, rd: i64, v: i64) -> i64 {
     if v >= 0 - 2048 && v <= 2047 {
         bytes_push_u32(cb, ((v & 4095) << 20) | (rd << 7) | 0x13)
     } else {
@@ -90,7 +90,7 @@ fn t1_rv_imm32(cb: ptr, rd: i64, v: i64) -> i64 {
     return 0
 }
 
-fn t1_rv_imm(cb: ptr, rd: i64, v: i64) -> i64 {
+trusted fn t1_rv_imm(cb: ptr, rd: i64, v: i64) -> i64 {
     if v >= 0 - 2147483648 && v <= 2147483647 {
         return t1_rv_imm32(cb, rd, v)
     }
@@ -108,7 +108,7 @@ fn t1_rv_imm(cb: ptr, rd: i64, v: i64) -> i64 {
 }
 
 // `body` is the block of `main`, the only one that may return.
-fn t1_rv_expr(a: S1Ast, nd: i64, cb: ptr, locs: ptr, body: i64) -> i64 {
+trusted fn t1_rv_expr(a: S1Ast, nd: i64, cb: ptr, locs: ptr, body: i64) -> i64 {
     if nd == 0 { bytes_push_u32(cb, 0x00000513); return 0 }
     let k = nd_kind(a, nd)
     if k == ND1_INT || k == ND1_BOOL {
@@ -193,7 +193,7 @@ fn t1_rv_expr(a: S1Ast, nd: i64, cb: ptr, locs: ptr, body: i64) -> i64 {
     return 0
 }
 
-fn t1_emit_riscv64(ast: S1Ast, items: ptr, out_path: str) -> i64 {
+trusted fn t1_emit_riscv64(ast: S1Ast, items: ptr, out_path: str) -> i64 {
     let mnd = t1_find_main(ast, items)
     if mnd == 0 { s1_err(ast, 1, "missing_main", "no main function"); return 0 }
     let cb = bytes_new(512)
@@ -290,7 +290,7 @@ trusted fn t1_wasm_expr(a: S1Ast, nd: i64, body: ptr, loc_names: ptr, loc_idxs: 
     return 0
 }
 
-fn t1_wasm_sec(out: ptr, sec_id: i64, sec: ptr) -> i64 {
+trusted fn t1_wasm_sec(out: ptr, sec_id: i64, sec: ptr) -> i64 {
     bytes_push(out, sec_id)
     t1_uleb(out, bytes_len(sec))
     bytes_push_bytes(out, sec)
@@ -331,7 +331,8 @@ trusted fn t1_emit_wasm32(ast: S1Ast, items: ptr, out_path: str) -> i64 {
     let s_cd = bytes_new(256)
     t1_uleb(s_cd, 1); t1_uleb(s_cd, bytes_len(fbody)); bytes_push_bytes(s_cd, fbody)
     t1_wasm_sec(out, 10, s_cd)
-    return if write_file(out_path, out) == bytes_len(out) { 1 } else { 0 }
+    write_file(out_path, out) else { return 0 }
+    return 1
 }
 
 // --- 4. NVIDIA PTX 8.0 Compute Kernel (`--target ptx`) ---
@@ -444,7 +445,7 @@ trusted fn t1_ptx_ast(a: S1Ast, nd: i64, out: ptr, reg_box: ptr, loc_names: ptr,
     return 0
 }
 
-fn t1_find_kernel(ast: S1Ast, items: ptr) -> i64 {
+trusted fn t1_find_kernel(ast: S1Ast, items: ptr) -> i64 {
     mut knd = 0
     mut mnd = 0
     mut i = 0
@@ -482,7 +483,8 @@ trusted fn t1_emit_ptx(ast: S1Ast, items: ptr, out_path: str, blackwell: i64) ->
     bytes_push_str(out, "    mad.lo.u32 %r0, %r_bid, %r_bdim, %r_tid;\n    setp.ge.u32 %p0, %r0, %r_n;\n    @%p0 bra DONE;\n")
     bytes_push_bytes(out, body)
     bytes_push_str(out, f"    mul.wide.u32 %rd_tmp, %r0, 4;\n    add.u64 %rd_addr, %rd_out, %rd_tmp;\n    st.global.u32 [%rd_addr], %r{res_r};\nDONE:\n    ret;\n}}\n")
-    return if write_file(out_path, out) == bytes_len(out) { 1 } else { 0 }
+    write_file(out_path, out) else { return 0 }
+    return 1
 }
 
 // --- 4b. NVIDIA Blackwell `f32` PTX 8.7 Compute Kernel (`--target ptx-f32-sm120`) ---
@@ -526,7 +528,7 @@ pub fn t1_f64_to_f32_bits(bits: i64) -> i64 {
     return s32 | (e32 << 23) | m
 }
 
-pub fn t1_push_f32_hex(out: ptr, fb: i64) -> i64 {
+pub trusted fn t1_push_f32_hex(out: ptr, fb: i64) -> i64 {
     bytes_push_str(out, "0f")
     mut sh = 28
     while sh >= 0 {
@@ -582,7 +584,7 @@ fn t1_ptx_f32_err(ctx: S1PtxF32Ctx, ln: i64, code: str, msg: str) -> i64 {
     return 0
 }
 
-fn t1_ptx_f32_reg_owned(ctx: S1PtxF32Ctx, reg: i64) -> i64 {
+trusted fn t1_ptx_f32_reg_owned(ctx: S1PtxF32Ctx, reg: i64) -> i64 {
     mut i = 0
     let n = vec_len(ctx.loc_syms)
     while i < n {
@@ -597,7 +599,7 @@ fn t1_ptx_f32_ureg(tag: i64) -> str {
     return f"%r{tag}"
 }
 
-fn t1_ptx_f32_u32(ctx: S1PtxF32Ctx, nd: i64) -> i64 {
+trusted fn t1_ptx_f32_u32(ctx: S1PtxF32Ctx, nd: i64) -> i64 {
     if ctx.ast.had_err != 0 || nd == 0 { return 0 }
     let a = ctx.ast
     let k = nd_kind(a, nd)
@@ -646,7 +648,7 @@ fn t1_ptx_f32_u32(ctx: S1PtxF32Ctx, nd: i64) -> i64 {
     return t1_ptx_f32_err(ctx, nd_line(a, nd), "unsupported_expr", "unsupported integer index expression for ptx-f32-sm120")
 }
 
-fn t1_ptx_f32_call(ctx: S1PtxF32Ctx, nd: i64) -> i64 {
+trusted fn t1_ptx_f32_call(ctx: S1PtxF32Ctx, nd: i64) -> i64 {
     let a = ctx.ast
     let sm = nd_sym(a, nd)
     if sm == 0 {
@@ -708,7 +710,7 @@ fn t1_ptx_f32_call(ctx: S1PtxF32Ctx, nd: i64) -> i64 {
     return t1_ptx_f32_err(ctx, nd_line(a, nd), "unsupported_call", "unsupported call for ptx-f32-sm120")
 }
 
-fn t1_ptx_f32_expr(ctx: S1PtxF32Ctx, nd: i64) -> i64 {
+trusted fn t1_ptx_f32_expr(ctx: S1PtxF32Ctx, nd: i64) -> i64 {
     if ctx.ast.had_err != 0 { return 0 }
     if nd == 0 {
         let r = ctx.freg_id; ctx.freg_id = r + 1
@@ -828,7 +830,7 @@ trusted fn t1_ptx_f32_for(ctx: S1PtxF32Ctx, nd: i64) -> i64 {
     return 0
 }
 
-fn t1_ptx_f32_assign(ctx: S1PtxF32Ctx, st: i64) -> i64 {
+trusted fn t1_ptx_f32_assign(ctx: S1PtxF32Ctx, st: i64) -> i64 {
     let a = ctx.ast
     let lhs = nd_a(a, st)
     if lhs == 0 || nd_kind(a, lhs) != ND1_IDENT {
@@ -864,7 +866,7 @@ fn t1_ptx_f32_assign(ctx: S1PtxF32Ctx, st: i64) -> i64 {
     return 0
 }
 
-fn t1_ptx_f32_block(ctx: S1PtxF32Ctx, nd: i64) -> i64 {
+trusted fn t1_ptx_f32_block(ctx: S1PtxF32Ctx, nd: i64) -> i64 {
     if ctx.ast.had_err != 0 || nd == 0 { return 0 - 1 }
     let a = ctx.ast
     if nd_kind(a, nd) != ND1_BLOCK { return t1_ptx_f32_expr(ctx, nd) }
@@ -916,7 +918,7 @@ fn t1_ptx_f32_block(ctx: S1PtxF32Ctx, nd: i64) -> i64 {
     return last_r
 }
 
-fn t1_emit_ptx_f32(ast: S1Ast, items: ptr, out_path: str) -> i64 {
+trusted fn t1_emit_ptx_f32(ast: S1Ast, items: ptr, out_path: str) -> i64 {
     let knd = t1_find_kernel(ast, items)
     if knd == 0 { s1_err(ast, 1, "missing_kernel", "no @gpu or kernel fn found"); return 0 }
     let nparams = nd_klen(ast, knd)
@@ -973,12 +975,13 @@ fn t1_emit_ptx_f32(ast: S1Ast, items: ptr, out_path: str) -> i64 {
     bytes_push_str(out, "    mad.lo.u32 %r0, %r_bid, %r_bdim, %r_tid;\n    setp.ge.u32 %p0, %r0, %r_n;\n    @%p0 bra DONE;\n")
     bytes_push_bytes(out, body)
     bytes_push_str(out, f"    mul.wide.u32 %rd_tmp, %r0, 4;\n    add.u64 %rd_addr, %rd_out, %rd_tmp;\n    st.global.f32 [%rd_addr], %f{res_r};\nDONE:\n    ret;\n}}\n")
-    return if write_file(out_path, out) == bytes_len(out) { 1 } else { 0 }
+    write_file(out_path, out) else { return 0 }
+    return 1
 }
 
 // --- 5. Binary SPIR-V 1.3 Vulkan Compute Shader (`--target spirv`) ---
 
-fn t1_spv_op(buf: ptr, op: i64, wc: i64) -> i64 {
+trusted fn t1_spv_op(buf: ptr, op: i64, wc: i64) -> i64 {
     bytes_push_u32(buf, (wc << 16) | op)
     return 0
 }
@@ -1165,10 +1168,11 @@ trusted fn t1_emit_spirv(ast: S1Ast, items: ptr, out_path: str) -> i64 {
     t1_spv_op(out, 54, 5); bytes_push_u32(out, 1); bytes_push_u32(out, 17); bytes_push_u32(out, 0); bytes_push_u32(out, 2)
     t1_spv_op(out, 248, 2); bytes_push_u32(out, 18)
     bytes_push_bytes(out, body)
-    return if write_file(out_path, out) == bytes_len(out) { 1 } else { 0 }
+    write_file(out_path, out) else { return 0 }
+    return 1
 }
 
-pub fn s1_codegen_target(ast: S1Ast, items: ptr, target: str, out_path: str) -> i64 {
+pub trusted fn s1_codegen_target(ast: S1Ast, items: ptr, target: str, out_path: str) -> i64 {
     match target {
         "aarch64-linux" | "arm64" => return t1_emit_aarch64_ir(ast, items, out_path)
         "riscv64-linux" | "riscv64" => return t1_emit_riscv64_linux_ir(ast, items, out_path)

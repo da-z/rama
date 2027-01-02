@@ -57,7 +57,7 @@ trusted fn s1_hash_ast(a: S1Ast, nd: i64, h_in: i64) -> i64 {
     return h
 }
 
-pub fn s1_hash_layouts(a: S1Ast, items: ptr) -> i64 {
+pub trusted fn s1_hash_layouts(a: S1Ast, items: ptr) -> i64 {
     mut h = 1469598103934665603
     mut i = 0
     while i < vec_len(items) {
@@ -142,7 +142,7 @@ pub trusted fn s1_unlink_file(path: str) -> i64 {
     return os_remove(path)
 }
 
-fn s1_cache_empty() -> S1Cache {
+trusted fn s1_cache_empty() -> S1Cache {
     return S1Cache {
         loaded: 0,
         layout_hash: 0,
@@ -191,8 +191,8 @@ trusted fn s1_cache_build_str_ht(c: S1Cache) -> i64 {
 
 pub trusted fn s1_cache_load(path: str) -> S1Cache {
     let empty = s1_cache_empty()
-    let fb = read_file(path)
-    if fb == 0 || bytes_len(fb) < S1_CACHE_HDR_BYTES { return empty }
+    let fb = read_file(path) else { return empty }
+    if bytes_len(fb) < S1_CACHE_HDR_BYTES { return empty }
     let p = bytes_ptr(fb)
     if load64(p, 0) != S1_CACHE_MAGIC { return empty }
     let lhash = load64(p, 8)
@@ -252,7 +252,7 @@ pub trusted fn s1_cache_load(path: str) -> S1Cache {
     return empty
 }
 
-fn s1_cache_push_u64(buf: ptr, v: i64) -> i64 {
+trusted fn s1_cache_push_u64(buf: ptr, v: i64) -> i64 {
     bytes_push_u32(buf, v & 4294967295)
     bytes_push_u32(buf, (v >> 32) & 4294967295)
     return 0
@@ -290,7 +290,7 @@ pub trusted fn s1_cache_save(path: str, c: S1Cache) -> i64 {
     }
     let tmp_path = str_concat3(path, ".tmp.", int_to_str(getpid()))
     let w = write_file(tmp_path, buf)
-    if w != bytes_len(buf) {
+    if w is_a FileError {
         s1_unlink_file(tmp_path)
         return 0
     }

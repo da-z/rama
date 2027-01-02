@@ -69,7 +69,7 @@ pub trusted fn s1_i128_copy(dst: ptr, src: ptr) -> i64 {
     return 0
 }
 
-pub fn s1_i128_from_i64(v: i64, out: ptr) -> bool {
+pub trusted fn s1_i128_from_i64(v: i64, out: ptr) -> bool {
     let hi = if v < 0 { -1 } else { 0 }
     s1_i128_set(out, hi, v)
     return true
@@ -120,7 +120,7 @@ pub trusted fn s1_i128_mag(a: ptr, out: ptr) -> i64 {
     return 0
 }
 
-pub fn s1_i128_neg_mag(hi: i64, lo: i64, out: ptr) -> i64 {
+pub trusted fn s1_i128_neg_mag(hi: i64, lo: i64, out: ptr) -> i64 {
     let nlo = 0 - lo
     let borrow = if lo != 0 { 1 } else { 0 }
     let nhi = 0 - hi - borrow
@@ -134,7 +134,7 @@ pub trusted fn s1_i128_neg(a: ptr, out: ptr) -> bool {
     return true
 }
 
-fn s1_i128_abs(a: ptr, out: ptr) -> bool {
+trusted fn s1_i128_abs(a: ptr, out: ptr) -> bool {
     if s1_i128_is_min(a) { return false }
     if s1_i128_is_neg(a) {
         s1_i128_neg(a, out)
@@ -266,7 +266,7 @@ fn s1_u128_ge(ah: i64, al: i64, bh: i64, bl: i64) -> bool {
     return !s1_u64_lt(al, bl)
 }
 
-pub fn s1_u128_divmod(nh: i64, nl: i64, dh: i64, dl: i64, q_out: ptr, r_out: ptr) -> bool {
+pub trusted fn s1_u128_divmod(nh: i64, nl: i64, dh: i64, dl: i64, q_out: ptr, r_out: ptr) -> bool {
     if dh == 0 && dl == 0 { return false }
     mut rhi = 0
     mut rlo = 0
@@ -412,15 +412,15 @@ pub trusted fn s1_i128_to_str(a: ptr) -> str {
 
 // --- Flat LiaRow buffer helpers ---
 
-fn s1_lia_row_ptr(rows: ptr, row_idx: i64) -> ptr {
+trusted fn s1_lia_row_ptr(rows: ptr, row_idx: i64) -> ptr {
     return rows + row_idx * S1_LIA_ROW_BYTES
 }
 
-pub fn s1_lia_row_c(rows: ptr, row_idx: i64, v: i64) -> ptr {
+pub trusted fn s1_lia_row_c(rows: ptr, row_idx: i64, v: i64) -> ptr {
     return rows + row_idx * S1_LIA_ROW_BYTES + v * 16
 }
 
-pub fn s1_lia_row_rhs(rows: ptr, row_idx: i64) -> ptr {
+pub trusted fn s1_lia_row_rhs(rows: ptr, row_idx: i64) -> ptr {
     return rows + row_idx * S1_LIA_ROW_BYTES + S1_LIA_MAX_VARS * 16
 }
 
@@ -446,7 +446,7 @@ pub trusted fn s1_lia_row_copy(dst: ptr, di: i64, src: ptr, si: i64) -> i64 {
     return 0
 }
 
-fn s1_lia_row_is_zero(rows: ptr, row_idx: i64, n_vars: i64) -> bool {
+trusted fn s1_lia_row_is_zero(rows: ptr, row_idx: i64, n_vars: i64) -> bool {
     mut k = 0
     while k < n_vars {
         if !s1_i128_is_zero(s1_lia_row_c(rows, row_idx, k)) { return false }

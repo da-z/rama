@@ -1,0 +1,272 @@
+//! Locks: what stands behind a `Mutex<T>` is reached only inside of `with mutex.lock() as held { .. }`. Nothing of `held.value`
+//! can leave the block, and nothing that can still be reached elsewhere gets into it without `copy(..)`.
+//!
+//! Rama has no variables outside of functions. So a call can keep or give back only what it gets, and its values alone tell
+//! what the result may hold. That makes it enough to look at one function at a time.
+
+use stage1/modules
+use stage1/parse
+use stage1/sema
+
+/// Is this the value behind a lock, `Held<T>` of `std/sync`?
+pub fn s1_is_held(s: S1Sema, ty: i64) -> bool {
+    if !s.has_locks || ty == 0 { return false }
+    let t = s1_sym_str(s.ast.pool, ty)
+    if !(t.starts_with("Held<") || t.contains(".Held<")) || s1_is_alts(s.ast.pool, ty) { return false }
+    let st = s1_find_struct_node(s, ty)
+    return st != 0 && s1_line_file(s.ast, nd_line(s.ast, st)).ends_with("std/sync.rama")
+}
+
+// Does somebody else see it when a value of this type changes? Not for numbers and texts, and what a `trusted struct` holds
+// is made for several tasks.
+fn s1_can_change(s: S1Sema, ty: i64, seen: Vec<i64>) -> bool {
+    let a = s.ast
+    if ty == 0 { return true }
+    if nm_contains(seen, ty) { return false }
+    seen.push(ty)
+    let t = s1_sym_str(a.pool, ty)
+    if t == "unit" || t.starts_with("Fn<") { return false }
+    let parts: Vec<i64> = []
+    if s1_is_alts(a.pool, ty) { for x in s1_alts(a.pool, ty) { parts.push(x) } }
+    else if t.starts_with("Tuple<") { for x in s1_type_args(a.pool, ty) { parts.push(x) } }
+    else {
+        let st = s1_find_struct_node(s, ty)
+        if st != 0 { return nd_klen(a, st) > 0 && (nd_flags(a, st) & FN1_FLAG_TRUSTED) == 0 }
+        let en = s1_find_enum_by_name(s, ty)
+        if en == 0 { return s1_ty_kind(s, ty) == TY_KIND_VEC || s1_ty_kind(s, ty) == TY_KIND_UNKNOWN }
+        for v in 0..nd_klen(a, en) { for i in 0..nd_klen(a, nd_kid(a, en, v)) { parts.push(nd_sym2(a, nd_kid(a, nd_kid(a, en, v), i))) } }
+    }
+    for x in parts { if s1_can_change(s, x, seen) { return true } }
+    return false
+}
+
+fn is_plain(s: S1Sema, nd: i64) -> bool {
+    let k = nd_kind(s.ast, nd)
+    return k != ND1_LAMBDA && !s1_can_change(s, s1_value_ty(s, nd), [])
+}
+
+// The values that can come out of an expression: that of each branch of an `if` or `match`
+fn add_outcomes(s: S1Sema, nd: i64, out: Vec<i64>) {
+    let a = s.ast
+    if nd == 0 { return }
+    let k = nd_kind(a, nd)
+    if k == ND1_RETURN || k == ND1_BREAK || k == ND1_CONTINUE { return }
+    if k == ND1_EXPR_STMT || k == ND1_MOVE { add_outcomes(s, nd_a(a, nd), out) }
+    else if k == ND1_IF { add_outcomes(s, nd_b(a, nd), out); add_outcomes(s, nd_c(a, nd), out) }
+    else if k == ND1_MATCH { for i in 0..nd_klen(a, nd) { add_outcomes(s, nd_a(a, nd_kid(a, nd, i)), out) } }
+    else if k == ND1_BLOCK && nd_klen(a, nd) > 0 && !is_list(a, nd) { add_outcomes(s, nd_kid(a, nd, nd_klen(a, nd) - 1), out) }
+    else { out.push(nd) }
+}
+
+// Is this what a list literal has become, `{ let list = vec_room(2); vec_push(list, x); vec_push(list, y); list }`, or a tuple?
+fn is_list(a: S1Ast, nd: i64) -> bool {
+    if nd_kind(a, nd) != ND1_BLOCK || nd_klen(a, nd) == 0 { return false }
+    if s1_tuple_len(a, nd) > 0 { return true }
+    let first = nd_kid(a, nd, 0)
+    if nd_kind(a, first) != ND1_LET || nd_a(a, first) == 0 { return false }
+    let init = nd_a(a, first)
+    return nd_kind(a, init) == ND1_CALL && nd_sym(a, init) != 0 && s1_sym_str(a.pool, nd_sym(a, init)) == "vec_room"
+}
+
+// The values that an expression is made of: those of a call, a struct, a list, or a tuple
+fn parts_of(a: S1Ast, nd: i64) -> Vec<i64> {
+    let k = nd_kind(a, nd)
+    let out: Vec<i64> = []
+    if k == ND1_BLOCK && s1_tuple_len(a, nd) > 0 { for i in 0..s1_tuple_len(a, nd) { out.push(s1_tuple_value(a, nd, i)) } }
+    else if is_list(a, nd) { for i in 1..nd_klen(a, nd) - 1 { out.push(nd_kid(a, nd_a(a, nd_kid(a, nd, i)), 1)) } }
+    else if k == ND1_STRUCT_LIT { for i in 0..nd_klen(a, nd) { out.push(nd_a(a, nd_kid(a, nd, i))) } }
+    else if k == ND1_CALL || k == ND1_VEC_LIT || k == ND1_TUPLE_LIT { for i in 0..nd_klen(a, nd) { out.push(nd_kid(a, nd, i)) } }
+    return out
+}
+
+// The lock that the value `nd` stands behind, or 0
+fn lock_of(s: S1Sema, nd: i64) -> i64 {
+    let a = s.ast
+    if nd == 0 { return 0 }
+    for i in 0..s.lock_out.len() / 2 {
+        if s.lock_out[2 * i] != nd { continue }
+        if s.lock_out[2 * i + 1] < 0 { leaves(s, nd); s.lock_out[2 * i] = 0; return 0 }
+        return s.lock_out[2 * i + 1]
+    }
+    if is_plain(s, nd) || is_copy_call(s, nd) { return 0 }
+    let k = nd_kind(a, nd)
+    if k == ND1_IDENT {
+        let li = s1_sema_find_loc(s, nd_sym(a, nd))
+        return if li >= 0 { s.loc_held[li] } else { 0 }
+    }
+    if k == ND1_FIELD_GET || k == ND1_INDEX || k == ND1_SLICE { return lock_of(s, nd_a(a, nd)) }
+    if k == ND1_LAMBDA { return lock_in(s, nd_a(a, nd)) }
+    for x in parts_of(a, nd) { let id = lock_of(s, x); if id != 0 { return id } }
+    return if k == ND1_CALL || k == ND1_STRUCT_LIT || k == ND1_VEC_LIT || k == ND1_TUPLE_LIT || is_list(a, nd) { 0 } else { lock_of_outcomes(s, nd) }
+}
+
+fn lock_of_outcomes(s: S1Sema, nd: i64) -> i64 {
+    let all: Vec<i64> = []
+    add_outcomes(s, nd, all)
+    for x in all { if x != nd { let id = lock_of(s, x); if id != 0 { return id } } }
+    return 0
+}
+
+// The lock of a variable that stands anywhere in the code `nd`, or 0
+fn lock_in(s: S1Sema, nd: i64) -> i64 {
+    let a = s.ast
+    if nd == 0 { return 0 }
+    if nd_kind(a, nd) == ND1_IDENT { return lock_of(s, nd) }
+    for x in [nd_a(a, nd), nd_b(a, nd), if nd_kind(a, nd) != ND1_FN { nd_c(a, nd) } else { 0 }] { let id = lock_in(s, x); if id != 0 { return id } }
+    for i in 0..nd_klen(a, nd) { let id = lock_in(s, nd_kid(a, nd, i)); if id != 0 { return id } }
+    return 0
+}
+
+// Is this a new value that nothing else reaches: `copy(x)`, `[1, 2]`, or what a call makes from such values?
+fn is_new(s: S1Sema, nd: i64) -> bool {
+    let a = s.ast
+    if nd == 0 || is_plain(s, nd) { return true }
+    let k = nd_kind(a, nd)
+    if k == ND1_CALL && (s1_sym_str(a.pool, nd_sym(a, nd)).starts_with("__copy__") || is_copy(s, nd)) { return true }
+    if k == ND1_CALL || k == ND1_STRUCT_LIT || k == ND1_VEC_LIT || k == ND1_TUPLE_LIT || is_list(a, nd) {
+        for x in parts_of(a, nd) { if !is_new(s, x) { return false } }
+        return true
+    }
+    if k != ND1_IF && k != ND1_MATCH && k != ND1_BLOCK && k != ND1_EXPR_STMT { return false }
+    let all: Vec<i64> = []
+    add_outcomes(s, nd, all)
+    for x in all { if !is_new(s, x) { return false } }
+    return true
+}
+
+// `copy(x)` of the prelude
+fn is_copy(s: S1Sema, nd: i64) -> bool {
+    let name = s1_sym_str(s.ast.pool, nd_sym(s.ast, nd))
+    return name.starts_with("copy__") && nd_klen(s.ast, nd) == 1
+}
+
+// The variables in `nd` are also known under another name from here on.
+fn share_names(s: S1Sema, nd: i64) {
+    let a = s.ast
+    if nd == 0 { return }
+    if nd_kind(a, nd) == ND1_IDENT { let li = s1_sema_find_loc(s, nd_sym(a, nd)); if li >= 0 { s.loc_new[li] = false }; return }
+    share_names(s, nd_a(a, nd))
+    share_names(s, nd_b(a, nd))
+    if nd_kind(a, nd) != ND1_FN { share_names(s, nd_c(a, nd)) }
+    for i in 0..nd_klen(a, nd) { share_names(s, nd_kid(a, nd, i)) }
+}
+
+fn leaves(s: S1Sema, nd: i64) {
+    s1_err(s.ast, nd_line(s.ast, nd), "leaves_lock", "this value stands behind a `Mutex` and would still be reachable after the `with` block: take a `copy(..)` of it")
+}
+
+fn enters(s: S1Sema, nd: i64) {
+    let a = s.ast
+    let shown = if nd_kind(a, nd) == ND1_IDENT { s1_sym_str(a.pool, nd_sym(a, nd)) } else { ".." }
+    s1_err(a, nd_line(a, nd), "enters_lock", f"this value can be reached without the lock, so it must not get behind the `Mutex`: give a `copy({shown})`")
+}
+
+// The values `parts` come together, in a call or a struct. When one of them stands behind a lock, all of them must.
+fn join_values(s: S1Sema, parts: Vec<i64>) -> i64 {
+    let a = s.ast
+    mut lock = 0
+    let free: Vec<i64> = []
+    let all: Vec<i64> = []
+    for x in parts { add_outcomes(s, x, all) }
+    for x in all {
+        let id = lock_of(s, x)
+        if id != 0 && lock != 0 && id != lock { leaves(s, x); return 0 }
+        if id != 0 { lock = id } else if !is_new(s, x) { free.push(x) }
+    }
+    if lock == 0 { if free.len() > 1 { for x in free { share_names(s, x) } }; return 0 }
+    for x in free {
+        let li = if nd_kind(a, x) == ND1_IDENT { s1_sema_find_loc(s, nd_sym(a, x)) } else { -1 }
+        if li < 0 || !s.loc_new[li] { enters(s, x); continue }
+        s.loc_held[li] = lock // a new list of this block now belongs to the lock as well
+        s.loc_new[li] = false
+    }
+    return lock
+}
+
+/// After the variable `nd` has been added: does it hold something from behind a lock?
+pub trusted fn s1_lock_let(s: S1Sema, nd: i64, ty: i64) {
+    let a = s.ast
+    let (li, init) = (s.loc_held.len() - 1, nd_a(a, nd))
+    if s.cur_trusted != 0 || !s.has_locks { return }
+    if s1_is_held(s, ty) && s1_sym_str(a.pool, nd_sym(a, nd)).starts_with("__with_") {
+        s.loc_held[li] = vec_get(s.loc_ids, li)
+        if !s.in_lock { s.in_lock = true; s.lock_from = li }
+        return
+    }
+    if !is_active(s) { return }
+    let lock = join_values(s, [init])
+    s.loc_held[li] = lock
+    s.loc_new[li] = lock == 0 && is_new(s, init)
+    if lock == 0 && !s.loc_new[li] { share_names(s, init) }
+}
+
+/// The variable of a `for` loop over `list`, or one that takes a part of it
+pub fn s1_lock_part(s: S1Sema, list: i64) {
+    if s.cur_trusted != 0 || !is_active(s) { return }
+    let li = s.loc_held.len() - 1
+    let held = lock_of(s, list)
+    s.loc_held[li] = held
+}
+
+pub fn s1_lock_assign(s: S1Sema, lhs: i64, rhs: i64) {
+    let a = s.ast
+    if s.cur_trusted != 0 || !is_active(s) || lhs == 0 || is_plain(s, rhs) { return }
+    let li = if nd_kind(a, lhs) == ND1_IDENT { s1_sema_find_loc(s, nd_sym(a, lhs)) } else { -1 }
+    let to = if li >= 0 { s.loc_held[li] } else { lock_of(s, nd_a(a, lhs)) }
+    let all: Vec<i64> = []
+    add_outcomes(s, rhs, all)
+    for x in all {
+        let from = lock_of(s, x)
+        if from != 0 && from != to { leaves(s, x); return }
+        if from != 0 || is_new(s, x) { continue }
+        let own = if nd_kind(a, x) == ND1_IDENT { s1_sema_find_loc(s, nd_sym(a, x)) } else { -1 }
+        if to == 0 { share_names(s, x); if li >= 0 { s.loc_new[li] = false } else { share_names(s, lhs) } }
+        else if own >= 0 && s.loc_new[own] { s.loc_held[own] = to; s.loc_new[own] = false }
+        else { enters(s, x); return }
+    }
+}
+
+pub fn s1_lock_return(s: S1Sema, value: i64) {
+    if s.cur_trusted != 0 || !is_active(s) { return }
+    let all: Vec<i64> = []
+    add_outcomes(s, value, all)
+    for x in all { if lock_of(s, x) != 0 { leaves(s, x) } }
+}
+
+/// At the end of the block `nd`, while its variables are still known: does its value stand behind a lock? The variables from
+/// number `first` on end here.
+pub trusted fn s1_lock_end(s: S1Sema, nd: i64, first: i64) {
+    if s.cur_trusted != 0 || !is_active(s) || first >= vec_len(s.loc_ids) { return }
+    let all: Vec<i64> = []
+    add_outcomes(s, nd, all)
+    for x in all {
+        let lock = lock_of(s, x)
+        if x == nd || lock == 0 { continue }
+        for i in 0..s.lock_out.len() / 2 { if s.lock_out[2 * i] == x { s.lock_out[2 * i] = 0 } } // from a block inside of this one
+        s.lock_out.push(x)
+        s.lock_out.push(if lock >= vec_get(s.loc_ids, first) { -1 } else { lock })
+    }
+}
+
+// Is there anything that stands behind a lock?
+fn is_active(s: S1Sema) -> bool = s.in_lock || s.lock_out.len() > 0
+
+/// A call, or a struct literal: may its values come together?
+pub fn s1_lock_join(s: S1Sema, nd: i64) {
+    let a = s.ast
+    if s.cur_trusted != 0 || !s.has_locks { return }
+    if nd_kind(a, nd) == ND1_CALL && nd != s.with_ok && s1_is_held(s, s1_value_ty(s, nd)) {
+        s1_err(a, nd_line(a, nd), "needs_with", "a lock is held for a block: write `with mutex.lock() as held { .. }`")
+        return
+    }
+    if is_active(s) && !is_copy_call(s, nd) { join_values(s, parts_of(a, nd)) }
+}
+
+fn is_copy_call(s: S1Sema, nd: i64) -> bool = nd_kind(s.ast, nd) == ND1_CALL && (is_copy(s, nd) || s1_sym_str(s.ast.pool, nd_sym(s.ast, nd)).starts_with("__copy__"))
+
+/// `held` itself is only there for `held.value`.
+pub trusted fn s1_lock_name(s: S1Sema, nd: i64, li: i64) {
+    if s.cur_trusted != 0 || !s.in_lock || nd == s.held_ok || !s1_is_held(s, vec_get(s.loc_tys, li)) { return }
+    let name = s1_sym_str(s.ast.pool, nd_sym(s.ast, nd))
+    if !name.starts_with("__with_") { s1_err(s.ast, nd_line(s.ast, nd), "leaves_lock", f"`{name}` is only there for `{name}.value`, until the end of the `with` block") }
+}

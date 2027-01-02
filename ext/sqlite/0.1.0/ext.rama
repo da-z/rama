@@ -191,13 +191,13 @@ pub trusted fn sqlite_open(path: str) -> SqliteDb {
 }
 
 /// Records the current SQLite error message and returns `-rc`.
-fn sqlite_fail(db: SqliteDb, rc: i64) -> i64 {
+trusted fn sqlite_fail(db: SqliteDb, rc: i64) -> i64 {
     db.message = str_concat(sqlite3_errmsg(db.handle), "")
     return -rc
 }
 
 /// Binds every value in `ps` to the prepared statement `stmt`.
-fn sqlite_bind(stmt: ptr, ps: SqlParams) -> i64 {
+trusted fn sqlite_bind(stmt: ptr, ps: SqlParams) -> i64 {
     for i in 0..ps.tags.len() {
         let tag = ps.tags[i]
         let rc = if tag == 1 { sqlite3_bind_int64(stmt, i + 1, ps.ints[i]) }
@@ -246,7 +246,7 @@ fn sqlite_control(db: SqliteDb, stmt_sql: str) -> i64 =
 sqlite_step_all(db, stmt_sql, SqlParams { }, [])
 
 /// Undoes a failed block while keeping the message of the error that caused it.
-fn sqlite_undo_block(db: SqliteDb) -> i64 {
+trusted fn sqlite_undo_block(db: SqliteDb) -> i64 {
     let why = db.message
     let _ = sqlite_control(db, "ROLLBACK TO rama_block")
     let _ = sqlite_control(db, "RELEASE rama_block")
@@ -256,7 +256,7 @@ fn sqlite_undo_block(db: SqliteDb) -> i64 {
 
 /// Runs a script so that it either completes or changes nothing. A savepoint makes this work
 /// both on its own and inside an open transaction. A single statement is already atomic.
-fn sqlite_run(db: SqliteDb, q: SqlQuery, rows: Vec<SqlRow>) -> i64 {
+trusted fn sqlite_run(db: SqliteDb, q: SqlQuery, rows: Vec<SqlRow>) -> i64 {
     if db.handle == 0 { return -SQLITE_MISUSE }
     if !q.fits(sqlite_dialect()) {
         db.message = f"this query is for {q.dialect}, and the database is SQLite"
@@ -316,14 +316,14 @@ impl SqlDb for SqliteDb {
 impl SqliteDb {
     /// Starts a transaction for use with `with db.begin() as tx { ... }`. Transactions do not
     /// nest: a second `begin()` returns an inactive transaction whose operations all fail.
-    pub fn begin(self) -> SqliteTx {
+    pub trusted fn begin(self) -> SqliteTx {
         if self.handle == 0 { return SqliteTx { db: self, active: false } }
         self.message = ""
         return SqliteTx { db: self, active: sqlite_control(self, "BEGIN") == 0 }
     }
 
     /// Closes the database, rolling back any open transaction. Closing twice is harmless.
-    pub fn close(self) -> i64 {
+    pub trusted fn close(self) -> i64 {
         if self.handle == 0 { return 0 }
         let rc = sqlite3_close(self.handle) & 4294967295
         if rc != 0 { return sqlite_fail(self, rc) }
@@ -357,14 +357,14 @@ impl SqlDb for SqliteTx {
 impl SqliteTx {
     /// True while this transaction is open. SQLite ends one by itself after errors such as a full
     /// disk; running on regardless would save each later statement on its own.
-    fn is_live(self) -> bool {
+    trusted fn is_live(self) -> bool {
         if !self.active || self.db.handle == 0 { return false }
         if (sqlite3_get_autocommit(self.db.handle) & 4294967295) == 0 { return true }
         self.active = false
         return false
     }
 
-    fn refuse(self) -> i64 {
+    trusted fn refuse(self) -> i64 {
         if self.db.message.len() == 0 { self.db.message = "transaction is not active" }
         return -SQLITE_MISUSE
     }
@@ -382,7 +382,7 @@ impl SqliteTx {
     }
 
     /// Rolls back unless `commit()` succeeded. `with` calls this on every exit.
-    pub fn close(self) -> i64 {
+    pub trusted fn close(self) -> i64 {
         if !self.is_live() { return 0 }
         self.active = false
         let why = self.db.message

@@ -34,7 +34,7 @@ fn bp(slug: str, url: str, num: str, title: str, level: i64, part: str, src_path
 }
 
 /// Helper used by tutorial and book content modules to append a page entry.
-pub fn book_add(pages: Vec, slug: str, url: str, num: str, title: str, level: i64, part: str, md: str) -> i64 {
+pub fn book_add(pages: Vec<BookPage>, slug: str, url: str, num: str, title: str, level: i64, part: str, md: str) -> i64 {
     vec_push(pages, bp(slug, url, num, title, level, part, "", md))
     return 0
 }
@@ -42,8 +42,8 @@ pub fn book_add(pages: Vec, slug: str, url: str, num: str, title: str, level: i6
 use apps/site/tutorials_data
 
 /// Returns the ordered list of all chapters, sections, live extension chapters, and appendices.
-pub fn book_pages() -> Vec {
-    let pages = vec_new()
+pub fn book_pages() -> Vec<BookPage> {
+    let pages: Vec<BookPage> = []
 
     // --- Title Page ---
     vec_push(pages, bp(
@@ -66,7 +66,7 @@ This book teaches Rama from installation to verified systems code, parallel data
 | --- | --- | --- |
 | Small, uniform core | Few keywords, one canonical formatter, inferred local types, and a compact standard library | 30-line Quicksort, against 31 to 46 lines in Rust, Goose, C, and Blood |
 | Formal correctness in proofs | Stratified universes, indexed families, `omega`, `ring`, 64-bit `bv_decide`, `simp`, `grind`, and independent `rama_core` replay | 109-theorem self-hosted QTT metatheory, 0 axioms, 0 holes |
-| Memory safety and effects without a GC | Linear ownership, safe slice bounds checks, `@safe` / `trusted fn`, regions, and algebraic `proto` / `with` effects | No GC pauses; [partly checked today](/book/ch03-04-borrow-checker) |
+| Memory safety and effects without a GC | Bounds and range checks, `trusted fn` boundaries, deep-copied task values, `Mutex<T>`, linear ownership, regions, and algebraic `proto` / `with` effects | No GC pauses; [compared with Rust](/book/ch03-04-borrow-checker) |
 | Versioned extensions | File-scoped extensions (`use ext/flow@0.1.0`, `ext/html@0.1.0`, `ext/sql@0.1.0`) with zero core bloat | 18 self-documenting extensions, zero-axiom proofs |
 | Direct native compilation and self-hosting | Writes x86-64 machine code directly, with no libc or LLVM; ARM64, RISC-V, and WebAssembly are partial, and GPU kernels compile to SPIR-V and PTX | 2.6 ms compile, 4.58 ms Quicksort (200k `i64`), 5.4 KiB static ELF64 |
 
@@ -289,7 +289,7 @@ The file holds a few constants:
 ```rama
 const NAME = "huts"
 const VERSION = "0.1.0"
-const RAMA = "0.1.13"
+const RAMA = "0.1.14"
 ```
 
 | Constant | Meaning |
@@ -336,13 +336,15 @@ One program, `rama`, compiles, formats, tests, proves, profiles, and shows docum
 
 ## C libraries, outside or inside the program
 
-An `extern` block names a C library and its functions:
+An `extern` block names a C library and its functions. Because the compiler cannot check C code, calls to an `extern` function must live in a `trusted fn`:
 
 ```rama
 extern "libm.so.6" { fn hypot(x: f64, y: f64) -> f64 }
 
+trusted fn direct_way(a: f64, b: f64) -> f64 = hypot(a, b)
+
 fn main() {
-    let way = hypot(3.0, 4.0)
+    let way = direct_way(3.0, 4.0)
     println(f"The direct way is {way} km long")
 }
 ```
@@ -551,6 +553,8 @@ const MAX_WORKERS = 64
 | `Map` | String-keyed hash map | Literal `{"k": "v"}`, `.get(k)`, `.set(k, v)`, `.has(k)` |
 | `(A, B, ...)` | Stack/register tuple | Destructured with `let (a, b) = pair_fn()` |
 
+Smaller integer types (`u8`, `i8`, `u16`, `i16`, `u32`, and `i32`) stay in their range. A constant that does not fit is a compile error (`out_of_range`), and a computed value that does not fit stops the program with exit code `106` (skipped when the compiler sees that it fits, such as `x & 255` or `bytes[i]`). Elements of `Vec<u8>` keep the lowest 8 bits of a computed number, and `i64` wraps around.
+
 ## Text and emoji
 
 A `str` holds bytes in UTF-8. What a reader sees as one character can take many of them, and several codes: 👩‍🚀 is a woman, an invisible joiner, and a rocket. `std/unicode` knows the rules:
@@ -600,7 +604,7 @@ fn main() {
 
 All items have the same type. `[1, "x"]` is an error, unless you ask for a list of several types with `let mixed: Vec<i64 | str> = [1, "x"]`.
 
-When you know how long a list will get, `Vec<str>.with_cap(1000)` sets the space aside at once.
+When you know how long a list will get, `Vec<str>.with_cap(1000)` sets the space aside at once. Outside of a `trusted fn`, a bare `Vec` means `Vec<i64>`, `Vec.zeros(n)` works only for numbers and `bool`, and calling `pop()` on an empty list stops the program with exit code `104`.
 
 > [!IMPORTANT]
 > In proofs, keep `Int` and `i64` distinct. `omega` and `ring` reason over exact mathematical integers for `Int`, while `i64` in `omega` requires explicit bounds proving no signed 64-bit overflow (or use `bv_decide` for bit-exact two's-complement arithmetic).
@@ -654,6 +658,22 @@ fn compute(n: i64) -> i64 {
 ```
 
 In `compute(3)`, `3 |> double` yields `6`, `|> add(10)` yields `16`, and `|> |v| v * v` returns `256`.
+
+## Functions as values
+
+A function taking one parameter has the type `Fn<A, B>`, where `A` is the parameter type and `B` is the result type. You can store a function in a variable or parameter (`f(x)`), in a struct field (`(point.f)(x)`), or in a list (`list[0](x)`):
+
+```rama
+fn twice(f: Fn<i64, i64>, x: i64) -> i64 = f(f(x))
+fn plus_three(x: i64) -> i64 = x + 3
+
+test "function values" {
+    let steps: Vec<Fn<i64, i64>> = [plus_three]
+    assert_eq(twice(steps[0], 10), 16)
+}
+```
+
+So far only functions with one parameter can be called through a value.
 "#
     ))
 
@@ -800,7 +820,7 @@ Because the prefix tells readers where a name comes from, give functions short n
     "ch03-00-ownership", "/book/ch03-00-ownership", "3.", "Memory safety, ownership & regions", 1, "Safety & Architecture", "",
     r#"# Memory safety, ownership, and regions
 
-Rama wants to be memory safe without a garbage collector and without lifetime annotations. Today it checks moves, indexes, and, in `@safe` functions, slices and raw memory. It does not find every mistake yet: [Compared with the borrow checker of Rust](/book/ch03-04-borrow-checker) lists what is missing.
+Outside of a `trusted fn`, a Rama program cannot reach memory that does not belong to it, without a garbage collector and without lifetime annotations. The compiler checks types, moves, locks, and task boundaries, and runtime checks catch out-of-bounds indexes and out-of-range small integers. [Compared with the borrow checker of Rust](/book/ch03-04-borrow-checker) explains what is checked and what limits remain.
 
 - [3.1 Linear ownership and move semantics](/book/ch03-01-move-semantics)
 - [3.2 Safe slices, `@safe`, and `trusted fn`](/book/ch03-02-safe-and-trusted)
@@ -959,7 +979,7 @@ trip.rama:5: error[aliased_mut_borrow]: `bag` is passed to `pour` twice, and one
     "ch03-02-safe-and-trusted", "/book/ch03-02-safe-and-trusted", "3.2.", "Safe slices, @safe & trusted fn", 2, "", "",
     r#"# Safe slices, `@safe`, and `trusted fn`
 
-Raw operations work on memory by address or call the operating system: `#alloc`, `#load64`, `#store64`, `#syscall6`, and others. The compiler cannot check them, so they start with `#` and work only in a `trusted fn`. [Appendix C](/book/appendix-at-reference) lists all of them.
+Raw operations work on memory by address or call the operating system: `#alloc`, `#load64`, `#store64`, `#syscall6`, and others. The compiler cannot check them, so they start with `#` and work only in a `trusted fn`. Outside of a `trusted fn`, nothing can turn into a `ptr` or come from one, `extern` C functions and functions with a `ptr` parameter cannot be called, and a `trusted struct` or a struct holding a `ptr` cannot be built or changed. [Appendix C](/book/appendix-at-reference) lists all primitives.
 
 Keep a `trusted fn` small, and give its callers a safe function:
 
@@ -987,11 +1007,16 @@ fn read_second(v: Vec<i64>) -> i64 {
 
 | Error code | What it prevents |
 | --- | --- |
-| `unsafe_op` | A raw operation outside of a `trusted fn` |
+| `unsafe_op` | A raw operation, `extern` C call, `ptr` function call, or `trusted struct` construction outside of a `trusted fn` |
 | `slice_escape` (`@safe`) | Returning a borrowed slice `v[a..b]` beyond the lifetime of its owning vector |
 | `slice_invalidation` (`@safe`) | Resizing or mutating `v` while a slice `v[a..b]` is still live |
-| Exit code `104` | An index outside of a list or a text. The program stops and says where: `FAIL trips.rama:12: index 10 is outside of the list, which has 3 items` |
+| `leaves_lock`, `enters_lock`, `needs_with` | A value leaving a `Mutex<T>` lock, a shared value entering it, or calling `lock()` outside of `with` |
+| `not_copied` | Passing a type holding a `ptr` (not a `trusted struct`) to a task, channel, mutex, or `copy()` |
+| `out_of_range` | A constant that does not fit in `u8`, `i8`, `u16`, `i16`, `u32`, or `i32` |
+| `reserved_name` | Declaring a name that starts with `__with_`, which belongs to the compiler |
+| Exit code `104` | An index outside of a list or a text, or `pop()` on an empty list. The program stops and says where: `FAIL trips.rama:12: index 10 is outside of the list, which has 3 items` |
 | Exit code `105` | Asking for memory of a negative size, or for more than there is |
+| Exit code `106` | A computed value that does not fit in `u8`, `i8`, `u16`, `i16`, `u32`, or `i32`, such as `FAIL file.rama:2: `a` holds 0 to 255, not 260` |
 "#
     ))
 
@@ -1048,7 +1073,7 @@ New lists, texts, structs, and values of several types take memory, and so does 
     "ch03-04-borrow-checker", "/book/ch03-04-borrow-checker", "3.4.", "Compared with the borrow checker of Rust", 2, "", "",
     r#"# Compared with the borrow checker of Rust
 
-Rust proves at compile time that no reference outlives its data and that two threads never change the same value by accident. The price is annotations. Rama has no borrow checker of this kind and no lifetime annotations. Its code is shorter, and today it also checks less.
+Rust proves at compile time that no reference outlives its data and that two threads never change the same value by accident. The price is annotations. Rama has no borrow checker of this kind and no lifetime annotations. Instead, it keeps raw memory inside `trusted fn`, copies data sent to tasks, and puts shared state inside `Mutex<T>`. Its code is shorter, and its trade-offs are different.
 
 ## A hard case in Rust
 
@@ -1098,15 +1123,15 @@ impl Client {
 use std/sync
 
 struct Message { text: str }
-struct Client { mutex: Mutex, tries: i64 }
+struct Client { tries: Mutex<i64> }
 struct ConnectionClosed
 impl Error for ConnectionClosed { fn message(self) -> str = "connection closed" }
 
 impl Client {
     fn send(self, message: Message) -> str | ConnectionClosed {
-        with self.mutex.lock() {
-            self.tries += 1
-            if self.tries < 3 { return ConnectionClosed }
+        with self.tries.lock() as tries {
+            tries.value += 1
+            if tries.value < 3 { return ConnectionClosed }
             return f"got {message.text}"
         }
     }
@@ -1121,7 +1146,7 @@ impl Client {
 }
 
 fn main() {
-    let client = Client { mutex: Mutex.new(), tries: 0 }
+    let client = Client { tries: Mutex.new(0) }
     println(client.retry(Message { text: "hello" }) else { "gave up" }) // got hello
 }
 ```
@@ -1130,36 +1155,36 @@ Both print `got hello`. The Rust version does more: it is asynchronous, and it w
 
 ## The guarantees are not the same
 
-For this code, the Rust compiler proves more than the Rama compiler does today:
+Both compilers stop the mistakes below, though they use different mechanisms:
 
 | What could go wrong here | Rust | Rama |
 | --- | --- | --- |
 | A `return` leaves the lock closed for others | Cannot happen | Cannot happen: `with` releases it |
 | The caller ignores `ConnectionClosed` | Warning | Compile error |
 | The message is gone before the reply arrives | Compile error | Cannot happen, as data stays until its thread ends |
-| Code changes `tries` without the lock | Compile error | **Not found** |
-| Two threads share the client without a lock | Compile error | **Not found** |
+| Code changes `tries` without the lock | Compile error | Compile error: `Mutex<T>` owns its value, and `lock()` works only in `with` |
+| Two threads share the client without a lock | Compile error | Cannot happen: tasks get a copy of ordinary values, and share only `Mutex<T>`, `Channel<T>`, and `AtomicInt` |
 
-In Rust, `Mutex<Client>` owns the client, and the only way to it is the lock. In Rama, the mutex stands next to the data, and you have to remember it. A `Mutex<T>` that owns its data is planned.
+In both languages, `Mutex<T>` owns its value, and Rama blocks values from leaving the `with` lock (`leaves_lock`) or shared values from entering it (`enters_lock`). Rust still does several things better: it shares read-only references across functions and threads without copying, frees memory as soon as a value goes out of scope, and rests on a design studied and proven in production for years. Rama's memory safety is tested with about 200 attack programs and about 10,000 generated random programs, not formally proved and not yet reviewed by outside auditors.
 
 ## What is checked in general
 
 | Mistake | Rust | Rama |
 | --- | --- | --- |
-| Index out of bounds | Stops the program | Stops the program |
+| Index out of bounds or `pop()` on empty list | Stops the program | Stops the program (exit code `104`) |
+| Small integer out of range | Stops in debug builds | Compile error (`out_of_range`) or stops the program (exit code `106`) |
 | Use after `move` | Compile error | Compile error |
 | `push` while a slice is in use | Compile error | Compile error in `@safe` functions |
 | Use of ordinary data after it is freed | Compile error | Cannot happen, as the data stays until its thread ends |
 | Use of raw memory after it is released | Needs `unsafe` | Needs a `trusted fn` |
-| Two threads change the same value | Compile error | **Not found** |
+| Two threads change the same value | Compile error | Cannot happen outside of `trusted fn`: task values are copied, and shared state lives behind `Mutex<T>`, `Channel<T>`, or `AtomicInt` |
 
-Keeping the data until the thread ends costs memory: a program that makes 20 million short lists, one after the other, uses 2.9 GB.
+Outside of these checks sit `trusted fn`, C functions, and trusted library code. Division by zero and endless recursion still end the program without a message, though they damage no memory. Keeping data until the thread ends costs memory: a program that makes 20 million short lists, one after the other, uses 2.9 GB.
 
 ## What is planned
 
 - Every block owns its data and frees it at the end.
-- The compiler infers how long a reference may live, without annotations, and rejects a reference that outlives its data.
-- A value given to another thread is moved, read-only, or inside a `Mutex<T>` that owns it.
+- Reading shared data in tasks without a copy.
 "#
     ))
 
@@ -1262,6 +1287,26 @@ test "default values" {
 ```
 
 A default value must be known while compiling: a number, text, a `const`, an enum value, a list, or another struct. Every struct gets its own copy of a list.
+
+## Generic structs
+
+Structs and their `impl` blocks can take type parameters. The compiler infers the type from the fields, the arguments, or an annotation, and you can also write it directly as `Stack<str> { .. }` or `Stack<str>.new(..)`:
+
+```rama
+struct Stack<T> { items: Vec<T> }
+
+impl<T> Stack<T> {
+    fn new() -> Stack<T> = Stack { items: [] }
+    fn put(self, x: T) { self.items.push(x) }
+    fn top(self) -> T = self.items[self.items.len() - 1]
+}
+
+test "generic struct" {
+    let names = Stack<str>.new()
+    names.put("Ada")
+    assert_eq(names.top(), "Ada")
+}
+```
 
 ## Generic functions
 
@@ -1594,6 +1639,26 @@ A call whose errors nobody looks at does not compile. To ignore them on purpose,
 
 A function without a result of its own gives `() | IoError`. It may end without a `return`.
 
+## File errors
+
+`read_file(path)` returns `Vec<u8> | FileError`, `write_file(path, data)` returns `unit | FileError`, and `list_dir(path)` returns `Vec<str> | FileError`. `struct FileError { task, path, code }` provides `message()`, `is_missing()`, and `is_forbidden()`:
+
+```rama
+fn first_line(path: str) -> str | FileError {
+    let bytes = read_file(path)?
+    for line in bytes.to_str().split('\n') { return line }
+    return ""
+}
+
+test "missing file" {
+    assert_eq(first_line("/no/such/file") else { "no file" }, "no file")
+    let found = read_file("/no/such/file")
+    assert(found is_a FileError && found.is_missing())
+}
+```
+
+Ignoring a `FileError` from `read_file`, `write_file`, or `list_dir` is a compile error (`unhandled_error`).
+
 ## Values of several types
 
 The types in such a list do not have to be errors. `is_a` asks which one a value is, and inside of the block the variable has that type:
@@ -1811,7 +1876,7 @@ Rama targets high-throughput systems and scientific computing directly. It combi
 
 The standard library provides zero-libc concurrency and immutable data modules:
 
-- `std/sync.rama`: OS-thread `Task.spawn` and `join`, `Scope`, `ParPool`, and `par_for` built directly on Linux `clone` and `futex`, with a private arena for each thread. Linux only for now.
+- `std/sync.rama`: OS-thread `Task<T>` (`Task.spawn`, `join`), `Scope`, `ThreadPool`, `Channel<T>` (`send`, `recv`, `recv_or`, `try_recv`, `close`), `Mutex<T>` (`new`, `with m.lock() as held`, `get`, `set`), `AtomicInt`, and `ParPool`/`par_for` (which need a `trusted fn` for now). Values sent to tasks, channels, or mutexes are deep-copied (`copy(x)`), while `Mutex<T>`, `Channel<T>`, and `AtomicInt` are shared. Linux only for now.
 - `std/stm.rama`: Clojure-style Software Transactional Memory (`StmRef`, `stm_transfer`) with 10 formally proved conservation invariants.
 - `std/pds.rama`: Arena-backed persistent `PVec` and collision-chained `PMap` with structural sharing and 13 formal proofs.
 - `ext/flow@0.1.0`: Declarative `par N [chunk C]` pipelines with kernel-verified monoids and lock-free `mmap`-backed parallel `foldcat` (see [Section 7.1](/extensions/flow)).
@@ -2103,6 +2168,7 @@ Offsets are always in bytes.
 | `#load_f32(p, offset)` | Reads a 32-bit float and returns it as `f64` | No |
 | `#store_f32(p, offset, value)` | Rounds an `f64` to 32 bits and writes it | No |
 | `#same(a, b)` | `true` when both names mean the same object in memory | Yes |
+| `#copy(x)` | Returns a deep copy of `x` with copies of every list and struct inside it (used by `copy(x)`). Rejects types holding a `ptr` unless marked `trusted struct` | Yes |
 
 ```rama
 trusted fn main() {
@@ -2241,12 +2307,12 @@ pub fn book_resolve_ext_src(spec: str) -> str {
         if !book_is_ext_name(nm) || !book_is_ext_ver(ver) { return "" }
         let rel = f"{nm}/{ver}/ext.rama"
         let fb = web.read_static("ext", rel, 524_288)
-        return if fb != 0 { f"ext/{rel}" } else { "" }
+        return if fb is_a web.NotServed { "" } else { f"ext/{rel}" }
     }
     if !book_is_ext_name(spec) { return "" }
     let rel = f"{spec}/0.1.0/ext.rama"
-    if web.read_static("ext", rel, 524_288) != 0 { return f"ext/{rel}" }
-    return ""
+    let fb = web.read_static("ext", rel, 524_288)
+    return if fb is_a web.NotServed { "" } else { f"ext/{rel}" }
 }
 
 /// Reads an extension or spec `.rama` file via `openat(O_NOFOLLOW)` and extracts literate Markdown.
@@ -2254,17 +2320,17 @@ pub fn book_extract_repo_md(src_path: str) -> str {
     if str_starts_with(src_path, "ext/") {
         let rel = str_slice(src_path, 4, str_len(src_path) - 4)
         let fb = web.read_static("ext", rel, 524_288)
-        if fb == 0 { return "" }
+        if fb is_a web.NotServed { return "" }
         return bmd_extract_literate_str(bytes_to_str(fb))
     }
     if src_path == "CHANGES.md" {
         let fb = web.read_static(".", src_path, 524_288)
-        return if fb != 0 { bytes_to_str(fb) } else { "" }
+        return if fb is_a web.NotServed { "" } else { fb.to_str() }
     }
     if str_starts_with(src_path, "spec/") {
         let rel = str_slice(src_path, 5, str_len(src_path) - 5)
         let fb = web.read_static("spec", rel, 524_288)
-        if fb == 0 { return "" }
+        if fb is_a web.NotServed { return "" }
         return bmd_extract_literate_str(bytes_to_str(fb))
     }
     return ""

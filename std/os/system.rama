@@ -30,6 +30,30 @@ pub const OS_NO_PERMISSION = -13
 pub const OS_EXISTS = -17
 pub const OS_BAD_VALUE = -22
 
+pub const OS_NOT_OWNER = -1
+pub const OS_NOT_THERE = -2
+pub const OS_NO_RIGHT = -13
+pub const OS_NO_FOLDER = -20 // a part of the path is something else
+pub const OS_RUNNING = -26 // the program in this file runs
+pub const OS_DISK_FULL = -28
+pub const OS_READ_ONLY = -30
+
+/// What a negative answer of the system means
+pub fn os_why(code: i64) -> str {
+    if code == OS_NOT_THERE { return "there is no such file or folder" }
+    if code == OS_NO_RIGHT || code == OS_NOT_OWNER { return "the system does not allow it" }
+    if code == OS_NO_FOLDER { return "a part of the path is no folder" }
+    if code == -21 { return "it is a folder" }
+    if code == OS_RUNNING { return "it is a program that runs" }
+    if code == OS_DISK_FULL || code == -122 { return "there is no space left" }
+    if code == OS_READ_ONLY { return "it can only be read" }
+    if code == -36 { return "the name is too long" }
+    if code == -40 { return "its links lead in a circle" }
+    if code == -24 || code == -23 { return "too many files are open" }
+    if code == -5 { return "the disk reports an error" }
+    return f"error {-code} of the system"
+}
+
 // --- Files ---
 
 pub trusted fn os_open(path: str, how: i64, mode: i64) -> i64 = #syscall3(2, path, how, mode)
@@ -262,7 +286,15 @@ pub trusted fn os_sleep(time: ptr) -> i64 = #syscall2(35, time, time)
 /// New memory, all zero, in whole pages. A negative number when there is none.
 pub trusted fn os_take(bytes: i64) -> ptr = #syscall6(9, 0, bytes, 3, 0x22, -1, 0)
 
-/// The same, but processes started with `os_copy` share it
+/// The stack of a new task. Its first 64 KB cannot be used, so that a program whose calls go too deep stops there instead of
+/// writing into other memory.
+pub trusted fn os_take_stack(bytes: i64) -> ptr {
+    let stack = #syscall6(9, 0, bytes, 3, 0x24022, -1, 0)
+    if stack > -4096 && stack < 0 || #syscall3(10, stack, 65536, 0) != 0 { return OS_BAD_VALUE }
+    return stack
+}
+
+/// The same as `os_take`, but processes started with `os_copy` share it
 pub trusted fn os_take_shared(bytes: i64) -> ptr = #syscall6(9, 0, bytes, 3, 0x21, -1, 0)
 
 /// The content of an open file as memory. With `writes`, changes go into the file.

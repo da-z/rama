@@ -7,6 +7,7 @@
 
 use stage1/ext
 use stage1/lex
+use stage1/locks
 use stage1/modules
 use stage1/noheap
 use stage1/parse
@@ -41,6 +42,15 @@ pub struct S1Sema {
     loc_ids: ptr,
     loc_fresh: ptr,
     loc_slice_owner: ptr,
+    loc_held: Vec<i64>, // the lock that the value of the variable stands behind, or 0, see `locks.rama`
+    loc_new: Vec<bool>, // only this variable reaches its value
+    in_lock: bool, // inside of `with mutex.lock()`, whose first variable is at `lock_from`
+    lock_from: i64,
+    has_locks: bool, // does the program use `Mutex`?
+    held_ok: i64, // the name that may stand for a `Held<T>` here, as in `held.value`
+    in_list: bool, // the value goes into a list
+    with_ok: i64, // the call that may take a lock, as in `with mutex.lock()`
+    lock_out: Vec<i64>, // values of blocks that stand behind a lock, and next to each one the lock, or -1 if that ended
     loc_is_int: Vec<bool>, // whole numbers without a type in `loc_tys`
     next_loc_id: i64,
     reg_depth: i64,
@@ -54,6 +64,7 @@ pub struct S1Sema {
     cur_safe: i64,
     cur_trusted: i64,
     raw_ops: Vec<i64>, // the symbols of `RAW_OPS`
+    has_generic_structs: bool, // is there a `struct Box<T>`?
     cur_req: i64,
     sym_str: i64,
     sym_bytes: i64,
@@ -61,6 +72,10 @@ pub struct S1Sema {
     sym_f64: i64,
     sym_vec_u8: i64,
     sym_vec_i32: i64,
+    sym_code: i64,
+    good_types: Vec<i64>, // 1 for the names of types that were looked up already
+    sym_unit: i64,
+    sym_exact: i64, // `Int` of proofs
     sym_str_eq: i64,
     sym_str_cmp: i64,
     sym_i2s: i64,
@@ -95,7 +110,7 @@ trusted fn s1_sema_rehash_fn(s: S1Sema) -> i64 {
     return 0
 }
 
-fn s1_is_proto(s: S1Sema, sm: i64) -> bool {
+trusted fn s1_is_proto(s: S1Sema, sm: i64) -> bool {
     if sm == 0 { return false }
     mut i = 0
     while i < vec_len(s.proto_names) {
@@ -111,7 +126,7 @@ fn s1_is_root_fn_name(nm: str) -> bool {
     str_starts_with(nm, "__rama_f_")
 }
 
-fn s1_vec_add_need(nv: ptr, srv: i64) -> i64 {
+trusted fn s1_vec_add_need(nv: ptr, srv: i64) -> i64 {
     if srv == 0 { return 0 }
     mut i = 0
     while i < vec_len(nv) {
@@ -172,7 +187,7 @@ pub trusted fn s1_sema_find_fn(s: S1Sema, nm: i64) -> i64 {
     return 0 - 1
 }
 
-fn s1_sema_find_loc(s: S1Sema, nm: i64) -> i64 {
+pub trusted fn s1_sema_find_loc(s: S1Sema, nm: i64) -> i64 {
     mut i = vec_len(s.loc_names) - 1
     while i >= 0 {
         if vec_get(s.loc_names, i) == nm { return i }
@@ -185,6 +200,44 @@ fn s1_sema_find_loc(s: S1Sema, nm: i64) -> i64 {
 // function of that name.
 pub fn s1_called_fn(s: S1Sema, nd: i64) -> i64 {
     return if (nd_flags(s.ast, nd) & CALL1_FLAG_INTRINSIC) != 0 { -1 } else { s1_sema_find_fn(s, nd_sym(s.ast, nd)) }
+}
+
+// `f(x)`, where `f` is a variable that holds a function, and `list[0](x)` or `(point.f)(x)`
+trusted fn s1_call_value(s: S1Sema, nd: i64) -> bool {
+    let a = s.ast
+    if (nd_flags(a, nd) & CALL1_FLAG_INTRINSIC) != 0 { return false }
+    let by_name = nd_sym(a, nd) != 0
+    let li = if by_name { s1_sema_find_loc(s, nd_sym(a, nd)) } else { -1 }
+    if by_name && li < 0 || !by_name && (nd_a(a, nd) == 0 || s.in_quote) { return false }
+    if !by_name { s1_sema_expr(s, nd_a(a, nd), 0) }
+    let ty: i64 = if by_name { vec_get(s.loc_tys, li) } else { s1_value_ty(s, nd_a(a, nd)) }
+    let name = if by_name { s1_sym_str(a.pool, nd_sym(a, nd)) } else { "this function" }
+    if ty == 0 || !s1_sym_str(a.pool, ty).starts_with("Fn<") {
+        if by_name { return false }
+        let what = if ty == 0 { "the type of this value is not known" } else { f"this value is `{s1_sym_str(a.pool, ty)}`" }
+        s1_err(a, nd_line(a, nd), "undefined_fn", f"only a function can be called: {what}")
+        return true
+    }
+    let types = s1_type_args(a.pool, ty)
+    let given = nd_klen(a, nd)
+    if types.len() != 2 || given != 1 {
+        let takes = types.len() - 1
+        let plural = if takes == 1 { "" } else { "s" }
+        s1_err(a, nd_line(a, nd), "arg_count", if takes != given { f"`{name}` takes {takes} value{plural}, not {given}" } else { f"`{name}` takes {takes} value{plural}, and only a function with one can be called through a variable so far" })
+        return true
+    }
+    let arg = nd_kid(a, nd, 0)
+    let held = if by_name { s1_nd_new(a, ND1_IDENT, nd_line(a, nd)) } else { nd_a(a, nd) }
+    if by_name { nd_set_sym(a, held, nd_sym(a, nd)); s1_sema_expr(s, held, 0) }
+    nd_set_a(a, nd, 0)
+    s1_sema_expr(s, arg, 0)
+    s1_check_type(s, types[0], arg, f"the value for `{name}`")
+    nd_set_sym(a, nd, s1_intern(a.pool, "fn_call1"))
+    nd_set_sym2(a, nd, types[1])
+    nd_set_kids(a, nd, [held, arg])
+    s1_invalidate_nonfresh_containers(s)
+    s1_lock_join(s, nd)
+    return true
 }
 
 // Reports a call of a function that nothing defines.
@@ -238,7 +291,7 @@ fn s1_type_const(s: S1Sema, nd: i64) -> bool {
     return true
 }
 
-fn s1_sema_push_loc(s: S1Sema, nm: i64, ty: i64, fl: i64, rown: i64, bnn: i64, bby: i64) -> i64 {
+trusted fn s1_sema_push_loc(s: S1Sema, nm: i64, ty: i64, fl: i64, rown: i64, bnn: i64, bby: i64) -> i64 {
     s.next_loc_id = s.next_loc_id + 1
     vec_push(s.loc_names, nm)
     vec_push(s.loc_tys, ty)
@@ -251,6 +304,8 @@ fn s1_sema_push_loc(s: S1Sema, nm: i64, ty: i64, fl: i64, rown: i64, bnn: i64, b
     vec_push(s.loc_ids, s.next_loc_id)
     vec_push(s.loc_fresh, 0)
     vec_push(s.loc_slice_owner, 0)
+    s.loc_held.push(0)
+    s.loc_new.push(false)
     s.loc_is_int.push(false)
     return 0
 }
@@ -259,13 +314,13 @@ fn s1_passed_twice(s: S1Sema, name: i64, callee: str) -> str {
     return f"`{s1_sym_str(s.ast.pool, name)}` is passed to `{callee}` twice, and one of the parameters is `mut`: pass two different values"
 }
 
-fn s1_no_value(s: S1Sema, li: i64) -> str {
+trusted fn s1_no_value(s: S1Sema, li: i64) -> str {
     let name = s1_sym_str(s.ast.pool, s.loc_names[li])
     return f"`{name}` has no value here: it was given away in line {s.loc_moved[li] & ((1 << LINE_BITS) - 1)}"
 }
 
 // The variable has no value from here on. `loc_moved` keeps the line that gave it away.
-fn s1_mark_moved(s: S1Sema, li: i64, line: i64) {
+trusted fn s1_mark_moved(s: S1Sema, li: i64, line: i64) {
     s.loc_moved[li] = max(line, 1)
     if (vec_get(s.loc_flags, li) & VAR1_FLAG_NARROWED) == 0 { return }
     for back in 1..li + 1 {
@@ -273,7 +328,7 @@ fn s1_mark_moved(s: S1Sema, li: i64, line: i64) {
     }
 }
 
-fn s1_sema_pop_locs(s: S1Sema, target: i64) -> i64 {
+trusted fn s1_sema_pop_locs(s: S1Sema, target: i64) -> i64 {
     while vec_len(s.loc_names) > target {
         vec_pop(s.loc_names)
         vec_pop(s.loc_tys)
@@ -286,12 +341,15 @@ fn s1_sema_pop_locs(s: S1Sema, target: i64) -> i64 {
         vec_pop(s.loc_ids)
         vec_pop(s.loc_fresh)
         vec_pop(s.loc_slice_owner)
+        s.loc_held.pop()
+        s.loc_new.pop()
         s.loc_is_int.pop()
     }
+    if s.in_lock && target <= s.lock_from { s.in_lock = false }
     return 0
 }
 
-fn s1_cur_declares_need(s: S1Sema, srv: i64) -> bool {
+trusted fn s1_cur_declares_need(s: S1Sema, srv: i64) -> bool {
     if srv == 0 || s.cur_needs == 0 { return false }
     mut i = 0
     while i < vec_len(s.cur_needs) {
@@ -301,7 +359,7 @@ fn s1_cur_declares_need(s: S1Sema, srv: i64) -> bool {
     return false
 }
 
-fn s1_has_srv(s: S1Sema, srv: i64) -> bool {
+trusted fn s1_has_srv(s: S1Sema, srv: i64) -> bool {
     if srv == 0 || s1_cur_declares_need(s, srv) { return true }
     mut i = vec_len(s.prov_srvs) - 1
     while i >= 0 {
@@ -311,14 +369,150 @@ fn s1_has_srv(s: S1Sema, srv: i64) -> bool {
     return false
 }
 
-fn s1_find_struct_node(s: S1Sema, nm: i64) -> i64 {
+pub trusted fn s1_find_struct_node(s: S1Sema, nm: i64) -> i64 {
     if nm == 0 { return 0 }
-    mut i = 0
-    while i < vec_len(s.struct_names) {
-        if vec_get(s.struct_names, i) == nm { return vec_get(s.struct_nodes, i) }
-        i += 1
+    for i in 0..vec_len(s.struct_names) { if vec_get(s.struct_names, i) == nm { return vec_get(s.struct_nodes, i) } }
+    return if s.has_generic_structs { s1_struct_for(s, nm) } else { 0 }
+}
+
+// The copy of `struct Box<T>` for the type `nm`, such as `Box<str>`, or 0. It is written when a type is asked for the first time.
+trusted fn s1_struct_for(s: S1Sema, nm: i64) -> i64 {
+    let a = s.ast
+    let args = s1_type_args(a.pool, nm)
+    if args.len() == 0 { return 0 }
+    let base = s1_base_ty(a.pool, nm)
+    for i in 0..vec_len(s.struct_names) {
+        let from = vec_get(s.struct_nodes, i)
+        if vec_get(s.struct_names, i) != base || (nd_flags(a, from) & FN1_FLAG_GENERIC) == 0 { continue }
+        let params = s1_split_csv_syms(a.pool, nd_c(a, from))
+        if params.len() != args.len() { return 0 }
+        let made = s1_clone_ast_subst(a, from, params, args)
+        nd_set_sym(a, made, nm)
+        nd_set_flags(a, made, nd_flags(a, from) & FN1_FLAG_TRUSTED)
+        nd_set_c(a, made, 0)
+        vec_push(s.struct_names, nm)
+        vec_push(s.struct_nodes, made)
+        vec_push(s.items, made)
+        return made
     }
     return 0
+}
+
+// The types in `Box<A,B>`: none for a type without `<`
+pub fn s1_type_args(pool: S1Pool, ty: i64) -> Vec<i64> {
+    let t = s1_sym_str(pool, ty)
+    let from = t.find_byte('<')
+    return if from < 0 || s1_is_alts(pool, ty) || t[t.len() - 1] != '>' { [] } else { s1_split_csv_syms(pool, s1_intern(pool, t[from + 1..t.len() - 1])) }
+}
+
+// Finds out what the type parameters `names` are when a value of the type `have` stands where `want` is asked for. Fills `types`.
+fn s1_bind_types(pool: S1Pool, want: i64, have: i64, names: Vec<i64>, types: Vec<i64>) {
+    if want == 0 || have == 0 || want == have { return }
+    for i in 0..names.len() {
+        if want != names[i] { continue }
+        if types[i] == 0 { types[i] = have }
+        return
+    }
+    if s1_is_alts(pool, want) { // `T | Missing`
+        let (x, y) = (s1_alts(pool, want), s1_alts(pool, have))
+        let rest: Vec<i64> = []
+        for t in y { if !nm_contains(x, t) { rest.push(t) } }
+        for t in x { if !nm_contains(y, t) { if rest.len() == 1 { s1_bind_types(pool, t, rest[0], names, types) }; return } }
+        return
+    }
+    let (x, y) = (s1_type_args(pool, want), s1_type_args(pool, have))
+    if x.len() != y.len() || s1_type_head(s1_sym_str(pool, want)) != s1_type_head(s1_sym_str(pool, have)) { return }
+    for i in 0..x.len() { s1_bind_types(pool, x[i], y[i], names, types) }
+}
+
+// `Box.new(3)` and `Box { value: 3 }` are of the type `want`, such as `Box<i64>`, where that one is asked for.
+fn s1_name_open(s: S1Sema, want: i64, value: i64) {
+    let a = s.ast
+    if want == 0 || value == 0 || (nd_kind(a, value) != ND1_CALL && nd_kind(a, value) != ND1_STRUCT_LIT) { return }
+    for ty in s1_alts(a.pool, want) {
+        if s1_sym_str(a.pool, ty).starts_with("Vec<") && nd_kind(a, value) == ND1_CALL && nd_op(a, value) == 1 && nd_a(a, value) != 0 { // `Vec.zeros(8)`
+            let of = nd_a(a, value)
+            if nd_kind(a, of) == ND1_IDENT && s1_sym_str(a.pool, nd_sym(a, of)) == "Vec" { nd_set_sym(a, of, ty); return }
+        }
+        if !s.has_generic_structs { continue }
+        let args = s1_type_args(a.pool, ty)
+        if args.len() == 0 { continue }
+        let base = s1_base_ty(a.pool, ty)
+        if nd_kind(a, value) == ND1_STRUCT_LIT && nd_sym(a, value) == base && s1_find_struct_node(s, ty) != 0 { nd_set_sym2(a, value, ty) }
+        if nd_kind(a, value) != ND1_CALL || nd_op(a, value) != 1 || nd_a(a, value) == 0 { continue }
+        let of = nd_a(a, value)
+        if nd_kind(a, of) == ND1_IDENT && nd_sym(a, of) == base && s1_sema_find_loc(s, base) < 0 && s1_find_struct_node(s, ty) != 0 { nd_set_sym(a, of, ty) }
+    }
+}
+
+// In safe code, a `Vec` that does not say what it holds is a `Vec<i64>`.
+fn s1_say_items(s: S1Sema, ty: i64) -> i64 {
+    if ty == 0 { return 0 }
+    let pool = s.ast.pool
+    if (s1_type_facts(pool, ty) & TYPE_LISTS) == 0 { return ty }
+    let t = s1_sym_str(pool, ty)
+    if t == "Vec" { return s1_intern(pool, "Vec<i64>") }
+    let out = Vec<u8>.with_cap(t.len() + 8)
+    for i in 0..t.len() {
+        out.push(t[i])
+        let is_word = t[i] == 'c' && i >= 2 && t[i - 2..i + 1] == "Vec" && (i == 2 || !nm_is_type_char(t[i - 3]))
+        if is_word && (i + 1 == t.len() || (t[i + 1] != '<' && !nm_is_type_char(t[i + 1]))) { out.append("<i64>") }
+    }
+    return s1_intern(pool, out.to_str())
+}
+
+// An error when a type is none, or when `Box` does not say what it holds.
+trusted fn s1_check_type_name(s: S1Sema, ty: i64, ln: i64) {
+    let a = s.ast
+    if ty == 0 || (ty < s.good_types.len() && s.good_types[ty] != 0) { return }
+    let kind = s1_type_facts(a.pool, ty) / TYPE_KIND
+    if kind != TY_KIND_UNKNOWN && kind < TY_KIND_VEC { return }
+    if s1_is_alts(a.pool, ty) { for t in s1_alts(a.pool, ty) { s1_check_type_name(s, t, ln) }; return }
+    let args = s1_type_args(a.pool, ty)
+    let base = s1_base_ty(a.pool, ty)
+    let st = if s.has_generic_structs { s1_find_struct_node(s, base) } else { 0 }
+    let count = if st != 0 && (nd_flags(a, st) & FN1_FLAG_GENERIC) != 0 { s1_split_csv_syms(a.pool, nd_c(a, st)).len() } else { 0 }
+    if count > 0 && count != args.len() {
+        let name = s1_sym_str(a.pool, base)
+        mut all = "str"
+        for _ in 1..count { all = f"{all}, i64" }
+        let plural = if count > 1 { "s" } else { "" }
+        s1_err(a, ln, "unknown_type", f"`{s1_sym_str(a.pool, ty)}` needs {count} type{plural} between `<` and `>`, such as `{name}<{all}>`")
+    }
+    for t in args { s1_check_type_name(s, t, ln) }
+    let name = s1_sym_str(a.pool, base)
+    if s1_ty_kind(s, ty) == TY_KIND_UNKNOWN && !s1_is_type_word(name) && s1_proto_node(a, s.items, base) == 0 && name != "Code" && name != "Int" && !name.starts_with("Fn") && !name.starts_with("Type") {
+        s1_err(a, ln, "unknown_type", f"there is no type `{name}` here")
+    } else if args.len() == 0 && count == 0 {
+        while s.good_types.len() <= ty { s.good_types.push(0) }
+        s.good_types[ty] = 1
+    }
+}
+
+// Which `Box<T>` is the literal `Box { value: "x" }`? Its fields say so, or the function of `impl<T> Box<T>` that it is in.
+fn s1_type_struct_lit(s: S1Sema, nd: i64, st: i64) {
+    let a = s.ast
+    let names = s1_split_csv_syms(a.pool, nd_c(a, st))
+    let types = Vec<i64>.zeros(names.len())
+    for i in 0..nd_klen(a, nd) {
+        let fld = nd_kid(a, nd, i)
+        s1_sema_expr(s, nd_a(a, fld), 0)
+        for f in 0..nd_klen(a, st) {
+            if nd_sym(a, nd_kid(a, st, f)) == nd_sym(a, fld) { s1_bind_types(a.pool, nd_sym2(a, nd_kid(a, st, f)), s1_value_ty(s, nd_a(a, fld)), names, types) }
+        }
+    }
+    let head = s1_sym_str(a.pool, nd_sym(a, st))
+    let around = s1_type_args(a.pool, nd_sym2(a, nd))
+    mut all = ""
+    for i in 0..names.len() {
+        if i < around.len() && (types[i] == 0 || (s1_ty_kind(s, types[i]) == TY_KIND_INT && s1_ty_kind(s, around[i]) == TY_KIND_INT)) { types[i] = around[i] }
+        if types[i] == 0 {
+            s1_err(a, nd_line(a, nd), "unknown_type", f"which `{head}` is this? Say what `{s1_sym_str(a.pool, names[i])}` is: `{head}<str> {{ .. }}` or the like")
+            types[i] = s1_intern(a.pool, "i64")
+        }
+        all = if i > 0 { f"{all},{s1_sym_str(a.pool, types[i])}" } else { s1_sym_str(a.pool, types[i]) }
+    }
+    nd_set_sym(a, nd, s1_intern(a.pool, f"{head}<{all}>"))
 }
 
 // Is `nm` a struct without fields, whose name is also its value, as in `return NotFound`?
@@ -374,7 +568,7 @@ fn s1_fix_default(s: S1Sema, nd: i64) -> bool {
 }
 
 // Checks the default values in a struct declaration. A wrong one is reported once, here, and not at every literal.
-fn s1_check_defaults(s: S1Sema, st: i64) {
+trusted fn s1_check_defaults(s: S1Sema, st: i64) {
     let a = s.ast
     for f in 0..nd_klen(a, st) {
         let fld = nd_kid(a, st, f)
@@ -397,7 +591,7 @@ fn s1_check_defaults(s: S1Sema, st: i64) {
 }
 
 // Adds the default values of the fields that the struct literal `nd` leaves out
-fn s1_fill_struct_lit(s: S1Sema, nd: i64, st: i64) {
+trusted fn s1_fill_struct_lit(s: S1Sema, nd: i64, st: i64) {
     let a = s.ast
     let all: Vec<i64> = []
     let missing: Vec<str> = []
@@ -428,7 +622,7 @@ fn s1_fill_struct_lit(s: S1Sema, nd: i64, st: i64) {
     if all.len() > nd_klen(a, nd) { nd_set_kids(a, nd, all) }
 }
 
-fn s1_find_enum_by_name(s: S1Sema, nm: i64) -> i64 {
+pub trusted fn s1_find_enum_by_name(s: S1Sema, nm: i64) -> i64 {
     if nm == 0 { return 0 }
     mut i = 0
     while i < vec_len(s.enum_names) {
@@ -438,7 +632,7 @@ fn s1_find_enum_by_name(s: S1Sema, nm: i64) -> i64 {
     return 0
 }
 
-fn s1_find_enum_by_var(s: S1Sema, vsm: i64) -> i64 {
+trusted fn s1_find_enum_by_var(s: S1Sema, vsm: i64) -> i64 {
     let a = s.ast
     mut i = 0
     while i < vec_len(s.enum_nodes) {
@@ -453,7 +647,7 @@ fn s1_find_enum_by_var(s: S1Sema, vsm: i64) -> i64 {
     return 0
 }
 
-fn s1_lookup_prov(s: S1Sema, srv: i64) -> i64 {
+trusted fn s1_lookup_prov(s: S1Sema, srv: i64) -> i64 {
     mut i = vec_len(s.prov_srvs) - 1
     while i >= 0 {
         if vec_get(s.prov_srvs, i) == srv { return vec_get(s.prov_impls, i) }
@@ -462,7 +656,7 @@ fn s1_lookup_prov(s: S1Sema, srv: i64) -> i64 {
     return 0
 }
 
-fn s1_expr_is_reg_alloc(s: S1Sema, nd: i64) -> i64 {
+trusted fn s1_expr_is_reg_alloc(s: S1Sema, nd: i64) -> i64 {
     if nd == 0 { return 0 }
     let k = nd_kind(s.ast, nd)
     if k == ND1_MOVE { return s1_expr_is_reg_alloc(s, nd_a(s.ast, nd)) }
@@ -486,8 +680,11 @@ fn s1_vec_elem_ty(pool: S1Pool, ty: i64) -> i64 {
         // Packed elements widen to `i64` when read
         return s1_intern(pool, if el == "u8" || el == "i32" { "i64" } else { el })
     }
-    return 0
+    return if ts == "Bytes" || ts == "Vec32" { s1_intern(pool, "i64") } else { 0 }
 }
+
+// What a list holds, as its type says. Outside of a `trusted fn`, a bare `Vec` is a `Vec<i64>`.
+fn s1_items_of(s: S1Sema, list: i64) -> i64 = s1_vec_elem_ty(s.ast.pool, if s.cur_trusted == 0 { s1_say_items(s, list) } else { list })
 
 pub fn s1_base_ty(pool: S1Pool, ty: i64) -> i64 {
     if ty == 0 { return 0 }
@@ -540,7 +737,7 @@ fn s1_subst_ty(pool: S1Pool, ty: i64, tp: Vec, ta: Vec) -> i64 {
     return s1_intern(pool, out.to_str())
 }
 
-pub fn s1_clone_ast_subst(a: S1Ast, nd: i64, tp: Vec, ta: Vec) -> i64 {
+pub trusted fn s1_clone_ast_subst(a: S1Ast, nd: i64, tp: Vec, ta: Vec) -> i64 {
     if nd == 0 { return 0 }
     let k = nd_kind(a, nd)
     let cp = s1_nd_new(a, k, nd_line(a, nd))
@@ -553,9 +750,10 @@ pub fn s1_clone_ast_subst(a: S1Ast, nd: i64, tp: Vec, ta: Vec) -> i64 {
     if k == ND1_FN || k == ND1_PARAM || k == ND1_LET || k == ND1_CALL || k == ND1_IS_A {
         if nd_sym2(a, nd) != 0 { nd_set_sym2(a, cp, s1_subst_ty(a.pool, nd_sym2(a, nd), tp, ta)) }
     }
-    if k == ND1_IDENT && nd_sym(a, nd) != 0 {
+    if (k == ND1_IDENT || k == ND1_STRUCT_LIT) && nd_sym(a, nd) != 0 {
         nd_set_sym(a, cp, s1_subst_ty(a.pool, nd_sym(a, nd), tp, ta))
     }
+    if (k == ND1_FIELD || k == ND1_STRUCT_LIT) && nd_sym2(a, nd) != 0 { nd_set_sym2(a, cp, s1_subst_ty(a.pool, nd_sym2(a, nd), tp, ta)) }
     let orig_a = nd_a(a, nd)
     mut ca = 0
     if orig_a != 0 { ca = s1_clone_ast_subst(a, orig_a, tp, ta); nd_set_a(a, cp, ca) }
@@ -596,7 +794,7 @@ fn s1_split_csv_syms(pool: S1Pool, csv_sym: i64) -> Vec {
 
 fn s1_is_local(s: S1Sema, nd: i64) -> bool = nd_kind(s.ast, nd) == ND1_IDENT && s1_sema_find_loc(s, nd_sym(s.ast, nd)) >= 0
 
-fn s1_instantiate_generic(s: S1Sema, gen_nd: i64, tp: Vec, ta: Vec) -> i64 {
+trusted fn s1_instantiate_generic(s: S1Sema, gen_nd: i64, tp: Vec, ta: Vec) -> i64 {
     let a = s.ast
     let mb = Vec<u8>.with_cap(64)
     mb.append(s1_sym_str(a.pool, nd_sym(a, gen_nd)))
@@ -617,8 +815,18 @@ fn s1_instantiate_generic(s: S1Sema, gen_nd: i64, tp: Vec, ta: Vec) -> i64 {
     return msym
 }
 
+// In `impl<T> Box<T>`, a literal `Box { .. }` is a `Box<T>` unless its fields say something else.
+fn s1_name_own_lits(a: S1Ast, nd: i64, base: i64, ty: i64) {
+    if nd == 0 { return }
+    if nd_kind(a, nd) == ND1_STRUCT_LIT && nd_sym(a, nd) == base { nd_set_sym2(a, nd, ty) }
+    s1_name_own_lits(a, nd_a(a, nd), base, ty)
+    s1_name_own_lits(a, nd_b(a, nd), base, ty)
+    if nd_kind(a, nd) != ND1_FN { s1_name_own_lits(a, nd_c(a, nd), base, ty) }
+    for i in 0..nd_klen(a, nd) { s1_name_own_lits(a, nd_kid(a, nd, i), base, ty) }
+}
+
 // Is `name` in `name.method(..)` a value, such as a variant or a struct without fields, and not a type?
-fn is_value_name(s: S1Sema, name: i64, method: i64, given: i64) -> bool {
+trusted fn is_value_name(s: S1Sema, name: i64, method: i64, given: i64) -> bool {
     let a = s.ast
     if s1_sema_find_loc(s, name) >= 0 { return false }
     let is_type = s1_find_struct_node(s, name) != 0 || s1_proto_node(a, s.items, name) != 0
@@ -636,7 +844,23 @@ pub fn s1_variant_ty(s: S1Sema, name: i64) -> i64 {
     return if e != 0 { nd_sym(s.ast, e) } else { 0 }
 }
 
-fn s1_infer_ty(s: S1Sema, nd: i64) -> i64 {
+// The type of a function as a value, such as `Fn<i64,str>` for one that takes an `i64` and returns a `str`, or 0
+trusted fn s1_fn_ty(s: S1Sema, fi: i64) -> i64 {
+    if fi < 0 { return 0 }
+    let a = s.ast
+    let fnd = vec_get(s.fn_nodes, fi)
+    if (nd_flags(a, fnd) & (FN1_FLAG_GENERIC | FN1_FLAG_GPU | FN1_FLAG_EXTERN)) != 0 { return 0 }
+    mut all = "Fn<"
+    for i in 0..nd_klen(a, fnd) {
+        let ty = nd_sym2(a, nd_kid(a, fnd, i))
+        if ty == 0 { return 0 }
+        all = f"{all}{s1_sym_str(a.pool, ty)},"
+    }
+    let result = if nd_sym2(a, fnd) != 0 { s1_sym_str(a.pool, nd_sym2(a, fnd)) } else { "unit" }
+    return s1_intern(a.pool, f"{all}{result}>")
+}
+
+trusted fn s1_infer_ty(s: S1Sema, nd: i64) -> i64 {
     if nd == 0 { return 0 }
     let a = s.ast
     let k = nd_kind(a, nd)
@@ -644,6 +868,7 @@ fn s1_infer_ty(s: S1Sema, nd: i64) -> i64 {
     let sym_bool = s.sym_bool
     if k == ND1_STR || k == ND1_FSTR { return sym_str }
     if k == ND1_BOOL || k == ND1_IS_A { return sym_bool }
+    if k == ND1_QUERY { return if nd_b(a, nd) == 0 { s1_intern(a.pool, "i64") } else { sym_bool } } // `reach(1, ?x)` counts the answers
     if k == ND1_FLOAT { return s.sym_f64 }
     if k == ND1_STRUCT_LIT { return nd_sym(a, nd) }
     if k == ND1_BLOCK && nd_sym2(a, nd) != 0 { return nd_sym2(a, nd) }
@@ -654,9 +879,8 @@ fn s1_infer_ty(s: S1Sema, nd: i64) -> i64 {
     }
     if k == ND1_SLICE { return s1_infer_ty(s, nd_a(a, nd)) }
     if k == ND1_INDEX {
-        let ety = s1_vec_elem_ty(a.pool, s1_infer_ty(s, nd_a(a, nd)))
-        if ety != 0 { return ety }
-        return 0
+        let list = s1_infer_ty(s, nd_a(a, nd))
+        return s1_items_of(s, list)
     }
     if k == ND1_IDENT {
         let li = s1_sema_find_loc(s, nd_sym(a, nd))
@@ -670,7 +894,8 @@ fn s1_infer_ty(s: S1Sema, nd: i64) -> i64 {
                 return 0
             }
         }
-        return s1_variant_ty(s, nd_sym(a, nd))
+        let variant = s1_variant_ty(s, nd_sym(a, nd))
+        return if variant != 0 { variant } else { s1_fn_ty(s, s1_sema_find_fn(s, nd_sym(a, nd))) }
     }
     if k == ND1_CALL && nd_op(a, nd) == 3 { // `Clock.now_ns()`, with a `Clock` that the caller provides
         let target = s1_call_target(s, nd)
@@ -688,18 +913,31 @@ fn s1_infer_ty(s: S1Sema, nd: i64) -> i64 {
         }
         let cn = s1_sym_str(a.pool, nd_sym(a, nd))
         if cn == "argv" { return sym_str }
+        if cn == "fn_call1" || cn == "__rama_fit" { return nd_sym2(a, nd) }
+        if cn == "app" && nd_klen(a, nd) == 2 { // `app(f, x)` of a `total fn`
+            let f = s1_infer_ty(s, nd_kid(a, nd, 0))
+            if s1_sym_str(a.pool, f).starts_with("Fn<") { let types = s1_type_args(a.pool, f); return types[types.len() - 1] }
+        }
         if cn == "gpu_code" || cn == "#embed" { return s1_intern(a.pool, "PackedFile") }
         if cn == "#same" { return sym_bool }
+        if cn == "to_i64" || cn == "clz64" || cn == "ctz64" || cn == "popcnt64" || cn == "f64_bits" { return s1_intern(a.pool, "i64") }
         if str_eq(cn, "to_f64") || str_eq(cn, "sqrt") || str_eq(cn, "bits_to_f64") ||
         str_eq(cn, "simd_f64_dot") || str_eq(cn, "load_f32") || str_eq(cn, "store_f32") ||
         str_eq(cn, "fma_f64") || str_eq(cn, "simd_f64_sum") ||
         str_eq(cn, "simd_f32_dot") || str_eq(cn, "simd_f32_sum") { return s.sym_f64 }
         // These say `i64`, but give back whatever the `Vec` holds
         if cn == "vec_get" || cn == "vec_pop" || cn == "Vec__pop" {
-            return if nd_klen(a, nd) > 0 { s1_vec_elem_ty(a.pool, s1_infer_ty(s, nd_kid(a, nd, 0))) } else { 0 }
+            return if nd_klen(a, nd) > 0 { s1_items_of(s, s1_infer_ty(s, nd_kid(a, nd, 0))) } else { 0 }
         }
         let fi = s1_called_fn(s, nd)
-        if fi >= 0 { return nd_sym2(a, vec_get(s.fn_nodes, fi)) }
+        if fi >= 0 {
+            let ty = nd_sym2(a, vec_get(s.fn_nodes, fi))
+            if ty != 0 && nd_klen(a, nd) > 0 && cn.starts_with("Vec__") && s1_sym_str(a.pool, ty) == "Vec" { // `push` and the like give their list back
+                let own = s1_infer_ty(s, nd_kid(a, nd, 0))
+                if s1_ty_kind(s, own) == TY_KIND_VEC { return own }
+            }
+            return ty
+        }
         return s1_variant_ty(s, nd_sym(a, nd))
     }
     if k == ND1_BINOP {
@@ -715,6 +953,7 @@ fn s1_infer_ty(s: S1Sema, nd: i64) -> i64 {
         if op == TK_STAR && s1_infer_ty(s, nd_a(a, nd)) == sym_str {
             return sym_str
         }
+        if s1_infer_ty(s, nd_a(a, nd)) == s.sym_exact || s1_infer_ty(s, nd_b(a, nd)) == s.sym_exact { return s.sym_exact }
     }
     if k == ND1_UNOP {
         if nd_op(a, nd) == TK_BANG { return sym_bool }
@@ -740,27 +979,14 @@ fn s1_infer_ty(s: S1Sema, nd: i64) -> i64 {
         if nd_kind(a, last) == ND1_EXPR_STMT { return s1_infer_ty(s, nd_a(a, last)) }
         return s1_infer_ty(s, last)
     }
-    if k == ND1_EXPR_STMT { return s1_infer_ty(s, nd_a(a, nd)) }
+    if k == ND1_EXPR_STMT || k == ND1_MOVE { return s1_infer_ty(s, nd_a(a, nd)) }
+    if k == ND1_QUOTE { return s1_intern(a.pool, "Code") }
     if k == ND1_FIELD_GET {
         if s1_type_const(s, nd) { return s1_infer_ty(s, nd) }
         let bty = s1_infer_ty(s, nd_a(a, nd))
-        if bty != 0 {
-            let fnm = nd_sym(a, nd)
-            let ns = vec_len(s.struct_names)
-            mut si = 0
-            while si < ns {
-                if vec_get(s.struct_names, si) == bty {
-                    let td = vec_get(s.struct_nodes, si)
-                    let nf = nd_klen(a, td)
-                    mut fi = 0
-                    while fi < nf {
-                        let fnd = nd_kid(a, td, fi)
-                        if nd_sym(a, fnd) == fnm { return nd_sym2(a, fnd) }
-                        fi += 1
-                    }
-                }
-                si += 1
-            }
+        let st = s1_find_struct_node(s, bty)
+        for i in 0..(if st != 0 { nd_klen(a, st) } else { 0 }) {
+            if nd_sym(a, nd_kid(a, st, i)) == nd_sym(a, nd) { return nd_sym2(a, nd_kid(a, st, i)) }
         }
     }
     return 0
@@ -860,7 +1086,7 @@ fn s1_name_class(pool: S1Pool, sm: i64) -> i64 {
     return pool.classes[sm]
 }
 
-fn s1_mark_escaped(s: S1Sema, nd: i64) -> i64 {
+trusted fn s1_mark_escaped(s: S1Sema, nd: i64) -> i64 {
     if nd == 0 { return 0 }
     let a = s.ast
     let k = nd_kind(a, nd)
@@ -879,7 +1105,7 @@ fn s1_mark_escaped(s: S1Sema, nd: i64) -> i64 {
     return 0
 }
 
-fn s1_invalidate_nonfresh_containers(s: S1Sema) -> i64 {
+trusted fn s1_invalidate_nonfresh_containers(s: S1Sema) -> i64 {
     let n = vec_len(s.loc_names)
     mut i = 0
     while i < n {
@@ -901,7 +1127,7 @@ fn s1_invalidate_nonfresh_containers(s: S1Sema) -> i64 {
     return 0
 }
 
-fn s1_sema_invalidate_sym(s: S1Sema, sm: i64) -> i64 {
+trusted fn s1_sema_invalidate_sym(s: S1Sema, sm: i64) -> i64 {
     if sm == 0 { return 0 }
     let li = s1_sema_find_loc(s, sm)
     if li < 0 { return 0 }
@@ -917,7 +1143,7 @@ fn s1_sema_invalidate_sym(s: S1Sema, sm: i64) -> i64 {
     return 0
 }
 
-fn s1_sema_invalidate_container(s: S1Sema, sm: i64, single_mut: i64) -> i64 {
+trusted fn s1_sema_invalidate_container(s: S1Sema, sm: i64, single_mut: i64) -> i64 {
     if sm == 0 { return s1_invalidate_nonfresh_containers(s) }
     let li = s1_sema_find_loc(s, sm)
     if li < 0 { return s1_invalidate_nonfresh_containers(s) }
@@ -1202,7 +1428,7 @@ fn s1_sema_for_range(a: S1Ast, fnd: i64, range: i64) {
 
 // Turns a bare function name passed to `.map`, `.filter`, or `.fold` into a call on `params`.
 // Anything else, such as an expression on `_`, is returned unchanged.
-fn s1_call_named_fn(s: S1Sema, arg: i64, params: Vec<i64>) -> i64 {
+trusted fn s1_call_named_fn(s: S1Sema, arg: i64, params: Vec<i64>) -> i64 {
     let a = s.ast
     if nd_kind(a, arg) == ND1_FIELD_GET && nd_kind(a, nd_a(a, arg)) == ND1_IDENT && s1_sema_find_loc(s, nd_sym(a, nd_a(a, arg))) < 0 { // `Hut.from_row`
         let ms = s1_method_sym(s, nd_sym(a, nd_a(a, arg)), nd_sym(a, arg))
@@ -1227,7 +1453,7 @@ fn s1_call_named_fn(s: S1Sema, arg: i64, params: Vec<i64>) -> i64 {
 }
 
 // Notes what is known at the place that the language server asks about.
-fn s1_look_around(s: S1Sema, nd: i64) {
+trusted fn s1_look_around(s: S1Sema, nd: i64) {
     let (a, here) = (s.ast, s.ast.here)
     if here.found { return }
     here.found = true
@@ -1348,6 +1574,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
         if li >= 0 {
             // Remembers the variable and its type for when its block has ended
             let ty = vec_get(s.loc_tys, li)
+            s1_lock_name(s, nd, li)
             nd_set_ival(a, nd, vec_get(s.loc_ids, li))
             nd_set_sym2(a, nd, if ty != 0 { ty } else if s.loc_is_int[li] { s1_intern(a.pool, "i64") } else { 0 })
             if vec_get(s.loc_moved, li) != 0 {
@@ -1386,7 +1613,14 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
                 nd_set_flags(a, nd, 1) // written without braces
             } else if s1_find_struct_node(s, sm) != 0 {
                 s1_err(a, ln, "undefined_var", f"`{name}` is a struct with fields: write `{name} {{ .. }}`")
-            } else if !s.in_quote && s1_sema_find_fn(s, sm) < 0 && s1_find_enum_by_var(s, sm) == 0 {
+            } else if !s.in_quote && s1_find_enum_by_var(s, sm) != 0 && s1_sema_find_fn(s, sm) < 0 {
+                let all = s1_find_enum_by_var(s, sm)
+                for i in 0..nd_klen(a, all) {
+                    let count = nd_klen(a, nd_kid(a, all, i))
+                    let plural = if count > 1 { "s" } else { "" }
+                    if nd_sym(a, nd_kid(a, all, i)) == sm && count > 0 { s1_err(a, ln, "call_arity", f"`{name}` holds {count} value{plural}: write `{name}(..)`") }
+                }
+            } else if !s.in_quote && s1_sema_find_fn(s, sm) < 0 {
                 s1_err(a, ln, "undefined_var", f"there is no variable, constant, or function `{name}` here")
             }
         }
@@ -1420,7 +1654,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
         if asks { s1_ask_present(s, nd_a(a, nd)) }
         s1_sema_expr(s, nd_a(a, nd), 0)
         s.in_quote = before
-        if asks { s1_check_condition(s, nd_a(a, nd)) } else if k == ND1_UNOP { s1_check_one_type(s, nd_a(a, nd), s1_infer_ty(s, nd_a(a, nd))) }
+        if asks { s1_check_condition(s, nd_a(a, nd)) } else if k == ND1_UNOP && s1_check_one_type(s, nd_a(a, nd), s1_infer_ty(s, nd_a(a, nd))) { let _ = s1_check_number(s, s1_value_ty(s, nd_a(a, nd)), nd_a(a, nd)) }
         if k == ND1_UNOP && nd_op(a, nd) == TK_MINUS && s1_infer_ty(s, nd_a(a, nd)) == s.sym_f64 {
             nd_set_flags(a, nd, nd_flags(a, nd) | 1)
         }
@@ -1429,6 +1663,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
     if k == ND1_FIELD_GET {
         if s1_type_const(s, nd) { return s1_sema_expr(s, nd, 0) }
         if s1_lacks_member(s, nd_a(a, nd), nd_sym(a, nd), "constant") { return 0 }
+        if nd_kind(a, nd_a(a, nd)) == ND1_IDENT { s.held_ok = nd_a(a, nd) }
         s1_sema_expr(s, nd_a(a, nd), 0)
         s1_check_same_type(s, nd_a(a, nd))
         let bty = s1_infer_ty(s, nd_a(a, nd))
@@ -1444,6 +1679,9 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
             s1_check_has_fields(s, nd)
         }
         s1_check_struct_field(s, st, bty, nd_sym(a, nd), ln)
+        if s.cur_trusted == 0 && st != 0 && (nd_flags(a, st) & FN1_FLAG_TRUSTED) != 0 {
+            s1_err(a, ln, "unsafe_op", f"the fields of a `trusted struct` such as `{s1_sym_str(a.pool, bty)}` are only for a `trusted fn`")
+        }
         return 0
     }
     if k == ND1_IS_A { if s1_fold_is_a(s, nd) < 0 { s1_sema_expr(s, nd, 0) }; return 0 }
@@ -1535,6 +1773,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
             s1_mark_escaped(s, el)
             s1_sema_expr(s, el, 0)
         }
+        s1_lock_join(s, nd)
         let tty = s1_tuple_ty(s, elems)
         let tsym = s1_intern(a.pool, f"__tp_{nd}")
         let sz_nd = s1_nd_new(a, ND1_INT, ln)
@@ -1581,6 +1820,11 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
         s1_sema_expr(s, rhs, 0)
         s1_check_same_type(s, rhs)
         let etys = s1_tuple_types(a.pool, s1_infer_ty(s, rhs))
+        if etys.len() != klen && (etys.len() > 0 || s.cur_trusted == 0) && a.err_line != ln {
+            let have = s1_value_ty(s, rhs)
+            let what = if etys.len() > 0 { f"this value has {etys.len()} parts, not {klen}" } else if have == 0 { "the type of this value is not known" } else { f"this value is `{s1_sym_str(a.pool, have)}`, which has no parts" }
+            s1_err(a, ln, "type_mismatch", what)
+        }
         let tsym = s1_intern(a.pool, f"__dt_{nd}")
         let lt = s1_nd_new(a, ND1_LET, ln)
         nd_set_sym(a, lt, tsym)
@@ -1607,6 +1851,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
             nd_set_a(a, bl, ld)
             stmts.push(bl)
             s1_sema_push_loc(s, bsym, bty, bfl, 0, 0, 0)
+            s1_lock_part(s, rhs)
         }
         nd_set_kids(a, nd, stmts)
         nd_set_kind(a, nd, ND1_BLOCK)
@@ -1744,6 +1989,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
         s1_check_same_type(s, nd_a(a, nd))
         s1_sema_expr(s, nd_b(a, nd), 0)
         let ity = s1_infer_ty(s, nd_a(a, nd))
+        if s.cur_trusted == 0 && ity != s.sym_str && s1_ty_kind(s, ity) != TY_KIND_VEC { s1_err(a, ln, "type_mismatch", f"only a list and a text have items: {s1_says_type(s, ity)}") }
         if ity == s.sym_str { nd_set_op(a, nd, 1) }
         else if ity == s.sym_bytes || ity == s.sym_vec_u8 { nd_set_op(a, nd, 2) }
         else if ity == s.sym_vec_i32 { nd_set_op(a, nd, 4) }
@@ -1764,17 +2010,26 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
         return 0
     }
     if k == ND1_STRUCT_LIT {
-        let st_nd = s1_find_struct_node(s, nd_sym(a, nd))
+        mut st_nd = s1_find_struct_node(s, nd_sym(a, nd))
+        let is_open = st_nd != 0 && (nd_flags(a, st_nd) & FN1_FLAG_GENERIC) != 0
+        if is_open { s1_type_struct_lit(s, nd, st_nd); st_nd = s1_find_struct_node(s, nd_sym(a, nd)) }
         if st_nd != 0 && nd_klen(a, st_nd) == 0 && nd_klen(a, nd) == 0 && nd_flags(a, nd) == 0 {
             s1_err(a, ln, "empty_braces", f"a struct without fields has no braces: write `{s1_sym_str(a.pool, nd_sym(a, nd))}`")
         }
         if st_nd != 0 { s1_fill_struct_lit(s, nd, st_nd) }
+        if s.cur_trusted == 0 && st_nd != 0 && nd_klen(a, st_nd) > 0 && s1_raw_struct(s, nd_sym(a, nd)) != 0 {
+            s1_err(a, ln, "unsafe_op", f"`{s1_sym_str(a.pool, nd_sym(a, nd))}` holds an address or is shared by tasks: only a `trusted fn` can build one from its fields")
+            return 0
+        }
         mut i = 0
         while i < nd_klen(a, nd) {
             let fld = nd_kid(a, nd, i)
             s1_check_struct_field(s, st_nd, nd_sym(a, nd), nd_sym(a, fld), nd_line(a, fld))
             s1_mark_escaped(s, nd_a(a, fld))
-            s1_sema_expr(s, nd_a(a, fld), 0)
+            for f in 0..(if st_nd != 0 { nd_klen(a, st_nd) } else { 0 }) {
+                if nd_sym(a, nd_kid(a, st_nd, f)) == nd_sym(a, fld) { s1_name_open(s, nd_sym2(a, nd_kid(a, st_nd, f)), nd_a(a, fld)) }
+            }
+            if !is_open || nd_kind(a, nd_a(a, fld)) == ND1_IDENT { s1_sema_expr(s, nd_a(a, fld), 0) }
             for f in 0..(if st_nd != 0 { nd_klen(a, st_nd) } else { 0 }) {
                 let decl = nd_kid(a, st_nd, f)
                 if nd_sym(a, decl) != nd_sym(a, fld) { continue }
@@ -1782,9 +2037,11 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
             }
             i += 1
         }
+        s1_lock_join(s, nd)
         return 0
     }
     if k == ND1_CALL {
+        if nd_op(a, nd) == 0 && s1_call_value(s, nd) { return 0 }
         mut op = nd_op(a, nd)
         if op == 1 && s1_lacks_member(s, nd_kid(a, nd, 0), nd_sym(a, nd), "function") { return 0 }
         if op == 0 && (nd_sym(a, nd) == s.sym_assert || nd_sym(a, nd) == s.sym_assert_eq) {
@@ -2171,10 +2428,13 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
                 let nt = tps.len()
                 let tas = Vec.zeros(nt)
                 if nd_sym2(a, nd) != 0 {
-                    let ex = s1_split_csv_syms(a.pool, nd_sym2(a, nd))
+                    let of = s1_type_args(a.pool, nd_sym2(a, nd)) // `Vec<T>.name(..)` and `Box<T>.name(..)`
+                    let is_type = op_now == 2 && of.len() > 0
+                    let ex = if is_type { of } else { s1_split_csv_syms(a.pool, nd_sym2(a, nd)) }
                     for ti in 0..nt { if ti < ex.len() { tas[ti] = ex[ti] } }
-                    if s1_sym_str(a.pool, nd_sym(a, gnd)).starts_with("Vec__") { tas[0] = s1_vec_elem_ty(a.pool, tas[0]) } // `Vec<T>.name(..)`
-                } else {
+                    if is_type && s1_sym_str(a.pool, nd_sym(a, gnd)).starts_with("Vec__") { tas[0] = s1_vec_elem_ty(a.pool, nd_sym2(a, nd)) }
+                }
+                if nd_sym2(a, nd) == 0 || nt > 1 {
                     let gkl = nd_klen(a, gnd)
                     let sa = if op_now == 2 { 1 } else { 0 }
                     let na_c = nd_klen(a, nd)
@@ -2191,16 +2451,26 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
                         for ti in 0..nt {
                             if tas[ti] != 0 { continue }
                             if pty == tps[ti] {
-                                tas[ti] = if aty != 0 { aty } else { s1_intern(a.pool, "i64") }
+                                tas[ti] = if aty == 0 { s1_intern(a.pool, "i64") } else if s.cur_trusted == 0 { s1_say_items(s, aty) } else { aty }
                             } else if pe != 0 && pe == tps[ti] {
                                 let ae = s1_vec_elem_ty(a.pool, aty)
                                 tas[ti] = if ae != 0 { ae } else { s1_intern(a.pool, "i64") }
                             }
                         }
+                        if pe == 0 { s1_bind_types(a.pool, pty, aty, tps, tas) }
                     }
                 }
                 let i64_s = s1_intern(a.pool, "i64")
-                for ti in 0..nt { if tas[ti] == 0 { tas[ti] = i64_s } }
+                for ti in 0..nt {
+                    if tas[ti] != 0 { continue }
+                    let full = s1_sym_str(a.pool, nd_sym(a, gnd))
+                    let owner = full[..full.find("__")]
+                    if op_now == 2 && owner != "Vec" {
+                        s1_err(a, ln, "unknown_type", f"which `{owner}` is this? Say what `{s1_sym_str(a.pool, tps[ti])}` is: `{owner}<str>.{full[owner.len() + 2..]}(..)` or the like")
+                        return 0
+                    }
+                    tas[ti] = i64_s
+                }
                 if !s1_check_bounds(s, nd, gnd, tps, tas) { return 0 }
                 let msym = s1_instantiate_generic(s, gnd, tps, tas)
                 nd_set_sym(a, nd, msym)
@@ -2209,6 +2479,22 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
             }
         }
         let call_fn_name = if nd_sym(a, nd) != 0 { s1_sym_str(a.pool, nd_sym(a, nd)) } else { "" }
+        if s.cur_trusted == 0 && (call_fn_name == "Vec__zeros" || call_fn_name == "Vec__fill") && s1_is_reference(s, s1_vec_elem_ty(a.pool, nd_sym2(a, nd))) {
+            s1_err(a, ln, "type_mismatch", f"`{s1_sym_str(a.pool, s1_vec_elem_ty(a.pool, nd_sym2(a, nd)))}` has no zero: only lists of numbers and `bool` can start like this; begin with `[]` and use `push`")
+            return 0
+        }
+        if call_fn_name == "#copy" && nd_klen(a, nd) == 1 {
+            let value = nd_kid(a, nd, 0)
+            s1_sema_expr(s, value, 0)
+            let ty = s1_value_ty(s, value)
+            let why = if ty != 0 { s1_why_not_copied(s, ty, []) } else { "its type is not known here" }
+            if why != "" { s1_err(a, ln, "not_copied", f"this value cannot be copied: {why}"); return 0 }
+            let copy = s1_copy_fn(s, ty, ln)
+            if copy == 0 { nd_copy(a, nd, value); return 0 }
+            nd_set_sym(a, nd, copy)
+            nd_set_flags(a, nd, 0)
+            return 0
+        }
         let class = s1_name_class(a.pool, nd_sym(a, nd))
         if fi < 0 && op_now != 3 { s1_check_called(s, nd, call_fn_name) }
         if fi < 0 && op_now == 0 && (call_fn_name == "to_f64" || call_fn_name == "to_i64") && nd_klen(a, nd) == 1 {
@@ -2359,6 +2645,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
             if s1_sema_find_fn(s, ab) >= 0 { nd_set_sym(a, nd, ab) }
         }
         s1_check_arg_types(s, nd)
+        s1_lock_join(s, nd)
         return 0
     }
     if k == ND1_IF {
@@ -2526,6 +2813,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
             for b in 0..nd_klen(a, arm) {
                 let bty = if variant != 0 && b < nd_klen(a, variant) { nd_sym2(a, nd_kid(a, variant, b)) } else { 0 }
                 s1_sema_push_loc(s, nd_sym(a, nd_kid(a, arm, b)), bty, 0, 0, 0, 0)
+                s1_lock_part(s, nd_a(a, nd))
             }
             if nd_b(a, arm) != 0 {
                 s1_ask_all(s, nd_b(a, arm))
@@ -2540,6 +2828,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
                 if vec_get(s.loc_bby, mk) != vec_get(meet_by, mk) { vec_set(meet_by, mk, 0) }
                 mk += 1
             }
+            s1_lock_end(s, nd_a(a, arm), saved)
             s1_sema_pop_locs(s, saved)
             i += 1
         }
@@ -2599,13 +2888,14 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
             i += 1
         }
         if (nd_flags(a, nd) & CALL1_FLAG_TRY) != 0 { s1_check_try(s, nd) }
+        s1_lock_end(s, nd, saved)
         s1_sema_pop_locs(s, saved)
         return 0
     }
     return 0
 }
 
-fn s1_sema_stmt(s: S1Sema, nd: i64) -> i64 {
+trusted fn s1_sema_stmt(s: S1Sema, nd: i64) -> i64 {
     if nd == 0 { return 0 }
     let a = s.ast
     let k = nd_kind(a, nd)
@@ -2617,17 +2907,23 @@ fn s1_sema_stmt(s: S1Sema, nd: i64) -> i64 {
         let rhs_reg = if s.reg_depth > 0 { s1_expr_is_reg_alloc(s, init_nd) } else { 0 }
         let rhs_fresh = s1_expr_is_fresh_container(s, init_nd)
         s1_mark_escaped(s, init_nd)
+        if s.cur_trusted == 0 { nd_set_sym2(a, nd, s1_say_items(s, nd_sym2(a, nd))) }
+        s1_check_type_name(s, nd_sym2(a, nd), ln)
+        s1_name_open(s, nd_sym2(a, nd), init_nd)
+        if s.has_locks && s1_sym_str(a.pool, nd_sym(a, nd)).starts_with("__with_") { s.with_ok = init_nd }
         s1_sema_expr(s, init_nd, 0)
         mut ty = nd_sym2(a, nd)
         if ty == 0 && init_nd != 0 {
             s1_check_same_type(s, init_nd)
             ty = s1_infer_ty(s, init_nd)
+            if s.cur_trusted == 0 && nd_kind(a, init_nd) == ND1_CALL && ty != 0 && s1_sym_str(a.pool, ty) == "Vec" && s1_sym_str(a.pool, nd_sym(a, init_nd)) == "Vec__zeros" { ty = s1_say_items(s, ty) } // `Vec.zeros(8)` holds numbers
         } else {
             s1_check_type(s, ty, init_nd, f"`{s1_sym_str(a.pool, nd_sym(a, nd))}`")
         }
-        let nothing = (nd_flags(a, nd) & 1) != 0 && nd_kind(a, init_nd) == ND1_INT && nd_ival(a, init_nd) == 0 // `mut best = 0` may become anything
+        let nothing = s.cur_trusted != 0 && (nd_flags(a, nd) & 1) != 0 && nd_kind(a, init_nd) == ND1_INT && nd_ival(a, init_nd) == 0 // in a `trusted fn`, `mut best = 0` may become anything
         let is_int = ty == 0 && !nothing && s1_ty_kind(s, s1_value_ty(s, init_nd)) == TY_KIND_INT
         s1_sema_push_loc(s, nd_sym(a, nd), ty, nd_flags(a, nd), rhs_reg, 0, 0)
+        s1_lock_let(s, nd, ty)
         s.loc_is_int[s.loc_is_int.len() - 1] = is_int
         if a.here.is_listing && nd_sym2(a, nd) == 0 && (nd_flags(a, nd) & VAR1_FLAG_NARROWED) == 0 && (ty != 0 || is_int) { a.here.lets.push(S1MemberUse { line: ln, sm: nd_sym(a, nd), ty: if ty != 0 { ty } else { s1_intern(a.pool, "i64") } }) }
         vec_set(s.loc_fresh, vec_len(s.loc_fresh) - 1, rhs_fresh)
@@ -2647,6 +2943,9 @@ fn s1_sema_stmt(s: S1Sema, nd: i64) -> i64 {
         if nd_kind(a, nd) == ND1_BLOCK { s1_sema_expr(s, nd, 0) } else { s1_sema_stmt(s, nd) }
         return 0
     }
+    if k == ND1_ASSIGN && nd_op(a, nd) != TK_ASSIGN && nd_kind(a, nd_a(a, nd)) == ND1_IDENT && s1_is_small(a.pool, s1_infer_ty(s, nd_a(a, nd))) {
+        s1_spell_out_change(a, nd)
+    }
     if k == ND1_ASSIGN {
         let lhs = nd_a(a, nd)
         let rhs = nd_b(a, nd)
@@ -2662,7 +2961,7 @@ fn s1_sema_stmt(s: S1Sema, nd: i64) -> i64 {
                 if (vec_get(s.loc_flags, li) & 1) == 0 {
                     s1_err(a, ln, "immutable_assign", "cannot assign to immutable binding")
                 }
-                if nd_op(a, nd) != TK_ASSIGN { s1_check_mixed(s, lhs, rhs, s1_ty_kind(s, s1_value_ty(s, lhs)), s1_ty_kind(s, s1_value_ty(s, rhs))) }
+                if nd_op(a, nd) != TK_ASSIGN { let _ = s1_check_operands(s, if nd_op(a, nd) == TK_PLUS_EQ { TK_PLUS } else { TK_MINUS }, lhs, rhs) }
                 if nd_op(a, nd) != TK_ASSIGN && vec_get(s.loc_moved, li) != 0 {
                     s1_err(a, ln, "use_after_move", s1_no_value(s, li))
                 }
@@ -2683,6 +2982,10 @@ fn s1_sema_stmt(s: S1Sema, nd: i64) -> i64 {
             s1_sema_expr(s, lhs, 0)
             if nd_kind(a, lhs) == ND1_FIELD_GET {
                 let base = nd_a(a, lhs)
+                let of = s1_infer_ty(s, base)
+                if s.cur_trusted == 0 && s1_raw_struct(s, of) != 0 {
+                    s1_err(a, ln, "unsafe_op", f"`{s1_sym_str(a.pool, of)}` holds an address: only a `trusted fn` can change its fields")
+                }
                 if base != 0 && nd_kind(a, base) == ND1_IDENT {
                     s1_sema_invalidate_container(s, nd_sym(a, base), 1)
                 } else {
@@ -2697,9 +3000,12 @@ fn s1_sema_stmt(s: S1Sema, nd: i64) -> i64 {
         }
         if nd_op(a, nd) == TK_ASSIGN && lhs != 0 {
             let what = if nd_kind(a, lhs) == ND1_INDEX { "an element" } else { f"`{s1_sym_str(a.pool, nd_sym(a, lhs))}`" }
-            let want = s1_infer_ty(s, lhs)
+            let want = if s.cur_trusted != 0 { s1_infer_ty(s, lhs) } else { s1_value_ty(s, lhs) }
             if want == 0 { s1_check_one_type(s, rhs, s1_infer_ty(s, rhs)) }
+            s.in_list = nd_kind(a, lhs) == ND1_INDEX
             s1_check_type(s, want, rhs, what)
+            s.in_list = false
+            s1_lock_assign(s, lhs, rhs)
         }
         if nd_op(a, nd) != TK_ASSIGN {
             s1_check_one_type(s, lhs, s1_infer_ty(s, lhs))
@@ -2740,6 +3046,7 @@ fn s1_sema_stmt(s: S1Sema, nd: i64) -> i64 {
             s1_check_one_type(s, nd_b(a, nd), s1_infer_ty(s, nd_b(a, nd)))
         } else {
             let ity = s1_infer_ty(s, nd_a(a, nd))
+            if s.cur_trusted == 0 && ity != s.sym_str && s1_ty_kind(s, ity) != TY_KIND_VEC { s1_err(a, ln, "type_mismatch", f"`for` goes through a range, a list, or a text: {s1_says_type(s, ity)}") }
             nd_set_op(a, nd, if ity == s.sym_str { 1 } else if ity == s.sym_bytes || ity == s.sym_vec_u8 { 3 } else if ity == s.sym_vec_i32 { 4 } else { 2 })
         }
         s1_sema_invalidate_subtree_muts(s, nd_c(a, nd), 0)
@@ -2763,9 +3070,10 @@ fn s1_sema_stmt(s: S1Sema, nd: i64) -> i64 {
         } else if nd_op(a, nd) == 1 {
             bnn = 1
         } else if nd_op(a, nd) == 2 {
-            lty = s1_vec_elem_ty(a.pool, s1_infer_ty(s, nd_a(a, nd)))
+            lty = s1_items_of(s, s1_infer_ty(s, nd_a(a, nd)))
         }
         s1_sema_push_loc(s, nd_sym(a, nd), lty, 0, 0, bnn, bby)
+        if nd_op(a, nd) != 0 { s1_lock_part(s, nd_a(a, nd)) }
         s.loc_is_int[s.loc_is_int.len() - 1] = nd_op(a, nd) != 2
         s1_sema_invalidate_subtree_muts(s, nd_c(a, nd), 0)
         s1_sema_expr(s, nd_c(a, nd), 0)
@@ -2833,10 +3141,12 @@ fn s1_sema_stmt(s: S1Sema, nd: i64) -> i64 {
         return 0
     }
     if k == ND1_RETURN {
+        s1_name_open(s, s.cur_ret_ty, nd_a(a, nd))
         s1_sema_expr(s, nd_a(a, nd), 1)
         // `s1_check_try` has a clearer message for the `return` of `value?`
         if nd_a(a, nd) == 0 && s1_is_alts(a.pool, s.cur_ret_ty) { s1_return_unit(s, nd); return 0 }
         if (nd_flags(a, nd) & CALL1_FLAG_TRY) == 0 { s1_check_type(s, s.cur_ret_ty, nd_a(a, nd), "the result") }
+        s1_lock_return(s, nd_a(a, nd))
         return 0
     }
     if k == ND1_REGION {
@@ -2863,7 +3173,7 @@ fn s1_sema_stmt(s: S1Sema, nd: i64) -> i64 {
     return 0
 }
 
-fn s1_prov_lookup(pvs: ptr, pvi: ptr, srv: i64) -> i64 {
+trusted fn s1_prov_lookup(pvs: ptr, pvi: ptr, srv: i64) -> i64 {
     mut i = vec_len(pvs) - 1
     while i >= 0 {
         if vec_get(pvs, i) == srv {
@@ -2875,7 +3185,7 @@ fn s1_prov_lookup(pvs: ptr, pvi: ptr, srv: i64) -> i64 {
     return 0
 }
 
-fn s1_p15_find_loc(lnms: ptr, sm: i64) -> i64 {
+trusted fn s1_p15_find_loc(lnms: ptr, sm: i64) -> i64 {
     mut i = vec_len(lnms) - 1
     while i >= 0 {
         if vec_get(lnms, i) == sm { return i }
@@ -2895,7 +3205,7 @@ pub fn s1_shown_name(name: str, is_method: bool) -> str {
 }
 
 // The declaration that the call `nd` goes to: a function, a function of a proto, or a variant; 0 for a primitive.
-fn s1_call_target(s: S1Sema, nd: i64) -> i64 {
+trusted fn s1_call_target(s: S1Sema, nd: i64) -> i64 {
     let a = s.ast
     let (op, name) = (nd_op(a, nd), nd_sym(a, nd))
     let fi = if op == 3 || name == 0 { -1 } else { s1_called_fn(s, nd) }
@@ -2925,7 +3235,7 @@ fn s1_check_arg_count(s: S1Sema, nd: i64, name: str) {
 }
 
 // Turns `v[i] += x` into `v[i] = v[i] + x`, and the same for fields. Calls inside of the target run once, before.
-fn s1_spell_out_change(a: S1Ast, nd: i64) {
+trusted fn s1_spell_out_change(a: S1Ast, nd: i64) {
     let ln = nd_line(a, nd)
     let steps: Vec<i64> = []
     let target = s1_store_calls(a, nd_a(a, nd), steps)
@@ -2977,7 +3287,7 @@ fn s1_check_has_fields(s: S1Sema, nd: i64) {
 }
 
 // The type of a value that is passed on; unlike `s1_infer_ty` it also knows whole numbers and arithmetic.
-fn s1_value_ty(s: S1Sema, nd: i64) -> i64 {
+pub trusted fn s1_value_ty(s: S1Sema, nd: i64) -> i64 {
     let a = s.ast
     let ty = s1_infer_ty(s, nd)
     if ty != 0 || nd == 0 { return ty }
@@ -2989,7 +3299,8 @@ fn s1_value_ty(s: S1Sema, nd: i64) -> i64 {
         for i in 0..s.const_syms.len() { if s.const_syms[i] == nd_sym(a, nd) && s.const_kinds[i] == 1 { return s1_intern(a.pool, "i64") } }
     }
     let i64_ty = s1_intern(a.pool, "i64")
-    if k == ND1_EXPR_STMT { return s1_value_ty(s, nd_a(a, nd)) }
+    if k == ND1_EXPR_STMT || k == ND1_MOVE { return s1_value_ty(s, nd_a(a, nd)) }
+    if k == ND1_QUOTE { return s1_intern(a.pool, "Code") }
     if k == ND1_INDEX && s1_infer_ty(s, nd_a(a, nd)) == s.sym_str { return i64_ty }
     if k == ND1_UNOP {
         if nd_op(a, nd) == TK_BANG { return s.sym_bool }
@@ -3011,31 +3322,98 @@ fn s1_value_ty(s: S1Sema, nd: i64) -> i64 {
         let left = s1_value_ty(s, nd_a(a, nd))
         let right = s1_value_ty(s, nd_b(a, nd))
         if s1_ty_kind(s, left) == TY_KIND_INT && s1_ty_kind(s, right) == TY_KIND_INT { return i64_ty } // also for two `u8`
-        return if left == right { left } else { 0 }
+        if left == right { return left }
+        return if left == s.sym_exact || right == s.sym_exact { s.sym_exact } else { 0 } // in a `total fn`
     }
     return 0
 }
 
 // What `s1_ty_kind` answers
-const TY_KIND_UNKNOWN: i64 = 0
-const TY_KIND_INT: i64 = 1
-const TY_KIND_STR: i64 = 2
-const TY_KIND_BOOL: i64 = 3
-const TY_KIND_FLOAT: i64 = 4
-const TY_KIND_VEC: i64 = 5
-const TY_KIND_NAMED: i64 = 6
-const TY_KIND_ALTS: i64 = 7
+pub const TY_KIND_UNKNOWN: i64 = 0
+pub const TY_KIND_INT: i64 = 1
+pub const TY_KIND_STR: i64 = 2
+pub const TY_KIND_BOOL: i64 = 3
+pub const TY_KIND_FLOAT: i64 = 4
+pub const TY_KIND_VEC: i64 = 5
+pub const TY_KIND_NAMED: i64 = 6
+pub const TY_KIND_ALTS: i64 = 7
 
-fn s1_ty_kind(s: S1Sema, ty: i64) -> i64 {
+// The smallest number that a `u8`, `i8`, `u16`, `i16`, `u32`, or `i32` holds, or 1 for every other type
+fn s1_low_of(t: str) -> i64 {
+    return match t { "u8" | "u16" | "u32" => 0, "i8" => -128, "i16" => -32768, "i32" => -2147483648, _ => 1 }
+}
+
+fn s1_high_of(t: str) -> i64 {
+    return match t { "u8" => 255, "i8" => 127, "u16" => 65535, "i16" => 32767, "u32" => 4294967295, "i32" => 2147483647, _ => (1 << 63) - 1 }
+}
+
+fn s1_is_small(pool: S1Pool, ty: i64) -> bool = ty != 0 && (s1_type_facts(pool, ty) & TYPE_SMALL) != 0
+
+// The smallest and the largest number that `nd` can be, as far as its text says
+fn s1_num_range(s: S1Sema, nd: i64, depth: i64) -> (i64, i64) {
+    let a = s.ast
+    let least = 1 << 63
+    let any = (least, least - 1)
+    if nd == 0 || depth > 16 { return any }
+    let known = [0, 0]
+    if s1_sema_eval_const_decl(s, nd, 0, known) && known[0] == 1 { return (known[1], known[1]) }
+    let k = nd_kind(a, nd)
+    if k == ND1_EXPR_STMT { return s1_num_range(s, nd_a(a, nd), depth + 1) }
+    if k == ND1_INDEX {
+        let list = s1_infer_ty(s, nd_a(a, nd))
+        if list == s.sym_str { return (0, 255) }
+        let item = if list != 0 { s1_elem_name(s1_sym_str(a.pool, list)) } else { "" }
+        return if s1_low_of(item) != 1 { (s1_low_of(item), s1_high_of(item)) } else { any }
+    }
+    if k == ND1_IDENT || k == ND1_FIELD_GET || k == ND1_CALL {
+        if k == ND1_CALL && s1_sym_str(a.pool, nd_sym(a, nd)) == "load8" { return (0, 255) }
+        let ty = s1_infer_ty(s, nd)
+        let t = if ty != 0 { s1_sym_str(a.pool, ty) } else { "" }
+        return if s1_low_of(t) != 1 { (s1_low_of(t), s1_high_of(t)) } else { any }
+    }
+    if k != ND1_BINOP { return any }
+    let (al, ah) = s1_num_range(s, nd_a(a, nd), depth + 1)
+    let (bl, bh) = s1_num_range(s, nd_b(a, nd), depth + 1)
+    let op = nd_op(a, nd)
+    if op == TK_AMP && (al >= 0 || bl >= 0) { return (0, if al < 0 || (bl >= 0 && bh < ah) { bh } else { ah }) }
+    if op == TK_PERCENT && bl == bh && bl > 0 { return (if al >= 0 { 0 } else { 1 - bl }, bl - 1) }
+    if op == TK_SLASH && bl == bh && bl > 0 && al >= 0 { return (al / bl, ah / bl) }
+    let most = 1 << 32
+    if al < -most || ah > most || bl < -most || bh > most { return any }
+    if op == TK_PLUS { return (al + bl, ah + bh) }
+    if op == TK_MINUS { return (al - bh, ah - bl) }
+    if op == TK_STAR && al >= 0 && bl >= 0 && ah < most / 4 && bh < most / 4 { return (al * bl, ah * bh) }
+    return any
+}
+
+// A number that goes into a place such as a `u8` must fit. What the compiler cannot see is checked while the program runs.
+// Items of lists keep their lowest bits instead: programs that take numbers apart into bytes rely on it.
+trusted fn s1_check_fits(s: S1Sema, want: i64, value: i64, what: str) {
+    let a = s.ast
+    let t = s1_sym_str(a.pool, want)
+    let (low, high) = (s1_low_of(t), s1_high_of(t))
+    let (l, h) = s1_num_range(s, value, 0)
+    if l >= low && h <= high { return }
+    let ln = nd_line(a, value)
+    if l > high || h < low {
+        let shown = if l == h { f"{l}" } else { f"a number from {l} to {h}" }
+        s1_err(a, ln, "out_of_range", f"{what} is `{t}`, which holds {low} to {high}, not {shown}")
+        return
+    }
+    if s.in_list { return }
+    let inner = s1_nd_new(a, ND1_INT, ln)
+    nd_copy(a, inner, value)
+    let args = [inner, s1_int_nd(a, low, ln), s1_int_nd(a, high, ln), s1_text_nd(a, what, ln), s1_text_nd(a, s1_line_file(a, ln), ln), s1_int_nd(a, ln & ((1 << LINE_BITS) - 1), ln)]
+    let call = s1_call_nd(a, "__rama_fit", args, ln)
+    nd_copy(a, value, call)
+    nd_set_sym2(a, value, want)
+}
+
+pub fn s1_ty_kind(s: S1Sema, ty: i64) -> i64 {
     if ty == 0 { return TY_KIND_UNKNOWN }
-    let t = s1_sym_str(s.ast.pool, ty)
-    if s1_is_alts(s.ast.pool, ty) { return TY_KIND_ALTS }
-    if t == "i64" || t == "i32" || t == "u8" { return TY_KIND_INT }
-    if t == "str" { return TY_KIND_STR }
-    if t == "bool" { return TY_KIND_BOOL }
-    if t == "f64" { return TY_KIND_FLOAT }
-    if t == "Vec" || t == "Bytes" || t == "Vec32" || t.starts_with("Vec<") { return TY_KIND_VEC }
-    let head = s1_intern(s.ast.pool, s1_type_head(t))
+    let kind = s1_type_facts(s.ast.pool, ty) / TYPE_KIND
+    if kind != TY_KIND_UNKNOWN { return kind }
+    let head = s1_intern(s.ast.pool, s1_type_head(s1_sym_str(s.ast.pool, ty)))
     return if s1_find_struct_node(s, head) != 0 || s1_find_enum_by_name(s, head) != 0 { TY_KIND_NAMED } else { TY_KIND_UNKNOWN }
 }
 
@@ -3056,7 +3434,8 @@ fn s1_tuple_types(pool: S1Pool, ty: i64) -> Vec<i64> {
 
 // The same as `s1_type_fits` for the items of a `Vec` or a tuple, which are already stored, and in boxes for several types
 fn s1_item_fits(s: S1Sema, want: i64, have: i64) -> bool {
-    if want == 0 || have == 0 { return true }
+    if want == 0 || have == 0 || want == have { return true }
+    if s1_is_small(s.ast.pool, want) || s1_is_small(s.ast.pool, have) { return false } // `Vec<u8>` is stored in another way than `Vec<i64>`
     let boxes = s1_is_alts(s.ast.pool, want) || s1_is_alts(s.ast.pool, have)
     return s1_type_fits(s, want, have) && (!boxes || s1_type_fits(s, have, want))
 }
@@ -3083,14 +3462,30 @@ fn s1_type_fits(s: S1Sema, want: i64, have: i64) -> bool {
         let other = if wants.len() > 0 { given } else { kind }
         return other == TY_KIND_UNKNOWN || other == TY_KIND_INT
     }
+    if s.cur_trusted == 0 && want != 0 && have != 0 && (want == s.sym_code || have == s.sym_code) { return false } // quoted code is nothing else
+    if s.cur_trusted == 0 && want != 0 && have == s.sym_unit && !s1_is_alts(pool, want) { return false } // and where a function gives nothing, there is no value
+    let (wants_fn, is_fn) = (s1_sym_str(pool, want).starts_with("Fn<"), have != 0 && s1_sym_str(pool, have).starts_with("Fn<"))
+    if wants_fn && is_fn {
+        let (x, y) = (s1_type_args(pool, want), s1_type_args(pool, have))
+        if x.len() != y.len() { return false }
+        for i in 0..x.len() { if !s1_item_fits(s, x[i], y[i]) { return false } }
+        return true
+    }
+    if wants_fn && given != TY_KIND_UNKNOWN || is_fn && kind != TY_KIND_UNKNOWN && kind != TY_KIND_INT { return false }
     if kind == TY_KIND_UNKNOWN || given == TY_KIND_UNKNOWN { return true }
     if kind != given { return false }
-    if kind == TY_KIND_NAMED { return s1_type_head(s1_sym_str(pool, want)) == s1_type_head(s1_sym_str(pool, have)) }
+    if kind == TY_KIND_NAMED {
+        let (x, y) = (s1_type_args(pool, want), s1_type_args(pool, have))
+        if s1_base_ty(pool, want) != s1_base_ty(pool, have) || x.len() != y.len() { return false }
+        for i in 0..x.len() { if !s1_item_fits(s, x[i], y[i]) { return false } }
+        return true
+    }
     if kind != TY_KIND_VEC { return true }
     let x = s1_elem_name(s1_sym_str(pool, want))
     let y = s1_elem_name(s1_sym_str(pool, have))
-    if x == "" || y == "" || x == y { return true }
-    if x == "u8" || x == "i32" || y == "u8" || y == "i32" { return false } // these are stored packed
+    if x == y { return true }
+    if x == "u8" || x == "i32" || y == "u8" || y == "i32" { return y == "" } // these are stored packed, and only `[]` can still become one
+    if x == "" || y == "" { return true }
     return s1_item_fits(s, s1_intern(pool, x), s1_intern(pool, y))
 }
 
@@ -3113,7 +3508,7 @@ trusted fn s1_compare_with(s: S1Sema, nd: i64, helper: i64, x: i64, y: i64) {
     }
 }
 
-fn s1_call_same(a: S1Ast, helper: i64, x: i64, y: i64) -> i64 {
+trusted fn s1_call_same(a: S1Ast, helper: i64, x: i64, y: i64) -> i64 {
     let call = s1_nd_new(a, ND1_CALL, nd_line(a, x))
     nd_set_sym(a, call, helper)
     let args: Vec<i64> = []
@@ -3125,7 +3520,7 @@ fn s1_call_same(a: S1Ast, helper: i64, x: i64, y: i64) -> i64 {
 
 // The function that compares two values of an enum, a struct, or a `Vec`, written here when it is first needed.
 // 0 when `==` can compare the values directly. In the text, `T0`, `T1`, .. stand for types.
-fn s1_same_fn(s: S1Sema, left: i64, right: i64, ln: i64) -> i64 {
+trusted fn s1_same_fn(s: S1Sema, left: i64, right: i64, ln: i64) -> i64 {
     let a = s.ast
     if left == 0 || right == 0 || s1_ty_kind(s, left) < TY_KIND_VEC || s1_ty_kind(s, right) < TY_KIND_VEC { return 0 }
     let ty = if s1_sym_str(a.pool, left) == "Vec" { right } else { left }
@@ -3186,6 +3581,109 @@ fn s1_same_fn(s: S1Sema, left: i64, right: i64, ln: i64) -> i64 {
     return name
 }
 
+// Why a value of this type cannot be copied for another task, or "". `seen` are the types that are being looked at.
+trusted fn s1_why_not_copied(s: S1Sema, ty: i64, seen: Vec<i64>) -> str {
+    let a = s.ast
+    if nm_contains(seen, ty) { return "" }
+    seen.push(ty)
+    let t = s1_sym_str(a.pool, ty)
+    if t == "ptr" { return "it is an address, and nobody knows what stands there" }
+    let parts: Vec<i64> = if s1_is_alts(a.pool, ty) { s1_alts(a.pool, ty) } else if t.starts_with("Tuple<") || s1_ty_kind(s, ty) == TY_KIND_VEC { s1_type_args(a.pool, ty) } else { [] }
+    for x in parts {
+        let why = s1_why_not_copied(s, x, seen)
+        if why != "" { return why }
+    }
+    let st = s1_find_struct_node(s, ty)
+    if st != 0 && (nd_flags(a, st) & FN1_FLAG_TRUSTED) == 0 {
+        for i in 0..nd_klen(a, st) {
+            let fld = nd_kid(a, st, i)
+            let why = s1_why_not_copied(s, nd_sym2(a, fld), seen)
+            let reason = if nd_sym2(a, fld) == s1_intern(a.pool, "ptr") { "an address, and nobody knows what stands there" } else { why }
+            if why != "" { return f"`{t}.{s1_sym_str(a.pool, nd_sym(a, fld))}` is `{s1_sym_str(a.pool, nd_sym2(a, fld))}`, {reason}" }
+        }
+    }
+    let en = if st == 0 { s1_find_enum_by_name(s, ty) } else { 0 }
+    for v in 0..(if en != 0 { nd_klen(a, en) } else { 0 }) {
+        for i in 0..nd_klen(a, nd_kid(a, en, v)) {
+            let why = s1_why_not_copied(s, nd_sym2(a, nd_kid(a, nd_kid(a, en, v), i)), seen)
+            if why != "" { return why }
+        }
+    }
+    if s1_ty_kind(s, ty) == TY_KIND_UNKNOWN && !t.starts_with("Tuple<") && !t.starts_with("Fn<") && t != "unit" { return if s1_proto_node(a, s.items, ty) != 0 { f"`{t}` is a `proto`, which says nothing about the value" } else { f"nobody knows what a `{t}` holds" } }
+    return ""
+}
+
+// The function that makes a copy of a value of the type `ty`, with everything in it, or 0 when the value can be used as it is:
+// numbers and texts never change, and a `trusted struct` is made for several tasks.
+trusted fn s1_copy_fn(s: S1Sema, ty: i64, ln: i64) -> i64 {
+    let a = s.ast
+    let t = s1_sym_str(a.pool, ty)
+    let (st, en) = (s1_find_struct_node(s, ty), s1_find_enum_by_name(s, ty))
+    if t.starts_with("Fn<") || (s1_ty_kind(s, ty) < TY_KIND_VEC && !t.starts_with("Tuple<")) { return 0 }
+    if st != 0 && ((nd_flags(a, st) & FN1_FLAG_TRUSTED) != 0 || nd_klen(a, st) == 0) { return 0 }
+    let name = s1_intern(a.pool, f"__copy__{t}")
+    if s1_sema_find_fn(s, name) >= 0 { return name }
+    let names: Vec<i64> = [s1_intern(a.pool, "T0")]
+    let types: Vec<i64> = [ty]
+    let out = Vec<u8>.with_cap(256)
+    out.append("trusted fn copied(a: T0) -> T0 { ")
+    if s1_ty_kind(s, ty) == TY_KIND_VEC {
+        let item = if t == "Vec" { "i64" } else { t[4..t.len() - 1] }
+        let size = if item == "u8" { 1 } else if item == "i32" { 4 } else { 8 }
+        if size < 8 || s1_copy_fn(s, s1_intern(a.pool, item), ln) == 0 { out.append(f"return list_copy(a, {size})") }
+        else { out.append("let out: T0 = Vec.with_cap(a.len()); for x in a { out.push(#copy(x)) }; return out") }
+    } else if st != 0 {
+        out.append("return T0 { ")
+        for i in 0..nd_klen(a, st) {
+            let field = s1_sym_str(a.pool, nd_sym(a, nd_kid(a, st, i)))
+            out.append(f"{field}: #copy(a.{field}), ")
+        }
+        out.append("}")
+    } else if t.starts_with("Tuple<") {
+        let parts = s1_type_args(a.pool, ty)
+        let (vars, all) = (Vec<u8>.with_cap(64), Vec<u8>.with_cap(64))
+        for i in 0..parts.len() {
+            vars.append(if i > 0 { f", x{i}" } else { "x0" })
+            all.append(if i > 0 { f", #copy(x{i})" } else { "#copy(x0)" })
+        }
+        out.append(f"let ({vars.to_str()}) = a; return ({all.to_str()})")
+    } else if en == 0 { // `i64 | str`
+        for x in s1_alts(a.pool, ty) {
+            let n = names.len()
+            names.push(s1_intern(a.pool, f"T{n}"))
+            types.push(x)
+            out.append(f"if a is_a T{n} {{ return #copy(a) }}; ")
+        }
+        out.append("return a")
+    } else {
+        // What an enum holds: a number for the kind, and then its values
+        for v in 0..nd_klen(a, en) {
+            let count = nd_klen(a, nd_kid(a, en, v))
+            if count == 0 { continue }
+            out.append(f"if load64(a, 0) == {v} {{ let out = alloc({8 + count * 8}); store64(out, 0, {v}); ")
+            for i in 0..count {
+                let n = names.len()
+                names.push(s1_intern(a.pool, f"T{n}"))
+                types.push(nd_sym2(a, nd_kid(a, nd_kid(a, en, v), i)))
+                out.append(f"let x{i}: T{n} = load64(a, {8 + i * 8}); store64(out, {8 + i * 8}, #copy(x{i})); ")
+            }
+            out.append("return out }; ")
+        }
+        out.append("return a")
+    }
+    out.append(" }")
+    let text = out.to_str()
+    let parsed: Vec<i64> = []
+    let toks = s1_lex(text, text.len(), a.pool)
+    for i in 0..vec_len(toks.line) { vec_set(toks.line, i, ln) }
+    s1_parse_items(a, toks, parsed)
+    let fnd = s1_clone_ast_subst(a, parsed[0], names, types)
+    nd_set_sym(a, fnd, name)
+    s1_sema_reg_fn(s, name, 0, fnd)
+    vec_push(s.items, fnd)
+    return name
+}
+
 // An error when one of two numbers is whole and the other one a fraction
 fn s1_check_mixed(s: S1Sema, x: i64, y: i64, left: i64, right: i64) -> bool {
     let a = s.ast
@@ -3195,6 +3693,8 @@ fn s1_check_mixed(s: S1Sema, x: i64, y: i64, left: i64, right: i64) -> bool {
     s1_err(a, nd_line(a, whole), "type_mismatch", f"this is a whole number, and the other one a fraction: write {fix}")
     return false
 }
+
+fn s1_says_type(s: S1Sema, ty: i64) -> str = if ty == 0 { "the type of this value is not known" } else { f"this value is `{s1_sym_str(s.ast.pool, ty)}`" }
 
 // Can the operator work on these two values? Reports an error if not.
 fn s1_check_operands(s: S1Sema, op: i64, x: i64, y: i64) -> bool {
@@ -3217,11 +3717,18 @@ fn s1_check_operands(s: S1Sema, op: i64, x: i64, y: i64) -> bool {
         }
     }
     if !equal && op != TK_LT && op != TK_LE && op != TK_GT && op != TK_GE && !(s1_check_one_type(s, x, lt) && s1_check_one_type(s, y, rt)) { return false }
-    if left == TY_KIND_UNKNOWN || right == TY_KIND_UNKNOWN { return true }
+    if left == TY_KIND_UNKNOWN || right == TY_KIND_UNKNOWN {
+        if s.cur_trusted != 0 { return true }
+        let compares = equal || op == TK_LT || op == TK_LE || op == TK_GT || op == TK_GE
+        if !compares { return s1_check_arithmetic(s, op, x, y) }
+        if left != TY_KIND_STR && left < TY_KIND_VEC && right != TY_KIND_STR && right < TY_KIND_VEC { return true }
+        s1_err(a, ln, "unknown_type", f"the type of a value here is not known, and the other one is `{s1_sym_str(a.pool, if left == TY_KIND_UNKNOWN { rt } else { lt })}`: write it where the value comes from")
+        return false
+    }
     if equal || op == TK_LT || op == TK_LE || op == TK_GT || op == TK_GE {
-        // `x == 0` asks whether there is a value at all, until `A | NotFound` exists (roadmap item 226)
+        // In raw code, `x == 0` asks whether there is a value at all
         let none = (nd_kind(a, x) == ND1_INT && nd_ival(a, x) == 0) || (nd_kind(a, y) == ND1_INT && nd_ival(a, y) == 0)
-        if equal && none && left != TY_KIND_BOOL && right != TY_KIND_BOOL { return s1_check_mixed(s, x, y, left, right) }
+        if s.cur_trusted != 0 && equal && none && left != TY_KIND_BOOL && right != TY_KIND_BOOL { return s1_check_mixed(s, x, y, left, right) }
         let numbers = (left == TY_KIND_INT || left == TY_KIND_FLOAT) && (right == TY_KIND_INT || right == TY_KIND_FLOAT)
         if !numbers && !s1_type_fits(s, lt, rt) {
             s1_err(a, ln, "type_mismatch", f"cannot compare `{s1_sym_str(a.pool, lt)}` with `{s1_sym_str(a.pool, rt)}`")
@@ -3244,8 +3751,39 @@ fn s1_check_operands(s: S1Sema, op: i64, x: i64, y: i64) -> bool {
         s1_err(a, ln, "type_mismatch", f"`{sign}` joins a `bool` and a number here, since comparing comes first: write `(a {sign} b) == c`")
         return false
     }
-    return true
+    return s1_check_arithmetic(s, op, x, y)
 }
+
+// `+`, `-`, and so on are for numbers; `&`, `|`, and `^` also join two `bool`, and `"ab" * 3` repeats a text. Outside of a
+// `trusted fn`, arithmetic with anything else would give an address, or move one.
+fn s1_check_arithmetic(s: S1Sema, op: i64, x: i64, y: i64) -> bool {
+    let a = s.ast
+    if op == TK_DOT_PLUS || op == TK_DOT_MINUS || op == TK_DOT_STAR || op == TK_DOT_SLASH { return true }
+    let (lt, rt) = (s1_value_ty(s, x), s1_value_ty(s, y))
+    let (left, right) = (s1_ty_kind(s, lt), s1_ty_kind(s, rt))
+    if left == TY_KIND_INT && right == TY_KIND_INT { return true }
+    let joins = op == TK_AMP || op == TK_PIPE || op == TK_CARET
+    if left == TY_KIND_BOOL && right == TY_KIND_BOOL && joins { return true }
+    let whole_only = joins || op == TK_SHL || op == TK_SHR || op == TK_PERCENT
+    if left == TY_KIND_FLOAT && right == TY_KIND_FLOAT {
+        if whole_only { s1_err(a, nd_line(a, x), "type_mismatch", "`%`, `<<`, `>>`, `&`, `|`, and `^` are for whole numbers, and these are fractions") }
+        return !whole_only
+    }
+    if s.cur_trusted != 0 { return true }
+    if op == TK_STAR && ((left == TY_KIND_STR && right == TY_KIND_INT) || (left == TY_KIND_INT && right == TY_KIND_STR)) { return true }
+    return s1_check_number(s, lt, x) && s1_check_number(s, rt, y)
+}
+
+fn s1_check_number(s: S1Sema, ty: i64, value: i64) -> bool {
+    let a = s.ast
+    let kind = s1_ty_kind(s, ty)
+    if kind == TY_KIND_INT || kind == TY_KIND_FLOAT || s.cur_trusted != 0 || (ty != 0 && s1_sym_str(a.pool, ty) == "Int") { return true }
+    if a.err_line != nd_line(a, value) { s1_err(a, nd_line(a, value), "type_mismatch", f"only numbers can be added, multiplied, and so on: {s1_says_type(s, ty)}") }
+    return false
+}
+
+// Every type whose values can be copied for another task has this `proto` of the prelude. The compiler finds out which.
+const COPIED_PROTO = "Copied"
 
 // Is this the type of `[]`, `[[]]`, and so on, which says nothing about the items?
 fn s1_is_open_list(ty: str) -> bool = ty == "Vec" || ty.contains("<Vec>") || ty.contains("<Vec,") || ty.contains(",Vec,") || ty.contains(",Vec>")
@@ -3282,7 +3820,7 @@ fn s1_settle_lists(s: S1Sema, want: i64, nd: i64) {
 }
 
 // `nd` is `{ let list = vec_room(count); vec_push(list, item); ..; list }`. `want` is 0 when its place asks for no type.
-fn s1_settle_list(s: S1Sema, want: i64, nd: i64) {
+trusted fn s1_settle_list(s: S1Sema, want: i64, nd: i64) {
     let a = s.ast
     mut ty = want
     let count = nd_klen(a, nd) - 2
@@ -3320,7 +3858,9 @@ fn s1_settle_list(s: S1Sema, want: i64, nd: i64) {
         for i in 1..count + 1 { nd_set_sym(a, nd_a(a, nd_kid(a, nd, i)), s1_intern(a.pool, if elem == "u8" { "bytes_push" } else { "vec32_push" })) }
     }
     if elem == "" || (ty == 0 && s1_is_open_list(elem)) { return }
+    s.in_list = true
     for i in 1..count + 1 { s1_check_type(s, s1_intern(a.pool, elem), nd_kid(a, nd_a(a, nd_kid(a, nd, i)), 1), "each item of the list") }
+    s.in_list = false
 }
 
 // The type of the first branch of `nd` whose value is a list with a type of its own, not a list literal
@@ -3350,13 +3890,13 @@ fn s1_branch_list_ty(s: S1Sema, nd: i64) -> i64 {
 }
 
 // How many values the tuple literal `nd` has: 0 when it is something else. It is `{ let t = alloc(..); store64(t, 0, a); ..; t }`.
-fn s1_tuple_len(a: S1Ast, nd: i64) -> i64 {
+pub fn s1_tuple_len(a: S1Ast, nd: i64) -> i64 {
     if nd_kind(a, nd) != ND1_BLOCK || nd_klen(a, nd) < 3 { return 0 }
     let first = nd_kid(a, nd, 0)
     return if nd_kind(a, first) == ND1_LET && s1_sym_str(a.pool, nd_sym(a, first)).starts_with("__tp_") { nd_klen(a, nd) - 2 } else { 0 }
 }
 
-fn s1_tuple_value(a: S1Ast, nd: i64, i: i64) -> i64 = nd_kid(a, nd_a(a, nd_kid(a, nd, i + 1)), 2)
+pub fn s1_tuple_value(a: S1Ast, nd: i64, i: i64) -> i64 = nd_kid(a, nd_a(a, nd_kid(a, nd, i + 1)), 2)
 
 fn s1_set_block_ty(a: S1Ast, nd: i64, ty: i64) {
     nd_set_sym2(a, nd, ty)
@@ -3441,17 +3981,62 @@ fn s1_check_branches(s: S1Sema, want: i64, value: i64, what: str) -> bool {
 fn s1_check_type(s: S1Sema, want: i64, value: i64, what: str) {
     let a = s.ast
     if value == 0 { return }
-    if want == 0 || (s1_ty_kind(s, want) == TY_KIND_UNKNOWN && !s1_sym_str(a.pool, want).starts_with("Tuple<")) { s1_check_same_type(s, value); return }
+    if want == 0 || (s1_ty_kind(s, want) == TY_KIND_UNKNOWN && !s1_sym_str(a.pool, want).starts_with("Tuple<") && !s1_sym_str(a.pool, want).starts_with("Fn<") && want != s.sym_code) {
+        s1_check_same_type(s, value)
+        if want != 0 && s.cur_trusted == 0 && !s1_has_branches(a, value) { s1_check_raw(s, want, value, what) }
+        return
+    }
     s1_settle_lists(s, want, value)
     if s1_is_alts(a.pool, want) { s1_to_alts(s, want, value, what); return }
     if s1_check_branches(s, want, value, what) || s1_check_tuple(s, want, value, what) { return }
+    if s.cur_trusted == 0 && s1_check_raw(s, want, value, what) { return }
     let have = s1_value_ty(s, value)
-    if s1_type_fits(s, want, have) { return }
+    if s1_type_fits(s, want, have) {
+        if s1_is_small(a.pool, want) { s1_check_fits(s, want, value, what) }
+        return
+    }
     let kind = s1_ty_kind(s, want)
-    // `0` stands for "nothing" until `A | NotFound` exists (roadmap item 226)
-    if nd_kind(a, value) == ND1_INT && nd_ival(a, value) == 0 && (kind == TY_KIND_VEC || kind == TY_KIND_NAMED) { return }
+    // Raw code says "nothing" with `0`
+    if s.cur_trusted != 0 && nd_kind(a, value) == ND1_INT && nd_ival(a, value) == 0 && (kind == TY_KIND_VEC || kind == TY_KIND_NAMED) { return }
     let hint = if s1_is_alts(a.pool, have) && s1_alt_for(s, have, want) != 0 { ": find out which one it is with `is_a` or `match`" } else { "" }
     s1_err(a, nd_line(a, value), "type_mismatch", f"{what} is `{s1_sym_str(a.pool, want)}`, not `{s1_sym_str(a.pool, have)}`{hint}")
+}
+
+fn s1_has_branches(a: S1Ast, nd: i64) -> bool {
+    let k = nd_kind(a, nd)
+    return k == ND1_IF || k == ND1_MATCH || k == ND1_BLOCK || k == ND1_EXPR_STMT || k == ND1_RETURN || k == ND1_BREAK || k == ND1_CONTINUE
+}
+
+// Is a value of this type an address for the processor? Numbers and `bool` are none, whatever they hold.
+fn s1_is_reference(s: S1Sema, ty: i64) -> bool {
+    let (k, t) = (s1_ty_kind(s, ty), s1_sym_str(s.ast.pool, ty))
+    return k == TY_KIND_STR || k >= TY_KIND_VEC || t == "ptr" || t == "Map" || t == "Code" || t.starts_with("Tuple<") || t.starts_with("Fn<")
+}
+
+// In safe code, nothing becomes an address (`ptr`) or comes from one, and a value whose type is not known is no list, text, or
+// struct. Reports what is wrong, and returns true if it did.
+fn s1_check_raw(s: S1Sema, want: i64, value: i64, what: str) -> bool {
+    let a = s.ast
+    let have = s1_value_ty(s, value)
+    if have == want || (nd_kind(a, value) == ND1_CALL && (nd_flags(a, value) & CALL1_FLAG_TRY) != 0) { return false } // the compiler wrote it
+    let (w, h) = (s1_sym_str(a.pool, want), if have != 0 { s1_sym_str(a.pool, have) } else { "" })
+    let hint = "only a `trusted fn` can turn one into the other"
+    mut problem = ""
+    if w == "ptr" || h == "ptr" { problem = if have == 0 { f"{what} is an address (`ptr`), and this value is none: {hint}" } else { f"{what} is `{w}`, not `{h}`: {hint}" } }
+    else if have == 0 && s1_is_reference(s, want) { problem = f"{what} is `{w}`, and the type of this value is not known: store it with `let x: {w} = ..` in a `trusted fn`, or write the type where it comes from" }
+    else if h == "Vec" && !s1_is_new_list(a, value) && w.starts_with("Vec<") && w != "Vec<i64>" { problem = f"{what} is `{w}`, and this list does not say what it holds: write its type where it comes from" }
+    if problem == "" { return false }
+    if have == 0 && a.err_line == nd_line(a, value) { return true } // what is wrong there also hides the type
+    s1_err(a, nd_line(a, value), "type_mismatch", problem)
+    return true
+}
+
+// Is this `[]` or the like, a new list whose place decides what it holds?
+fn s1_is_new_list(a: S1Ast, nd: i64) -> bool {
+    let k = nd_kind(a, nd)
+    if k == ND1_VEC_LIT || k == ND1_BLOCK { return true }
+    let name = if k == ND1_CALL && nd_sym(a, nd) != 0 { s1_sym_str(a.pool, nd_sym(a, nd)) } else { "" }
+    return name == "Vec__with_cap" || name == "Vec__new" || name == "vec_with_cap" || name == "vec_new" || name == "vec_room"
 }
 
 // The usual case of `s1_check_type`: a plain value that already has the wanted type. It builds no text for a message.
@@ -3459,27 +4044,66 @@ fn s1_fits_at_once(s: S1Sema, want: i64, value: i64) -> bool {
     if want == 0 || value == 0 { return false }
     let k = nd_kind(s.ast, value)
     if k != ND1_IDENT && k != ND1_CALL && k != ND1_FIELD_GET && k != ND1_INDEX && k != ND1_STR && k != ND1_INT && k != ND1_BINOP { return false }
-    if s1_infer_ty(s, value) != want || s1_is_alts(s.ast.pool, want) { return false }
+    if s1_infer_ty(s, value) != want || s1_is_alts(s.ast.pool, want) || (k == ND1_BINOP && s1_is_small(s.ast.pool, want)) { return false }
     return s1_ty_kind(s, want) != TY_KIND_UNKNOWN
 }
 
-fn s1_check_arg_types(s: S1Sema, nd: i64) {
+// A function that takes an address, and a C function, can break memory when it gets a wrong one.
+fn s1_check_raw_call(s: S1Sema, nd: i64, target: i64, name: str) -> bool {
+    let a = s.ast
+    let shown = s1_shown_name(name, (nd_flags(a, target) & FN1_FLAG_METHOD) != 0)
+    if (nd_flags(a, target) & FN1_FLAG_EXTERN) != 0 {
+        s1_err(a, nd_line(a, nd), "unsafe_op", f"`{shown}` is a C function, which the compiler cannot check: call it only in a `trusted fn`")
+        return true
+    }
+    for i in 0..nd_klen(a, target) {
+        let ty = nd_sym2(a, nd_kid(a, target, i))
+        if ty == 0 || !s1_has_address(s1_sym_str(a.pool, ty)) { continue }
+        s1_err(a, nd_line(a, nd), "unsafe_op", f"`{s1_sym_str(a.pool, nd_sym(a, nd_kid(a, target, i)))}` of `{shown}` is an address (`{s1_sym_str(a.pool, ty)}`), which the compiler cannot check: call it only in a `trusted fn`")
+        return true
+    }
+    return false
+}
+
+// Does `ptr` stand in this type, as in `Vec<ptr>`?
+fn s1_has_address(ty: str) -> bool {
+    if ty.len() < 3 || !ty.contains("ptr") { return false }
+    for word in ty.split(',') { for part in word.split('<') { for t in part.split('|') { if t.trim().split('>')[0] == "ptr" { return true } } } }
+    return false
+}
+
+// The struct of a value that only raw code may build or change, because a wrong address in it would break memory, or 0
+fn s1_raw_struct(s: S1Sema, ty: i64) -> i64 {
+    let a = s.ast
+    let st = s1_find_struct_node(s, ty)
+    if st == 0 { return 0 }
+    if (nd_flags(a, st) & FN1_FLAG_TRUSTED) != 0 { return st }
+    for i in 0..nd_klen(a, st) { if s1_has_address(s1_sym_str(a.pool, nd_sym2(a, nd_kid(a, st, i)))) { return st } }
+    return 0
+}
+
+trusted fn s1_check_arg_types(s: S1Sema, nd: i64) {
     let a = s.ast
     let target = s1_call_target(s, nd)
     if target == 0 { return }
     let name = s1_sym_str(a.pool, nd_sym(a, nd))
     let skip = if nd_op(a, nd) == 2 || nd_op(a, nd) == 3 { 1 } else { 0 }
+    if s.cur_trusted == 0 && s1_check_raw_call(s, nd, target, name) { return }
     let holds = name == "vec_push" || name == "vec_set" || name == "Vec__push"
     let count = nd_klen(a, target)
     for i in 0..count {
         if i + skip >= nd_klen(a, nd) { break }
         let par = nd_kid(a, target, i)
         // The last value goes into the `Vec`, so it must be what the `Vec` holds
-        let want = if holds && i == count - 1 { s1_vec_elem_ty(a.pool, s1_infer_ty(s, nd_kid(a, nd, skip))) } else { nd_sym2(a, par) }
+        let item = holds && i == count - 1
+        let list = if item { s1_infer_ty(s, nd_kid(a, nd, skip)) } else { 0 }
+        let want = if item { if name == "Vec__push" { s1_items_of(s, list) } else { s1_vec_elem_ty(a.pool, list) } } else { nd_sym2(a, par) } // the compiler writes `vec_push` itself, as for `map`
         if s1_fits_at_once(s, want, nd_kid(a, nd, i + skip)) { continue }
         let pn = if nd_sym(a, par) != 0 { f"`{s1_sym_str(a.pool, nd_sym(a, par))}`" } else { f"value {i + 1}" }
         let shown = s1_shown_name(name, (nd_flags(a, target) & FN1_FLAG_METHOD) != 0)
+        s.in_list = item
         s1_check_type(s, want, nd_kid(a, nd, i + skip), f"{pn} of `{shown}`")
+        s.in_list = false
     }
 }
 
@@ -3557,12 +4181,38 @@ fn s1_check_try(s: S1Sema, nd: i64) {
 // Such a value is two words: the tag of its type, and the value itself. The tag depends only on the name of the type,
 // so a value keeps its form on the way from `str | IoError` to `i64 | IoError | BadText`.
 
-fn s1_is_alts(pool: S1Pool, ty: i64) -> bool {
-    return ty != 0 && s1_sym_str(pool, ty).find(" | ") >= 0 && s1_alts(pool, ty).len() > 1
+pub fn s1_is_alts(pool: S1Pool, ty: i64) -> bool = ty != 0 && (s1_type_facts(pool, ty) & TYPE_SEVERAL) != 0
+
+const TYPE_KNOWN = 1
+const TYPE_SEVERAL = 2 // `i64 | str`
+const TYPE_SMALL = 4 // `u8` and the other numbers with less than 64 bits
+const TYPE_LISTS = 8 // `Vec` stands somewhere in it
+const TYPE_KIND = 16 // from here on, the kind of a type that no program can define
+
+/// What the name of a type says. Each name is looked at only once.
+fn s1_type_facts(pool: S1Pool, ty: i64) -> i64 {
+    while pool.types.len() <= ty { pool.types.push(0) }
+    if pool.types[ty] == 0 {
+        let t = s1_sym_str(pool, ty)
+        mut facts = TYPE_KNOWN
+        if t.find(" | ") >= 0 && s1_alts(pool, ty).len() > 1 { facts += TYPE_SEVERAL }
+        let small = s1_low_of(t) != 1
+        if small { facts += TYPE_SMALL }
+        if t.contains("Vec") { facts += TYPE_LISTS }
+        let kind = if (facts & TYPE_SEVERAL) != 0 { TY_KIND_ALTS }
+        else if small || t == "i64" { TY_KIND_INT }
+        else if t == "str" { TY_KIND_STR }
+        else if t == "bool" { TY_KIND_BOOL }
+        else if t == "f64" { TY_KIND_FLOAT }
+        else if t == "Vec" || t == "Bytes" || t == "Vec32" || t.starts_with("Vec<") { TY_KIND_VEC }
+        else { TY_KIND_UNKNOWN }
+        pool.types[ty] = facts + kind * TYPE_KIND
+    }
+    return pool.types[ty]
 }
 
 // The types of `str | IoError`; one type when there is no `|` outside of `<` and `>`
-trusted fn s1_alts(pool: S1Pool, ty: i64) -> Vec<i64> {
+pub trusted fn s1_alts(pool: S1Pool, ty: i64) -> Vec<i64> {
     let t = s1_sym_str(pool, ty)
     let out: Vec<i64> = []
     let n = t.len()
@@ -3609,13 +4259,19 @@ fn s1_ident_nd(a: S1Ast, sm: i64, ln: i64) -> i64 {
     return nd
 }
 
+trusted fn s1_text_nd(a: S1Ast, text: str, ln: i64) -> i64 {
+    let nd = s1_nd_new(a, ND1_STR, ln)
+    nd_set_sym(a, nd, s1_intern(a.pool, text))
+    return nd
+}
+
 fn s1_int_nd(a: S1Ast, v: i64, ln: i64) -> i64 {
     let nd = s1_nd_new(a, ND1_INT, ln)
     nd_set_ival(a, nd, v)
     return nd
 }
 
-fn s1_call_nd(a: S1Ast, name: str, args: Vec<i64>, ln: i64) -> i64 {
+trusted fn s1_call_nd(a: S1Ast, name: str, args: Vec<i64>, ln: i64) -> i64 {
     let nd = s1_nd_new(a, ND1_CALL, ln)
     nd_set_sym(a, nd, s1_intern(a.pool, name))
     nd_set_flags(a, nd, CALL1_FLAG_TRY)
@@ -3679,7 +4335,7 @@ fn s1_tag_test(a: S1Ast, sm: i64, types: Vec<i64>, ln: i64) -> i64 {
 }
 
 // The value in the variable `sm` once its type is one of `types`: the value itself for one type
-fn s1_alt_value(a: S1Ast, sm: i64, types: Vec<i64>, ln: i64) -> i64 {
+trusted fn s1_alt_value(a: S1Ast, sm: i64, types: Vec<i64>, ln: i64) -> i64 {
     if types.len() != 1 { // the same value, known to have fewer types
         let out = s1_nd_new(a, ND1_BLOCK, ln)
         let stmts: Vec<i64> = []
@@ -3727,7 +4383,7 @@ fn s1_to_alts(s: S1Sema, want: i64, nd: i64, what: str) {
 }
 
 // `value` becomes `{ let box = alloc(16); store64(box, 0, tag); store64(box, 8, value); box }`
-fn s1_wrap_alt(a: S1Ast, want: i64, nd: i64, ty: i64) {
+trusted fn s1_wrap_alt(a: S1Ast, want: i64, nd: i64, ty: i64) {
     let ln = nd_line(a, nd)
     let value = s1_nd_new(a, ND1_INT, ln)
     nd_copy(a, value, nd)
@@ -3817,16 +4473,13 @@ pub fn s1_diverges(s: S1Sema, nd: i64) -> bool {
 
 // A function that gives `str | IoError` must return on every way, and every type must exist. `() | IoError` gets its
 // last `return` here.
-fn s1_check_alts_fn(s: S1Sema, nd: i64) {
+trusted fn s1_check_alts_fn(s: S1Sema, nd: i64) {
     let a = s.ast
     let seen: Vec<i64> = []
     for t in s1_alts(a.pool, s.cur_ret_ty) {
         let tag = s1_alt_tag(a.pool, t)
         for x in seen { if x == tag { s1_err(a, nd_line(a, nd), "duplicate_type", f"`{s1_sym_str(a.pool, t)}` is in `{s1_sym_str(a.pool, s.cur_ret_ty)}` twice") } }
         seen.push(tag)
-        if s1_ty_kind(s, t) == TY_KIND_UNKNOWN && !s1_is_type_word(s1_type_head(s1_sym_str(a.pool, t))) {
-            s1_err(a, nd_line(a, nd), "unknown_type", f"`{s1_sym_str(a.pool, t)}` is not a type")
-        }
     }
     let body = nd_a(a, nd)
     if nd_kind(a, body) != ND1_BLOCK || s1_diverges(s, body) { return }
@@ -3886,7 +4539,7 @@ fn s1_missing_type(s: S1Sema, ty: i64) -> i64 {
 }
 
 // Turns the condition `hut`, for a value that can be missing, into `hut is_not_a Missing`, and `!hut` into `hut is_a Missing`
-fn s1_ask_present(s: S1Sema, nd: i64) {
+trusted fn s1_ask_present(s: S1Sema, nd: i64) {
     let a = s.ast
     let negated = nd_kind(a, nd) == ND1_UNOP && nd_op(a, nd) == TK_BANG
     let value = if negated { nd_a(a, nd) } else { nd }
@@ -3916,7 +4569,7 @@ fn s1_sema_condition(s: S1Sema, nd: i64) {
 }
 
 // An error when a condition is no `bool`. The value `nd` is checked already.
-fn s1_check_condition(s: S1Sema, nd: i64) -> bool {
+trusted fn s1_check_condition(s: S1Sema, nd: i64) -> bool {
     let a = s.ast
     let ty = s1_value_ty(s, nd)
     let kind = s1_ty_kind(s, ty)
@@ -3967,7 +4620,7 @@ fn s1_check_unused(s: S1Sema, nd: i64) {
 }
 
 // Those of `types` that the type or proto `sm` stands for
-fn s1_alts_of(s: S1Sema, types: Vec<i64>, sm: i64) -> Vec<i64> {
+trusted fn s1_alts_of(s: S1Sema, types: Vec<i64>, sm: i64) -> Vec<i64> {
     let a = s.ast
     let out: Vec<i64> = []
     let is_proto = s1_proto_node(a, s.items, sm) != 0
@@ -4016,7 +4669,7 @@ struct Facts { names: Vec<i64>, types: Vec<i64> }
 
 // The facts that hold when the condition `cond` is `truth`. Both sides of `&&` hold when it is true, and neither side of `||`
 // when it is false.
-fn s1_add_facts(s: S1Sema, cond: i64, truth: bool, out: Facts) {
+trusted fn s1_add_facts(s: S1Sema, cond: i64, truth: bool, out: Facts) {
     let a = s.ast
     let k = nd_kind(a, cond)
     if k == ND1_UNOP && nd_op(a, cond) == TK_BANG { s1_add_facts(s, nd_a(a, cond), !truth, out); return }
@@ -4046,13 +4699,13 @@ fn s1_facts(s: S1Sema, cond: i64, truth: bool) -> Facts {
     return out
 }
 
-fn s1_is_mut_var(s: S1Sema, sm: i64) -> bool {
+trusted fn s1_is_mut_var(s: S1Sema, sm: i64) -> bool {
     let li = s1_sema_find_loc(s, sm)
     return li >= 0 && (vec_get(s.loc_flags, li) & 1) != 0
 }
 
 // The same code where the variables have the types of `facts`. A `mut` variable has its type only until something changes it.
-fn s1_with_facts(s: S1Sema, cond: i64, body: i64, facts: Facts) -> i64 {
+trusted fn s1_with_facts(s: S1Sema, cond: i64, body: i64, facts: Facts) -> i64 {
     let a = s.ast
     mut out = body
     for i in 0..facts.names.len() {
@@ -4101,7 +4754,7 @@ fn s1_rename(a: S1Ast, nd: i64, old: i64, new: i64) {
 
 // The statements `steps`, in which the variable `sm` has the type `ty`. When one of them changes it, those before read a
 // second variable of that type, and so does the right side of `node = node.next`.
-fn s1_narrow_steps(s: S1Sema, sm: i64, ty: i64, steps: Vec<i64>, ln: i64) -> Vec<i64> {
+trusted fn s1_narrow_steps(s: S1Sema, sm: i64, ty: i64, steps: Vec<i64>, ln: i64) -> Vec<i64> {
     let a = s.ast
     let value = s1_alt_value(a, sm, s1_alts(a.pool, ty), ln)
     mut end = 0
@@ -4181,7 +4834,7 @@ fn s1_narrow_while(s: S1Sema, nd: i64) {
 
 // After `if v is_not_a str { return }`, `v` is a `str`. Returns the statements `steps`, which follow the statement `nd`, with
 // this knowledge. `nd` is checked already. `yes` and `no` are the facts for a true and a false condition.
-fn s1_narrow_rest(s: S1Sema, nd: i64, yes: Facts, no: Facts, steps: Vec<i64>) -> Vec<i64> {
+trusted fn s1_narrow_rest(s: S1Sema, nd: i64, yes: Facts, no: Facts, steps: Vec<i64>) -> Vec<i64> {
     let a = s.ast
     if nd_kind(a, nd) != ND1_IF { return steps }
     let first = s1_diverges(s, nd_b(a, nd))
@@ -4210,7 +4863,7 @@ fn s1_arm_let_nd(a: S1Ast, arm: i64, sm: i64, ty: i64, value: i64, ln: i64) -> i
 }
 
 // A `match` on a value of several types becomes a chain of `if`s. The value `nd_a(nd)` is checked already.
-fn s1_match_alts(s: S1Sema, nd: i64, ty: i64, is_ret: i64) {
+trusted fn s1_match_alts(s: S1Sema, nd: i64, ty: i64, is_ret: i64) {
     let a = s.ast
     let all = s1_alts(a.pool, ty)
     let value = s1_intern(a.pool, f"__value_{nd}")
@@ -4285,7 +4938,7 @@ fn s1_match_alts(s: S1Sema, nd: i64, ty: i64, is_ret: i64) {
 }
 
 // `e.message()` for an `e` of several types calls the `message` of the one it is, so all of them must have it.
-fn s1_call_alts(s: S1Sema, nd: i64, ty: i64, is_ret: i64) {
+trusted fn s1_call_alts(s: S1Sema, nd: i64, ty: i64, is_ret: i64) {
     let a = s.ast
     let (ln, name) = (nd_line(a, nd), nd_sym(a, nd))
     let all = s1_alts(a.pool, ty)
@@ -4320,10 +4973,11 @@ fn s1_call_alts(s: S1Sema, nd: i64, ty: i64, is_ret: i64) {
 }
 
 // `nd` becomes `{ let name: ty = value; chain }`. The value is checked already, the chain is not.
-fn s1_take_apart(s: S1Sema, nd: i64, name: i64, ty: i64, value: i64, chain: i64, is_ret: i64) {
+trusted fn s1_take_apart(s: S1Sema, nd: i64, name: i64, ty: i64, value: i64, chain: i64, is_ret: i64) {
     let a = s.ast
     let saved = vec_len(s.loc_names)
     s1_sema_push_loc(s, name, ty, 0, 0, 0, 0)
+    s1_lock_part(s, value)
     s1_sema_expr(s, chain, is_ret)
     s1_sema_pop_locs(s, saved)
     s1_become_block(a, nd, s1_let_nd(a, name, ty, value, nd_line(a, nd)), s1_stmt_nd(a, chain, nd_line(a, nd)))
@@ -4367,8 +5021,9 @@ fn s1_proto_node(a: S1Ast, items: Vec<i64>, name: i64) -> i64 {
     return 0
 }
 
-fn s1_has_impl(s: S1Sema, ty: i64, proto_sym: i64) -> bool {
+trusted fn s1_has_impl(s: S1Sema, ty: i64, proto_sym: i64) -> bool {
     let a = s.ast
+    if s1_sym_str(a.pool, proto_sym) == COPIED_PROTO { return s1_why_not_copied(s, ty, []) == "" }
     let base = s1_base_ty(a.pool, ty)
     let items: Vec<i64> = s.items
     for it in items {
@@ -4392,6 +5047,13 @@ fn s1_check_bounds(s: S1Sema, nd: i64, gnd: i64, tps: Vec<i64>, tas: Vec<i64>) -
         for i in 0..tps.len() {
             if tps[i] != b.param || s1_has_impl(s, tas[i], b.proto_sym) { continue }
             let (p, t) = (s1_sym_str(a.pool, b.proto_sym), s1_sym_str(a.pool, tas[i]))
+            if p == COPIED_PROTO {
+                let name = s1_shown_name(s1_sym_str(a.pool, nd_sym(a, gnd)), true)
+                let how = if name == "copy" { f"a `{t}` cannot be copied" } else { f"`{name}` gives its value to another task as a copy, and a `{t}` cannot be copied" }
+                s1_err(a, nd_line(a, nd), "not_copied", f"{how}: {s1_why_not_copied(s, tas[i], [])}")
+                ok = false
+                continue
+            }
             s1_err(a, nd_line(a, nd), "missing_impl", f"`{s1_sym_str(a.pool, nd_sym(a, gnd))}` takes a type with `impl {p}`, and `{t}` has none")
             ok = false
         }
@@ -4406,7 +5068,7 @@ fn s1_type_head(ty: str) -> str {
 }
 
 // Answers `x is_a T`. A proto asks for an `impl`, and a type without its parameters, such as `Vec`, stands for all of them.
-fn s1_is_a(s: S1Sema, nd: i64) -> bool {
+trusted fn s1_is_a(s: S1Sema, nd: i64) -> bool {
     let a = s.ast
     let pool = a.pool
     let (ty, want) = (s1_value_ty(s, nd_a(a, nd)), nd_sym2(a, nd))
@@ -4439,6 +5101,7 @@ fn s1_known_bool(a: S1Ast, nd: i64, v: bool) -> i64 {
 fn s1_fold_is_a(s: S1Sema, nd: i64) -> i64 {
     let a = s.ast
     let k = nd_kind(a, nd)
+    if k == ND1_IS_A { s1_check_type_name(s, nd_sym2(a, nd), nd_line(a, nd)) }
     if k == ND1_IS_A && s1_is_alts(a.pool, s1_infer_ty(s, nd_a(a, nd))) {
         let types = s1_alts(a.pool, s1_infer_ty(s, nd_a(a, nd)))
         if nd_kind(a, nd_a(a, nd)) == ND1_IDENT && s1_alts_of(s, types, nd_sym2(a, nd)).len() == 0 { return s1_known_bool(a, nd, nd_flags(a, nd) != 0) } // never
@@ -4489,7 +5152,7 @@ fn s1_check_impl(a: S1Ast, items: Vec<i64>, nd: i64, pre: str) {
 }
 
 // When a method of a `proto` says what it `needs`, no `impl` may need anything else, written or found in its code.
-fn s1_check_impl_needs(s: S1Sema, nd: i64) {
+trusted fn s1_check_impl_needs(s: S1Sema, nd: i64) {
     let a = s.ast
     let decl = s1_proto_node(a, s.items, nd_sym(a, nd))
     if decl == 0 { return }
@@ -4521,7 +5184,7 @@ fn s1_free_fn_sym(a: S1Ast, nd: i64) -> i64 {
 
 // Makes `x.foo(y)` the call `foo(x, y)`.
 // `json! { "hut": hut }` calls `hut.to_data()`, so a type without `impl Data` gets a message about that.
-fn s1_check_data_call(s: S1Sema, nd: i64) {
+trusted fn s1_check_data_call(s: S1Sema, nd: i64) {
     let a = s.ast
     if s1_sym_str(a.pool, nd_sym(a, nd)) != "to_data" || s1_proto_node(a, s.items, s1_intern(a.pool, "Data")) == 0 { return }
     let ty = s1_value_ty(s, nd_a(a, nd))
@@ -4554,7 +5217,7 @@ fn s1_call_free_fn(s: S1Sema, nd: i64) {
     nd_set_op(a, nd, 0)
 }
 
-fn s1_infer_expr_ty_p15(s: S1Sema, nd: i64, lnms: ptr, ltys: ptr, depth: i64) -> i64 {
+trusted fn s1_infer_expr_ty_p15(s: S1Sema, nd: i64, lnms: ptr, ltys: ptr, depth: i64) -> i64 {
     if nd == 0 || depth > 16 { return 0 }
     let a = s.ast
     let k = nd_kind(a, nd)
@@ -4682,7 +5345,7 @@ trusted fn s1_infer_call_needs_p15(s: S1Sema, fn_nv: ptr, nd: i64, pvs: ptr, pvi
     return 0
 }
 
-fn s1_infer_needs_walk(s: S1Sema, fn_nv: ptr, nd: i64, pvs: ptr, pvi: ptr, lnms: ptr, ltys: ptr, ch_box: ptr) -> i64 {
+trusted fn s1_infer_needs_walk(s: S1Sema, fn_nv: ptr, nd: i64, pvs: ptr, pvi: ptr, lnms: ptr, ltys: ptr, ch_box: ptr) -> i64 {
     if nd == 0 { return 0 }
     let a = s.ast
     let k = nd_kind(a, nd)
@@ -4895,7 +5558,7 @@ fn s1_rewrite_inner_calls(a: S1Ast, nd: i64, orig: Vec, mangled: Vec) {
     }
 }
 
-fn s1_collect_inner_fns(s: S1Sema, nd: i64, parent_sym: i64, orig: Vec, mangled: Vec, inner_nds: Vec, items: ptr) {
+trusted fn s1_collect_inner_fns(s: S1Sema, nd: i64, parent_sym: i64, orig: Vec, mangled: Vec, inner_nds: Vec, items: ptr) {
     if nd == 0 { return }
     let a = s.ast
     let k = nd_kind(a, nd)
@@ -4942,7 +5605,7 @@ fn s1_collect_inner_fns(s: S1Sema, nd: i64, parent_sym: i64, orig: Vec, mangled:
     }
 }
 
-fn s1_hoist_inner_fns(s: S1Sema, fn_nd: i64, items: ptr) {
+trusted fn s1_hoist_inner_fns(s: S1Sema, fn_nd: i64, items: ptr) {
     let a = s.ast
     let body = nd_a(a, fn_nd)
     if body == 0 { return }
@@ -4962,7 +5625,7 @@ fn s1_hoist_inner_fns(s: S1Sema, fn_nd: i64, items: ptr) {
 }
 
 // Checks only the function around the place that the language server asks about.
-fn s1_sema_here(s: S1Sema, items: ptr) {
+trusted fn s1_sema_here(s: S1Sema, items: ptr) {
     let (a, line) = (s.ast, s.ast.here.line)
     mut best = 0
     for i in 0..vec_len(items) {
@@ -5029,6 +5692,7 @@ pub trusted fn s1_sema_run(ast: S1Ast, items: ptr) -> i64 {
         loc_ids: vec_new(),
         loc_fresh: vec_new(),
         loc_slice_owner: vec_new(),
+        loc_held: [], loc_new: [], in_lock: false, lock_from: 0, has_locks: false, held_ok: 0, in_list: false, with_ok: 0, lock_out: [],
         loc_is_int: [],
         next_loc_id: 0,
         reg_depth: 0, in_quote: false,
@@ -5040,6 +5704,7 @@ pub trusted fn s1_sema_run(ast: S1Ast, items: ptr) -> i64 {
         cur_abortfree: 0,
         cur_safe: 0,
         cur_trusted: 0,
+        has_generic_structs: false,
         raw_ops: RAW_OPS.split(' ').map(|w| s1_intern(ast.pool, w)),
         cur_req: 0,
         sym_str: s1_intern(ast.pool, "str"),
@@ -5048,6 +5713,10 @@ pub trusted fn s1_sema_run(ast: S1Ast, items: ptr) -> i64 {
         sym_f64: s1_intern(ast.pool, "f64"),
         sym_vec_u8: s1_intern(ast.pool, "Vec<u8>"),
         sym_vec_i32: s1_intern(ast.pool, "Vec<i32>"),
+        sym_code: s1_intern(ast.pool, "Code"),
+        good_types: [],
+        sym_unit: s1_intern(ast.pool, "unit"),
+        sym_exact: s1_intern(ast.pool, "Int"),
         sym_str_eq: s1_intern(ast.pool, "str_eq"),
         sym_str_cmp: s1_intern(ast.pool, "str_cmp"),
         sym_i2s: s1_intern(ast.pool, "int_to_str"),
@@ -5087,6 +5756,7 @@ pub trusted fn s1_sema_run(ast: S1Ast, items: ptr) -> i64 {
             mut m = 0
             while m < nd_klen(ast, nd) {
                 let mnd = nd_kid(ast, nd, m)
+                if is_generic { s1_name_own_lits(ast, nd_a(ast, mnd), s1_base_ty(ast.pool, ty), ty) }
                 // Allow bare `self` (without `: Type`) inside `impl Type { ... }`
                 if nd_klen(ast, mnd) > 0 {
                     let p0 = nd_kid(ast, mnd, 0)
@@ -5155,11 +5825,24 @@ pub trusted fn s1_sema_run(ast: S1Ast, items: ptr) -> i64 {
         } else if k == ND1_STRUCT {
             vec_push(s.struct_names, nd_sym(ast, nd))
             vec_push(s.struct_nodes, nd)
+            if (nd_flags(ast, nd) & FN1_FLAG_GENERIC) != 0 { s.has_generic_structs = true }
+            if s1_line_file(ast, nd_line(ast, nd)).ends_with("std/sync.rama") { s.has_locks = true }
         }
         i += 1
     }
 
-    for st in s.struct_nodes { s1_check_defaults(s, st) }
+    for i in 0..vec_len(s.fn_nodes) {
+        let fnd = vec_get(s.fn_nodes, i)
+        if (nd_flags(ast, fnd) & FN1_FLAG_TRUSTED) != 0 { continue }
+        nd_set_sym2(ast, fnd, s1_say_items(s, nd_sym2(ast, fnd)))
+        for p in 0..nd_klen(ast, fnd) { nd_set_sym2(ast, nd_kid(ast, fnd, p), s1_say_items(s, nd_sym2(ast, nd_kid(ast, fnd, p)))) }
+    }
+    for st in s.struct_nodes {
+        for f in 0..nd_klen(ast, st) { let fld = nd_kid(ast, st, f); nd_set_sym2(ast, fld, s1_say_items(s, nd_sym2(ast, fld))) }
+        if (nd_flags(ast, st) & FN1_FLAG_GENERIC) != 0 { continue }
+        s1_check_defaults(s, st)
+        for f in 0..nd_klen(ast, st) { s1_check_type_name(s, nd_sym2(ast, nd_kid(ast, st, f)), nd_line(ast, nd_kid(ast, st, f))) }
+    }
 
     if ast.here.sm != 0 { s1_sema_here(s, items); return 0 }
 
@@ -5220,12 +5903,16 @@ pub trusted fn s1_sema_run(ast: S1Ast, items: ptr) -> i64 {
                 fi_k += 1
             }
             s.cur_ret_ty = nd_sym2(ast, nd)
+            s1_check_type_name(s, s.cur_ret_ty, nd_line(ast, nd))
+            s.cur_trusted = if (nd_flags(ast, nd) & 2048) != 0 { 1 } else { 0 } // for the checks of the whole function
+            for p in 0..nd_klen(ast, nd) { s1_check_type_name(s, nd_sym2(ast, nd_kid(ast, nd, p)), nd_line(ast, nd)) }
             if s1_is_alts(ast.pool, s.cur_ret_ty) { s1_check_alts_fn(s, nd) } else { s1_check_returns(s, nd) }
             s.cur_needs = if cur_fi >= 0 { vec_get(s.fn_needs, cur_fi) } else { 0 }
             s.cur_checkfree = if (nd_flags(ast, nd) & 2) != 0 { 1 } else { 0 }
             s.cur_abortfree = if (nd_flags(ast, nd) & 256) != 0 { 1 } else { 0 }
             s.cur_safe = if (nd_flags(ast, nd) & 4096) != 0 { 1 } else { 0 }
             s.cur_trusted = if (nd_flags(ast, nd) & 2048) != 0 { 1 } else { 0 }
+            s.lock_out.clear()
             s.cur_req = nd_b(ast, nd)
             let cnd = nd_b(ast, nd)
             if s.cur_abortfree != 0 && cnd != 0 && nd_kind(ast, cnd) == ND1_CONTRACT && (nd_a(ast, cnd) != 0 || nd_b(ast, cnd) != 0) {

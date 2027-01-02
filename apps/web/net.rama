@@ -113,7 +113,7 @@ struct Conn {
     paused: bool // the client reads slower than the source writes
 }
 
-fn net_conn_find(conns: Vec, fd: i64) -> i64 {
+fn net_conn_find(conns: Vec<Conn>, fd: i64) -> i64 {
     for i in 0..conns.len() {
         let c: Conn = conns[i]
         if c.fd == fd || c.source == fd { return i }
@@ -122,7 +122,7 @@ fn net_conn_find(conns: Vec, fd: i64) -> i64 {
 }
 
 /// Nothing is left to send, and the connection is not used again.
-fn net_conn_done(c: Conn) -> bool = c.close_after && c.out_buf == 0 && c.source < 0
+fn net_conn_done(c: Conn) -> bool = c.close_after && c.out_buf.len() == 0 && c.source < 0
 
 fn net_end_stream(epfd: i64, c: Conn) {
     if c.source < 0 { return }
@@ -134,7 +134,7 @@ fn net_end_stream(epfd: i64, c: Conn) {
 
 /// Passes on what another task wrote. Returns the same as `net_conn_flush`.
 fn net_forward(epfd: i64, c: Conn, cfg: Config) -> i64 {
-    if c.out_buf != 0 || c.source < 0 { return 1 }
+    if c.out_buf.len() > 0 || c.source < 0 { return 1 }
     let piece = Vec<u8>.with_cap(4_096)
     let n = sys_fd_read_into(c.source, piece, 16_384)
     if n == OS_TRY_AGAIN || n == OS_INTERRUPTED { return 1 }
@@ -156,11 +156,11 @@ fn net_forward(epfd: i64, c: Conn, cfg: Config) -> i64 {
 
 /// A connection is closed when it is idle for too long. While a stream waits for its source, it may take any time.
 fn net_set_deadline(c: Conn, cfg: Config) {
-    let waits = c.source >= 0 && c.out_buf == 0
+    let waits = c.source >= 0 && c.out_buf.len() == 0
     c.deadline_ns = if waits || cfg.io_timeout_sec <= 0 { 0 } else { sys_clock_monotonic_ns() + cfg.io_timeout_sec * 1_000_000_000 }
 }
 
-fn net_conn_close_at(epfd: i64, conns: Vec, idx: i64) -> i64 {
+fn net_conn_close_at(epfd: i64, conns: Vec<Conn>, idx: i64) -> i64 {
     let c: Conn = conns[idx]
     net_end_stream(epfd, c)
     sys_watch(epfd, OS_WATCH_REMOVE, c.fd, 0)
@@ -173,7 +173,7 @@ fn net_conn_close_at(epfd: i64, conns: Vec, idx: i64) -> i64 {
 
 /// Flushes pending response bytes non-blockingly. Returns: 1 = all sent, 0 = would block, -1 = error.
 fn net_conn_flush(epfd: i64, c: Conn) -> i64 {
-    if c.out_buf == 0 { return 1 }
+    if c.out_buf.len() == 0 { return 1 }
     let tot = c.out_buf.len()
     while c.out_pos < tot {
         let nw = sys_send_slice(c.fd, c.out_buf, c.out_pos, tot - c.out_pos)
@@ -184,7 +184,7 @@ fn net_conn_flush(epfd: i64, c: Conn) -> i64 {
         if nw <= 0 { return -1 }
         c.out_pos += nw
     }
-    c.out_buf = 0
+    c.out_buf.clear()
     c.out_pos = 0
     sys_watch(epfd, OS_WATCH_CHANGE, c.fd, OS_CAN_READ)
     return 1
@@ -203,7 +203,7 @@ fn net_conn_process<T: HttpHandler>(app: T, epfd: i64, c: Conn, cfg: Config, tot
     let max_ka = if cfg.keep_alive_max > 0 { cfg.keep_alive_max } else { 1 }
     let max_buf = MAX_HEADER_BYTES + cfg.max_body + 64
     mut dispatched = 0
-    while c.out_buf == 0 && c.source < 0 {
+    while c.out_buf.len() == 0 && c.source < 0 {
         let blen = c.in_buf.len()
         if blen == 0 { break }
         if c.need_len > 0 && blen < c.need_len { break }
@@ -274,8 +274,8 @@ fn net_loop<T: HttpHandler>(app: T, sfd: i64, cfg: Config) -> i64 {
     }
 
     let raw_ev = Vec<u8>.with_cap(64 * 12)
-    let evs: Vec = []
-    let conns: Vec = []
+    let evs: Vec<SysEvent> = []
+    let conns: Vec<Conn> = []
     mut tot_served = 0
 
     loop {
@@ -306,7 +306,7 @@ fn net_loop<T: HttpHandler>(app: T, sfd: i64, cfg: Config) -> i64 {
                         need_len: 0,
                         ka_cnt: 0,
                         deadline_ns: dl,
-                        out_buf: 0,
+                        out_buf: [],
                         out_pos: 0,
                         close_after: false,
                         source: -1,
@@ -339,7 +339,7 @@ fn net_loop<T: HttpHandler>(app: T, sfd: i64, cfg: Config) -> i64 {
                         continue
                     }
                 }
-                if (ev_m & OS_CAN_READ) != 0 && c.out_buf == 0 {
+                if (ev_m & OS_CAN_READ) != 0 && c.out_buf.len() == 0 {
                     mut closed = false
                     loop {
                         let nr = sys_fd_read_into(c.fd, c.in_buf, 4_096)

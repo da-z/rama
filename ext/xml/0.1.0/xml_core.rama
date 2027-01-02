@@ -143,8 +143,7 @@ pub fn x2_attr_url_opt(b: Vec<u8>, cond: bool, name: str, val: str) -> Vec<u8> {
 }
 
 /// Appends staged markup bytes `src` into `dst` and returns `dst` (prevents aliasing when splices read `dst`).
-pub fn x2_merge_into(dst: Vec<u8>, src: Vec<u8>) -> Vec<u8> {
-    if dst == 0 || src == 0 { return dst }
+pub trusted fn x2_merge_into(dst: Vec<u8>, src: Vec<u8>) -> Vec<u8> {
     bytes_push_bytes(dst, src)
     return dst
 }
@@ -156,92 +155,39 @@ pub fn x2_finish(b: Vec<u8>) -> str = b.to_str()
 // 2. XML DOM and XPath-Like Query Runtime (`x_*`)
 // =============================================================================
 
-/// Allocates an empty XML element node `{ tag, attrs_map, children_vec, text }`.
-pub trusted fn x_elem(tag: str) -> ptr {
-    let nd = alloc(32)
-    store64(nd, 0, tag)
-    store64(nd, 8, map_new())
-    store64(nd, 16, vec_new())
-    store64(nd, 24, "")
-    return nd
+/// An element, or a text, whose `tag` is `#text`
+pub struct XmlNode {
+    pub tag: str,
+    pub attrs: Map,
+    pub kids: Vec<XmlNode>,
+    pub text: str
 }
 
-/// Allocates a text node using the sentinel tag `#text`.
-pub trusted fn x_text_node(t: str) -> ptr {
-    let nd = alloc(32)
-    store64(nd, 0, "#text")
-    store64(nd, 8, map_new())
-    store64(nd, 16, vec_new())
-    store64(nd, 24, t)
-    return nd
-}
+pub fn x_elem(tag: str) -> XmlNode = XmlNode { tag, attrs: Map.new(), kids: [], text: "" }
 
-/// Returns the element tag name, or `""` for a null node.
-pub trusted fn x_tag(nd: ptr) -> str {
-    if nd == 0 { return "" }
-    return load64(nd, 0)
-}
+pub fn x_text_node(text: str) -> XmlNode = XmlNode { tag: "#text", attrs: Map.new(), kids: [], text }
 
-/// Sets attribute `k = v` on element `nd`.
-pub trusted fn x_set_attr(nd: ptr, k: str, v: str) -> i64 {
-    if nd == 0 { return 0 }
-    return map_set(load64(nd, 8), k, v)
-}
-
-/// Appends child node `ch` to element `nd`.
-pub trusted fn x_add_child(nd: ptr, ch: ptr) -> i64 {
-    if nd == 0 || ch == 0 { return 0 }
-    return vec_push(load64(nd, 16), ch)
-}
-
-/// Reads attribute `k` from element `nd`, returning `""` if absent.
-pub trusted fn x_get_attr(nd: ptr, k: str) -> str {
-    if nd == 0 { return "" }
-    return map_get(load64(nd, 8), k)
-}
-
-/// Collects concatenated inner text from `nd` and all descendant nodes.
-pub trusted fn x_inner_text(nd: ptr) -> str {
-    if nd == 0 { return "" }
-    let tag: str = load64(nd, 0)
-    if tag == "#text" { return load64(nd, 24) }
-    let kids: Vec = load64(nd, 16)
-    let out = Vec<u8>.with_cap(64)
-    for i in 0..kids.len() {
-        out.append(x_inner_text(kids[i]))
-    }
+/// The text in `nd` and in everything below it
+pub fn x_inner_text(nd: XmlNode) -> str {
+    if nd.tag == "#text" { return nd.text }
+    let out: Vec<u8> = []
+    for kid in nd.kids { out.append(x_inner_text(kid)) }
     return out.to_str()
 }
 
-pub trusted fn x_render_into(nd: ptr, out: Vec<u8>) -> i64 {
-    if nd == 0 { return 0 }
-    let tag: str = load64(nd, 0)
-    if tag == "#text" {
-        let _ = x2_push_esc(out, load64(nd, 24))
-        return 0
-    }
-    out.push('<').append(tag)
-    let attrs = load64(nd, 8)
-    for i in 0..map_len(attrs) {
-        let ak = map_key_at(attrs, i)
-        let _ = x2_attr(out, ak, map_val_at(attrs, i))
-    }
-    let kids: Vec = load64(nd, 16)
-    if kids.len() == 0 {
-        out.append("/>")
-        return 0
-    }
+fn x_render_into(nd: XmlNode, out: Vec<u8>) {
+    if nd.tag == "#text" { x2_push_esc(out, nd.text); return }
+    out.push('<').append(nd.tag)
+    for name in nd.attrs.keys() { x2_attr(out, name, nd.attrs.get(name)) }
+    if nd.kids.len() == 0 { out.append("/>"); return }
     out.push('>')
-    for i in 0..kids.len() {
-        x_render_into(kids[i], out)
-    }
-    out.append(f"</{tag}>")
-    return 0
+    for kid in nd.kids { x_render_into(kid, out) }
+    out.append(f"</{nd.tag}>")
 }
 
-/// Serializes an XML DOM tree back into well-formed escaped XML text.
-pub fn x_render(nd: ptr) -> str {
-    let out = Vec<u8>.with_cap(128)
+/// The tree as XML text again
+pub fn x_render(nd: XmlNode) -> str {
+    let out: Vec<u8> = []
     x_render_into(nd, out)
     return out.to_str()
 }
@@ -258,30 +204,36 @@ pub fn x2_read_name(s: str, pos: i64) -> str {
     return s[pos..i]
 }
 
-pub trusted fn x_parse_elem(s: str, pos_box: ptr, err_box: ptr) -> ptr {
+// Reads XML from `at` on. `problem` says what is wrong, and then the element that comes back does not count.
+struct XmlReader {
+    s: str,
+    at: i64,
+    problem: str
+}
+
+fn x_parse_elem(r: XmlReader) -> XmlNode {
+    let s = r.s
     let n = s.len()
-    mut i = str_skip_ws(s, load64(pos_box, 0))
+    mut i = str_skip_ws(s, r.at)
     while i + 3 < n && s[i..i + 4] == "<!--" {
         let end_c = str_find(s, i + 4, "-->")
-        if end_c < 0 { store64(err_box, 0, "unclosed XML comment"); return 0 }
+        if end_c < 0 { return x_wrong(r, "unclosed XML comment") }
         i = str_skip_ws(s, end_c + 3)
     }
     if i >= n || s[i] != '<' {
-        store64(err_box, 0, "expected '<' to start XML element")
-        return 0
+        return x_wrong(r, "expected '<' to start XML element")
     }
     i += 1
     let tag = x2_read_name(s, i)
     if tag.len() == 0 {
-        store64(err_box, 0, "missing XML tag name after '<'")
-        return 0
+        return x_wrong(r, "missing XML tag name after '<'")
     }
     i += tag.len()
     let el = x_elem(tag)
     mut self_close = false
     while i < n {
         i = str_skip_ws(s, i)
-        if i >= n { store64(err_box, 0, "unclosed XML start tag"); return 0 }
+        if i >= n { return x_wrong(r, "unclosed XML start tag") }
         let c = s[i]
         if c == '/' && i + 1 < n && s[i + 1] == '>' {
             i += 2
@@ -290,27 +242,27 @@ pub trusted fn x_parse_elem(s: str, pos_box: ptr, err_box: ptr) -> ptr {
         }
         if c == '>' { i += 1; break }
         let aname = x2_read_name(s, i)
-        if aname.len() == 0 { store64(err_box, 0, "invalid XML attribute name"); return 0 }
+        if aname.len() == 0 { return x_wrong(r, "invalid XML attribute name") }
         i = str_skip_ws(s, i + aname.len())
-        if i >= n || s[i] != '=' { store64(err_box, 0, "expected '=' after attribute name"); return 0 }
+        if i >= n || s[i] != '=' { return x_wrong(r, "expected '=' after attribute name") }
         i = str_skip_ws(s, i + 1)
-        if i >= n || s[i] != '"' { store64(err_box, 0, "XML attribute value must be double-quoted"); return 0 }
+        if i >= n || s[i] != '"' { return x_wrong(r, "XML attribute value must be double-quoted") }
         let qend = s.find_byte_from(i + 1, '"')
-        if qend < 0 { store64(err_box, 0, "unclosed XML attribute quote"); return 0 }
+        if qend < 0 { return x_wrong(r, "unclosed XML attribute quote") }
         let aval = x2_unescape(s[i + 1..qend])
-        x_set_attr(el, aname, aval)
+        el.attrs.set(aname, aval)
         i = qend + 1
     }
     if self_close {
-        store64(pos_box, 0, i)
+        r.at = i
         return el
     }
     loop {
-        if i >= n { store64(err_box, 0, f"unclosed XML element '<{tag}>'"); return 0 }
+        if i >= n { return x_wrong(r, f"unclosed XML element '<{tag}>'") }
         if s[i] == '<' {
             if i + 3 < n && s[i..i + 4] == "<!--" {
                 let end_c = str_find(s, i + 4, "-->")
-                if end_c < 0 { store64(err_box, 0, "unclosed XML comment"); return 0 }
+                if end_c < 0 { return x_wrong(r, "unclosed XML comment") }
                 i = end_c + 3
                 continue
             }
@@ -318,81 +270,78 @@ pub trusted fn x_parse_elem(s: str, pos_box: ptr, err_box: ptr) -> ptr {
                 i += 2
                 let ctag = x2_read_name(s, i)
                 i = str_skip_ws(s, i + ctag.len())
-                if i >= n || s[i] != '>' { store64(err_box, 0, "expected '>' in closing tag"); return 0 }
+                if i >= n || s[i] != '>' { return x_wrong(r, "expected '>' in closing tag") }
                 if ctag != tag {
-                    store64(err_box, 0, f"mismatched XML closing tag '</{ctag}>' for '<{tag}>'")
-                    return 0
+                    return x_wrong(r, f"mismatched XML closing tag '</{ctag}>' for '<{tag}>'")
                 }
-                store64(pos_box, 0, i + 1)
+                r.at = i + 1
                 return el
             }
-            store64(pos_box, 0, i)
-            let ch = x_parse_elem(s, pos_box, err_box)
-            if ch == 0 { return 0 }
-            x_add_child(el, ch)
-            i = load64(pos_box, 0)
+            r.at = i
+            let kid = x_parse_elem(r)
+            if r.problem != "" { return el }
+            el.kids.push(kid)
+            i = r.at
         } else {
             let st = i
             while i < n && s[i] != '<' { i += 1 }
             let txt = x2_unescape(s[st..i]).trim()
-            if txt.len() > 0 { x_add_child(el, x_text_node(txt)) }
+            if txt.len() > 0 { el.kids.push(x_text_node(txt)) }
         }
     }
     return el
 }
 
-/// Parses an XML document string into a DOM tree, returning `0` on syntax error.
-pub trusted fn x_parse(s: str) -> ptr {
-    let pb = alloc(8)
-    let eb = alloc(8)
-    store64(pb, 0, 0)
-    store64(eb, 0, "")
-    let root = x_parse_elem(s, pb, eb)
-    if root == 0 { return 0 }
-    let rest = str_skip_ws(s, load64(pb, 0))
-    if rest < s.len() { return 0 }
+fn x_wrong(r: XmlReader, problem: str) -> XmlNode {
+    r.problem = problem
+    return x_elem("")
+}
+
+/// What stands behind `xml!`, whose tags were checked when the program was compiled. Only `{!raw}` can still break it, and
+/// then the program stops with a message.
+pub fn x_parse(s: str) -> XmlNode {
+    let r = XmlReader { s, at: 0, problem: "" }
+    let root = x_parse_elem(r)
+    if r.problem == "" && str_skip_ws(s, r.at) < s.len() { r.problem = "there is more after the last tag" }
+    if r.problem != "" { x_stop(r.problem) }
     return root
 }
 
-pub trusted fn x_nth_child_by_tag(el: ptr, tag: str, want: i64) -> ptr {
-    if el == 0 { return 0 }
-    let kids: Vec = load64(el, 16)
-    mut seen = 0
-    for i in 0..kids.len() {
-        let ch = kids[i]
-        let ct: str = load64(ch, 0)
-        if ct == tag {
-            if seen == want { return ch }
-            seen += 1
-        }
-    }
-    return 0
+trusted fn x_stop(problem: str) {
+    eprintln(f"FAIL: a {{!raw}} text in `xml!` is no XML: {problem}")
+    exit_proc(104)
 }
 
-/// Evaluates an XPath-like query (`child[k]/@attr` or `child/text()`) against DOM node `doc`.
-pub fn x_query(doc: ptr, path: str) -> str {
-    mut cur = doc
-    let segs = path.split('/')
-    for i in 0..segs.len() {
-        if cur == 0 { return "" }
-        let raw_seg: str = segs[i]
-        let seg = raw_seg.trim()
-        if seg.len() == 0 { continue }
-        if seg == "text()" { return x_inner_text(cur) }
-        if seg[0] == '@' {
-            return x_get_attr(cur, seg[1..])
-        }
-        let lb = seg.find_byte('[')
-        if lb > 0 {
-            let tag = seg[..lb].trim()
-            let rb = seg.find_byte_from(lb + 1, ']')
-            let idx = if rb > lb { seg[lb + 1..rb].trim().to_int() } else { 0 }
-            cur = x_nth_child_by_tag(cur, tag, idx)
-        } else {
-            cur = x_nth_child_by_tag(cur, seg, 0)
-        }
+// Child number `want` with this tag, counted from 0
+fn x_child(nd: XmlNode, tag: str, want: i64) -> XmlNode | NoChild {
+    mut seen = 0
+    for kid in nd.kids {
+        if kid.tag != tag { continue }
+        if seen == want { return kid }
+        seen += 1
     }
-    return x_inner_text(cur)
+    return NoChild
+}
+
+struct NoChild
+
+/// The text that a path such as `child[1]/@name` or `child/text()` leads to, or "" when there is none
+pub fn x_query(doc: XmlNode, path: str) -> str {
+    mut here = doc
+    for part in path.split('/') {
+        let step = part.trim()
+        if step == "" { continue }
+        if step == "text()" { return x_inner_text(here) }
+        if step[0] == '@' { return here.attrs.get(step[1..]) }
+        let open = step.find_byte('[')
+        let close = step.find_byte_from(open + 1, ']')
+        let tag = if open > 0 { step[..open].trim() } else { step }
+        let want = if open > 0 && close > open { step[open + 1..close].trim().to_int() } else { 0 }
+        let next = x_child(here, tag, want)
+        if next is_a NoChild { return "" }
+        here = next
+    }
+    return x_inner_text(here)
 }
 
 // =============================================================================

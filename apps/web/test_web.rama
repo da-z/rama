@@ -111,19 +111,21 @@ test "static mime detection and openat O_NOFOLLOW symlink block" {
     let ok_path = rf#"{sub}/hello.txt"#
     let fb = bytes_new(32)
     bytes_push_str(fb, "safe-static-body")
-    assert_eq(write_file(ok_path, fb), 16)
+    let written = write_file(ok_path, fb)
+    assert(written is_not_a FileError)
     let sym_path = rf#"{root}/escape.txt"#
     remove_file(sym_path) // if left over
     symlink("/etc/hostname", sym_path)
 
     let got = web.read_static(root, "sub/hello.txt", 4096)
-    assert(got != 0)
-    assert_eq(bytes_to_str(got), "safe-static-body")
+    assert_eq(if got is_a web.NotServed { "" } else { got.to_str() }, "safe-static-body")
 
     // Symlink MUST be rejected by O_NOFOLLOW
-    assert_eq(web.read_static(root, "escape.txt", 4096), 0)
+    let escaped = web.read_static(root, "escape.txt", 4096)
+    assert(escaped is_a web.NotServed)
     // Traversal MUST be rejected by formal predicate
-    assert_eq(web.read_static(root, "../rama_web_fs", 4096), 0)
+    let above = web.read_static(root, "../rama_web_fs", 4096)
+    assert(above is_a web.NotServed)
 
     // Clean up temp files
     remove_file(ok_path)
@@ -137,7 +139,7 @@ test "static mime detection and openat O_NOFOLLOW symlink block" {
 // =============================================================================
 
 test "filter compiler builds parameterized sql and blocks injection" {
-    let cols = vec_new()
+    let cols: Vec<str> = []
     vec_push(cols, "status"); vec_push(cols, "priority"); vec_push(cols, "active"); vec_push(cols, "name"); vec_push(cols, "id")
     let r = web.filter_compile(r#"status = "open" && priority >= 2 || active = true"#, cols)
     assert(r.ok)
@@ -300,7 +302,8 @@ test "jwt hs256 and hs384 with MockClock expiry and alg:none rejection" with Clo
     let pretty = web.Jwt.sign_hs256("{\n  \"sub\": \"a\",\n  \"exp\":\n    1600\n}", secret)
     assert(!web.Jwt.verify_hs256(pretty, secret).is_empty())
     // Non-canonical Base64URL trailing bits rejected (signature malleability guard)
-    assert_eq(web.b64u_decode("AB"), 0)
+    let wrong = web.b64u_decode("AB")
+    assert(wrong is_a web.NotBase64)
 }
 
 // =============================================================================
@@ -446,11 +449,11 @@ struct Visit { app: StreamApp, cx: web.Cx }
 
 fn wait_for_client(v: Visit) {
     while v.cx.waits() { sys_clock_monotonic_ns() }
-    v.app.left.push(1)
+    v.app.left.set(true)
 }
 
 fn tell_who_left(v: Visit) {
-    while v.app.left.len() == 0 { sys_clock_monotonic_ns() }
+    while !v.app.left.get() { sys_clock_monotonic_ns() }
     v.cx.text("the client left").send()
 }
 
@@ -461,7 +464,7 @@ fn picture(cx: web.Cx) {
     cx.send_bytes("image/png", body).send()
 }
 
-struct StreamApp { left: Vec<i64> }
+struct StreamApp { left: Mutex<bool> }
 
 impl web.HttpHandler for StreamApp {
     fn handle(self, cx: web.Cx) {
@@ -498,7 +501,7 @@ test "a response in pieces from another task" {
     let server = web.listen(cfg) else { assert(false); return }
     let port = server.port
     if fork() == 0 {
-        with Clock = MockClock { web.serve(server, StreamApp { left: [] }) }
+        with Clock = MockClock { web.serve(server, StreamApp { left: Mutex.new(false) }) }
         exit_proc(0)
     }
     let want = f"data: 1\ndata: of 3\n\ndata: 2\ndata: of 3\n\ndata: 3\ndata: of 3\n\n{"0123456789" * 30000}end"

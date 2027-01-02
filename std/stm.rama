@@ -54,16 +54,14 @@ proof stm_transfer_conserves(a: i64, b: i64, amt: i64) : Eq((a - amt) + (b + amt
 // 2. Transactional `StmRef` & Optimistic MVCC `StmTx`
 // =============================================================================
 
-pub struct StmRef {
-    pub cell: ptr // [0]=val, [8]=ver, [16]=lock (0=unlocked, 1=locked)
+pub trusted struct StmRef {
+    cell: ptr // [0]=val, [8]=ver, [16]=lock (0=unlocked, 1=locked)
 }
 
 impl StmRef {
     pub trusted fn new(initial: i64) -> StmRef {
-        let p = sync_mmap(4096)
+        let p = sync_cell(24)
         atomic_store(p, 0, initial)
-        atomic_store(p, 8, 0)
-        atomic_store(p, 16, 0)
         return StmRef { cell: p }
     }
 
@@ -85,56 +83,29 @@ impl StmRef {
         atomic_store(self.cell, 16, 0)
         sync_futex_wake(self.cell + 16, 1)
     }
-
-    pub trusted fn free(self) {
-        sync_munmap(self.cell, 4096)
-    }
 }
 
 pub struct StmTx {
-    pub page: ptr,
-    pub r_cells: ptr,
-    pub r_vers: ptr,
-    pub r_len: i64,
-    pub w_cells: ptr,
-    pub w_vals: ptr,
-    pub w_len: i64,
-    pub locks: ptr
+    r_cells: Vec<ptr>, // what the transaction has read, with its versions
+    r_vers: Vec<i64>,
+    w_cells: Vec<ptr>, // what it will write
+    w_vals: Vec<i64>
 }
 
 impl StmTx {
-    pub trusted fn begin() -> StmTx {
-        let p = sync_mmap(4096)
-        return StmTx {
-            page: p,
-            r_cells: p,
-            r_vers: p + 256,
-            r_len: 0,
-            w_cells: p + 512,
-            w_vals: p + 768,
-            w_len: 0,
-            locks: p + 1024
-        }
-    }
+    pub trusted fn begin() -> StmTx = StmTx { r_cells: [], r_vers: [], w_cells: [], w_vals: [] }
 
-    pub trusted fn free(self) {
-        sync_munmap(self.page, 4096)
-    }
-
+    /// Forgets everything, so that the next transaction can use the same memory.
     pub trusted fn reset(self) {
-        self.r_len = 0
-        self.w_len = 0
+        self.r_cells.clear()
+        self.r_vers.clear()
+        self.w_cells.clear()
+        self.w_vals.clear()
     }
 
     pub trusted fn get(self, r: StmRef) -> i64 {
         // 1. Check write-set first (read-your-own-writes)
-        mut wi = 0
-        while wi < self.w_len {
-            if load64(self.w_cells, wi * 8) == r.cell {
-                return load64(self.w_vals, wi * 8)
-            }
-            wi += 1
-        }
+        for i in 0..self.w_cells.len() { if self.w_cells[i] == r.cell { return self.w_vals[i] } }
         // 2. Consistent snapshot read of (ver, val)
         mut v1 = 0
         mut val = 0
@@ -144,67 +115,44 @@ impl StmTx {
             let v2 = atomic_load(r.cell, 8)
             if v1 == v2 && atomic_load(r.cell, 16) == 0 { break }
         }
-        // Record in read-set if not already present
-        mut ri = 0
-        mut seen = 0
-        while ri < self.r_len {
-            if load64(self.r_cells, ri * 8) == r.cell { seen = 1; break }
-            ri += 1
-        }
-        if seen == 0 && self.r_len < 32 {
-            store64(self.r_cells, self.r_len * 8, r.cell)
-            store64(self.r_vers, self.r_len * 8, v1)
-            self.r_len = self.r_len + 1
-        }
+        for cell in self.r_cells { if cell == r.cell { return val } }
+        self.r_cells.push(r.cell)
+        self.r_vers.push(v1)
         return val
     }
 
     pub trusted fn set(self, r: StmRef, val: i64) {
-        mut wi = 0
-        while wi < self.w_len {
-            if load64(self.w_cells, wi * 8) == r.cell {
-                store64(self.w_vals, wi * 8, val)
-                return
-            }
-            wi += 1
-        }
-        if self.w_len < 32 {
-            store64(self.w_cells, self.w_len * 8, r.cell)
-            store64(self.w_vals, self.w_len * 8, val)
-            self.w_len = self.w_len + 1
-        }
+        for i in 0..self.w_cells.len() { if self.w_cells[i] == r.cell { self.w_vals[i] = val; return } }
+        self.w_cells.push(r.cell)
+        self.w_vals.push(val)
     }
 
     /// Commit atomically with address-ordered locking (deadlock-free). Returns `true` on success, `false` on conflict.
     pub trusted fn commit(self) -> bool {
-        if self.w_len == 0 { return true }
+        let n = self.w_cells.len()
+        if n == 0 { return true }
         // Build sorted unique lock list from write-set (insertion sort by address)
-        let locks = self.locks
-        let n = self.w_len
-        for i in 0..n { store64(locks, i * 8, load64(self.w_cells, i * 8)) }
-        mut i = 1
-        while i < n {
-            let key = load64(locks, i * 8)
-            mut j = i - 1
-            while j >= 0 && load64(locks, j * 8) > key {
-                store64(locks, (j + 1) * 8, load64(locks, j * 8))
+        let locks: Vec<ptr> = Vec.with_cap(n)
+        for key in self.w_cells {
+            locks.push(key)
+            mut j = locks.len() - 2
+            while j >= 0 && locks[j] > key {
+                locks[j + 1] = locks[j]
                 j -= 1
             }
-            store64(locks, (j + 1) * 8, key)
-            i += 1
+            locks[j + 1] = key
         }
         // Acquire all write locks in strict ascending address order
         for k in 0..n {
-            let c = load64(locks, k * 8)
+            let c: ptr = locks[k]
             while atomic_cas(c, 16, 0, 1) != 0 {
                 sync_futex_wait(c + 16, 1)
             }
         }
         // Validate read-set versions
         mut conflicts = 0
-        for ri in 0..self.r_len {
-            let rc = load64(self.r_cells, ri * 8)
-            let sv = load64(self.r_vers, ri * 8)
+        for ri in 0..self.r_cells.len() {
+            let (rc, sv) = (self.r_cells[ri], self.r_vers[ri])
             if !stm_read_valid(atomic_load(rc, 8), sv) {
                 conflicts += 1
                 break
@@ -213,9 +161,8 @@ impl StmTx {
         let ok = stm_commit_ok(conflicts)
         if ok {
             // Apply all writes and bump versions
-            for wi in 0..self.w_len {
-                let wc = load64(self.w_cells, wi * 8)
-                let wv = load64(self.w_vals, wi * 8)
+            for wi in 0..n {
+                let (wc, wv) = (self.w_cells[wi], self.w_vals[wi])
                 atomic_store(wc, 0, wv)
                 let old_v = atomic_load(wc, 8)
                 atomic_store(wc, 8, old_v + 1)
@@ -223,7 +170,7 @@ impl StmTx {
         }
         // Release all write locks
         for k in 0..n {
-            let c = load64(locks, k * 8)
+            let c: ptr = locks[k]
             atomic_store(c, 16, 0)
             sync_futex_wake(c + 16, 1)
         }

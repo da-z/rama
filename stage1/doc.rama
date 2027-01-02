@@ -129,8 +129,7 @@ fn s1_starts_decl(line: str) -> bool {
 /// Extract literate Markdown from a `.rama` file (preserving `//!` sections and `///` + signature blocks),
 /// or return raw Markdown if `path` ends with `.md`.
 trusted fn s1_doc_extract_md(path: str, sym_filter: str) -> str {
-    let fb = read_file(path)
-    if fb == 0 { return "" }
+    let fb = read_file(path) else { return "" }
     let raw = bytes_to_str(fb)
     if str_ends_with(path, ".md") { return raw }
 
@@ -182,7 +181,7 @@ trusted fn s1_doc_extract_md(path: str, sym_filter: str) -> str {
 }
 
 /// Convert GitHub-Flavored Markdown (headings, tables, fenced code blocks, blockquotes, lists, paragraphs) to HTML.
-fn s1_md_to_html(md: str) -> str {
+trusted fn s1_md_to_html(md: str) -> str {
     let lines = str_split_byte(md, '\n')
     let n = vec_len(lines)
     let out = bytes_new(str_len(md) * 2 + 256)
@@ -415,7 +414,7 @@ trusted fn s1_doc_serve(port: i64) -> i64 {
                     else if str_eq(path, "/art/rama_mark.svg") || str_eq(path, "/rama_mark.svg") { svg_file = "art/rama_mark.svg" }
                     if str_len(svg_file) > 0 {
                         let sb = read_file(svg_file)
-                        if sb != 0 {
+                        if sb is_not_a FileError {
                             s1_send_http(cfd, "200 OK", "image/svg+xml", bytes_to_str(sb), is_get)
                         } else {
                             s1_send_http(cfd, "404 Not Found", "text/html; charset=utf-8", "<h1>404 Not Found</h1>\n", is_get)

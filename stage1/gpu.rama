@@ -585,7 +585,7 @@ fn gp_method(v: S1Gpu, nd: i64) -> GVal {
 }
 
 // Expands a call to another @gpu function in place. Constant arguments stay constants inside it.
-fn gp_call(v: S1Gpu, nd: i64) -> GVal {
+trusted fn gp_call(v: S1Gpu, nd: i64) -> GVal {
     let a = v.g.ast
     let name = s1_sym_str(a.pool, nd_sym(a, nd))
     let id = cg1_find_fn(v.g, nd_sym(a, nd))
@@ -924,7 +924,7 @@ fn gp_init(v: S1Gpu, nd: i64, ty: i64, is_mut: i64) -> GVal {
     return if y.ty != GT_BUFFER && (is_mut != 0 || (alias && y.ty != GT_CONST)) { gp_copy(v, nd, y) } else { y }
 }
 
-fn gp_stmt(v: S1Gpu, nd: i64) {
+trusted fn gp_stmt(v: S1Gpu, nd: i64) {
     let a = v.g.ast
     if a.had_err != 0 { return }
     let k = nd_kind(a, nd)
@@ -1028,12 +1028,12 @@ fn gp_has(names: Vec<i64>, name: i64) -> bool {
 }
 
 // The PTX text of every kernel in the program: functions without a result that no other kernel calls
-pub fn cg1_gpu_code(g: S1Cg) -> str {
+pub trusted fn cg1_gpu_code(g: S1Cg) -> str {
     if g.gpu_text == "" { g.gpu_text = gp_module(g) }
     return g.gpu_text
 }
 
-fn gp_module(g: S1Cg) -> str {
+trusted fn gp_module(g: S1Cg) -> str {
     let a = g.ast
     let kernels: Vec<GKernel> = []
     let called: Vec<i64> = []

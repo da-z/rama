@@ -30,7 +30,7 @@ const SITE_CACHE_BSS_SLOT = 56
 const SITE_SEARCH_LIMIT = 15
 
 struct SiteCache {
-    pages: Vec,
+    pages: Vec<BookPage>,
     s_titles: Vec<str>,
     s_urls: Vec<str>,
     s_mds: Vec<str>
@@ -282,7 +282,7 @@ trusted fn site_cache() -> SiteCache {
     return sc
 }
 
-fn site_render_sidebar(pages: Vec, active_url: str, base_path: str, static_mode: bool) -> str {
+fn site_render_sidebar(pages: Vec<BookPage>, active_url: str, base_path: str, static_mode: bool) -> str {
     let chap_buf = Vec<u8>.with_cap(2048)
     let sec_buf = Vec<u8>.with_cap(512)
     let n = len(pages)
@@ -556,7 +556,7 @@ fn site_get(cx: web.Cx, pat: str) -> bool {
 
 fn site_serve_static(cx: web.Cx, root_dir: str, rel: str, max_bytes: i64, cache_ctl: str) -> i64 {
     let data = web.read_static(root_dir, rel, max_bytes)
-    if data == 0 {
+    if data is_a web.NotServed {
         cx.not_found()
         return 0
     }
@@ -688,8 +688,12 @@ fn site_ensure_dir(path: str) -> i64 {
     return -1
 }
 
-fn site_write_str_file(path: str, content: str) -> i64 {
-    return write_file(path, Vec<u8>.from_str(content))
+fn site_write_str_file(path: str, content: str) -> i64 = site_save(path, Vec<u8>.from_str(content))
+
+fn site_save(path: str, bytes: Vec<u8>) -> i64 {
+    let done = write_file(path, bytes)
+    if done is_a FileError { eprintln(f"rama-site: {done.message()}"); return -1 }
+    return bytes.len()
 }
 
 fn site_export_route(out_dir: str, url: str, content: str) -> i64 {
@@ -708,11 +712,11 @@ fn site_export_route(out_dir: str, url: str, content: str) -> i64 {
 
 fn site_copy_static_asset(src_root: str, rel: str, dst_path: str) -> i64 {
     let data = web.read_static(src_root, rel, 2_097_152)
-    if data == 0 {
+    if data is_a web.NotServed {
         eprintln(f"rama-site: failed to read static asset '{src_root}/{rel}'")
         return -1
     }
-    return write_file(dst_path, data)
+    return site_save(dst_path, data)
 }
 
 fn site_validate_base_path(raw: str) -> bool {

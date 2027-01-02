@@ -16,8 +16,8 @@ pub const FLT_BOOL = 3
 pub struct FilterResult {
     ok: bool,
     sql: str,
-    kinds: Vec,
-    vals: Vec
+    kinds: Vec<i64>,
+    vals: Vec<str>
 }
 
 impl FilterResult {
@@ -36,16 +36,13 @@ pub fn ident_valid(s: str) -> bool {
     return true
 }
 
-fn flt_col_allowed(col: str, allowed: ptr) -> bool {
+fn flt_col_allowed(col: str, allowed: Vec<str>) -> bool {
     if !ident_valid(col) { return false }
-    for item in allowed {
-        let a: str = item
-        if col == a { return true }
-    }
+    for a in allowed { if col == a { return true } }
     return false
 }
 
-fn flt_fail() -> FilterResult = FilterResult { ok: false, sql: "", kinds: vec_new(), vals: vec_new() }
+fn flt_fail() -> FilterResult = FilterResult { ok: false, sql: "", kinds: [], vals: [] }
 
 fn flt_skip_ws(expr: str, pos: i64) -> i64 {
     let n = expr.len()
@@ -56,12 +53,12 @@ fn flt_skip_ws(expr: str, pos: i64) -> i64 {
 
 /// Compiles `expr` (`ident op literal (( '&&' | '||' ) ident op literal)*`) into
 /// parameterized SQL (`?` placeholders) + typed bound parameters.
-pub fn filter_compile(expr: str, allowed_cols: Vec) -> FilterResult {
+pub fn filter_compile(expr: str, allowed_cols: Vec<str>) -> FilterResult {
     let n = expr.len()
     if n <= 0 || n > 2_048 { return flt_fail() }
     let sql = bytes_new(128)
-    let kinds = vec_new()
-    let vals = vec_new()
+    let kinds: Vec<i64> = []
+    let vals: Vec<str> = []
     mut i = 0
     mut clauses = 0
 

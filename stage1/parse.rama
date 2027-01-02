@@ -152,6 +152,7 @@ struct S1Ast {
     nodes: ptr, // Vec of node pointers
     kids: ptr, // Vec of i64 child node indices
     had_err: i64,
+    err_line: i64, // of the last error
     has_dsl: i64,
     embeds: bool, // parts of the program depend on more than its code
     is_static: bool, // C libraries become a part of the program
@@ -166,7 +167,7 @@ struct S1Ast {
     marks: Marks // the lines of the code, for the profiler
 }
 
-pub fn s1_ast_new(pool: S1Pool) -> S1Ast {
+pub trusted fn s1_ast_new(pool: S1Pool) -> S1Ast {
     let a = S1Ast {
         pool,
         notes: [],
@@ -175,6 +176,7 @@ pub fn s1_ast_new(pool: S1Pool) -> S1Ast {
         nodes: vec_new(),
         kids: vec_new(),
         had_err: 0,
+        err_line: 0,
         has_dsl: 0,
         embeds: false,
         is_static: false,
@@ -204,7 +206,7 @@ pub trusted fn s1_nd_new(a: S1Ast, kind: i64, ln: i64) -> i64 {
     return id
 }
 
-pub fn nd_ptr(a: S1Ast, id: i64) -> ptr { return vec_get(a.nodes, id) }
+pub trusted fn nd_ptr(a: S1Ast, id: i64) -> ptr { return vec_get(a.nodes, id) }
 pub trusted fn nd_kind(a: S1Ast, id: i64) -> i64 { return load64(nd_ptr(a, id), 0) }
 pub trusted fn nd_op(a: S1Ast, id: i64) -> i64 { return load64(nd_ptr(a, id), 8) }
 pub trusted fn nd_flags(a: S1Ast, id: i64) -> i64 { return load64(nd_ptr(a, id), 16) }
@@ -241,7 +243,7 @@ pub trusted fn nd_set_kids(a: S1Ast, id: i64, v: ptr) -> i64 {
     return 0
 }
 
-pub fn nd_kid(a: S1Ast, id: i64, idx: i64) -> i64 {
+pub trusted fn nd_kid(a: S1Ast, id: i64, idx: i64) -> i64 {
     return vec_get(a.kids, nd_koff(a, id) + idx)
 }
 
@@ -259,7 +261,7 @@ pub trusted fn nd_copy(a: S1Ast, dst: i64, src: i64) -> i64 {
 const LINE_BITS = 32
 
 // Numbers the file and stores its number in the line of every token, so that errors can name the file.
-pub fn s1_mark_file(a: S1Ast, toks: S1Toks, path: str) {
+pub trusted fn s1_mark_file(a: S1Ast, toks: S1Toks, path: str) {
     a.files.push(path)
     let add = a.files.len() << LINE_BITS
     for i in 0..vec_len(toks.line) { vec_set(toks.line, i, vec_get(toks.line, i) + add) }
@@ -270,10 +272,11 @@ pub fn s1_line_file(a: S1Ast, ln: i64) -> str {
     return if i > 0 && i <= a.files.len() { a.files[i - 1] } else { a.filename }
 }
 
-pub fn s1_err(a: S1Ast, line: i64, code: str, msg: str) -> i64 {
+pub trusted fn s1_err(a: S1Ast, line: i64, code: str, msg: str) -> i64 {
     let full_ln = if a.block_line != 0 { a.block_line } else { line }
     let ln = full_ln & ((1 << LINE_BITS) - 1)
     a.had_err = 1
+    a.err_line = full_ln
     if a.capture_diags != 0 {
         vec_push(a.diag_lines, ln)
         vec_push(a.diag_codes, code)
@@ -292,7 +295,7 @@ pub fn s1_err(a: S1Ast, line: i64, code: str, msg: str) -> i64 {
 }
 
 /// Reports what the lexer found and returns whether the tokens can be parsed.
-pub fn s1_lex_ok(a: S1Ast, t: S1Toks) -> bool {
+pub trusted fn s1_lex_ok(a: S1Ast, t: S1Toks) -> bool {
     if t.had_err == 0 { return true }
     a.had_err = 1
     if t.err_msg.len() > 0 { s1_err(a, (a.files.len() << LINE_BITS) + t.err_line, "unterminated_dsl", t.err_msg) }
@@ -300,7 +303,7 @@ pub fn s1_lex_ok(a: S1Ast, t: S1Toks) -> bool {
 }
 
 /// Like an error, but the program is still built.
-pub fn s1_warn(a: S1Ast, full_ln: i64, code: str, msg: str) {
+pub trusted fn s1_warn(a: S1Ast, full_ln: i64, code: str, msg: str) {
     let ln = full_ln & ((1 << LINE_BITS) - 1)
     if a.capture_diags != 0 {
         vec_push(a.diag_lines, ln)
@@ -320,18 +323,18 @@ struct S1Parser {
     type_consts: Vec<i64> // `const` items found inside of an `impl`
 }
 
-fn p_kind(p: S1Parser) -> i64 { return vec_get(p.toks.kind, p.cur) }
-fn p_kind2(p: S1Parser) -> i64 {
+trusted fn p_kind(p: S1Parser) -> i64 { return vec_get(p.toks.kind, p.cur) }
+trusted fn p_kind2(p: S1Parser) -> i64 {
     if p.cur + 1 < p.toks.count { return vec_get(p.toks.kind, p.cur + 1) }
     return TK_EOF
 }
-fn p_kind3(p: S1Parser) -> i64 {
+trusted fn p_kind3(p: S1Parser) -> i64 {
     if p.cur + 2 < p.toks.count { return vec_get(p.toks.kind, p.cur + 2) }
     return TK_EOF
 }
-fn p_line(p: S1Parser) -> i64 { return vec_get(p.toks.line, p.cur) }
-fn p_sym(p: S1Parser) -> i64 { return vec_get(p.toks.sym_id, p.cur) }
-fn p_ival(p: S1Parser) -> i64 { return vec_get(p.toks.ival, p.cur) }
+trusted fn p_line(p: S1Parser) -> i64 { return vec_get(p.toks.line, p.cur) }
+trusted fn p_sym(p: S1Parser) -> i64 { return vec_get(p.toks.sym_id, p.cur) }
+trusted fn p_ival(p: S1Parser) -> i64 { return vec_get(p.toks.ival, p.cur) }
 
 fn p_adv(p: S1Parser) -> i64 {
     if p.cur + 1 < p.toks.count { p.cur = p.cur + 1 }
@@ -357,12 +360,18 @@ fn p_skip_semi(p: S1Parser) -> i64 {
 fn p_ident(p: S1Parser) -> i64 {
     if p_kind(p) == TK_IDENT {
         let s = p_sym(p)
+        p_check_name(p, s)
         p_adv(p)
         return s
     }
     s1_err(p.ast, p_line(p), "parse_ident", "expected identifier")
     if p_kind(p) != TK_EOF { p_adv(p) }
     return 0
+}
+
+// The compiler calls its own variables `__with_7`, and trusts them.
+fn p_check_name(p: S1Parser, sm: i64) {
+    if s1_sym_str(p.ast.pool, sm).starts_with("__with_") { s1_err(p.ast, p_line(p), "reserved_name", "names that start with `__with_` belong to the compiler") }
 }
 
 // The name of a type after its first word `sm`: `Page`, or `web.Page`, which `modules.rama` resolves
@@ -452,7 +461,7 @@ fn s1_prec(k: i64) -> i64 {
     return 0 - 1
 }
 
-fn p_prop_atom(p: S1Parser) -> i64 {
+trusted fn p_prop_atom(p: S1Parser) -> i64 {
     let ln = p_line(p)
     if p_match(p, TK_EQ_KW) {
         p_expect(p, TK_LPAREN, "(")
@@ -589,7 +598,7 @@ fn p_prop(p: S1Parser) -> i64 {
 }
 
 // Does a pattern such as `str as line`, `Vec<u8>`, or `()` start here?
-fn p_at_type_pat(p: S1Parser) -> bool {
+trusted fn p_at_type_pat(p: S1Parser) -> bool {
     if p_kind(p) == TK_LPAREN { return true }
     if p_kind(p) != TK_IDENT { return false }
     mut j = p.cur + 1
@@ -597,7 +606,7 @@ fn p_at_type_pat(p: S1Parser) -> bool {
     return vec_get(p.toks.kind, j) == TK_LT || vec_get(p.toks.kind, j) == TK_AS
 }
 
-fn p_match_pat(p: S1Parser, arm: i64, binds: ptr) -> i64 {
+trusted fn p_match_pat(p: S1Parser, arm: i64, binds: ptr) -> i64 {
     if p_at_type_pat(p) {
         nd_set_op(p.ast, arm, ARM1_TYPE)
         nd_set_sym(p.ast, arm, p_one_type(p))
@@ -648,7 +657,7 @@ fn p_match_pat(p: S1Parser, arm: i64, binds: ptr) -> i64 {
     return 0
 }
 
-fn p_wrap_stmt(p: S1Parser, stmt: i64, ln: i64) -> i64 {
+trusted fn p_wrap_stmt(p: S1Parser, stmt: i64, ln: i64) -> i64 {
     let blk = s1_nd_new(p.ast, ND1_BLOCK, ln)
     let stmts = vec_new()
     vec_push(stmts, stmt)
@@ -691,7 +700,7 @@ trusted fn p_is_type_name(p: S1Parser, sm: i64) -> bool {
 }
 
 // Is the parameter type at the parser just `T` or `m.T`?
-fn p_at_plain_type(p: S1Parser) -> bool {
+trusted fn p_at_plain_type(p: S1Parser) -> bool {
     let at = if p_kind2(p) == TK_DOT && p_kind3(p) == TK_IDENT { p.cur + 3 } else { p.cur + 1 }
     let k = if at < p.toks.count { vec_get(p.toks.kind, at) } else { TK_EOF }
     return k == TK_COMMA || k == TK_RPAREN
@@ -703,7 +712,7 @@ fn p_at_struct_lit(p: S1Parser, sm: i64) -> bool {
     (p_kind2(p) == TK_RBRACE || (p_kind2(p) == TK_IDENT && (p_kind3(p) == TK_COLON || p_kind3(p) == TK_COMMA || p_kind3(p) == TK_RBRACE)))
 }
 
-fn p_struct_lit(p: S1Parser, sm: i64, ln: i64) -> i64 {
+trusted fn p_struct_lit(p: S1Parser, sm: i64, ln: i64) -> i64 {
     p_adv(p)
     let flds = vec_new()
     while p_kind(p) != TK_RBRACE && p_kind(p) != TK_EOF {
@@ -850,8 +859,9 @@ trusted fn p_primary(p: S1Parser) -> i64 {
     if k == TK_AT || k == TK_HASH {
         p_adv(p)
         let word = p_ident(p)
-        // `same` is a name that programs use, so this primitive keeps its `#`
-        let nm = if word == s1_intern(p.ast.pool, "same") { s1_intern(p.ast.pool, "#same") } else if word == s1_intern(p.ast.pool, "embed") { s1_intern(p.ast.pool, "#embed") } else { word }
+        // Programs use names such as `same`, so these primitives keep their `#`
+        let own = s1_sym_str(p.ast.pool, word)
+        let nm = if own == "same" || own == "embed" || own == "copy" { s1_intern(p.ast.pool, f"#{own}") } else { word }
         if k == TK_AT { s1_err(p.ast, ln, "at_primitive", f"raw primitives are written '#{s1_sym_str(p.ast.pool, word)}(..)'; '@' only labels declarations") }
         p_expect(p, TK_LPAREN, "(")
         let args = vec_new()
@@ -1105,6 +1115,7 @@ trusted fn p_primary(p: S1Parser) -> i64 {
     }
     if k == TK_IDENT {
         let sm = p_sym(p)
+        p_check_name(p, sm)
         p_adv(p)
         if p_at_struct_lit(p, sm) { return p_struct_lit(p, sm, ln) }
         let nd = s1_nd_new(p.ast, ND1_IDENT, ln)
@@ -1117,11 +1128,18 @@ trusted fn p_primary(p: S1Parser) -> i64 {
 }
 
 // Is this `x.name` before a type, as in `x.read<Hut>(y)`? Otherwise, `<` compares.
-fn p_at_method_type(p: S1Parser, nd: i64) -> bool {
+trusted fn p_at_method_type(p: S1Parser, nd: i64) -> bool {
     if nd_kind(p.ast, nd) != ND1_FIELD_GET || p_kind2(p) != TK_IDENT { return false }
     let sm = vec_get(p.toks.sym_id, p.cur + 1)
     let name = s1_sym_str(p.ast.pool, sm)
     return p_is_type_name(p, sm) || name == "str" || name == "i64" || name == "f64" || name == "bool"
+}
+
+// Does the struct literal `Box<str> { value: .. }` go on at the token `j`, a `{`?
+trusted fn p_lit_follows(p: S1Parser, lhs: i64, j: i64) -> bool {
+    if nd_kind(p.ast, lhs) != ND1_IDENT || !p_is_type_name(p, nd_sym(p.ast, lhs)) || j + 2 >= vec_len(p.toks.kind) { return false }
+    let after = vec_get(p.toks.kind, j + 2)
+    return (p.no_struct_lit == 0 || p_in_brackets(p)) && vec_get(p.toks.kind, j + 1) == TK_IDENT && (after == TK_COLON || after == TK_COMMA || after == TK_RBRACE)
 }
 
 // Is this the name of a module, as after `use .. as`? Generated code calls the extension behind it `__ext`.
@@ -1133,7 +1151,7 @@ fn p_prefix_of(p: S1Parser, nd: i64) -> i64 {
     return if p_is_prefix(p, nd_sym(p.ast, nd_a(p.ast, nd))) { nd_a(p.ast, nd) } else { 0 }
 }
 
-fn p_postfix(p: S1Parser) -> i64 {
+trusted fn p_postfix(p: S1Parser) -> i64 {
     mut lhs = p_primary(p)
     loop {
         let ln = p_line(p)
@@ -1155,7 +1173,7 @@ fn p_postfix(p: S1Parser) -> i64 {
                 else { ok_gen = false; break }
                 j += 1
             }
-            if ok_gen && gd == 0 && j < tn && (vec_get(p.toks.kind, j) == TK_DOT || vec_get(p.toks.kind, j) == TK_LPAREN) {
+            if ok_gen && gd == 0 && j < tn && (vec_get(p.toks.kind, j) == TK_DOT || vec_get(p.toks.kind, j) == TK_LPAREN || vec_get(p.toks.kind, j) == TK_LBRACE && p_lit_follows(p, lhs, j)) {
                 p_adv(p)
                 let tb = Vec<u8>.with_cap(64)
                 mut tcnt = 0
@@ -1168,6 +1186,10 @@ fn p_postfix(p: S1Parser) -> i64 {
                 }
                 if p.pending_gt != 0 { p.pending_gt = 0 } else { p_expect(p, TK_GT, ">") }
                 let targs = tb.to_str()
+                if p_kind(p) == TK_LBRACE { // `Box<str> { value }`
+                    lhs = p_struct_lit(p, s1_intern(p.ast.pool, f"{s1_sym_str(p.ast.pool, nd_sym(p.ast, lhs))}<{targs}>"), ln)
+                    continue
+                }
                 if p_kind(p) == TK_DOT {
                     let full = str_concat3(s1_sym_str(p.ast.pool, nd_sym(p.ast, lhs)), "<", str_concat(targs, ">"))
                     nd_set_sym(p.ast, lhs, s1_intern(p.ast.pool, full))
@@ -1324,7 +1346,7 @@ fn p_postfix(p: S1Parser) -> i64 {
 }
 
 // `value else { .. }`: the block runs when the value is an error. Sema fills in the condition, see `s1_try_alts`.
-fn p_expr(p: S1Parser, min_p: i64) -> i64 {
+trusted fn p_expr(p: S1Parser, min_p: i64) -> i64 {
     let value = p_binary(p, min_p)
     if min_p > 0 || p_kind(p) != TK_ELSE || p_kind2(p) != TK_LBRACE { return value }
     let ln = p_line(p)
@@ -1348,7 +1370,7 @@ fn p_expr(p: S1Parser, min_p: i64) -> i64 {
     return out
 }
 
-fn p_binary(p: S1Parser, min_p: i64) -> i64 {
+trusted fn p_binary(p: S1Parser, min_p: i64) -> i64 {
     mut lhs = p_postfix(p)
     loop {
         let op = p_kind(p)
@@ -1418,7 +1440,7 @@ fn p_binary(p: S1Parser, min_p: i64) -> i64 {
 }
 
 // Is the parser inside of brackets that were opened after `if`, `match`, or `with`?
-fn p_in_brackets(p: S1Parser) -> bool {
+trusted fn p_in_brackets(p: S1Parser) -> bool {
     mut depth = 0
     for i in p.no_struct_lit - 1..p.cur {
         let k = vec_get(p.toks.kind, i)
@@ -1428,7 +1450,7 @@ fn p_in_brackets(p: S1Parser) -> bool {
     return depth > 0
 }
 
-fn p_is_with(p: S1Parser) -> bool {
+trusted fn p_is_with(p: S1Parser) -> bool {
     if p_kind(p) != TK_IDENT { return false }
     if s1_sym_str(p.ast.pool, p_sym(p)) != "with" { return false }
     let ln = p_line(p)
@@ -1439,7 +1461,7 @@ fn p_is_with(p: S1Parser) -> bool {
     return k2 == TK_IDENT && at < p.toks.count && vec_get(p.toks.line, at) == ln && vec_get(p.toks.kind, at) == TK_ASSIGN
 }
 
-fn p_is_with_resource(p: S1Parser) -> bool {
+trusted fn p_is_with_resource(p: S1Parser) -> bool {
     if p_kind(p) != TK_IDENT { return false }
     if s1_sym_str(p.ast.pool, p_sym(p)) != "with" { return false }
     let ln = p_line(p)
@@ -1461,7 +1483,7 @@ fn p_is_with_resource(p: S1Parser) -> bool {
     return false
 }
 
-fn p_single_provide_bind(p: S1Parser, binds: ptr) -> i64 {
+trusted fn p_single_provide_bind(p: S1Parser, binds: ptr) -> i64 {
     let srv = p_dotted(p, p_ident(p))
     mut imp = srv
     if p_match(p, TK_ASSIGN) { imp = p_dotted(p, p_ident(p)) }
@@ -1472,7 +1494,7 @@ fn p_single_provide_bind(p: S1Parser, binds: ptr) -> i64 {
     return 0
 }
 
-fn p_provide_binds(p: S1Parser, binds: ptr) -> i64 {
+trusted fn p_provide_binds(p: S1Parser, binds: ptr) -> i64 {
     if p_match(p, TK_LBRACE) {
         while p_kind(p) != TK_RBRACE && p_kind(p) != TK_EOF {
             p_single_provide_bind(p, binds)
@@ -1518,7 +1540,7 @@ fn p_clone_lvalue(a: S1Ast, nd: i64, ln: i64) -> i64 {
     return cp
 }
 
-fn p_stmt(p: S1Parser) -> i64 {
+trusted fn p_stmt(p: S1Parser) -> i64 {
     let ln = p_line(p)
     let k = p_kind(p)
     if k == TK_FN { return p_fn_decl(p, 0) }
@@ -1833,7 +1855,7 @@ fn p_skip_block(p: S1Parser) -> i64 {
     return nd
 }
 
-fn p_block(p: S1Parser) -> i64 {
+trusted fn p_block(p: S1Parser) -> i64 {
     let ln = p_line(p)
     p_expect(p, TK_LBRACE, "{")
     let stmts = vec_new()
@@ -1876,7 +1898,7 @@ fn s1_set_type_params(a: S1Ast, nd: i64, names: i64, bounds: Vec<i64>) {
     a.mods.type_params.push(names)
 }
 
-fn p_fn_decl(p: S1Parser, flags: i64) -> i64 {
+trusted fn p_fn_decl(p: S1Parser, flags: i64) -> i64 {
     let ln = p_line(p)
     p_expect(p, TK_FN, "fn")
     mut nm = p_ident(p)
@@ -2016,7 +2038,7 @@ fn p_note(p: S1Parser, first: i64) {
 }
 
 // Puts the annotations that were just read on node `nd`. With 0, there is nothing that can have them.
-fn p_put_notes(p: S1Parser, nd: i64) {
+trusted fn p_put_notes(p: S1Parser, nd: i64) {
     for n in p.ast.open_notes {
         let note: S1Note = n
         if nd == 0 { s1_err(p.ast, note.line, "annotation_place", "an annotation stands before a struct, an enum, or one of their fields and variants"); continue }
@@ -2057,7 +2079,7 @@ fn p_fn_modifiers(p: S1Parser) -> i64 {
         } else if p_kind(p) == TK_IDENT && s1_sym_str(p.ast.pool, p_sym(p)) == "trusted" &&
         (p_kind2(p) == TK_FN || p_kind2(p) == TK_TOTAL ||
         p_kind2(p) == TK_CHECKFREE || p_kind2(p) == TK_COMPTIME ||
-        p_kind2(p) == TK_AT || p_kind2(p) == TK_PUB) {
+        p_kind2(p) == TK_AT || p_kind2(p) == TK_PUB || p_kind2(p) == TK_STRUCT) {
             p_adv(p)
             fl = fl | 2048
         } else {
@@ -2067,7 +2089,7 @@ fn p_fn_modifiers(p: S1Parser) -> i64 {
     return fl
 }
 
-fn p_wrap_provide(p: S1Parser, body: i64, binds: ptr, ln: i64) -> i64 {
+trusted fn p_wrap_provide(p: S1Parser, body: i64, binds: ptr, ln: i64) -> i64 {
     if vec_len(binds) == 0 { return body }
     let pnd = s1_nd_new(p.ast, ND1_PROVIDE, ln)
     nd_set_a(p.ast, pnd, body)
@@ -2079,7 +2101,7 @@ fn p_wrap_provide(p: S1Parser, body: i64, binds: ptr, ln: i64) -> i64 {
     return blk
 }
 
-fn p_param_list_nd(p: S1Parser, ln: i64) -> i64 {
+trusted fn p_param_list_nd(p: S1Parser, ln: i64) -> i64 {
     p_expect(p, TK_LPAREN, "(")
     let params = vec_new()
     while p_kind(p) != TK_RPAREN && p_kind(p) != TK_EOF {
@@ -2099,7 +2121,7 @@ fn p_param_list_nd(p: S1Parser, ln: i64) -> i64 {
     return pl
 }
 
-fn p_test_decl(p: S1Parser, ln: i64) -> i64 {
+trusted fn p_test_decl(p: S1Parser, ln: i64) -> i64 {
     p_adv(p)
     let tname = p_sym(p)
     p_adv(p)
@@ -2141,7 +2163,7 @@ fn p_test_decl(p: S1Parser, ln: i64) -> i64 {
     return nd
 }
 
-fn p_fuzz_decl(p: S1Parser, ln: i64) -> i64 {
+trusted fn p_fuzz_decl(p: S1Parser, ln: i64) -> i64 {
     p_adv(p)
     let fname = p_sym(p)
     p_adv(p)
@@ -2157,7 +2179,7 @@ fn p_fuzz_decl(p: S1Parser, ln: i64) -> i64 {
     return nd
 }
 
-fn p_top(p: S1Parser) -> i64 {
+trusted fn p_top(p: S1Parser) -> i64 {
     let ln = p_line(p)
     let fl = p_fn_modifiers(p)
 
@@ -2192,6 +2214,8 @@ fn p_top(p: S1Parser) -> i64 {
     if k == TK_STRUCT {
         p_adv(p)
         let nm = p_ident(p)
+        let bounds: Vec<i64> = []
+        let tparams = p_type_params(p, bounds)
         let flds = vec_new()
         let notes = p.ast.open_notes
         p.ast.open_notes = []
@@ -2224,6 +2248,12 @@ fn p_top(p: S1Parser) -> i64 {
         let nd = s1_nd_new(p.ast, ND1_STRUCT, ln)
         nd_set_sym(p.ast, nd, nm)
         nd_set_kids(p.ast, nd, flds)
+        nd_set_flags(p.ast, nd, fl & FN1_FLAG_TRUSTED) // `trusted struct`: several tasks can use one at the same time
+        if tparams != 0 { // `struct Box<T> { .. }`
+            nd_set_flags(p.ast, nd, fl & FN1_FLAG_TRUSTED | FN1_FLAG_GENERIC)
+            nd_set_c(p.ast, nd, tparams)
+            s1_set_type_params(p.ast, nd, tparams, bounds)
+        }
         p.ast.open_notes = notes
         p_put_notes(p, nd)
         return nd
@@ -2434,11 +2464,12 @@ fn p_top(p: S1Parser) -> i64 {
             }
             let m = p_fn_decl(p, mfl)
             if tparams != 0 {
+                let own = if (nd_flags(p.ast, m) & FN1_FLAG_GENERIC) != 0 { f",{s1_sym_str(p.ast.pool, nd_c(p.ast, m))}" } else { "" } // `fn map<U>(self, ..)`
                 nd_set_flags(p.ast, m, nd_flags(p.ast, m) | FN1_FLAG_GENERIC)
+                nd_set_c(p.ast, m, s1_intern(p.ast.pool, f"{s1_sym_str(p.ast.pool, tparams)}{own}"))
                 s1_set_type_params(p.ast, m, tparams, bounds)
             }
-            if tparams != 0 { nd_set_c(p.ast, m, tparams) }
-            else if (nd_flags(p.ast, m) & FN1_FLAG_GENERIC) == 0 { nd_set_c(p.ast, m, ty) }
+            if (nd_flags(p.ast, m) & FN1_FLAG_GENERIC) == 0 { nd_set_c(p.ast, m, ty) }
             vec_push(ms, m)
             p_skip_semi(p)
         }
@@ -2448,7 +2479,7 @@ fn p_top(p: S1Parser) -> i64 {
         nd_set_sym2(p.ast, nd, ty)
         if tparams != 0 {
             let name = s1_sym_str(p.ast.pool, tparams)
-            if s1_sym_str(p.ast.pool, ty) != f"Vec<{name}>" { s1_err(p.ast, ln, "generic_impl", f"`impl<{name}>` can only be for `Vec<{name}>`") }
+            if !s1_sym_str(p.ast.pool, ty).ends_with(f"<{name}>") { s1_err(p.ast, ln, "generic_impl", f"`impl<{name}>` is for a type with `<{name}>`, such as `Vec<{name}>`") }
             nd_set_flags(p.ast, nd, FN1_FLAG_GENERIC)
             s1_set_type_params(p.ast, nd, tparams, bounds)
         }
@@ -2534,7 +2565,7 @@ fn s1_names(ast: S1Ast, nd: i64, sym: i64) -> bool {
 }
 
 /// `fn main(args: Vec<str>) { .. }` becomes `fn main() { let args: Vec<str> = __rama_args(); .. }`
-fn s1_take_main_args(ast: S1Ast, main: i64) {
+trusted fn s1_take_main_args(ast: S1Ast, main: i64) {
     if nd_klen(ast, main) == 0 || nd_a(ast, main) == 0 { return }
     let arg = nd_kid(ast, main, 0)
     let list = s1_intern(ast.pool, "Vec<str>")
@@ -2556,7 +2587,7 @@ fn s1_take_main_args(ast: S1Ast, main: i64) {
     nd_set_kids(ast, main, vec_new())
 }
 
-pub fn s1_parse_items(ast: S1Ast, toks: S1Toks, out_items: ptr) -> i64 {
+pub trusted fn s1_parse_items(ast: S1Ast, toks: S1Toks, out_items: ptr) -> i64 {
     if toks.had_err != 0 { ast.had_err = 1 }
     let p = S1Parser { ast, toks, cur: 0, no_struct_lit: 0, pending_gt: 0, type_consts: [] }
     let script_stmts = vec_new()

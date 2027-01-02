@@ -1,9 +1,9 @@
 ---
 name: rama
-description: Idiomatic Rama programming language reference (0.1.13), compiler CLI and targets, memory safety and effects, standard library modules, OpenCode oc-2 web UI shell, AVX2+FMA SIMD and Blackwell f32 PTX builtins, 51-package verified scientific suite, versioned extensions, dependent proofs, and testing workflow. Use whenever writing, reviewing, proving, testing, or formatting `.rama` files.
+description: Idiomatic Rama programming language reference (0.1.14), compiler CLI and targets, memory safety and effects, standard library modules, OpenCode oc-2 web UI shell, AVX2+FMA SIMD and Blackwell f32 PTX builtins, 51-package verified scientific suite, versioned extensions, dependent proofs, and testing workflow. Use whenever writing, reviewing, proving, testing, or formatting `.rama` files.
 ---
 
-# Rama language skill (0.1.13)
+# Rama language skill (0.1.14)
 
 Rama is a minimal-core, self-hosting, memory-safe, formally verified systems and scientific programming language. It compiles directly to native machine code without an external assembler, linker, or C compiler in the build loop. Keep this skill updated in lockstep whenever syntax, compiler flags, targets, standard library modules, or extensions change.
 
@@ -83,14 +83,15 @@ Rama uses minimal syntax with inferred local types and one canonical formatter (
 - Expression-body functions: `fn double(x: i64) = x * 2`
 - A program starts with `fn main()`, or with `fn main(args: Vec<str>)` when it takes arguments. `args[0]` is the first argument, not the name of the program. A script without `main` has `args` too. `return 2` ends the program with the exit code 2, if `main` is `-> i64`
 - Inner helper functions, bare `self` parameters inside `impl` blocks, and compile-time `const` bindings
-- Lists: `[0]` is a `Vec<i64>` and `[""]` a `Vec<str>`; an empty list needs a type from its place (`let out: Vec<u8> = []`, a result, field, or argument). All items have one type: `[1, "x"]` is an error, `let m: Vec<i64 | str> = [1, "x"]` is not. There is no `Vec.new()`; `Vec<str>.with_cap(n)` sets space aside
+- Lists: `[0]` is a `Vec<i64>` and `[""]` a `Vec<str>`; an empty list needs a type from its place (`let out: Vec<u8> = []`, a result, field, or argument). All items have one type: `[1, "x"]` is an error, `let m: Vec<i64 | str> = [1, "x"]` is not. There is no `Vec.new()`; `Vec<str>.with_cap(n)` sets space aside. Outside of `trusted fn`, a bare `Vec` means `Vec<i64>`, `Vec.zeros(n)` is only for numbers and `bool`, and `pop()` on an empty list stops the program (exit code 104)
 - Collection literals and slices: `[1, 2, 3]`, `{"k": "v"}`, `a[..p]`, `a[p..]`
 - In-place swaps and parallel assignment: `a[i] <-> a[j]`, `lo, hi = hi, lo`
-- Struct values: `Point { x, y, z: 5 }`; a field `x` takes the variable `x`, and `rama fmt` shortens `x: x`
+- Struct values and generic structs: `Point { x, y, z: 5 }` (a field `x` takes the variable `x`, and `rama fmt` shortens `x: x`); generic structs use `struct Stack<T> { items: Vec<T> }`, `impl<T> Stack<T> { .. }`, `Stack<str> { .. }`, `Stack<str>.new(..)` (inferred from fields, arguments, or annotations)
 - Default values of fields: `struct Retry { times: i64, wait_ms: i64 = 100 }`, then `Retry { times: 3 }`. They must be known while compiling (`default_value`). Leaving out a field without one is an error (`missing_field`)
-- Tuples and destructuring: `let (l, r) = a.split_at(i)`
-- `value?` goes on with the value of the first enum variant and returns any other variant to the caller, so both functions must return the same enum, such as `Result`
-- `with open(path) as f { .. }` calls `f.close()` on every way out of the block; `as f` can be left out, as in `with mutex.lock() { .. }`. There is no `defer`
+- Tuples and destructuring: `let (l, r) = a.split_at(i)` (checks that the count matches)
+- Function values: `Fn<i64, i64>` takes one parameter and returns a result; call via `f(x)`, `(point.f)(x)`, or `list[0](x)` (only single-parameter functions so far)
+- `Result`, `Option`, `Ok`, `Err`, `Some`, and `None` are not in the prelude: return union types such as `i64 | FileError` or `i64 | Missing` (your own `enum` with those names still works; `value?` also unwraps the first variant of an enum)
+- `with open(path) as f { .. }` calls `f.close()` on every way out of the block; for a `Mutex<T>`, write `with visits.lock() as held { held.value += 1 }` (`lock()` outside `with` is `needs_with`). There is no `defer`
 - A struct without fields has no braces: `struct NotFound`, `return NotFound`
 - A function that clearly belongs to one type is a method: put it into `impl Hut`. A function outside of an `impl` can be called both ways, `describe(hut)` and `hut.describe()`; one inside needs the dot or the type, `Hut.describe(hut)`. This allows chains (`nums.qsort()`), and inline underscore lambdas (`nums.filter(_ % 2 == 0).map(_ * 10)`)
 - An `impl` can hold constants: `impl Hut { pub const most_beds = 12 }`, used as `Hut.most_beds`. An `impl` with a lowercase name needs no type and is a group: `impl prices { pub fn with_tax(..) }`, called as `prices.with_tax(200)`; it can go on in other files.
@@ -102,7 +103,8 @@ Rama uses minimal syntax with inferred local types and one canonical formatter (
 - A value of the wrong type is an error (`type_mismatch`) when it is passed, returned, stored in a variable, a field, or a variant, or put into a `Vec<T>`. `i64` does not turn into `f64`: write `twice(3.0)`, not `twice(3)`.
 - `==` and `!=` compare what two values hold: enums by variant and values, structs field by field, `Vec`s element by element; `assert_eq` does the same. `#same(a, b)` asks whether both are the same object. Two values of different types cannot be compared.
 - `+` does not join text: write `f"{a}{b}"`.
-- A value of unknown type, such as an element of a bare `Vec` or the result of `#load64`, is accepted everywhere. Write `Vec<str>` instead of `Vec`.
+- No hidden nothing: `0` is never a list, struct, or string; values of unknown type cannot become a list, string, or struct; unknown type names are errors; enum variants with fields require values; arithmetic works only on numbers (`list += 1`, `true + true`, `1.5 % 2.0` are errors; `"ab" * 3` still repeats a string).
+- Small integers (`u8`, `i8`, `u16`, `i16`, `u32`, `i32`): out-of-range constants fail at compile time (`out_of_range`); out-of-range computed values stop the program with exit code `106` (no check when the compiler sees it fits, such as `x & 255` or `bytes[i]`). `Vec<u8>` elements keep the low 8 bits of a computed number; `i64` wraps around.
 
 ### Errors and values of several types
 
@@ -153,11 +155,12 @@ Rama enforces memory safety and side-effect boundaries without a garbage collect
   - `@checkfree`: proves array accesses stay within bounds with static bounds-check elimination (BCE).
   - `@noheap`: the function takes no memory, nor does anything that it calls (`takes_memory` shows the way there). Lists, texts, structs, tuples, `push`, C code, and `Fn` values are refused.
   - `@abortfree`: forbids panics, assertions, division traps, and contracts that can abort.
-  - `trusted fn`: the only place for raw operations (`#alloc`, `#ds_alloc`, `#load8`..`#load64`, `#store8`..`#store64`, `#syscall0`..`#syscall6`, `#bss_get`, atomics, the `simd_*` functions on pointers, and `f32x16.load(p, ..)` or `v.store(p, ..)` in a `@simd trusted fn`); elsewhere they are an `unsafe_op` error. Keep it small, and give callers a safe function.
+  - `trusted fn`: the only place for raw operations (`#alloc`, `#ds_alloc`, `#load8`..`#load64`, `#store8`..`#store64`, `#syscall0`..`#syscall6`, `#bss_get`, atomics, the `simd_*` functions on pointers, and `f32x16.load(p, ..)` or `v.store(p, ..)` in a `@simd trusted fn`), `extern` C calls, calling functions with a `ptr` parameter, turning values to or from `ptr`, and building or changing `trusted struct` values or structs holding a `ptr`; elsewhere they fail with `unsafe_op` or `type_mismatch`. Keep it small, and give callers a safe function.
   - `@safe fn`: also rejects slices that leave the function (`slice_escape`) and changes to a container while a slice of it is in use (`slice_invalidation`).
+- **Tasks, locks, and deep copies (`std/sync`, `copy`)**: values given to `Task.spawn`, `Scope.spawn`, `ThreadPool.submit`, `Channel.send`, `Mutex.new`, and `Mutex.set` are deep-copied (`copy(x)` / `#copy(x)` makes a deep copy; numbers and strings are not copied; `Mutex<T>`, `Channel<T>`, and `AtomicInt` are shared; structs holding `ptr` fail with `not_copied` unless `trusted struct`). `Task<T>.join()` returns `T`. `Mutex<T>` owns its value (`Mutex.new(0)`, `with m.lock() as held { held.value += 1 }`, `m.get()`, `m.set(x)`); values cannot escape `with` (`leaves_lock`), shared values cannot enter (`enters_lock`), `lock()` requires `with` (`needs_with`), and `copy(held.value)` takes a copy out. `Channel<T>` has `send`, `recv() -> T | Closed`, `recv_or(x)`, `try_recv() -> T | Nothing`, and `close()`. `ParPool` and `par_for` need a `trusted fn` for now.
 - **Unused names** are warnings: a variable, parameter, loop variable, or pattern name that nothing reads. Start the name with `_` when that is intended (`for _ in 0..3`, `_reason`). Assigning to a variable does not count as reading it.
-- **Runtime trap exit codes**: `requires` violation exits with status `101`, `ensures` violation exits with `102`, `assert` failure exits with `103`, and out-of-bounds access exits with `104`. Each prints `FAIL file:line: ..` with the reason.
-- **C libraries**: `extern "libm.so.6" { fn hypot(x: f64, y: f64) -> f64 }` loads the library of the system. `rama build --static` links `NAME.o` for `libNAME.so` from the folder of the file or `~/.cache/rama/c` (x86-64, built with `-ffreestanding -fno-pic`, no missing functions). SQLite: run `sh tools/sqlite/build.sh` once. Libraries of the system hang or crash when several `Task`s call them.
+- **Runtime trap exit codes**: `requires` violation exits with status `101`, `ensures` violation exits with `102`, `assert` failure exits with `103`, out-of-bounds access or `pop()` on an empty list exits with `104`, invalid or failed allocation exits with `105`, and small integer out of range exits with `106`. Each prints `FAIL file:line: ..` with the reason.
+- **C libraries**: `extern "libm.so.6" { fn hypot(x: f64, y: f64) -> f64 }` loads the library of the system; calling any `extern` function requires a `trusted fn` (wrap it in a small `trusted fn` helper, or mark `trusted fn main`). `rama build --static` links `NAME.o` for `libNAME.so` from the folder of the file or `~/.cache/rama/c` (x86-64, built with `-ffreestanding -fno-pic`, no missing functions). SQLite: run `sh tools/sqlite/build.sh` once. Libraries of the system hang or crash when several `Task`s call them.
 - **Capabilities and FFI**: Declare interfaces with `proto P { fn f(self) -> str }` and implement them with `impl P for T { .. }` for any type, also `str` or a type of another module; an `impl` must define exactly the functions of its `proto`. `impl T { .. }` adds functions to an existing type. `fn f<T: P>(x: T)` takes only types with an `impl P`, and methods can have type parameters too, called as `x.f(y)` or `x.f<T>(y)`. `impl<T: P> P for Vec<T> { .. }` covers all lists, and `Self` in a `proto` is the implementing type. `impl Data for T` without a body (`proto Data` of `std/data`, also `json.Data`) is written by the compiler for structs and enums: `to_data(self) -> Value` and `from_data(v: Value) -> Self | DataError`; fields with a default value may be missing. `x is_a T` and `x is_not_a T` ask for a type or a proto at compile time, and the branch that does not apply is left out. When a method of a `proto` says what it `needs`, an `impl` that needs more is the error `extra_need`. List requirements with `needs { ... }`, and bind providers lexically with `with Proto = Type { ... }` or `with resource as r { ... }` (which invokes `close()` on scope exit). Declare external C libraries with `extern "libname.so" { fn ... }`; calls to them add the `Ffi` capability, which is inferred everywhere, including `main`, so do not write it. `needs` is an optional promise: a written list (`needs {}` or `needs { Clock }`) rejects anything beyond it. C calls are rejected in `@pure`, `@checkfree`, and `@abortfree` functions.
 
 ## Standard library modules (`std/`)
@@ -171,7 +174,7 @@ Import standard modules with `use std/name` (`std/prelude.rama` loads automatica
 | `std/unicode.rama` | Characters as readers see them (Unicode 18): `text.chars()`, `.count_chars()`, `.first_chars(n)`, `.codes()` and `text_of(codes)`, `.is_emoji()`, `.columns()` in a terminal. `text.len()` counts bytes |
 | `std/process.rama` | `process.run(path, args, most)` gives `Finished { code, printed }`; `process.find("git")` looks in `PATH` |
 | `std/hash.rama` | `sha256(bytes)`, `hmac_sha256(key, message)`, `pbkdf2_sha256(password, salt, rounds)`; `sys_random(n)` of `std/sys` gives random bytes |
-| `std/sync.rama` | Zero-libc Linux OS threads (`Task.spawn`, `join`), bounded MPMC `Channel`, structured `Scope`, `Mutex`, `AtomicInt`, `par_for` (with 1T inline fast-path), `ThreadPool`, reusable barrier `ParPool` |
+| `std/sync.rama` | Zero-libc Linux OS threads (`Task<T>.spawn`, `join`), deep-copied values, bounded MPMC `Channel<T>` (`send`, `recv`, `recv_or`, `try_recv`, `close`), `Scope`, `Mutex<T>` (`with m.lock() as held`, `get`, `set`), `AtomicInt`, `ThreadPool`, and `ParPool`/`par_for` (in `trusted fn`) |
 | `std/math.rama` | Pure-Rama zero-libc IEEE-754 scientific math (`fabs`, `fmin`, `fmax`, `floor_f64`, `exp_f64`, `log_f64`, `sin_f64`, `cos_f64`, `atan2_f64`, `tanh_f64`, `erfc_f64`, `pow_f64`, `f32_to_bits`, `bits_to_f32`) with 19 proofs |
 | `std/stm.rama` | Clojure-style optimistic MVCC `StmRef`, `StmTx`, deadlock-free address-ordered `stm_transfer`, 10 zero-axiom proofs |
 | `std/pds.rama` | Flat-arena persistent collections (`PdsArena`, 4-way radix `PVec`, hash-trie `PMap`) with O(1) snapshots and 13 proofs |
@@ -182,7 +185,7 @@ Import standard modules with `use std/name` (`std/prelude.rama` loads automatica
 | `std/data.rama` | `proto Data`, `Value` (`Null`, `Bool`, `Number`, `Text`, `List`, `Record`), `DataError`, and `@data` annotations (`Name`, `Names`, `Alias`, `OmitEmpty`, `Skip`, `Flatten`, `Convert`, `Strict`, `Tag`) for JSON and other formats |
 | `std/float.rama` | `f64_read(text) -> f64 \| NotANumber`, exact. `f"{x}"` writes the shortest exact text of an `f64` (`0.1`, `5.0`, `1e+300`), `f"{x:.2}"` two digits after the point, and `text.to_float()` reads a number from the start of a text. Loaded without `use` |
 | `std/clock.rama` | `Clock` proto with `SystemClock` and deterministic `MockClock` |
-| `std/cli.rama` | Command-line flag parsing, `.env` loading, and `Result`-based validation |
+| `std/cli.rama` | Command-line flag parsing, `.env` loading, and `CliError`-based validation |
 | `std/os/system.rama` | All operating system calls in one file (`os_read`, `os_write`, `os_open`, `os_take`, `os_start`, `os_wait_while`/`os_wake`, sockets, `os_watcher`, and `OS_*` constants and errors); `#syscallN` lives only here |
 | `std/sys.rama` / `std/test_rt.rama` | Files, processes, sockets, and watchers with Rama types (`sys_close`, `sys_wait`, `sys_watcher`, `sys_watch`, `sys_watch_wait`, `SysEvent`, `OS_*` constants) and `rama test` runtime |
 | `apps/web/ui_shell.rama` | Shared OpenCode `oc-2`-inspired web UI shell (dark/light tokens, 0.5px micro-elevation, resizable left rail, 44px header, theme-adaptive `RAMA` wordmark, 6 layout proofs) |
@@ -203,13 +206,13 @@ Prefer universal `len(x)` / `.len()`, `let out: Vec<u8> = []` + `.append()` / `.
 | `s.starts_with(p)`, `s.ends_with(p)`, `s.contains(sub)`, `s.find(sub)`, `s.find_byte(ch)`, `s.eq_ci(o)`, `s.starts_with_ci(p)`, `s.ends_with_ci(p)`, `s.contains_ci(sub)`, `s.find_ci(sub)` | Exact and ASCII case-insensitive search and matching |
 | `hex_encode`/`hex_decode`, `pct_encode`/`pct_decode`, `base64_encode`/`base64_decode`, `base64url_encode`/`base64url_decode` | Codecs in `std/encoding.rama` (never duplicate local hex or percent encoders) |
 | `str_skip_quoted`, `str_find_unquoted`, `str_skip_ws`, `str_skip_ws_and_comments`, `str_match_word_at`, `str_read_ident`, `str_find_matching`, `str_escape_rama` | Lexer/DSL scanning helpers for extensions |
-| `read_file(p)`, `write_file(p, b)`, `file_exists(p)`, `file_size(p)`, `is_dir(p)`, `mkdir_all(p)`, `list_dir(p)`, `remove_file(p)` | File and directory operations |
+| `read_file(p)`, `write_file(p, b)`, `list_dir(p)`, `file_exists(p)`, `file_size(p)`, `is_dir(p)`, `mkdir_all(p)`, `remove_file(p)` | File and directory operations: `read_file`, `write_file`, and `list_dir` return `Vec<u8>`, `unit`, or `Vec<str>` or `FileError` (`task`, `path`, `code`, `message()`, `is_missing()`, `is_forbidden()`); handle with `?`, `else`, or `match` (`unhandled_error`) |
 | `exec_capture(bin, a1, a2, a3)`, `exec_capture_rc(...)` (text and exit code), `exec_status(...)`, `env_get(key)`, `getpid()` | Subprocess execution, environment lookup, process ID |
 
 ### Vector functions (`@simd fn`, Stage 1 compiler, AVX-512)
 
 ```rama
-@simd fn dot(a: ptr, b: ptr, n: i64) -> f64 {
+@simd trusted fn dot(a: ptr, b: ptr, n: i64) -> f64 {
     mut acc = f32x16.zero()
     for i in 0..n / 16 {
         acc = acc.add_mul(f32x16.load(a, i * 64), f32x16.load(b, i * 64))
@@ -320,7 +323,7 @@ Extensions live under `ext/<name>/<semver>/ext.rama` and are scoped to the impor
 
 ```rama
 use ext/atelier@0.1.0       // declarative vector graphics & Bezier path DSL (canvas, paper ->, palette, layer, path { M .. -- ~ -- cycle }, #hex@op%, deg, polar)
-use ext/flow@0.1.0          // zero-alloc CPS stream fusion, Clojure Reducers `par N [chunk C]` / `fold(..., combine=...)` / `monoid` / order-preserving `foldcat` / `remove` / short-circuiting `take`/`drop`/`take_while`, and event-sourced `depot -> state -> on -> derive -> replay` services
+use ext/flow@0.1.0          // zero-alloc CPS stream fusion (`Vec<i64>` parameters and results), Clojure Reducers `par N [chunk C]` / `fold(..., combine=...)` / `monoid` / order-preserving `foldcat` / `remove` / short-circuiting `take`/`drop`/`take_while`, and event-sourced `depot -> state -> on -> derive -> replay` services
 use ext/json@0.1.0 as json  // json! with Rama values, jq!, json.write(x), json.read<T>(text), json.parse(text); `impl json.Data for T` (no body) supports `T | Missing` (`null` or absent reads as `Missing`) and `@data` annotations (`Name`, `Names`, `Alias`, `OmitEmpty`, `Skip`, `Flatten`, `Convert`, `Strict`, `Tag`); values: v.get("name"), v.at(0), v.items(), v.text_or(""), v.int_or(0)
 use ext/xml@0.1.0           // quasi-quoted xml!, xml_str!, xml_query! with {expr} auto-escaping, {!raw}, {?cond => val}, fragments
 use ext/html@0.1.0          // checked, auto-escaped HTML: html! { <ul>{for x in xs { <li>{x}</li> }}</ul> }, html_into!(out) { .. }
@@ -406,7 +409,7 @@ Verify every new specification or extension with three checks:
 Follow these rules in every `.rama` file:
 
 1. Write `-1`, never `0 - 1`. Unary negation is built into both compilers.
-2. Use `==` and `!=` on `str` values (for example, `name == "app"`), never `str_eq(a, b)`. When reading strings from an untyped `ptr` vector, annotate `let s: str = vec_get(v, i)` or use a typed `-> str` helper so both sides type as `str`.
+2. Use `==` and `!=` on `str` values (for example, `name == "app"`), never `str_eq(a, b)`. Use typed lists such as `Vec<str>` and `v[i]` instead of `ptr` and `vec_get`.
 3. Use character literals (`'"'`, `'\n'`, `':'`, `'{'`, `'}'`) instead of raw ASCII integers.
 4. Do not call `#load8` outside `std/prelude.rama` or compiler internals. Use `s[i]` and `std/prelude.rama` string helpers.
 5. Reuse `std/prelude.rama` instead of reimplementing string search, trimming, splitting, or file helpers.
@@ -420,7 +423,7 @@ Follow these rules in every `.rama` file:
 
 `fn`, `struct`, `enum`, `impl`, `is_a`, `is_not_a`, `use`, `as`, `pub`, `let`, `mut`, `if`, `else`, `match`, `while`, `for`, `in`, `loop`, `return`, `break`, `continue`, `needs`, `requires`, `ensures`, `true`, `false`, `Eq`, `And`, `Or`, `Not`.
 
-Words such as `total`, `own`, `region`, `query`, `proof`, `rule`, `sym`, and `move` are keywords only where they mean something (`total fn`, `region { .. }`), and ordinary names elsewhere: `let total = 5`.
+Words such as `total`, `own`, `region`, `query`, `proof`, `rule`, `sym`, and `move` are keywords only where they mean something (`total fn`, `region { .. }`), and ordinary names elsewhere: `let total = 5`. Names starting with `__with_` belong to the compiler (`reserved_name`).
 
 ## Keeping the skill and editor grammars in sync
 

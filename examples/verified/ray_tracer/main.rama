@@ -977,7 +977,7 @@ rng_in: i64
 }
 
 /// Zero-allocation multi-threaded interleaved scanline worker (`ParPool`).
-fn render_rows_worker(r: ParRange) -> i64 {
+trusted fn render_rows_worker(r: ParRange) -> i64 {
     let ctx: RenderCtx = r.ctx
     let w = ctx.width
     let h = ctx.height
@@ -1095,7 +1095,7 @@ fn make_render_ctx(sc: SceneBvh, w: i64, h: i64, spp: i64, threads: i64) -> Rend
     }
 }
 
-fn pixel_checksum(pixels: Vec<u8>, n_bytes: i64) -> i64 {
+trusted fn pixel_checksum(pixels: Vec<u8>, n_bytes: i64) -> i64 {
     mut h = 1469598103934665603
     for i in 0..n_bytes {
         h = (h ^ bytes_get(pixels, i)) * 1099511628211
@@ -1107,8 +1107,8 @@ fn write_ppm_p6(path: str, w: i64, h: i64, pixels: Vec<u8>) {
     let out = bytes_new(32 + w * h * 3)
     bytes_push_str(out, f"P6\n{w} {h}\n255\n")
     bytes_push_bytes(out, pixels)
-    let rc = write_file(path, out)
-    assert(rc >= 0)
+    let done = write_file(path, out)
+    assert(done is_not_a FileError)
 }
 
 fn detect_ppm_arg(args: Vec<str>) -> str {
@@ -1122,7 +1122,7 @@ fn detect_ppm_arg(args: Vec<str>) -> str {
     return ""
 }
 
-fn main(args: Vec<str>) -> i64 {
+trusted fn main(args: Vec<str>) -> i64 {
     let ppm_path = detect_ppm_arg(args)
     let sc = build_cornell_scene()
     assert(sc.n_spheres == 24 && bvh_node_ok(0, sc.n_nodes))

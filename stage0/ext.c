@@ -620,8 +620,7 @@ bool ext_register_from_file(ExtRegistry *reg, const char *src_path, const char *
     if (has_check) {
         hlen += (size_t)snprintf(harness + hlen, hcap - hlen,
             "    if str_eq(cmd, \"--check\") && args.len() >= 2 {\n"
-            "        let b = read_file(args[1])\n"
-            "        if b == 0 { return 1 }\n"
+            "        let b = read_file(args[1]) else { return 1 }\n"
             "        print(ext_check(bytes_to_str(b)))\n"
             "        return 0\n"
             "    }\n");
@@ -629,8 +628,7 @@ bool ext_register_from_file(ExtRegistry *reg, const char *src_path, const char *
     if (has_dsl) {
         hlen += (size_t)snprintf(harness + hlen, hcap - hlen,
             "    if str_eq(cmd, \"--dsl\") && args.len() >= 3 {\n"
-            "        let b = read_file(args[2])\n"
-            "        if b == 0 { return 1 }\n"
+            "        let b = read_file(args[2]) else { return 1 }\n"
             "        print(ext_dsl(args[1], bytes_to_str(b)))\n"
             "        return 0\n"
             "    }\n");

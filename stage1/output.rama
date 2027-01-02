@@ -1,22 +1,14 @@
 //! Writes finished programs.
 
-const PROGRAM_IS_RUNNING = 26 // ETXTBSY
+use std/os/system
 
 /// Writes an executable file, also over a program that is running: that one keeps the old file until it ends.
-pub fn write_program(path: str, image: ptr) -> bool {
-    mut n = write_file_mode(path, image, 493)
-    if n == 0 - PROGRAM_IS_RUNNING {
-        remove_file(path)
-        n = write_file_mode(path, image, 493)
-    }
-    if n == bytes_len(image) { return true }
-    let why = match 0 - n {
-        2 => "the folder does not exist"
-        13 => "permission denied"
-        21 => "it is a folder"
-        30 => "the file system is read-only"
-        _ => if n < 0 { f"system error {0 - n}" } else { "the disk is full" }
-    }
-    eprintln(f"error: cannot write {path}: {why}")
+pub trusted fn write_program(path: str, image: ptr) -> bool {
+    let first = write_file_mode(path, image, 493)
+    if first is_not_a FileError { return true }
+    if first.code == OS_RUNNING { remove_file(path) }
+    let second = if first.code == OS_RUNNING { write_file_mode(path, image, 493) } else { first }
+    if second is_not_a FileError { return true }
+    eprintln(f"error: {second.message()}")
     return false
 }

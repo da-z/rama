@@ -40,7 +40,7 @@ fn lsp_send_msg(json_body: str) -> i64 {
 pub struct Room { at: ptr, size: i64, n: i64 }
 
 impl Room {
-    pub fn new() -> Room = Room { at: 0, size: 0, n: 0 }
+    pub trusted fn new() -> Room = Room { at: 0, size: 0, n: 0 }
 
     pub trusted fn need(self, bytes: i64) {
         if bytes < self.size && (self.size < 1 << 20 || bytes > self.size / 4) { return }
@@ -60,7 +60,7 @@ impl Room {
     pub trusted fn text(self) -> str { #store8(self.at, self.n, 0); return self.at }
 
     /// Holds only the text at `v` of a message.
-    fn fill(self, j: Json, v: i64) -> str {
+    trusted fn fill(self, j: Json, v: i64) -> str {
         self.need(j.end(v) - v + 1)
         self.n = 0
         j.read(v, self)
@@ -68,7 +68,7 @@ impl Room {
     }
 
     /// Holds only the value at `v` as it is written in a message.
-    fn copy(self, j: Json, v: i64) -> str {
+    trusted fn copy(self, j: Json, v: i64) -> str {
         self.n = 0
         let to = if v < 0 { v } else { j.end(v) }
         self.need(to - v + 1)
@@ -365,8 +365,7 @@ fn lsp_doc(st: LspState, j: Json, v: i64) -> Doc | Missing {
 // The text of a file, as the editor shows it when it is open
 fn lsp_text(docs: Vec<Doc>, path: str) -> str {
     for d in docs { let doc: Doc = d; if doc.path == path { return doc.text.text() } }
-    if !file_exists(path) { return "" }
-    let bytes: Vec<u8> = read_file(path)
+    let bytes = read_file(path) else { return "" }
     return bytes.to_str()
 }
 
@@ -448,7 +447,7 @@ struct LspSymTab {
     uris: ptr
 }
 
-fn lsp_symtab_new() -> LspSymTab {
+trusted fn lsp_symtab_new() -> LspSymTab {
     return LspSymTab {
         names: vec_new(), kinds: vec_new(), lines: vec_new(), cols: vec_new(),
         end_cols: vec_new(), sigs: vec_new(), docs: vec_new(), uris: vec_new()
@@ -653,11 +652,11 @@ struct LspTokList {
     mods: ptr
 }
 
-fn lsp_toklist_new() -> LspTokList {
+trusted fn lsp_toklist_new() -> LspTokList {
     return LspTokList { lines: vec_new(), cols: vec_new(), lens: vec_new(), types: vec_new(), mods: vec_new() }
 }
 
-fn lsp_tok_push(tl: LspTokList, ln: i64, col: i64, length: i64, ttype: i64, tmod: i64) -> i64 {
+trusted fn lsp_tok_push(tl: LspTokList, ln: i64, col: i64, length: i64, ttype: i64, tmod: i64) -> i64 {
     if length <= 0 || ln < 0 || col < 0 { return 0 }
     vec_push(tl.lines, ln); vec_push(tl.cols, col)
     vec_push(tl.lens, length); vec_push(tl.types, ttype); vec_push(tl.mods, tmod)
@@ -732,7 +731,7 @@ fn lsp_default_dsl_tokens(tl: LspTokList, body: str, base_ln: i64, base_col: i64
     return 0
 }
 
-fn lsp_apply_ext_hl(tl: LspTokList, hl_out: str, base_ln: i64, base_col: i64, max_ln: i64) -> i64 {
+trusted fn lsp_apply_ext_hl(tl: LspTokList, hl_out: str, base_ln: i64, base_col: i64, max_ln: i64) -> i64 {
     let lines = str_split_byte(hl_out, '\n')
     mut i = 0
     while i < vec_len(lines) {
@@ -895,7 +894,7 @@ trusted fn lsp_scan_semantic_tokens(path: str, text: str, syms: LspSymTab) -> Ls
     return tl
 }
 
-fn lsp_encode_semantic_tokens(tl: LspTokList, v: View) -> str {
+trusted fn lsp_encode_semantic_tokens(tl: LspTokList, v: View) -> str {
     let out = bytes_new(2048)
     bytes_push_str(out, "{\"data\":[")
     let n = vec_len(tl.lines)
@@ -920,7 +919,7 @@ fn lsp_encode_semantic_tokens(tl: LspTokList, v: View) -> str {
 
 // --- Live File-Scoped Diagnostics, Hover, Definition, Symbols, Formatting ---
 
-fn lsp_has_proof_items(ast: S1Ast, items: ptr) -> bool {
+trusted fn lsp_has_proof_items(ast: S1Ast, items: ptr) -> bool {
     mut i = 0
     while i < vec_len(items) {
         let nd = vec_get(items, i)
@@ -1080,13 +1079,13 @@ fn lsp_collect_module(docs: Vec<Doc>, path: str, text: str, uri: str, tab: LspSy
     }
 }
 
-fn lsp_build_full_symtab(docs: Vec<Doc>, uri: str, path: str, text: str) -> LspSymTab {
+trusted fn lsp_build_full_symtab(docs: Vec<Doc>, uri: str, path: str, text: str) -> LspSymTab {
     let tab = lsp_symtab_new()
     lsp_collect_module(docs, path, text, uri, tab, [])
     let pre = s1_find_prelude_path(path)
     if str_len(pre) > 0 {
         let pfb = read_file(pre)
-        if pfb != 0 { lsp_collect_symbols(bytes_to_str(pfb), lsp_path_to_uri(pre), tab) }
+        if pfb is_not_a FileError { lsp_collect_symbols(bytes_to_str(pfb), lsp_path_to_uri(pre), tab) }
     }
     return tab
 }
@@ -1270,7 +1269,7 @@ fn lsp_plain_head(head: str) -> str {
 }
 
 // The names in `tab` that the file at `own_uri` can use. It is "" for the names that a module offers after its prefix.
-fn lsp_global_names(tab: LspSymTab, own_uri: str) -> Vec<Found> {
+trusted fn lsp_global_names(tab: LspSymTab, own_uri: str) -> Vec<Found> {
     let out: Vec<Found> = []
     for i in 0..vec_len(tab.names) {
         let name: str = vec_get(tab.names, i)
@@ -1513,7 +1512,7 @@ fn lsp_use_paths(ask: Ask, typed: str, out: Vec<u8>) {
         }
         if k > 0 && !dir.starts_with("std/") && !dir.starts_with("ext/") { continue }
         let root: str = roots[k]
-        let names: Vec<str> = list_dir(s1_join_path(root, dir))
+        let names = list_dir(s1_join_path(root, dir)) else { continue }
         for name in names {
             let is_file = name.ends_with(".rama")
             if name.starts_with(".") || (!is_file && !is_dir(s1_join_path(root, f"{dir}{name}"))) { continue }
@@ -1553,13 +1552,13 @@ fn lsp_std_names(ask: Ask) -> Vec<Found> {
     let used = Map.new()
     for u in lsp_uses(ask.path, ask.v.c.s) { let e: LspUse = u; used.set_i64(e.path, 1) }
     let dir = f"{s1_rama_home()}/std"
-    for name in list_dir(dir) {
-        let file: str = name
+    let files = list_dir(dir) else { [] }
+    for file in files {
         if !file.ends_with(".rama") || file == "prelude.rama" || file == "float.rama" || file == "test_rt.rama" { continue }
         let path = f"{dir}/{file}"
         if used.has(path) { continue }
         let tab = lsp_symtab_new()
-        let bytes: Vec<u8> = read_file(path)
+        let bytes = read_file(path) else { continue }
         lsp_collect_symbols(bytes.to_str(), lsp_path_to_uri(path), tab)
         for x in lsp_global_names(tab, "") {
             let f: Found = x
@@ -1895,7 +1894,7 @@ fn lsp_conflict_in(ask: Ask, f: Found, uses: Vec<Use>, name: str, path: str) -> 
 }
 
 // The open files as they are after the change, and every other file that changes
-fn lsp_changed(ask: Ask, f: Found, uses: Vec<Use>, name: str) -> Vec<Doc> {
+trusted fn lsp_changed(ask: Ask, f: Found, uses: Vec<Use>, name: str) -> Vec<Doc> {
     let out: Vec<Doc> = []
     mut i = 0
     while i < uses.len() {
@@ -1962,7 +1961,7 @@ fn lsp_line_at(ask: Ask, path: str, code: Checked, line: i64) -> str {
 }
 
 // The first mistake in checked code, with its place, or ""
-fn lsp_mistake(ask: Ask, path: str, code: Checked) -> str {
+trusted fn lsp_mistake(ask: Ask, path: str, code: Checked) -> str {
     let (ast, wrong) = (code.ast, code.ast.here.wrong)
     if ast.had_err == 0 { return "" }
     if wrong.len() == 0 { return lsp_line_of(ask, path, 0) }
@@ -2079,7 +2078,7 @@ fn lsp_actions(ask: Ask, uri: str, j: Json, list: i64) -> str {
 
 // --- The file as a whole ---
 
-fn lsp_symbols(ask: Ask) -> str {
+trusted fn lsp_symbols(ask: Ask) -> str {
     let (v, tab) = (ask.v, lsp_symtab_new())
     lsp_collect_symbols(v.c.s, "", tab)
     let out = Vec<u8>.with_cap(512)
@@ -2097,7 +2096,7 @@ fn lsp_symbols(ask: Ask) -> str {
     return f"[{out.to_str()}]"
 }
 
-fn lsp_formatting(ask: Ask) -> str {
+trusted fn lsp_formatting(ask: Ask) -> str {
     let text = ask.v.c.s
     let tb = str_to_bytes(text)
     let formatted = bytes_to_str(s1_format_source(bytes_ptr(tb), bytes_len(tb)))
@@ -2289,7 +2288,7 @@ trusted fn lsp_wait_for_message(st: LspState) {
 }
 
 // Puts the changes of the editor into the text of a file.
-fn lsp_change(st: LspState, doc: Doc, j: Json, changes: i64) {
+trusted fn lsp_change(st: LspState, doc: Doc, j: Json, changes: i64) {
     mut x = j.first(changes)
     while x >= 0 {
         let range = j.get(x, "range")
@@ -2325,13 +2324,13 @@ trusted fn lsp_new_state() -> LspState {
     }
 }
 
-fn lsp_initialize(st: LspState, id: str, j: Json, params: i64) {
+trusted fn lsp_initialize(st: LspState, id: str, j: Json, params: i64) {
     for e in j.items(j.get(j.get(j.get(params, "capabilities"), "general"), "positionEncodings")) { if j.str(e) == "utf-8" { st.is_wide = false } }
     let columns = if st.is_wide { "utf-16" } else { "utf-8" }
     lsp_say(st, id, 0, f"{{\"capabilities\":{{\"positionEncoding\":\"{columns}\",{ABILITIES}}},\"serverInfo\":{{\"name\":\"rama-lsp\",\"version\":\"{RAMA_VERSION}\"}}}}")
 }
 
-fn lsp_close(st: LspState, doc: Doc) {
+trusted fn lsp_close(st: LspState, doc: Doc) {
     lsp_stop_check(st, doc)
     lsp_send(st, f"{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{lsp_json_esc(doc.uri)}\",\"diagnostics\":[]}}}}")
     doc.text.close()
@@ -2360,7 +2359,7 @@ fn lsp_note(st: LspState, method: str, j: Json, params: i64) {
     lsp_start_check(st, doc)
 }
 
-pub fn s1_cmd_lsp() -> i64 {
+pub trusted fn s1_cmd_lsp() -> i64 {
     let st = lsp_new_state()
     let line = Json { s: buffer(1024), n: 0 }
     let (room, j) = (Room.new(), Json { s: "", n: 0 })

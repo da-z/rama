@@ -26,7 +26,7 @@ fn rotl32(x: i64, s: i64) -> i64 {
 }
 
 // Computes 20-byte SHA-1 digest of Vec<u8> `msg` into a newly allocated 20-byte buffer.
-trusted fn sha1_raw(msg: ptr) -> ptr {
+trusted fn sha1_raw(msg: Vec<u8>) -> Vec<u8> {
     let msg_len = bytes_len(msg)
     let src = bytes_ptr(msg)
     let bit_len = msg_len * 8
@@ -132,7 +132,7 @@ fn hex_char(n: i64) -> i64 {
     return 97 + (n - 10)
 }
 
-trusted fn raw20_to_hex(raw: ptr) -> str {
+trusted fn raw20_to_hex(raw: Vec<u8>) -> str {
     let s = alloc(41)
     mut i = 0
     while i < 20 {
@@ -145,7 +145,7 @@ trusted fn raw20_to_hex(raw: ptr) -> str {
     return s
 }
 
-trusted fn hex_to_raw20(hex: str) -> ptr {
+trusted fn hex_to_raw20(hex: str) -> Vec<u8> {
     let out = alloc(20)
     mut i = 0
     while i < 20 {
@@ -175,7 +175,7 @@ trusted fn adler32(data: ptr, n: i64) -> i64 {
     return ((s2 & 65535) << 16) | (s1 & 65535)
 }
 
-trusted fn zlib_compress(in_b: ptr) -> ptr {
+trusted fn zlib_compress(in_b: Vec<u8>) -> Vec<u8> {
     let n = bytes_len(in_b)
     let p = bytes_ptr(in_b)
     let out = bytes_new(n + 64)
@@ -216,15 +216,15 @@ trusted fn zlib_compress(in_b: ptr) -> ptr {
     return out
 }
 
-trusted fn zlib_decompress(in_b: ptr) -> ptr {
+trusted fn zlib_decompress(in_b: Vec<u8>) -> Vec<u8> {
     let n = bytes_len(in_b)
-    if n < 6 { return 0 }
+    if n < 6 { return [] }
     let p = bytes_ptr(in_b)
     let cmf = load8(p, 0)
     let flg = load8(p, 1)
-    if (cmf & 15) != 8 { return 0 } // must be DEFLATE (CM=8)
-    if (flg & 32) != 0 { return 0 } // preset dictionary (FDICT) not supported
-    if ((cmf * 256 + flg) % 31) != 0 { return 0 }
+    if (cmf & 15) != 8 { return [] } // must be DEFLATE (CM=8)
+    if (flg & 32) != 0 { return [] } // preset dictionary (FDICT) not supported
+    if ((cmf * 256 + flg) % 31) != 0 { return [] }
     let out = bytes_new(n)
     mut pos = 2
     mut saw_final = 0
@@ -234,13 +234,13 @@ trusted fn zlib_decompress(in_b: ptr) -> ptr {
         pos += 1
         let bfinal = hdr & 1
         let btype = (hdr >> 1) & 3
-        if btype != 0 { return 0 } // stored blocks only
-        if pos + 4 > n - 4 { return 0 }
+        if btype != 0 { return [] } // stored blocks only
+        if pos + 4 > n - 4 { return [] }
         let ln = load8(p, pos) | (load8(p, pos + 1) << 8)
         let nlen = load8(p, pos + 2) | (load8(p, pos + 3) << 8)
-        if nlen != (ln ^ 65535) { return 0 }
+        if nlen != (ln ^ 65535) { return [] }
         pos += 4
-        if pos + ln > n - 4 { return 0 }
+        if pos + ln > n - 4 { return [] }
         mut j = 0
         while j < ln {
             bytes_push(out, load8(p, pos))
@@ -249,10 +249,10 @@ trusted fn zlib_decompress(in_b: ptr) -> ptr {
         }
         if bfinal != 0 { saw_final = 1; break }
     }
-    if saw_final == 0 || pos != n - 4 { return 0 }
+    if saw_final == 0 || pos != n - 4 { return [] }
     let exp_ad = read_be32(p, n - 4)
     let got_ad = adler32(bytes_ptr(out), bytes_len(out))
-    if exp_ad != got_ad { return 0 }
+    if exp_ad != got_ad { return [] }
     return out
 }
 
@@ -260,7 +260,7 @@ trusted fn zlib_decompress(in_b: ptr) -> ptr {
 // 3. Git Loose Object Store (.git/objects/XX/YYYY...)
 // -----------------------------------------------------------------------------
 
-fn git_frame(kind_s: str, payload: ptr) -> ptr {
+fn git_frame(kind_s: str, payload: Vec<u8>) -> Vec<u8> {
     let sz = bytes_len(payload)
     let b = bytes_new(sz + 32)
     bytes_push_str(b, kind_s)
@@ -271,7 +271,7 @@ fn git_frame(kind_s: str, payload: ptr) -> ptr {
     return b
 }
 
-fn git_write_object(kind_s: str, payload: ptr, do_write: i64) -> str {
+fn git_write_object(kind_s: str, payload: Vec<u8>, do_write: i64) -> str {
     let framed = git_frame(kind_s, payload)
     let raw = sha1_raw(framed)
     let hex = raw20_to_hex(raw)
@@ -281,20 +281,20 @@ fn git_write_object(kind_s: str, payload: ptr, do_write: i64) -> str {
         if !file_exists(path) {
             mkdir_all(dir)
             let z = zlib_compress(framed)
-            write_file(path, z)
+            git_save(path, z)
         }
     }
     return hex
 }
 
-fn git_read_object_raw(hex: str) -> ptr {
+/// The bytes of an object, or none when it is not there or broken
+fn git_read_object_raw(hex: str) -> Vec<u8> {
     let path = str_concat3(".git/objects/", str_slice(hex, 0, 2), str_concat("/", str_slice(hex, 2, 38)))
-    let z = read_file(path)
-    if z == 0 { return 0 }
+    let z = read_file(path) else { return [] }
     return zlib_decompress(z)
 }
 
-trusted fn git_obj_header_nul(framed: ptr) -> i64 {
+trusted fn git_obj_header_nul(framed: Vec<u8>) -> i64 {
     let n = bytes_len(framed)
     let p = bytes_ptr(framed)
     mut i = 0
@@ -305,14 +305,14 @@ trusted fn git_obj_header_nul(framed: ptr) -> i64 {
     return 0 - 1
 }
 
-trusted fn git_obj_type(framed: ptr) -> str {
+trusted fn git_obj_type(framed: Vec<u8>) -> str {
     let p = bytes_ptr(framed)
     mut i = 0
     while i < bytes_len(framed) && load8(p, i) != 32 { i += 1 }
     return str_slice(p, 0, i)
 }
 
-trusted fn git_obj_payload(framed: ptr) -> ptr {
+trusted fn git_obj_payload(framed: Vec<u8>) -> Vec<u8> {
     let nul = git_obj_header_nul(framed)
     if nul < 0 { return bytes_new(0) }
     let n = bytes_len(framed)
@@ -334,8 +334,7 @@ trusted fn trim_nl(s: str) -> str {
 }
 
 fn git_head_ref() -> str {
-    let b = read_file(".git/HEAD")
-    if b == 0 { return "refs/heads/main" }
+    let b = read_file(".git/HEAD") else { return "refs/heads/main" }
     let s = trim_nl(bytes_to_str(b))
     if str_starts_with(s, "ref: ") { return str_slice(s, 5, str_len(s) - 5) }
     return ""
@@ -343,10 +342,9 @@ fn git_head_ref() -> str {
 
 // Returns the commit of a name such as `refs/heads/main`, or "". Git keeps it in a file of its own, or in `packed-refs`.
 fn git_read_ref(name: str) -> str {
-    let own: Vec<u8> = read_file(f".git/{name}")
-    if own != 0 { return trim_nl(own.to_str()) }
-    let packed: Vec<u8> = read_file(".git/packed-refs")
-    if packed == 0 { return "" }
+    let own = read_file(f".git/{name}")
+    if own is_not_a FileError { return trim_nl(own.to_str()) }
+    let packed = read_file(".git/packed-refs") else { return "" }
     for line in packed.to_str().split('\n') {
         if line.len() > 41 && line[41..] == name { return line[..40] }
     }
@@ -369,11 +367,21 @@ trusted fn is_link(path: str) -> bool {
 fn git_resolve_head() -> str {
     let rf = git_head_ref()
     if str_len(rf) == 0 {
-        let b = read_file(".git/HEAD")
-        if b == 0 { return "" }
+        let b = read_file(".git/HEAD") else { return "" }
         return trim_nl(bytes_to_str(b))
     }
     return git_read_ref(rf)
+}
+
+// Ends the program: what follows would rely on the file.
+trusted fn git_stop(e: FileError) {
+    eprintln(f"fatal: {e.message()}")
+    os_exit(128)
+}
+
+fn git_save(path: str, bytes: Vec<u8>) {
+    let done = write_file(path, bytes)
+    if done is_a FileError { git_stop(done) }
 }
 
 trusted fn git_update_head(sha_hex: str) -> i64 {
@@ -385,7 +393,8 @@ trusted fn git_update_head(sha_hex: str) -> i64 {
     while i < str_len(path) { if load8(path, i) == 47 { last = i }; i += 1 }
     if last > 0 { mkdir_all(str_slice(path, 0, last)) }
     let b = str_to_bytes(str_concat(sha_hex, "\n"))
-    return write_file(path, b)
+    git_save(path, b)
+    return 0
 }
 
 // -----------------------------------------------------------------------------
@@ -407,7 +416,7 @@ struct IdxEntry {
     gid: i64
 }
 
-fn push_be32(b: ptr, v: i64) -> i64 {
+fn push_be32(b: Vec<u8>, v: i64) -> i64 {
     bytes_push(b, (v >> 24) & 255)
     bytes_push(b, (v >> 16) & 255)
     bytes_push(b, (v >> 8) & 255)
@@ -442,10 +451,10 @@ trusted fn stat_entry(path: str, sha_hex: str) -> IdxEntry {
     }
 }
 
-trusted fn git_read_index() -> ptr {
-    let entries = vec_new()
-    let b = read_file(".git/index")
-    if b == 0 || bytes_len(b) < 32 { return entries }
+trusted fn git_read_index() -> Vec<IdxEntry> {
+    let entries: Vec<IdxEntry> = []
+    let b = read_file(".git/index") else { return entries }
+    if b.len() < 32 { return entries }
     let total_len = bytes_len(b)
     let body_end = total_len - 20
     let p = bytes_ptr(b)
@@ -496,27 +505,27 @@ trusted fn git_read_index() -> ptr {
     return entries
 }
 
-fn sort_index_entries(entries: ptr) -> i64 {
-    let n = vec_len(entries)
+fn sort_index_entries(entries: Vec<IdxEntry>) -> i64 {
+    let n = entries.len()
     mut i = 1
     while i < n {
-        let key: IdxEntry = vec_get(entries, i)
+        let key: IdxEntry = entries[i]
         mut j = i - 1
         while j >= 0 {
-            let cur: IdxEntry = vec_get(entries, j)
+            let cur: IdxEntry = entries[j]
             if str_cmp(cur.path, key.path) <= 0 { break }
-            vec_set(entries, j + 1, cur)
+            entries[j + 1] = cur
             j -= 1
         }
-        vec_set(entries, j + 1, key)
+        entries[j + 1] = key
         i += 1
     }
     return 0
 }
 
-trusted fn git_write_index(entries: ptr) -> i64 {
+trusted fn git_write_index(entries: Vec<IdxEntry>) -> i64 {
     sort_index_entries(entries)
-    let n = vec_len(entries)
+    let n = entries.len()
     let b = bytes_new(n * 96 + 64)
     // Header: "DIRC", version=2, count=n
     bytes_push_str(b, "DIRC")
@@ -524,7 +533,7 @@ trusted fn git_write_index(entries: ptr) -> i64 {
     push_be32(b, n)
     mut i = 0
     while i < n {
-        let e: IdxEntry = vec_get(entries, i)
+        let e: IdxEntry = entries[i]
         let start_off = bytes_len(b)
         push_be32(b, e.ctime_s)
         push_be32(b, e.ctime_ns)
@@ -553,7 +562,8 @@ trusted fn git_write_index(entries: ptr) -> i64 {
     let csum = sha1_raw(b)
     mut c = 0
     while c < 20 { bytes_push(b, load8(csum, c)); c += 1 }
-    return write_file(".git/index", b)
+    git_save(".git/index", b)
+    return 0
 }
 
 fn index_remove(entries: Vec<IdxEntry>, path: str) -> bool {
@@ -566,12 +576,12 @@ fn index_remove(entries: Vec<IdxEntry>, path: str) -> bool {
     return false
 }
 
-fn index_upsert(entries: ptr, e: IdxEntry) -> i64 {
+fn index_upsert(entries: Vec<IdxEntry>, e: IdxEntry) -> i64 {
     mut i = 0
-    while i < vec_len(entries) {
-        let cur: IdxEntry = vec_get(entries, i)
+    while i < entries.len() {
+        let cur: IdxEntry = entries[i]
         if str_eq(cur.path, e.path) {
-            vec_set(entries, i, e)
+            entries[i] = e
             return 0
         }
         i += 1
@@ -598,19 +608,19 @@ fn git_tree_cmp(a: TreeItem, b: TreeItem) -> i64 {
     return str_cmp(na, nb)
 }
 
-fn sort_tree_items(items: ptr) -> i64 {
-    let n = vec_len(items)
+fn sort_tree_items(items: Vec<TreeItem>) -> i64 {
+    let n = items.len()
     mut i = 1
     while i < n {
-        let key: TreeItem = vec_get(items, i)
+        let key: TreeItem = items[i]
         mut j = i - 1
         while j >= 0 {
-            let cur: TreeItem = vec_get(items, j)
+            let cur: TreeItem = items[j]
             if git_tree_cmp(cur, key) <= 0 { break }
-            vec_set(items, j + 1, cur)
+            items[j + 1] = cur
             j -= 1
         }
-        vec_set(items, j + 1, key)
+        items[j + 1] = key
         i += 1
     }
     return 0
@@ -625,14 +635,14 @@ trusted fn find_slash(s: str) -> i64 {
     return 0 - 1
 }
 
-trusted fn build_tree_prefix(entries: ptr, prefix: str) -> str {
-    let items = vec_new()
-    let subdirs = vec_new()
+trusted fn build_tree_prefix(entries: Vec<IdxEntry>, prefix: str) -> str {
+    let items: Vec<TreeItem> = []
+    let subdirs: Vec<str> = []
     let plen = str_len(prefix)
 
     mut i = 0
-    while i < vec_len(entries) {
-        let e: IdxEntry = vec_get(entries, i)
+    while i < entries.len() {
+        let e: IdxEntry = entries[i]
         if plen == 0 || str_starts_with(e.path, prefix) {
             let rest = str_slice(e.path, plen, str_len(e.path) - plen)
             let sl = find_slash(rest)
@@ -643,8 +653,8 @@ trusted fn build_tree_prefix(entries: ptr, prefix: str) -> str {
                 let dname = str_slice(rest, 0, sl)
                 mut dup = 0
                 mut k = 0
-                while k < vec_len(subdirs) {
-                    if str_eq(vec_get(subdirs, k), dname) { dup = 1; break }
+                while k < subdirs.len() {
+                    if str_eq(subdirs[k], dname) { dup = 1; break }
                     k += 1
                 }
                 if dup == 0 { vec_push(subdirs, dname) }
@@ -654,8 +664,8 @@ trusted fn build_tree_prefix(entries: ptr, prefix: str) -> str {
     }
 
     mut d = 0
-    while d < vec_len(subdirs) {
-        let dname = vec_get(subdirs, d)
+    while d < subdirs.len() {
+        let dname = subdirs[d]
         let sub_pre = str_concat3(prefix, dname, "/")
         let sub_sha = build_tree_prefix(entries, sub_pre)
         vec_push(items, TreeItem { name: dname, mode_str: "40000", sha_hex: sub_sha, is_dir: 1 })
@@ -665,8 +675,8 @@ trusted fn build_tree_prefix(entries: ptr, prefix: str) -> str {
     sort_tree_items(items)
     let body = bytes_new(256)
     mut k = 0
-    while k < vec_len(items) {
-        let it: TreeItem = vec_get(items, k)
+    while k < items.len() {
+        let it: TreeItem = items[k]
         bytes_push_str(body, it.mode_str)
         bytes_push(body, 32)
         bytes_push_str(body, it.name)
@@ -726,11 +736,11 @@ trusted fn path_parent_dir(p: str) -> str {
     return str_slice(p, 0, last)
 }
 
-fn collect_files(dir: str, out: ptr) -> i64 {
-    let names = list_dir(dir)
+fn collect_files(dir: str, out: Vec<str>) -> i64 {
+    let names = list_dir(dir) else { return 0 }
     mut i = 0
     while i < vec_len(names) {
-        let nm = vec_get(names, i)
+        let nm = names[i]
         if !should_ignore_name(nm) {
             let full = if str_eq(dir, ".") { nm } else { str_concat3(dir, "/", nm) }
             if is_dir(full) {
@@ -752,9 +762,9 @@ fn collect_files(dir: str, out: ptr) -> i64 {
 fn cmd_init() -> i64 {
     mkdir_all(".git/objects")
     mkdir_all(".git/refs/heads")
-    write_file(".git/HEAD", str_to_bytes("ref: refs/heads/main\n"))
+    git_save(".git/HEAD", str_to_bytes("ref: refs/heads/main\n"))
     let cfg = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n"
-    write_file(".git/config", str_to_bytes(cfg))
+    git_save(".git/config", str_to_bytes(cfg))
     println("Initialized empty Git repository in .git/ (via rama-git)")
     return 0
 }
@@ -769,8 +779,7 @@ fn cmd_hash_object(args: Vec<str>) -> i64 {
         else { path = a }
         i += 1
     }
-    let fb = read_file(path)
-    if fb == 0 { eprintln("fatal: cannot read file"); return 1 }
+    let fb = read_file(path) else { eprintln("fatal: cannot read file"); return 1 }
     println(git_write_object("blob", fb, do_w))
     return 0
 }
@@ -780,7 +789,7 @@ trusted fn cmd_cat_file(args: Vec<str>) -> i64 {
     let flag = args[1]
     let sha = args[2]
     let framed = git_read_object_raw(sha)
-    if framed == 0 { eprintln("fatal: object not found"); return 1 }
+    if framed.len() == 0 { eprintln("fatal: object not found"); return 1 }
     if str_eq(flag, "-t") {
         println(git_obj_type(framed))
         return 0
@@ -818,7 +827,7 @@ trusted fn cmd_cat_file(args: Vec<str>) -> i64 {
 fn cmd_add(args: Vec<str>) -> i64 {
     if args.len() < 2 { eprintln("usage: rama-git add <path|.>"); return 2 }
     let entries = git_read_index()
-    let files = vec_new()
+    let files: Vec<str> = []
     mut i = 1
     while i < args.len() {
         let target = args[i]
@@ -838,11 +847,11 @@ fn cmd_add(args: Vec<str>) -> i64 {
         i += 1
     }
     mut f = 0
-    while f < vec_len(files) {
-        let pth = normalize_repo_path(vec_get(files, f))
+    while f < files.len() {
+        let pth = normalize_repo_path(files[f])
         if str_len(pth) > 0 {
             let fb = read_file(pth)
-            if fb != 0 {
+            if fb is_not_a FileError {
                 let sha = git_write_object("blob", fb, 1)
                 index_upsert(entries, stat_entry(pth, sha))
             }
@@ -856,7 +865,7 @@ fn cmd_add(args: Vec<str>) -> i64 {
 trusted fn cmd_rm(args: Vec<str>) -> i64 {
     if args.len() < 2 { eprintln("usage: rama-git rm [--cached] <path...>"); return 2 }
     let entries = git_read_index()
-    let drop_paths = vec_new()
+    let drop_paths: Vec<str> = []
     mut cached = false
     mut i = 1
     while i < args.len() {
@@ -869,14 +878,14 @@ trusted fn cmd_rm(args: Vec<str>) -> i64 {
         }
         i += 1
     }
-    let kept = vec_new()
+    let kept: Vec<IdxEntry> = []
     mut ei = 0
-    while ei < vec_len(entries) {
-        let e: IdxEntry = vec_get(entries, ei)
+    while ei < entries.len() {
+        let e: IdxEntry = entries[ei]
         mut drop = false
         mut di = 0
-        while di < vec_len(drop_paths) {
-            if str_eq(e.path, vec_get(drop_paths, di)) { drop = true; break }
+        while di < drop_paths.len() {
+            if str_eq(e.path, drop_paths[di]) { drop = true; break }
             di += 1
         }
         if !drop { vec_push(kept, e) }
@@ -895,8 +904,7 @@ fn cmd_write_tree() -> i64 {
 }
 
 trusted fn git_read_config_author() -> str {
-    let cb = read_file(".git/config")
-    if cb == 0 { return "Rama Developer <dev@rama-lang.invalid>" }
+    let cb = read_file(".git/config") else { return "Rama Developer <dev@rama-lang.invalid>" }
     let s = bytes_to_str(cb)
     let n = str_len(s)
     mut uname = ""
@@ -935,11 +943,11 @@ fn cmd_commit(args: Vec<str>) -> i64 {
         i += 1
     }
     let entries = git_read_index()
-    if vec_len(entries) == 0 { eprintln("nothing staged to commit"); return 1 }
+    if entries.len() == 0 { eprintln("nothing staged to commit"); return 1 }
     let tree_sha = build_tree_prefix(entries, "")
     let parent = git_resolve_head()
-    let last = if parent.len() == 40 { git_read_object_raw(parent) } else { 0 }
-    if last != 0 && commit_field(bytes_to_str(git_obj_payload(last)), "tree ") == tree_sha {
+    let last = if parent.len() == 40 { git_read_object_raw(parent) } else { [] }
+    if last.len() > 0 && commit_field(bytes_to_str(git_obj_payload(last)), "tree ") == tree_sha {
         eprintln("nothing staged to commit")
         return 1
     }
@@ -993,7 +1001,7 @@ fn cmd_log() -> i64 {
     if str_len(cur) != 40 { println("No commits yet."); return 0 }
     while str_len(cur) == 40 {
         let fr = git_read_object_raw(cur)
-        if fr == 0 { break }
+        if fr.len() == 0 { break }
         let body = bytes_to_str(git_obj_payload(fr))
         print("commit "); println(cur)
         print("Author: "); println(commit_field(body, "author "))
@@ -1004,9 +1012,9 @@ fn cmd_log() -> i64 {
     return 0
 }
 
-trusted fn collect_tree_blobs(tree_sha: str, prefix: str, out_paths: ptr, out_shas: ptr) -> i64 {
+trusted fn collect_tree_blobs(tree_sha: str, prefix: str, out_paths: Vec<str>, out_shas: Vec<str>) -> i64 {
     let fr = git_read_object_raw(tree_sha)
-    if fr == 0 { return 0 }
+    if fr.len() == 0 { return 0 }
     let pay = git_obj_payload(fr)
     let p = bytes_ptr(pay)
     let n = bytes_len(pay)
@@ -1039,30 +1047,30 @@ trusted fn collect_tree_blobs(tree_sha: str, prefix: str, out_paths: ptr, out_sh
 fn cmd_status() -> i64 {
     print("On branch "); println(git_head_ref())
     let entries = git_read_index()
-    let files = vec_new()
+    let files: Vec<str> = []
     collect_files(".", files)
 
     // Compare index against HEAD tree for staged changes
-    let head_paths = vec_new()
-    let head_shas = vec_new()
+    let head_paths: Vec<str> = []
+    let head_shas: Vec<str> = []
     let head_sha = git_resolve_head()
     if str_len(head_sha) == 40 {
         let cfr = git_read_object_raw(head_sha)
-        if cfr != 0 {
+        if cfr.len() > 0 {
             let tsha = commit_field(bytes_to_str(git_obj_payload(cfr)), "tree ")
             if str_len(tsha) == 40 { collect_tree_blobs(tsha, "", head_paths, head_shas) }
         }
     }
     mut staged = 0
     mut ei = 0
-    while ei < vec_len(entries) {
-        let e: IdxEntry = vec_get(entries, ei)
+    while ei < entries.len() {
+        let e: IdxEntry = entries[ei]
         mut hfound = 0
         mut hi = 0
-        while hi < vec_len(head_paths) {
-            if str_eq(vec_get(head_paths, hi), e.path) {
+        while hi < head_paths.len() {
+            if str_eq(head_paths[hi], e.path) {
                 hfound = 1
-                if !str_eq(vec_get(head_shas, hi), e.sha_hex) {
+                if !str_eq(head_shas[hi], e.sha_hex) {
                     print("  staged:    "); println(e.path)
                     staged += 1
                 }
@@ -1077,12 +1085,12 @@ fn cmd_status() -> i64 {
         ei += 1
     }
     mut hi2 = 0
-    while hi2 < vec_len(head_paths) {
-        let hp = vec_get(head_paths, hi2)
+    while hi2 < head_paths.len() {
+        let hp = head_paths[hi2]
         mut in_idx = 0
         mut ei2 = 0
-        while ei2 < vec_len(entries) {
-            let e: IdxEntry = vec_get(entries, ei2)
+        while ei2 < entries.len() {
+            let e: IdxEntry = entries[ei2]
             if str_eq(e.path, hp) { in_idx = 1; break }
             ei2 += 1
         }
@@ -1098,10 +1106,10 @@ fn cmd_status() -> i64 {
     mut deleted = 0
     mut untracked = 0
     mut ej = 0
-    while ej < vec_len(entries) {
-        let e: IdxEntry = vec_get(entries, ej)
+    while ej < entries.len() {
+        let e: IdxEntry = entries[ej]
         let fb = read_file(e.path)
-        if fb == 0 {
+        if fb is_a FileError {
             print("  deleted:   "); println(e.path)
             deleted += 1
         } else {
@@ -1116,12 +1124,12 @@ fn cmd_status() -> i64 {
 
     // Check working-tree files for untracked files
     mut i = 0
-    while i < vec_len(files) {
-        let pth = vec_get(files, i)
+    while i < files.len() {
+        let pth = files[i]
         mut found = 0
         mut j = 0
-        while j < vec_len(entries) {
-            let e: IdxEntry = vec_get(entries, j)
+        while j < entries.len() {
+            let e: IdxEntry = entries[j]
             if str_eq(e.path, pth) { found = 1; break }
             j += 1
         }
@@ -1133,7 +1141,7 @@ fn cmd_status() -> i64 {
     }
     if staged == 0 && modified == 0 && deleted == 0 && untracked == 0 {
         print("nothing to commit, working tree clean (")
-        print(int_to_str(vec_len(entries)))
+        print(int_to_str(entries.len()))
         println(" tracked files)")
     }
     return 0
@@ -1155,15 +1163,15 @@ trusted fn print_prefixed_lines(prefix: str, text: str) -> i64 {
 fn cmd_diff() -> i64 {
     let entries = git_read_index()
     mut i = 0
-    while i < vec_len(entries) {
-        let e: IdxEntry = vec_get(entries, i)
+    while i < entries.len() {
+        let e: IdxEntry = entries[i]
         let fb = read_file(e.path)
-        if fb != 0 {
+        if fb is_not_a FileError {
             let cur_sha = git_write_object("blob", fb, 0)
             if !str_eq(cur_sha, e.sha_hex) {
                 print("diff --git a/"); print(e.path); print(" b/"); println(e.path)
                 let old_fr = git_read_object_raw(e.sha_hex)
-                if old_fr != 0 {
+                if old_fr.len() > 0 {
                     print("--- a/"); println(e.path)
                     print("+++ b/"); println(e.path)
                     let old_s = bytes_to_str(git_obj_payload(old_fr))
@@ -1180,9 +1188,9 @@ fn cmd_diff() -> i64 {
 
 fn branch_names() -> Vec<str> {
     let names: Vec<str> = []
-    for name in list_dir(".git/refs/heads") { names.push(name) }
-    let packed: Vec<u8> = read_file(".git/packed-refs")
-    if packed == 0 { return names }
+    let own = list_dir(".git/refs/heads") else { [] }
+    for name in own { names.push(name) }
+    let packed = read_file(".git/packed-refs") else { return names }
     for line in packed.to_str().split('\n') {
         if line.len() < 53 || !line[41..].starts_with("refs/heads/") { continue }
         let name = line[52..]
@@ -1203,7 +1211,7 @@ fn cmd_branch(args: Vec<str>) -> i64 {
         let rpath = str_concat(".git/refs/heads/", bname)
         let pdir = path_parent_dir(rpath)
         if str_len(pdir) > 0 { mkdir_all(pdir) }
-        write_file(rpath, str_to_bytes(str_concat(head, "\n")))
+        git_save(rpath, str_to_bytes(str_concat(head, "\n")))
         return 0
     }
     let cur_ref = git_head_ref()
@@ -1225,9 +1233,9 @@ trusted fn safe_tree_entry_name(nm: str) -> bool {
     return true
 }
 
-trusted fn restore_tree(tree_sha: str, prefix: str, out_entries: ptr) -> i64 {
+trusted fn restore_tree(tree_sha: str, prefix: str, out_entries: Vec<IdxEntry>) -> i64 {
     let fr = git_read_object_raw(tree_sha)
-    if fr == 0 { return 0 }
+    if fr.len() == 0 { return 0 }
     let pay = git_obj_payload(fr)
     let p = bytes_ptr(pay)
     let n = bytes_len(pay)
@@ -1256,10 +1264,11 @@ trusted fn restore_tree(tree_sha: str, prefix: str, out_entries: ptr) -> i64 {
             restore_tree(hex, full, out_entries)
         } else {
             let bfr = git_read_object_raw(hex)
-            if bfr != 0 {
+            if bfr.len() > 0 {
                 let bp = git_obj_payload(bfr)
                 let fmode = if str_eq(mode_s, "100755") { 493 } else { 420 }
-                write_file_mode(full, bp, fmode)
+                let done = write_file_mode(full, bp, fmode)
+                if done is_a FileError { git_stop(done) }
                 vec_push(out_entries, stat_entry(full, hex))
             }
         }
@@ -1273,19 +1282,19 @@ trusted fn cmd_checkout(args: Vec<str>) -> i64 {
     let csha = git_read_ref(f"refs/heads/{bname}")
     if csha.len() != 40 { eprintln("fatal: branch not found"); return 1 }
     let cfr = git_read_object_raw(csha)
-    if cfr == 0 { eprintln("fatal: commit not found"); return 1 }
+    if cfr.len() == 0 { eprintln("fatal: commit not found"); return 1 }
     let tree_sha = commit_field(bytes_to_str(git_obj_payload(cfr)), "tree ")
     let old_entries = git_read_index()
-    let entries = vec_new()
+    let entries: Vec<IdxEntry> = []
     if restore_tree(tree_sha, "", entries) == 0 { return 1 }
     // Remove previously tracked files that are absent in the target branch tree
     mut oi = 0
-    while oi < vec_len(old_entries) {
-        let oe: IdxEntry = vec_get(old_entries, oi)
+    while oi < old_entries.len() {
+        let oe: IdxEntry = old_entries[oi]
         mut keep = 0
         mut ni = 0
-        while ni < vec_len(entries) {
-            let ne: IdxEntry = vec_get(entries, ni)
+        while ni < entries.len() {
+            let ne: IdxEntry = entries[ni]
             if str_eq(ne.path, oe.path) { keep = 1; break }
             ni += 1
         }
@@ -1293,7 +1302,7 @@ trusted fn cmd_checkout(args: Vec<str>) -> i64 {
         oi += 1
     }
     git_write_index(entries)
-    write_file(".git/HEAD", str_to_bytes(str_concat3("ref: refs/heads/", bname, "\n")))
+    git_save(".git/HEAD", str_to_bytes(str_concat3("ref: refs/heads/", bname, "\n")))
     print("Switched to branch '"); print(bname); println("'")
     return 0
 }

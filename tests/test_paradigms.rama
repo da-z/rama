@@ -60,9 +60,9 @@ fn read_time() -> i64 needs { Clock } {
 // 4. Data Stacks & checkfree BCE
 @noheap
 @checkfree
-fn sum_stack(xs: ptr) -> i64 {
+fn sum_stack(xs: Vec<i64>) -> i64 {
     mut acc = 0
-    for i in 0..stack_vec_len(xs) {
+    for i in 0..xs.len() {
         acc += xs[i]
     }
     return acc
@@ -109,7 +109,7 @@ trusted fn main() -> i64 {
     let r14 = query reach(1, 4)
     let r41 = query reach(4, 1)
     let r1cnt = query reach(1, ?x) // 2, 3, 4, 5 => 4 reachable nodes
-    if r14 != 1 || r41 != 0 || r1cnt != 4 { println("FAIL datalog"); return 2 }
+    if !r14 || r41 || r1cnt != 4 { println("FAIL datalog"); return 2 }
 
     // Test 3: protos + static provide
     let rect = Rect { w: 7, h: 6 }
@@ -124,10 +124,7 @@ trusted fn main() -> i64 {
     let m0 = ds_mark()
     mut ssum = 0
     region scratch {
-        let sv = stack_vec_new(16)
-        stack_vec_push(sv, 10)
-        stack_vec_push(sv, 20)
-        stack_vec_push(sv, 30)
+        let sv = [10, 20, 30]
         ssum = sum_stack(sv)
     }
     let m1 = ds_mark()

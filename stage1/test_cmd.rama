@@ -13,7 +13,7 @@ use stage1/projects
 use stage1/proof
 use stage1/sema
 
-fn s1_append_parsed_str(ast: S1Ast, items: ptr, src: str) -> i64 {
+trusted fn s1_append_parsed_str(ast: S1Ast, items: ptr, src: str) -> i64 {
     let b = str_to_bytes(src)
     let toks = s1_lex(bytes_ptr(b), bytes_len(b), ast.pool)
     s1_lex_ok(ast, toks)
@@ -22,7 +22,7 @@ fn s1_append_parsed_str(ast: S1Ast, items: ptr, src: str) -> i64 {
     return if ast.had_err == 0 { 1 } else { 0 }
 }
 
-fn s1_test_emit_fprobe(sb: ptr, idx: i64, fnm: str, ptys: ptr) -> i64 {
+trusted fn s1_test_emit_fprobe(sb: ptr, idx: i64, fnm: str, ptys: ptr) -> i64 {
     let np = vec_len(ptys)
     bytes_push_str(sb, f"trusted fn __rama_fprobe_{idx}(")
     mut p = 0
@@ -45,7 +45,7 @@ fn s1_test_emit_fprobe(sb: ptr, idx: i64, fnm: str, ptys: ptr) -> i64 {
     return 0
 }
 
-fn s1_test_emit_unit_block(sb: ptr, fnm: str) -> i64 {
+trusted fn s1_test_emit_unit_block(sb: ptr, fnm: str) -> i64 {
     bytes_push_str(sb, "            let pid = os_copy()\n            if pid == 0 {\n")
     bytes_push_str(sb, f"                __rama_test_reset_mocks()\n                {fnm}()\n                os_exit(0)\n            }}\n")
     bytes_push_str(sb, "            let ws = __rama_test_wait_status(pid)\n            if ws == 0 {\n                passed += 1\n")
@@ -58,7 +58,7 @@ fn s1_test_emit_unit_block(sb: ptr, fnm: str) -> i64 {
     return 0
 }
 
-fn s1_test_emit_shrink_param(sb: ptr, idx: i64, p: i64, pt: i64, np: i64) -> i64 {
+trusted fn s1_test_emit_shrink_param(sb: ptr, idx: i64, p: i64, pt: i64, np: i64) -> i64 {
     if pt == 0 {
         bytes_push_str(sb, f"                if s{p} != 0 && __rama_fprobe_{idx}(")
         mut q = 0
@@ -178,14 +178,13 @@ fn is_imported(ast: S1Ast, nd: i64) -> bool {
     return false
 }
 
-fn s1_elaborate_tests(ast: S1Ast, items: ptr, input_path: str, flt: str, seed: i64, fruns: i64, is_json: i64, is_list: i64) -> i64 {
+trusted fn s1_elaborate_tests(ast: S1Ast, items: ptr, input_path: str, flt: str, seed: i64, fruns: i64, is_json: i64, is_list: i64) -> i64 {
     let rt_path = s1_find_std("std/test_rt.rama", ast.filename, path_dirname(ast.filename))
     if str_len(rt_path) == 0 {
         s1_err(ast, 1, "missing_test_rt", "cannot find std/test_rt.rama")
         return 0
     }
-    let rfb = read_file(rt_path)
-    if rfb == 0 {
+    let rfb = read_file(rt_path) else {
         s1_err(ast, 1, "missing_test_rt", "cannot read std/test_rt.rama")
         return 0
     }
@@ -458,8 +457,8 @@ pub trusted fn s1_cmd_test(args: Vec<str>) -> i64 {
     }
     mut any_fail = 0
     for file in files_in(path) {
-        let text: Vec<u8> = read_file(file)
-        if #same(text, 0) || !s1_src_has_top_test(text.to_str()) { continue }
+        let text = read_file(file) else { continue }
+        if !s1_src_has_top_test(text.to_str()) { continue }
         if is_json == 0 && is_list == 0 { println(f"=== {file} ===") }
         if s1_run_single_test_file(file, flt, seed, fruns, is_json, is_list, opt_lvl, strict, show_stats) != 0 { any_fail = 1 }
     }

@@ -131,6 +131,7 @@ struct S1Pool {
     kw_kinds: ptr,
     kw_limit: i64,
     has_floats: bool, // some code uses `f64`
+    types: Vec<i64>, // what the checker knows about the type with this name; see `s1_type_facts`
     classes: Vec<i64> // what the checker knows about the function with this name; see `s1_name_class`
 }
 
@@ -178,6 +179,7 @@ pub trusted fn s1_pool_new() -> S1Pool {
         kw_kinds: kwk,
         kw_limit: 0,
         has_floats: false,
+        types: [],
         classes: []
     }
     // Sym 0 is ""
@@ -283,15 +285,15 @@ pub trusted fn s1_intern_raw(p: S1Pool, s: ptr, n: i64) -> i64 {
     return id
 }
 
-pub fn s1_intern(p: S1Pool, s: str) -> i64 {
+pub trusted fn s1_intern(p: S1Pool, s: str) -> i64 {
     return s1_intern_raw(p, s, str_len(s))
 }
 
-pub fn s1_sym_str(p: S1Pool, id: i64) -> str {
+pub trusted fn s1_sym_str(p: S1Pool, id: i64) -> str {
     return vec_get(p.strs, id)
 }
 
-pub fn s1_sym_len(p: S1Pool, id: i64) -> i64 {
+pub trusted fn s1_sym_len(p: S1Pool, id: i64) -> i64 {
     return vec_get(p.lens, id)
 }
 
@@ -347,7 +349,7 @@ pub trusted fn dsl_brace_pos(s: ptr, n: i64, start: i64) -> i64 {
     return if j < n && load8(s, j) == '{' { j } else { -1 }
 }
 
-fn s1_push_tok(t: S1Toks, k: i64, ln: i64, iv: i64, sm: i64) -> i64 {
+trusted fn s1_push_tok(t: S1Toks, k: i64, ln: i64, iv: i64, sm: i64) -> i64 {
     vec_push(t.kind, k)
     vec_push(t.line, ln)
     vec_push(t.ival, iv)
@@ -356,7 +358,7 @@ fn s1_push_tok(t: S1Toks, k: i64, ln: i64, iv: i64, sm: i64) -> i64 {
     return 0
 }
 
-fn s1_dedent_multiline(sb: Vec<u8>, lstarts: Vec, had_leading_nl: i64, t: S1Toks, start_ln: i64) -> Vec<u8> {
+trusted fn s1_dedent_multiline(sb: Vec<u8>, lstarts: Vec, had_leading_nl: i64, t: S1Toks, start_ln: i64) -> Vec<u8> {
     let lcount = lstarts.len()
     if lcount == 0 || had_leading_nl == 0 { return sb }
     let blen = sb.len()
@@ -572,7 +574,7 @@ k == TK_PROTO || k == TK_PROVIDE || k == TK_REFL || k == TK_SYM || k == TK_TRANS
 k == TK_OMEGA || k == TK_DECIDE || k == TK_ABSURD || k == TK_SORRY || k == TK_DEFER
 
 // Is the word at `i` used as a keyword? `in_proof` says whether it stands between `proof` and the end of its block.
-fn s1_is_keyword_here(t: S1Toks, i: i64, in_proof: bool) -> bool {
+trusted fn s1_is_keyword_here(t: S1Toks, i: i64, in_proof: bool) -> bool {
     let kinds: Vec<i64> = t.kind
     let lines: Vec<i64> = t.line
     let k = kinds[i]
@@ -602,7 +604,7 @@ fn s1_is_keyword_here(t: S1Toks, i: i64, in_proof: bool) -> bool {
 }
 
 // The end of the proof that starts at `start`: behind its block, or at the next declaration
-fn s1_proof_end(t: S1Toks, start: i64) -> i64 {
+trusted fn s1_proof_end(t: S1Toks, start: i64) -> i64 {
     let kinds: Vec<i64> = t.kind
     mut depth = 0
     for i in start + 1..kinds.len() {
@@ -615,7 +617,7 @@ fn s1_proof_end(t: S1Toks, start: i64) -> i64 {
 }
 
 // `soft` holds the place and the name of every word that may be a keyword.
-fn s1_find_soft_names(t: S1Toks, soft: Vec<(i64, i64)>) {
+trusted fn s1_find_soft_names(t: S1Toks, soft: Vec<(i64, i64)>) {
     mut end = 0
     for word in soft {
         let (i, name) = word

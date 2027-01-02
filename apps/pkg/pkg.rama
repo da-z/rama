@@ -48,18 +48,19 @@ pub fn pkg_sha256_hex(data: Vec<u8>) -> str {
 
 pub fn pkg_pack(name: str, ver: str, src_path: str, store_dir: str) -> str {
     let raw = read_file(src_path)
+    if raw is_a FileError { return raw.message() }
     let sz = bytes_len(raw)
     assert(sz > 0)
     let digest = pkg_sha256_hex(raw)
     let blob_path = f"{store_dir}/{digest}.rama"
-    write_file(blob_path, raw)
+    let done = write_file(blob_path, raw)
+    if done is_a FileError { return done.message() }
     return f"{name}@{ver} sha256:{digest} {sz}"
 }
 
 pub fn pkg_verify(digest: str, store_dir: str) -> bool {
     let blob_path = f"{store_dir}/{digest}.rama"
-    if !file_exists(blob_path) { return false }
-    let raw = read_file(blob_path)
+    let raw = read_file(blob_path) else { return false }
     let got = pkg_sha256_hex(raw)
     let hm = if str_eq(got, digest) { 1 } else { 0 }
     return pkg_digest_ok(hm, bytes_len(raw))
@@ -70,12 +71,13 @@ trusted fn pkg_self_test() -> i64 {
     let sdir = f"{base}/rama_pkg_test_{clock_ns() & 65535}"
     os_make_folder(sdir, 493)
     pkg_pack("linalg", "0.52.0", "std/linalg.rama", sdir)
-    let dig = pkg_sha256_hex(read_file("std/linalg.rama"))
+    let source = read_file("std/linalg.rama") else { return 1 }
+    let dig = pkg_sha256_hex(source)
     assert_eq(str_len(dig), 64)
     assert(pkg_verify(dig, sdir))
     // Tamper test: overwrite stored blob -> verify MUST reject!
     let blob_path = f"{sdir}/{dig}.rama"
-    write_file(blob_path, str_to_bytes("// tampered"))
+    write_file(blob_path, str_to_bytes("// tampered")) else { return 1 }
     assert(!pkg_verify(dig, sdir))
     println(f"PKG_OK|{str_slice(dig, 0, 16)}|tamper_rejected")
     return 0

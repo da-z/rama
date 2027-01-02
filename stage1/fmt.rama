@@ -13,7 +13,7 @@ fn s1_fmt_is_id(c: i64) -> bool {
     return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
 }
 
-fn s1_fmt_indent(out: ptr, lvl: i64) -> i64 {
+trusted fn s1_fmt_indent(out: ptr, lvl: i64) -> i64 {
     mut k = 0
     while k < lvl * 4 {
         bytes_push(out, 32)
@@ -293,7 +293,7 @@ fn s1_fmt_strip_inferred_type(s: str, impl_ty: str, in_impl_body: bool) -> str {
 
 // Shortens `Point { x: x }` to `Point { x }` in one line of code. `literals` says for every open brace whether it
 // belongs to a struct literal, which can span several lines.
-fn s1_fmt_short_fields(s: str, literals: Vec<bool>) -> str {
+trusted fn s1_fmt_short_fields(s: str, literals: Vec<bool>) -> str {
     let n = s.len()
     let out = Vec<u8>.with_cap(n)
     mut from = 0 // the text before this position is in `out`
@@ -621,7 +621,7 @@ trusted fn s1_fmt_bytes_eq(a: ptr, b: ptr) -> bool {
     return true
 }
 
-pub fn s1_check_formatted(path: str, src_bytes: ptr) -> bool {
+pub trusted fn s1_check_formatted(path: str, src_bytes: ptr) -> bool {
     let formatted = s1_format_source(bytes_ptr(src_bytes), bytes_len(src_bytes))
     if !s1_fmt_bytes_eq(src_bytes, formatted) {
         eprint(path)
@@ -635,7 +635,7 @@ pub trusted fn s1_fmt_file(path: str, check_only: i64, unfmt_cnt: ptr) -> i64 {
     let pl = str_len(path)
     if pl <= 5 || !str_eq(str_slice(path, pl - 5, 5), ".rama") { return 0 }
     let fb = read_file(path)
-    if fb == 0 { return 0 }
+    if fb is_a FileError { eprintln(f"error: {fb.message()}"); return 1 }
     let formatted = s1_format_source(bytes_ptr(fb), bytes_len(fb))
     if !s1_fmt_bytes_eq(fb, formatted) {
         if check_only != 0 {
@@ -643,7 +643,8 @@ pub trusted fn s1_fmt_file(path: str, check_only: i64, unfmt_cnt: ptr) -> i64 {
             eprintln(path)
             store64(unfmt_cnt, 0, load64(unfmt_cnt, 0) + 1)
         } else {
-            write_file(path, formatted)
+            let done = write_file(path, formatted)
+            if done is_a FileError { eprintln(f"error: {done.message()}"); return 1 }
             print("formatted: ")
             println(path)
         }

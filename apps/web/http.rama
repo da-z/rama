@@ -33,8 +33,8 @@ pub struct HttpReq {
     version: str,
     body: str,
     body_bytes: Vec<u8>,
-    hdr_keys: Vec,
-    hdr_vals: Vec,
+    hdr_keys: Vec<str>,
+    hdr_vals: Vec<str>,
     content_len: i64,
     keep_alive: bool,
     total_consumed: i64,
@@ -49,9 +49,9 @@ fn http_empty_req(st: i64) -> HttpReq {
         raw_query: "",
         version: "",
         body: "",
-        body_bytes: 0,
-        hdr_keys: vec_new(),
-        hdr_vals: vec_new(),
+        body_bytes: [],
+        hdr_keys: [],
+        hdr_vals: [],
         content_len: 0,
         keep_alive: false,
         total_consumed: 0,
@@ -141,7 +141,7 @@ fn http_parse_cl(val: str, max_body: i64) -> i64 {
 /// Parses an HTTP/1.x request directly from `Vec<u8>` with full RFC 9112 smuggling protection.
 /// Rejects NUL bytes in headers immediately while preserving arbitrary binary bodies of `Content-Length`.
 pub fn parse_http_bytes(buf: Vec<u8>, max_body: i64) -> HttpReq {
-    if buf == 0 { return http_empty_req(PARSE_ERR) }
+    if buf.len() == 0 { return http_empty_req(PARSE_ERR) }
     let raw_len = buf.len()
     let hdr_end = find_hdr_end_bytes(buf, MAX_HEADER_BYTES + 4)
     if hdr_end == -2 { return http_empty_req(PARSE_ERR) }
@@ -167,8 +167,8 @@ pub fn parse_http_bytes(buf: Vec<u8>, max_body: i64) -> HttpReq {
     let path = if qpos >= 0 { target[..qpos] } else { target }
     let raw_query = if qpos >= 0 { target[qpos + 1..] } else { "" }
 
-    let keys: Vec = []
-    let vals: Vec = []
+    let keys: Vec<str> = []
+    let vals: Vec<str> = []
     mut pos = rl_end + 2
     mut cl_cnt = 0
     mut has_te = 0
@@ -335,7 +335,7 @@ fn http_parse_i64_def(s: str, def: i64) -> i64 {
     return if neg != 0 { 0 - acc } else { acc }
 }
 
-fn http_match_pattern(path: str, pat: str, out_k: ptr, out_v: ptr) -> bool {
+fn http_match_pattern(path: str, pat: str, out_k: Vec<str>, out_v: Vec<str>) -> bool {
     let pn = path.len()
     let tn = pat.len()
     mut pi = 0
@@ -379,14 +379,14 @@ fn http_method_bit(m: str) -> i64 {
 fn http_allow_header(mask: i64) -> str {
     let full = mask | (1 << M_OPTIONS)
     let out = bytes_new(64)
-    let names = vec_new()
+    let names: Vec<str> = []
     vec_push(names, "GET"); vec_push(names, "POST"); vec_push(names, "PUT")
     vec_push(names, "DELETE"); vec_push(names, "PATCH"); vec_push(names, "HEAD"); vec_push(names, "OPTIONS")
     mut first = true
     for i in 0..7 {
         if (full & (1 << i)) != 0 {
             if !first { bytes_push_str(out, ", ") }
-            let nm: str = vec_get(names, i)
+            let nm = names[i]
             bytes_push_str(out, nm)
             first = false
         }
@@ -448,14 +448,14 @@ fn hex_size(n: i64) -> str {
 pub struct Cx {
     req: HttpReq,
     prefix: str,
-    scope_stack: Vec,
-    param_keys: Vec,
-    param_vals: Vec,
+    scope_stack: Vec<str>,
+    param_keys: Vec<str>,
+    param_vals: Vec<str>,
     res_status: i64,
     res_ctype: str,
     res_body: Vec<u8>,
-    res_hdr_k: Vec,
-    res_hdr_v: Vec,
+    res_hdr_k: Vec<str>,
+    res_hdr_v: Vec<str>,
     handled: bool,
     path_matched: bool,
     allow_mask: i64,
@@ -471,14 +471,14 @@ impl Cx {
         return Cx {
             req,
             prefix: "",
-            scope_stack: vec_new(),
-            param_keys: vec_new(),
-            param_vals: vec_new(),
+            scope_stack: [],
+            param_keys: [],
+            param_vals: [],
             res_status: 200,
             res_ctype: "text/plain; charset=utf-8",
             res_body: bytes_new(64),
-            res_hdr_k: vec_new(),
-            res_hdr_v: vec_new(),
+            res_hdr_k: [],
+            res_hdr_v: [],
             handled: false,
             path_matched: false,
             allow_mask: 0,
@@ -493,7 +493,7 @@ impl Cx {
     pub fn method(self) -> str = self.req.method
     pub fn path(self) -> str = self.req.path
     pub fn body(self) -> str = self.req.body
-    pub fn body_bytes(self) -> ptr = self.req.body_bytes
+    pub fn body_bytes(self) -> Vec<u8> = self.req.body_bytes
 
     /// Scopes subsequent route matches under `pre` (supports nesting via `end_scope()`).
     pub fn scope(self, pre: str) -> bool {
@@ -525,8 +525,8 @@ impl Cx {
     pub fn route(self, meth: str, pat: str) -> bool {
         if self.handled { return false }
         let full_pat = if !self.prefix.is_empty() { str_concat(self.prefix, pat) } else { pat }
-        let tk = vec_new()
-        let tv = vec_new()
+        let tk: Vec<str> = []
+        let tv: Vec<str> = []
         if !http_match_pattern(self.req.path, full_pat, tk, tv) { return false }
         self.path_matched = true
         self.allow_mask = self.allow_mask | http_method_bit(meth)
@@ -642,7 +642,7 @@ impl Cx {
         return self
     }
 
-    pub fn send_bytes(self, ctype: str, b: ptr) -> Cx {
+    pub fn send_bytes(self, ctype: str, b: Vec<u8>) -> Cx {
         self.res_ctype = if header_value_safe(ctype) && !ctype.is_empty() { ctype } else { "application/octet-stream" }
         self.res_body = b
         self.handled = true
@@ -672,7 +672,7 @@ impl Cx {
 
     pub fn send_static(self, root_dir: str, rel: str, max_bytes: i64) -> Cx {
         let data = read_static(root_dir, rel, max_bytes)
-        if data == 0 { return self.not_found() }
+        if data is_a NotServed { return self.not_found() }
         return self.send_bytes(mime_type(rel), data)
     }
 
@@ -822,7 +822,7 @@ impl Cx {
     /// Serializes the response into an RFC 9112 HTTP/1.1 wire buffer (`Vec<u8>`).
     pub fn to_http_bytes(self) -> Vec<u8> {
         let no_body = self.res_status == 204 || self.res_status == 304 || (self.res_status >= 100 && self.res_status < 200)
-        let blen = if !no_body && self.res_body != 0 { self.res_body.len() } else { 0 }
+        let blen = if !no_body { self.res_body.len() } else { 0 }
         let out = Vec<u8>.with_cap(blen + 256)
         let reason = reason_phrase(self.res_status)
         let code = self.res_status

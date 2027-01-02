@@ -8,6 +8,7 @@ import os
 import plistlib
 import random
 import re
+import resource
 import select
 import shutil
 import socket
@@ -353,10 +354,10 @@ rule rev(z, x) :- p(y, x), q(z, y)
 fn main() -> i64 {
     let a = query rev(30, 10)
     let b = query rev(10, 30)
-    print_int(a * 10 + b)
+    println(f"{a} {b}")
     return 0
 }
-""", expect_out="10", compiler=comp)
+""", expect_out="true false", compiler=comp)
 
     # Negative sema/lex/extension break-gates
     check_negative("checkfree_requires_true_no_bypass",
@@ -649,7 +650,7 @@ def run_str_ops_and_match_tests(s1_bin, td):
             "struct Box { label: str }\n"
             "enum Mode { Fast, Safe, Debug }\n"
             "fn mk_label() -> str { return \"hi\" }\n"
-            "fn nothing() -> ptr = 0\n"
+            "trusted fn nothing() -> ptr = 0\n"
             "fn mode_code(m: Mode) -> i64 {\n"
             "    return match m {\n"
             "        Fast | Safe => 1\n"
@@ -673,11 +674,11 @@ def run_str_ops_and_match_tests(s1_bin, td):
             "        _ => 99\n"
             "    }\n"
             "}\n"
-            "fn bump_ret(cnt: ptr, s: str) -> str {\n"
-            "    vec_set(cnt, 0, vec_get(cnt, 0) + 1)\n"
+            "fn bump_ret(cnt: Vec<i64>, s: str) -> str {\n"
+            "    cnt[0] += 1\n"
             "    return s\n"
             "}\n"
-            "fn main(args: Vec<str>) -> i64 {\n"
+            "trusted fn main(args: Vec<str>) -> i64 {\n"
             "    let a = args[0]\n"
             '    if !(a == "--gpu-ipc") { return 1 }\n'
             '    if a != "--gpu-ipc" { return 2 }\n'
@@ -719,14 +720,13 @@ def run_str_ops_and_match_tests(s1_bin, td):
             "    if mode_code(Fast) != 1 { return 35 }\n"
             "    if mode_code(Safe) != 1 { return 36 }\n"
             "    if mode_code(Debug) != 2 { return 37 }\n"
-            "    let cnt = vec_new()\n"
-            "    vec_push(cnt, 0)\n"
+            "    let cnt = [0]\n"
             '    let mv = match bump_ret(cnt, "hit") {\n'
             '        "miss" | "nope" => 0\n'
             '        "hit" => 7\n'
             "        _ => 1\n"
             "    }\n"
-            "    if mv != 7 || vec_get(cnt, 0) != 1 { return 38 }\n"
+            "    if mv != 7 || cnt[0] != 1 { return 38 }\n"
             "    let w1 = match 9 {\n"
             "        _ | 1 => 5\n"
             "        _ => 0\n"
@@ -933,14 +933,14 @@ trusted fn work(n: i64) -> Vec<i64> {
 fn main() {
     // One thread after another: each reuses the memory of the one before
     mut s = 0
-    for i in 0..80000 {
-        let r: Vec<i64> = Task.spawn(work, 10).join()
+    for _ in 0..80000 {
+        let r = Task.spawn(work, 10).join()
         s += r.len()
     }
     // Results stay valid while later threads run
     let kept: Vec<Vec<i64>> = []
-    for i in 0..50 {
-        let t: Vec<Task> = []
+    for _ in 0..50 {
+        let t: Vec<Task<Vec<i64>>> = []
         for k in 0..20 { t.push(Task.spawn(work, 100 + k)) }
         for k in 0..20 { kept.push(t[k].join()) }
     }
@@ -1584,6 +1584,7 @@ def run_cleanup_and_try_tests(s1_bin, td):
     leave = """struct File { name: str }
 impl File { fn close(self) { println(f"close {self.name}") } }
 fn open(name: str) -> File = File { name }
+enum Result { Ok(i64), Err(str) }
 fn parse(s: str) -> Result { if s.len() == 0 { return Err("empty") }
     return Ok(1) }
 fn normal() { with open("a") as f { println(f"use {f.name}") } }
@@ -1648,7 +1649,7 @@ fn main() { for i in 0..2 { match b(i) { Fine(s) => println(s), Broken(s) => pri
         (tries, "bad disk\ngood 4 4\n"),
     ]
     bad = [
-        ("fn b() -> Result { return Ok(a(1)?.len()) }", "try_mismatch", "`?` would return `A`, but this function returns `Result`"),
+        ("enum Result { Ok(i64), Err(str) } fn b() -> Result { return Ok(a(1)?.len()) }", "try_mismatch", "`?` would return `A`, but this function returns `Result`"),
         ("fn b() { println(a(1)?) }", "try_mismatch", "`?` would return `A`, but this function has no result"),
         ("fn b() -> C { c()?; return No }", "try_type", "needs one value in the first variant of `C`, and `Yes` has 0"),
         ("fn b(s: S) -> A { s?; return Fine(\"x\") }", "try_type", "needs an enum such as `Result`, not `S`"),
@@ -1789,8 +1790,8 @@ fn area(s: Shape) -> i64 = match s { _ => 1 }
     r = run([b, "run", "--allow-unformatted", path], cwd=RAMA_DIR)
     got = [l.split("wrong_type.rama:", 1)[-1] for l in (r.stdout + r.stderr).strip().split("\n") if "warning[" not in l]
     assert r.returncode != 0 and got == want, f"{b}: {got}"
-    good = """fn first(xs: Vec<str>) -> str = vec_get(xs, 0)
-fn main() {
+    good = """fn first(xs: Vec<str>) -> str = xs[0]
+trusted fn main() {
     let xs = ["a", "b"]
     let bare: Vec = []
     bare.push("c")
@@ -1819,9 +1820,9 @@ fn main() {
     println(f"{p == q} {p.c == q.c} {[1, 2] == [1, 2]} {[1.5] == [1.5]}")
     let (ab, ac) = (["a", "b"], ["a", "c"])
     println(f"{ab == ac} {ab == ab} {ac != ab}")
-    let l = Node { v: 1, next: Node { v: 2, next: 0 } }
-    let m = Node { v: 1, next: Node { v: 2, next: 0 } }
-    println(f"{l == m} {l.next == l} {l.next.next == 0} {l != 0}")
+    let l = Node { v: 1, next: Node { v: 2, next: End } }
+    let m = Node { v: 1, next: Node { v: 2, next: End } }
+    println(f"{l == m} {l.next == l} {l.next is_a End} {l != m}")
     println(f"{Fork(Leaf, 1.5, Leaf) == Fork(Leaf, 1.5, Leaf)} {Fork(Leaf, 1.5, Leaf) == Fork(Leaf, 2.5, Leaf)}")
     let n1 = Named("a")
     let n2 = Named(f"a")
@@ -1831,7 +1832,8 @@ fn main() {
     assert(p.c != Green, "colors")
 }
 
-struct Node { v: i64, next: Node }
+struct End
+struct Node { v: i64, next: Node | End }
 enum Tree { Leaf, Fork(Tree, f64, Tree) }
 """
     bad = """enum C { Red, Green }
@@ -1851,11 +1853,7 @@ fn main() {
     println(f"{n}")
     let (ma, mb) = ({"a": "b"}, {"a": "b"})
     println(f"{ma == mb}")
-    let v: Vec = []
-    let w: Vec = []
-    println(f"{v == w} {Bag { tags: v } == Bag { tags: w }}")
 }
-struct Bag { tags: Vec }
 """
     want = [
         '6: error[type_mismatch]: cannot compare `C` with `S`',
@@ -1873,15 +1871,13 @@ struct Bag { tags: Vec }
         '13: error[type_mismatch]: cannot compare `str` with `i64`',
         '14: error[type_mismatch]: each item of the list is `i64`, not `str`',
         '17: error[type_mismatch]: this `Map` cannot be compared as a whole: compare its keys and values',
-        '20: error[type_mismatch]: this `Vec` does not say what it holds: write `Vec<str>` or the like',
-        '20: error[type_mismatch]: this `Vec` does not say what it holds: write `Vec<str>` or the like',
     ]
     path = os.path.join(td, "equality.rama")
     b = s1_bin
     with open(path, "w") as f: f.write(good)
     for opt in ("-O0", "-O2"):
         r = run([b, "run", opt, "--allow-unformatted", path], cwd=RAMA_DIR)
-        assert r.returncode == 0 and r.stdout == 'true false false\ntrue false true\ntrue true true true\nfalse true true\ntrue false true true\ntrue false\ntrue true false\n', f"{b} {opt}: {r.stdout}{r.stderr}"
+        assert r.returncode == 0 and r.stdout == 'true false false\ntrue false true\ntrue true true true\nfalse true true\ntrue false false false\ntrue false\ntrue true false\n', f"{b} {opt}: {r.stdout}{r.stderr}"
     with open(path, "w") as f: f.write(bad)
     r = run([b, "check", "--allow-unformatted", path], cwd=RAMA_DIR)
     got = [l.split("equality.rama:", 1)[-1] for l in (r.stdout + r.stderr).strip().split("\n") if "warning[" not in l]
@@ -2102,7 +2098,7 @@ fn main() {
         '11: error[try_type]: `?` returns errors, and no type in `str | Gone` has `impl Error`',
         '12: error[missing_return]: this function can end without a `return` of `str | IoError`',
         '13: error[duplicate_type]: `str` is in `str | str` twice',
-        '14: error[unknown_type]: `IoEror` is not a type',
+        '14: error[unknown_type]: there is no type `IoEror` here',
         '15: error[type_mismatch]: the result is `str | IoError`, not `str | IoError | BadText`',
         '17: error[type_mismatch]: the result is `str | IoError`, and this `return` has no value',
         '19: error[non_exhaustive_match]: this `match` has no arm for `BadText`',
@@ -2482,19 +2478,17 @@ fn main() {
         ("fn main() {\n    defer { println(\"x\") }\n}", "2: error[no_defer]: `defer` does not exist: a type with `fn close(self)` closes itself in `with open(path) as f { .. }`"),
     ]
     lock = """use std/sync
-struct Counter { mutex: Mutex, n: i64 }
-fn add(c: Counter) -> i64 {
-    for i in 0..200000 { with c.mutex.lock() { if i % 2 == 0 { continue }
-        c.n += 1 } }
-    return 0
+fn add(count: Mutex<i64>) {
+    for i in 0..200000 { with count.lock() as held { if i % 2 == 0 { continue }
+        held.value += 1 } }
 }
 fn main() {
-    let c = Counter { mutex: Mutex.new(), n: 0 }
-    let a = Task.spawn(add, c)
-    let b = Task.spawn(add, c)
+    let count = Mutex.new(0)
+    let a = Task.spawn(add, count)
+    let b = Task.spawn(add, count)
     a.join()
     b.join()
-    println(f"{c.n}")
+    println(f"{count.get()}")
 }
 """
     b = s1_bin
@@ -2724,7 +2718,7 @@ test "generic methods and lists" {
 }
 
 fn main(args: Vec<str>) {
-    let text: Vec<u8> = read_file(args[0])
+    let text = read_file(args[0]) else { return }
     let out = Vec<u8>.with_cap(1000000)
     for line in text.to_str().split('\n') {
         if line.len() == 0 { continue }
@@ -2741,7 +2735,7 @@ DATA_MISTAKES = [
     ("struct Owner { a: i64 }\nstruct Hut { o: Owner }\nimpl json.Data for Hut\nfn main() { }", "missing_impl", "`Owner` has none"),
     ("proto Q { fn q(self) -> i64 }\nstruct Hut { a: i64 }\nimpl Q for Hut\nfn main() { }", "missing_body", "only those of `Data`"),
     ("impl json.Data for Hot\nfn main() { }", "missing_body", "neither a struct nor an enum"),
-    ("struct S { a: i64 }\nimpl<T> S { fn f(self) { } }\nfn main() { }", "generic_impl", "can only be for `Vec<T>`"),
+    ("struct S { a: i64 }\nimpl<T> S { fn f(self) { } }\nfn main() { }", "generic_impl", "is for a type with `<T>`, such as `Vec<T>`"),
     ("fn main() { println(json.write(json! { a: 1 })) }", "", ""),
     ("fn main() { println(json.write(json! { \"a\": \"b\"# })) }", "", ""),
     ("fn main() { let d = json! { \"a\": 1 }; println(json.write(jq!(d) { .a[ })) }", "dsl", "jq!"),
@@ -3306,7 +3300,7 @@ long unused(void) { return missing_function(1); }
 
 extern "libunits.so" { fn unit(x: f64) -> f64 }
 
-fn main() {
+trusted fn main() {
     println(f"{apply(0, 5)} {apply(1, 5)} {count()} {name_of(1)} {known()}")
     println(f"{area(2.0) == 14.0} {unit(3.0) == 1.5}")
 }
@@ -3317,7 +3311,7 @@ fn main() {
         r = run([os.path.join(folder, "out")])
         assert r.returncode == 0 and r.stdout == "50 65 3 flat 2\ntrue true\n", r.stdout + r.stderr
         with open(os.path.join(folder, "out"), "rb") as f: assert b"ld-linux" not in f.read()
-    one = lambda lib, fn: f'extern "{lib}" {{ fn {fn}() -> i64 }}\n\nfn main() {{ println(f"{{{fn}()}}") }}\n'
+    one = lambda lib, fn: f'extern "{lib}" {{ fn {fn}() -> i64 }}\n\ntrusted fn main() {{ println(f"{{{fn}()}}") }}\n'
     compile("perthread", "static __thread long x; long per_thread(void) { return ++x; }\n")
     compile("pic", "extern long shared_value; long pic(void) { return shared_value; }\nlong shared_value = 3;\n", "-fPIC")
     compile("twin", "long known(void) { return 1; }\n")
@@ -3347,7 +3341,7 @@ fn work(k: i64) -> i64 {
 }
 
 fn main() {
-    let tasks: Vec<Task> = []
+    let tasks: Vec<Task<i64>> = []
     for k in 0..8 { tasks.push(Task.spawn(work, k)) }
     for t in tasks { println(f"{t.join()}") }
 }
@@ -3818,7 +3812,7 @@ fn clean(n: i64) -> i64 = if n > 1 { clean(n - 1) + n } else { n }
            ("fn f(n: i64) -> i64 | Missing { if n > 0 { return n }; return Missing }", "it has a new group, or a value of several types"),
            ("fn f(s: str) -> str = s[1..]", "it has a new text"), ("trusted fn f() -> ptr = #alloc(8)", "it has `#alloc`"),
            ("fn f(g: Fn<i64, i64>) -> i64 = g(2)", "it has a call of `g`, and it is not known here which function that is"),
-           ("fn f(n: i64) -> i64 = labs(n)\nextern \"libc.so.6\" { fn labs(n: i64) -> i64 }", "it calls `labs`, which has C code, which the compiler cannot look into")]
+           ("trusted fn f(n: i64) -> i64 = labs(n)\nextern \"libc.so.6\" { fn labs(n: i64) -> i64 }", "it calls `labs`, which has C code, which the compiler cannot look into")]
     with tempfile.TemporaryDirectory() as tmp:
         path = os.path.join(tmp, "main.rama")
         for code, want in [(c, "") for c in good] + bad:
@@ -3920,7 +3914,7 @@ def run_embed_tests(s1_bin, td):
         return run([s1_bin, "build", "--allow-unformatted", *more, main, "-o", out], cwd=td)
     sizes = []
     for o in ("-O0", "-O2"):
-        r = build('fn main(args: Vec<str>) {\n    let page = #embed("ui/page.html").text()\n    println(f"{page} {embed(1)} {#embed("ui/page.html").len()}")\n    write_file(args[0], #embed("ui/all.bin").bytes())\n}\n', o)
+        r = build('fn main(args: Vec<str>) {\n    let page = #embed("ui/page.html").text()\n    println(f"{page} {embed(1)} {#embed("ui/page.html").len()}")\n    write_file(args[0], #embed("ui/all.bin").bytes()) else { println("cannot write") }\n}\n', o)
         assert r.returncode == 0, r.stderr
         os.rename(os.path.join(d, "ui"), os.path.join(d, "gone"))
         r = run([out, os.path.join(d, "back")])
@@ -3948,7 +3942,7 @@ def run_fraction_tests(s1_bin, td):
     with open(path, "w") as f: f.write("""fn is_same(x: f64, text: str) -> bool = text.to_float() == x
 
 fn main(args: Vec<str>) {
-    let b: Vec<u8> = read_file(args[0])
+    let b = read_file(args[0]) else { return }
     for line in b.to_str().split('\\n') {
         let x = bits_to_f64(line.to_int())
         println(f"{x} {x:.2} {x:.0} {x:.7} {is_same(x, f"{x}")}")
@@ -4074,7 +4068,7 @@ trusted fn work(k: i64) -> i64 {
 fn main() {
     mut bad = 0
     for _ in 0..300 {
-        let tasks: Vec<Task> = []
+        let tasks: Vec<Task<i64>> = []
         for k in 0..8 { tasks.push(Task.spawn(work, k)) }
         for k in 0..8 { if tasks[k].join() != 19900 + 4950 * k { bad += 1 } }
     }
@@ -4678,7 +4672,7 @@ fn main() {
 """)
         r = subprocess.run([rama, "run", names], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
         assert r.stdout == "2 3 4 77 true\n", r.stdout + r.stderr
-        shown = put("shown.rama", "fn main(args: Vec<str>) { print(bytes_to_str(read_file(args[0]))) }\n")
+        shown = put("shown.rama", "fn main(args: Vec<str>) {\n    let text = read_file(args[0]) else { return }\n    print(text.to_str())\n}\n")
         a, b = os.pipe()
         os.write(b, b"through a pipe"); os.close(b)
         r = subprocess.run([rama, "run", shown, "--", f"/dev/fd/{a}"], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, pass_fds=[a])
@@ -4793,45 +4787,76 @@ def run_fresh_extension_tests(s1_bin, td):
     ok(f"{len(names)} extensions build with an empty cache")
 
 
-NULL_LIST_IN_LOOP = """fn guarded(src: Vec<i64>) -> i64 {
+NULL_LIST_IN_LOOP = """trusted fn guarded(src: Vec<i64>) -> i64 {
     mut s = 0
     mut k = 0
     while k < 16 { s += if src != 0 { src[k] } else { 1 }
         k += 1 }
     return s
 }
-fn zero_times(v: Vec<i64>, n: i64) -> i64 {
+trusted fn zero_times(v: Vec<i64>, n: i64) -> i64 {
     mut s = 0
     for i in 0..n { s += v[i] }
     return s
 }
-fn small(v: Vec<i32>, n: i64) -> i64 {
+trusted fn small(v: Vec<i32>, n: i64) -> i64 {
     mut s = 0
     for i in 0..n { s += v[i] * 2 }
     return s
 }
-fn bytes(v: Vec<u8>, n: i64) -> i64 {
+trusted fn bytes(v: Vec<u8>, n: i64) -> i64 {
     mut s = 0
     for i in 0..n { s += v[i] }
     return s
 }
-fn nested(v: Vec<i64>, n: i64) -> i64 {
+trusted fn nested(v: Vec<i64>, n: i64) -> i64 {
     mut s = 0
     for i in 0..3 { for j in 0..n { if v != 0 { s += v[j] * i } } }
     return s
 }
-fn floats(v: Vec<f64>, n: i64) -> f64 {
+trusted fn floats(v: Vec<f64>, n: i64) -> f64 {
     mut s = 0.0
     for i in 0..n { s += v[i] }
     return s
 }
-fn put(v: Vec<i64>, n: i64) { for i in 0..n { v[i] = i } }
-fn main() {
+trusted fn put(v: Vec<i64>, n: i64) { for i in 0..n { v[i] = i } }
+trusted fn main() {
     put(0, 0)
     println(f"{guarded(0)} {zero_times(0, 0)} {small(0, 0)} {bytes(0, 0)} {nested(0, 4)} {floats(0, 0)}")
     println(f"{guarded(Vec.fill(16, 2))} {zero_times([1, 2], 2)} {nested([1, 2], 2)}")
 }
 """
+
+
+def run_safety_tests(s1_bin):
+    """Programs without `trusted fn` cannot reach memory that is not theirs: each case of `safety_cases.py` is refused or ends as written there."""
+    sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
+    from safety_cases import CASES, LOCK_HEAD, LOCKS
+    limit = lambda: resource.setrlimit(resource.RLIMIT_AS, (6 << 30, 6 << 30))
+    def go(text):
+        with tempfile.TemporaryDirectory() as folder:
+            path = os.path.join(folder, "case.rama")
+            with open(path, "w") as f: f.write(text)
+            r = subprocess.run([s1_bin, "run", "--allow-unformatted", path], capture_output=True, text=True, errors="replace", timeout=60,
+                               stdin=subprocess.DEVNULL, preexec_fn=limit, env=dict(os.environ, RAMA_HOME=RAMA_DIR))
+            return re.findall(r"error\[(\w+)\]", r.stderr), r
+    for name, text, want, out in CASES:
+        codes, r = go(text)
+        got = codes[0] if codes else r.returncode
+        assert got == want and (codes or out is None or r.stdout == out), f"{name}: {got} instead of {want}: {r.stdout}{r.stderr}"
+    for fine, body in LOCKS:
+        codes, r = go(LOCK_HEAD + "    " + body.replace("}; ", "}\n    ") + '\n    println(f"{out.len()} {all.len()} {m.get().len()} {g.get().len()} {k.get().n}")\n}\n')
+        if fine: assert r.returncode == 0 and not codes, f"{body}: {r.stderr}"
+        else: assert set(codes) & {"leaves_lock", "enters_lock", "needs_with", "reserved_name", "unsafe_op"}, f"{body}: {r.stdout}{r.stderr}"
+    ok(f"{len(CASES)} programs and {len(LOCKS)} uses of a lock: none of them reaches memory that is not its own")
+    import collections
+    from fuzz_safety import check as check_random
+    counts = collections.Counter(codes=collections.Counter())
+    with tempfile.TemporaryDirectory() as folder:
+        for seed in range(1, 101):
+            found = check_random(s1_bin, seed, folder, counts)
+            assert not found, f"random program {seed}: {found[0]}\n{found[1]}"
+    ok("100 random programs without `trusted fn`: no crash, and the same output at -O0 and -O2")
 
 
 def run_null_list_in_loop_tests(s1_bin, td):
@@ -4863,7 +4888,7 @@ impl F { fn finish(own self) -> i64 = self.n }
 """
     raw = "is a raw operation, which the compiler cannot check: use it only in a `trusted fn`"
     bad = [
-        ("fn f(p: ptr) -> i64 = #load64(p, 0)\nfn main() { f(0) }\n", f"1: error[unsafe_op]: `#load64` {raw}"),
+        ("fn f(p: ptr) -> i64 = #load64(p, 0)\ntrusted fn main() { f(0) }\n", f"1: error[unsafe_op]: `#load64` {raw}"),
         ("fn main() { #syscall0(39) }\n", f"1: error[unsafe_op]: `#syscall0` {raw}"),
         ("trusted fn f() -> i64 = #syscall0(39)\nfn main() {\n    f()\n    region { let p = #ds_alloc(8)\n        println(f\"{p}\") }\n}\n", f"4: error[unsafe_op]: `#ds_alloc` {raw}"),
         (head + "fn main() {\n    let v = [1]\n    println(f\"{eat(v)}\")\n}\n", "7: error[needs_move]: `eat` takes `v` for itself: write `move` before it"),
@@ -5076,7 +5101,6 @@ fn main() { let (a, n) = f(); println(f"{a[1]} {n}") }
         ("`p` of `f` is `Tuple<Vec<u8>,str>`, not `Tuple<i64,i64>`", """fn f(p: (Vec<u8>, str)) -> str { let (_a, s) = p; return s }
 fn main() { let p = (1, 2); println(f(p)) }
 """),
-        ("the type of the value compared with `i64 | str` is not known", """fn main() { let x: i64 | str = 3; mut n = 0; n = 3; println(f"{x == n}") }"""),
     ]
     for use in ['println(f"{item + 1}")', 'println(f"{2 * item}")', 'println(f"{-item}")', 'println(f"{!item}")', 'n += item', 'n -= item', 'println(f"{item < 3}")', 'if item { n = 2 }', 'while item { n = 2 }', 'println(f"{item && true}")', 'println(f"{mixed[item]}")', 'println(f"{item}")', 'for i in 0..item { n = i }', 'println(item)', 'n = item', 'need(item)']:
         mistakes.append(("i64 | str`", f"fn need(b: bool) {{ }}\nfn main() {{\n    let mixed: Vec<i64 | str> = [1, \"x\"]\n    mut n = 1\n    for item in mixed {{ {use} }}\n    println(f\"{{n}}\")\n}}\n"))
@@ -5284,9 +5308,9 @@ enum Shape { Circle(i64), Dot }
         ("fn main() { println(loud(true)) }", 6, "missing_impl", "`loud` takes a type with `impl Show`, and `bool` has none"),
         ("fn all<T>(x: T) -> str = loud(x)\nfn main() { println(all(1.5)) }", 6, "missing_impl", "and `f64` has none"),
         ("fn f<T: Dog>(x: T) -> T = x\nfn main() {}", 6, "unknown_proto", "`Dog` is not a `proto`"),
-        ("fn main() { let d = Dog { age: 1 }; if d is_a Dgo { println(loud(d)) } }", 6, "unknown_type", "`Dgo` is neither a type nor a `proto`"),
+        ("fn main() { let d = Dog { age: 1 }; if d is_a Dgo { println(loud(d)) } }", 6, "unknown_type", "there is no type `Dgo` here"),
         ("fn main() { if 5 is_a Show { println(\"x\") } }", 6, "is_a_value", "give the value a name first"),
-        ("fn main() { let v: Vec = []; if v is_a Vec<str> { println(\"x\") } }", 6, "unknown_type", "the type of `v` is not fully known here"),
+        ("fn main() { let v: Vec = []; if v is_a Vec<str> { println(\"x\") }; if v is_a Dgo { println(\"y\") } }", 6, "unknown_type", "there is no type `Dgo` here"),
     ]
     path = os.path.join(td, "is_a.rama")
     b = s1_bin
@@ -5326,7 +5350,7 @@ struct Box3 {
     z: i64
 }
 
-struct Odd { str: str, ptr: ptr }
+struct Odd { str: str, ptr: i64 }
 
 fn lift(p: Point) -> Box3 {
     let (x, y) = (p.x, p.y)
@@ -5645,7 +5669,7 @@ def run_rune_example_tests(b2, td):
     with open(dup_src, "w") as f:
         f.write(
             'use apps/rune/rune\n'
-            'fn main() -> i64 {\n'
+            'trusted fn main() -> i64 {\n'
             '    let rt = rt_new(200, 100, 1)\n'
             '    let root = el_child(el_child(row(), el_size(el_key(el(), "dup"), 20, 20)), el_size(el_key(el(), "dup"), 40, 20))\n'
             '    rt_commit(rt, root)\n'
@@ -5666,7 +5690,7 @@ def run_rune_example_tests(b2, td):
             '    return rt_hit_action(rt, px, py) == rt_hit_action_linear(rt, px, py)\n'
             '}\n'
             '\n'
-            'fn main() -> i64 {\n'
+            'trusted fn main() -> i64 {\n'
             '    let rt0 = rt_new(320, 240, 1)\n'
             '    if rt_hit_action(rt0, 10, 10) != 0 { return 1 }\n'
             '    let rt = rt_new(320, 160, 2)\n'
@@ -6076,7 +6100,7 @@ fn escape(s: str) -> str = f"main({s})"
 
 fn two(v: Vec<str>) -> str = f"{v[0]},{v[1]}"
 
-trusted fn apply(f: ptr, x: i64) -> i64 { return fn_call1(f, x) }
+fn apply(f: Fn<i64, i64>, x: i64) -> i64 = f(x)
 
 fn main() {
     let q = "q"
@@ -7242,6 +7266,7 @@ def main():
         run_match_needs_tests(s1_bin, td)
         run_trusted_and_move_tests(s1_bin, td)
         run_null_list_in_loop_tests(s1_bin, td)
+        run_safety_tests(s1_bin)
         run_name_and_type_review_tests(s1_bin, td)
         run_fresh_extension_tests(s1_bin, td)
         run_data_and_json_tests(s1_bin, td)
@@ -7316,20 +7341,15 @@ def main():
                 '    return x + 1 + s - 3\n'
                 '}\n'
                 '@checkfree\n'
-                'fn safe_read(buf: ptr, i: i64) -> i64 requires i >= 0 && i < vec_len(buf) {\n'
+                'fn safe_read(buf: Vec<i64>, i: i64) -> i64 requires i >= 0 && i < buf.len() {\n'
                 '    assert(i >= 0)\n'
                 '    return buf[i]\n'
                 '}\n'
-                'trusted fn new_counter() -> ptr {\n'
-                '    let c = alloc(8)\n'
-                '    store64(c, 0, 0)\n'
-                '    return c\n'
-                '}\n\n'
-                'trusted fn count_of(c: ptr) -> i64 = load64(c, 0)\n\n'
-                'trusted fn bump_counter(p: ptr) -> i64 {\n'
-                '    let v = load64(p, 0) + 1\n'
-                '    store64(p, 0, v)\n'
-                '    return v\n'
+                'fn new_counter() -> Vec<i64> = [0]\n\n'
+                'fn count_of(c: Vec<i64>) -> i64 = c[0]\n\n'
+                'fn bump_counter(c: Vec<i64>) -> i64 {\n'
+                '    c[0] += 1\n'
+                '    return c[0]\n'
                 '}\n'
                 'trusted fn main() -> i64 {\n'
                 '    println("PROD_ONLY_OK")\n'
@@ -7352,8 +7372,7 @@ def main():
                 '    assert("rama" == "rama")\n'
                 '    assert("abc" < "abd")\n'
                 '    assert_eq("hello", "hello")\n'
-                '    let v = vec_new()\n'
-                '    vec_push(v, 77)\n'
+                '    let v = [77]\n'
                 '    assert_eq(safe_read(v, 0), 77)\n'
                 '    assert_eq(safe_inc(41), 42)\n'
                 '}\n'
@@ -7702,7 +7721,7 @@ def main():
             sleeper.kill(); sleeper.wait()
         assert run([busy]).stdout == "new\n"
         rb = run([s1_bin, "build", busy_p, "-o", os.path.join(td, "none", "x")], cwd=RAMA_DIR)
-        assert rb.returncode != 0 and "the folder does not exist" in rb.stderr, f"build into a missing folder: {rb.stdout} {rb.stderr}"
+        assert rb.returncode != 0 and "there is no such file or folder" in rb.stderr, f"build into a missing folder: {rb.stdout} {rb.stderr}"
         # What a method needs is also known when its value comes out of a list.
         items_p = os.path.join(td, "needs_items.rama")
         with open(items_p, "w") as f:
@@ -8483,6 +8502,8 @@ fn main() {
                 '    pub fn new(log: Vec) -> Guard = Guard { log: log }\n'
                 '    pub fn close(self) { self.log.push(99) }\n'
                 '}\n'
+                'enum Result { Ok(i64), Err(str) }\n'
+                'enum Option { Some(i64), None }\n'
                 'fn safe_div(a: i64, b: i64) -> Result {\n'
                 '    if b == 0 { return Err("div_by_zero") }\n'
                 '    return Ok(a / b)\n'
@@ -8598,6 +8619,7 @@ fn main() {
                 '    right[1..].qsort()\n'
                 '}\n'
                 'fn min_max(a: i64, b: i64) -> (i64, i64) = if a < b { (a, b) } else { (b, a) }\n'
+                'enum Result { Ok(i64), Err(str) }\n'
                 'fn fail_msg() -> Result = Err("boom")\n'
                 'test "tuples, let (a, b) destructuring, split_at, and typed match payloads" {\n'
                 '    let (mut lo, hi) = min_max(9, 2)\n'
@@ -8718,7 +8740,7 @@ fn main() {
         with open(cli_p, "w") as f:
             f.write(
                 f'use std/cli\n'
-                'fn parse_port(cli: Cli) -> Result {\n'
+                'fn parse_port(cli: Cli) -> i64 | CliError {\n'
                 '    return cli.int_range("port", 8080, 1, 65535)\n'
                 '}\n'
                 'test "str repeat, n.times, Cli flag/pos parsing & Env dotenv validation" {\n'
@@ -8736,17 +8758,17 @@ fn main() {
                 '    assert_eq(cli.pos_len(), 2)\n'
                 '    assert_eq(cli.pos(0), "serve")\n'
                 '    assert_eq(cli.pos(1), "--raw")\n'
-                '    let p_ok = match parse_port(cli) { Ok(v) => v, Err(_) => -1 }\n'
+                '    let p_ok = parse_port(cli) else { -1 }\n'
                 '    assert_eq(p_ok, 9090)\n'
                 '    let bad = Cli.parse(["--port=99999"])\n'
-                '    let p_bad = match parse_port(bad) { Ok(v) => v, Err(_) => -1 }\n'
+                '    let p_bad = parse_port(bad) else { -1 }\n'
                 '    assert_eq(p_bad, -1)\n'
                 '    let env = Env.parse_dotenv("# comment\\nexport APP_PORT=4000\\nAPP_NAME=\\"rama-app\\"\\n")\n'
                 '    assert_eq(env.get("APP_NAME", ""), "rama-app")\n'
-                '    let ep = match env.int("APP_PORT", 80) { Ok(v) => v, Err(_) => -1 }\n'
+                '    let ep = env.int("APP_PORT", 80) else { -1 }\n'
                 '    assert_eq(ep, 4000)\n'
-                '    let miss = match env.req("MISSING_KEY_XYZ") { Ok(_) => 1, Err(_) => 0 }\n'
-                '    assert_eq(miss, 0)\n'
+                '    let miss = env.req("MISSING_KEY_XYZ")\n'
+                '    assert(miss is_a CliError)\n'
                 '}\n'
             )
         label, comp = "stage1", s1_bin
@@ -8798,12 +8820,12 @@ fn main() {
                 '    fn labs(x: i64) -> i64\n'
                 '    fn strlen(s: str) -> i64\n'
                 '}\n'
-                'fn unit() -> f64 { return cos(0.0) }\n'
+                'trusted fn unit() -> f64 { return cos(0.0) }\n'
                 'fn hundred() -> i64 { return to_i64(unit() * 100.0) }\n'
                 'fn declared() -> i64 needs { Ffi } { return hundred() }\n'
-                'fn size(x: i64) -> i64 { return labs(x) }\n'
+                'trusted fn size(x: i64) -> i64 { return labs(x) }\n'
                 'fn sizes() -> i64 { let x = -3; return [-1, -2].map(size)[1] + x.size() - 5 }\n'
-                'fn main() -> i64 {\n'
+                'trusted fn main() -> i64 {\n'
                 '    let c = declared()\n'
                 '    let p = to_i64(pow(2.0, 10.0))\n'
                 '    let a = labs(-42)\n'
@@ -8815,13 +8837,13 @@ fn main() {
         # `Ffi` is inferred, but a written `needs` list and `@pure` are promises that exclude it
         ffi_bads = []
         for bi, bad_src in enumerate([
-            'fn f() -> i64 needs {} { return labs(-1) }\nfn main() {}\n',
-            'fn g() -> i64 { return labs(-1) }\nfn f() -> i64 needs {} { return g() }\nfn main() {}\n',
-            'fn g() -> i64 { return labs(-1) }\n@pure\nfn f() -> i64 { return g() }\nfn main() {}\n',
-            'proto Clk { fn now() -> i64 }\nfn g() -> i64 { return labs(-1) }\nfn f() -> i64 needs { Clk } { return g() + Clk.now() }\nfn main() {}\n',
-            'fn f() -> i64 needs {} { return main() }\nfn main() -> i64 { return labs(-1) }\n',
-            'fn main() -> i64 needs {} { return labs(-1) }\n',
-            'proto Clk { fn now() -> i64 }\nfn g() -> i64 { return labs(-1) + Clk.now() }\nfn main() -> i64 { return g() }\n',
+            'trusted fn f() -> i64 needs {} { return labs(-1) }\nfn main() {}\n',
+            'trusted fn g() -> i64 { return labs(-1) }\nfn f() -> i64 needs {} { return g() }\nfn main() {}\n',
+            'trusted fn g() -> i64 { return labs(-1) }\n@pure\nfn f() -> i64 { return g() }\nfn main() {}\n',
+            'proto Clk { fn now() -> i64 }\ntrusted fn g() -> i64 { return labs(-1) }\nfn f() -> i64 needs { Clk } { return g() + Clk.now() }\nfn main() {}\n',
+            'fn f() -> i64 needs {} { return main() }\ntrusted fn main() -> i64 { return labs(-1) }\n',
+            'trusted fn main() -> i64 needs {} { return labs(-1) }\n',
+            'proto Clk { fn now() -> i64 }\ntrusted fn g() -> i64 { return labs(-1) + Clk.now() }\nfn main() -> i64 { return g() }\n',
         ]):
             ffi_bads.append(os.path.join(td, f"ffi_bad{bi}.rama"))
             with open(ffi_bads[-1], "w") as f:
@@ -8832,7 +8854,7 @@ fn main() {
                 'extern "libc.so.6" {\n'
                 '    fn labs(x: i64) -> i64\n'
                 '}\n'
-                '@checkfree fn bad(x: i64) -> i64 needs { Ffi } {\n'
+                '@checkfree trusted fn bad(x: i64) -> i64 needs { Ffi } {\n'
                 '    return labs(x)\n'
                 '}\n'
                 'fn main() -> i64 needs { Ffi } { return bad(-1) }\n'
@@ -8841,7 +8863,7 @@ fn main() {
         with open(sync_p, "w") as f:
             f.write(
                 f'use std/sync\n'
-                'fn producer(ch: Channel) -> i64 {\n'
+                'fn producer(ch: Channel<i64>) -> i64 {\n'
                 '    for i in 1..101 { ch.send(i) }\n'
                 '    return 100\n'
                 '}\n'
@@ -8850,14 +8872,13 @@ fn main() {
                 '    return 500\n'
                 '}\n'
                 'fn main() -> i64 {\n'
-                '    let ch = Channel.new(8)\n'
+                '    let ch = Channel<i64>.new(8)\n'
                 '    let t = Task.spawn(producer, ch)\n'
                 '    mut sum = 0\n'
                 '    for i in 0..100 { sum += ch.recv_or(0) }\n'
                 '    let sent = t.join()\n'
                 '    ch.close()\n'
                 '    assert_eq(ch.recv_or(-1), -1)\n'
-                '    ch.free()\n'
                 '    let counter = AtomicInt.new(0)\n'
                 '    with Scope.new() as s {\n'
                 '        s.spawn(inc_worker, counter)\n'
@@ -8866,7 +8887,6 @@ fn main() {
                 '        s.spawn(inc_worker, counter)\n'
                 '    }\n'
                 '    let total_inc = counter.load()\n'
-                '    counter.free()\n'
                 '    println(f"{sum}|{sent}|{total_inc}")\n'
                 '    return 0\n'
                 '}\n'
@@ -8904,11 +8924,11 @@ fn main() {
                 '    atomic_add(r.ctx, 0, loc)\n'
                 '    return loc\n'
                 '}\n'
-                'trusted fn pool_add(cell: ptr) -> i64 {\n'
-                '    atomic_add(cell, 0, 7)\n'
+                'fn pool_add(cell: AtomicInt) -> i64 {\n'
+                '    cell.add(7)\n'
                 '    return 0\n'
                 '}\n'
-                'fn main() -> i64 {\n'
+                'trusted fn main() -> i64 {\n'
                 '    let a = Vec<f64>.with_cap(4)\n'
                 '    let b = Vec<f64>.with_cap(4)\n'
                 '    for i in 1..5 { a.push(to_f64(i)); b.push(to_f64(i * 10)) }\n'
@@ -8919,13 +8939,11 @@ fn main() {
                 '    let acc = AtomicInt.new(0)\n'
                 '    par_for(100, 4, sum_chunk, acc.cell)\n'
                 '    let par_sum = acc.load()\n'
-                '    acc.free()\n'
                 '    let pcell = AtomicInt.new(0)\n'
                 '    with ThreadPool.new(2) as pool {\n'
-                '        for k in 0..10 { pool.submit(pool_add, pcell.cell) }\n'
+                '        for k in 0..10 { pool.submit(pool_add, pcell) }\n'
                 '    }\n'
                 '    let pool_sum = pcell.load()\n'
-                '    pcell.free()\n'
                 '    println(f"{to_i64(c[0])}|{to_i64(c[3])}|{to_i64(d)}|{vj[3]}|{par_sum}|{pool_sum}")\n'
                 '    return 0\n'
                 '}\n'
@@ -9369,7 +9387,6 @@ fn main() {
                 '    let t3 = Task.spawn(bank_worker, BankCtx { a: a, b: b, c: c, d: d, id: 3 })\n'
                 '    let done = t0.join() + t1.join() + t2.join() + t3.join()\n'
                 '    let tot = a.read_now() + b.read_now() + c.read_now() + d.read_now()\n'
-                '    a.free(); b.free(); c.free(); d.free()\n'
                 '    // 2. Arena-backed Persistent PVec & PMap (immutable snapshots + structural sharing)\n'
                 '    let ar = PdsArena.new(4096)\n'
                 '    let v0 = PVec.empty(ar)\n'
@@ -9449,7 +9466,7 @@ fn main() {
                 "    let rc = syscall6(nr, a5, a4, a3, a2, a1, a0)\n"
                 "    return rc + keep\n"
                 "}\n"
-                "fn main() -> i64 {\n"
+                "trusted fn main() -> i64 {\n"
                 "    let p = add_vec(0, 0, 0)\n"
                 "    let w = write_raw(1, p, 0)\n"
                 "    return w + swap_sys6(1, 2, 3, 4, 5, 6, 93)\n"
@@ -9736,7 +9753,7 @@ fn main() {
 
         # 45b. Runtime -O2 soundness (Vec IR/LICM OOB, str index OOB, mut arg OOB, f64 NaN assert/assert_eq, nested-inline const scope)
         rt_oob_cases = [
-            ("oob_vec_ir", "fn f(v: ptr) -> i64 { return v[10] }\nfn main() -> i64 { let v = [1, 2, 3]; return f(v) }\n", 104),
+            ("oob_vec_ir", "fn f(v: Vec<i64>) -> i64 { return v[10] }\nfn main() -> i64 { let v = [1, 2, 3]; return f(v) }\n", 104),
             ("oob_vec_licm", "fn main() -> i64 { let v = [1, 2]; mut s = 0; for i in 0..5 { s += v[i] }; return s }\n", 104),
             ("oob_str", 'fn main() -> i64 { let s = "hi"; return s[5] }\n', 104),
             ("oob_mut_arg", "fn touch(mut x: i64) -> i64 { return x }\nfn main() -> i64 { let v = [1, 2]; return touch(mut v[9]) }\n", 104),
@@ -9764,9 +9781,9 @@ fn main() {
 
         rt_ok_src = os.path.join(td, "rt_ok.rama")
         open(rt_ok_src, "w").write(
-            'fn inner_pick(v: ptr, i: i64) -> i64 { return vec_get(v, i) }\n'
-            'fn outer_pick(v: ptr, i: i64) -> i64 { return inner_pick(v, i) }\n'
-            'fn main() -> i64 {\n'
+            'trusted fn inner_pick(v: ptr, i: i64) -> i64 { return vec_get(v, i) }\n'
+            'trusted fn outer_pick(v: ptr, i: i64) -> i64 { return inner_pick(v, i) }\n'
+            'trusted fn main() -> i64 {\n'
             '    assert_eq(0.0, -0.0)\n'
             '    let v = vec_new(); vec_push(v, 11); vec_push(v, 22); vec_push(v, 33)\n'
             '    assert_eq(outer_pick(v, 0), 11)\n'
@@ -10176,13 +10193,13 @@ fn main() {
 
         # Dynamic FFI binary with --incremental must NOT corrupt on rebuild + must have NX PT_GNU_STACK
         ffi_inc = os.path.join(td, "m46_ffi_inc.rama")
-        open(ffi_inc, "w").write('extern "libm.so.6" { fn fabs(x: f64) -> f64 }\nfn main() -> i64 needs { Ffi } { return if fabs(-42.0) == 42.0 { 0 } else { 1 } }\n')
+        open(ffi_inc, "w").write('extern "libm.so.6" { fn fabs(x: f64) -> f64 }\ntrusted fn main() -> i64 needs { Ffi } { return if fabs(-42.0) == 42.0 { 0 } else { 1 } }\n')
         label, comp = "stage1", s1_bin
         fb = os.path.join(td, f"ffi_inc_{label}")
         assert run([comp, "build", "--incremental", "--allow-unformatted", ffi_inc, "-o", fb], cwd=RAMA_DIR).returncode == 0
         assert run([fb], cwd=RAMA_DIR).returncode == 0
         # Modify and rebuild incrementally: must stay valid & runnable!
-        open(ffi_inc, "w").write('extern "libm.so.6" { fn fabs(x: f64) -> f64 }\nfn main() -> i64 needs { Ffi } { return if fabs(-99.0) == 99.0 { 0 } else { 1 } }\n')
+        open(ffi_inc, "w").write('extern "libm.so.6" { fn fabs(x: f64) -> f64 }\ntrusted fn main() -> i64 needs { Ffi } { return if fabs(-99.0) == 99.0 { 0 } else { 1 } }\n')
         assert run([comp, "build", "--incremental", "--allow-unformatted", ffi_inc, "-o", fb], cwd=RAMA_DIR).returncode == 0
         assert run([fb], cwd=RAMA_DIR).returncode == 0
         d_b = open(fb, "rb").read()
@@ -10252,7 +10269,7 @@ fn main() {
             '        where (x % 3) != 0\n'
             '        tee { -> reduce sum(x) -> reduce count() -> reduce min(x) -> reduce max(x) }\n'
             '    }\n'
-            '    pipeline par_reducers(n: i64) par 4 chunk 256 -> (i64, i64, ptr) {\n'
+            '    pipeline par_reducers(n: i64) par 4 chunk 256 -> (i64, i64, Vec<i64>) {\n'
             '        from i in 0..n\n'
             '        remove (i % 5) == 0\n'
             '        tee {\n'
@@ -10308,11 +10325,11 @@ fn main() {
             '    for i in 0..2000 {\n'
             '        if (i % 5) != 0 {\n'
             '            ref_sq += i * i; ref_m += i\n'
-            '            assert_eq(vec_get(rcat, ref_k), i * 3)\n'
+            '            assert_eq(rcat[ref_k], i * 3)\n'
             '            ref_k += 1\n'
             '        }\n'
             '    }\n'
-            '    assert_eq(rsq, ref_sq); assert_eq(rmon, ref_m); assert_eq(vec_len(rcat), ref_k)\n'
+            '    assert_eq(rsq, ref_sq); assert_eq(rmon, ref_m); assert_eq(rcat.len(), ref_k)\n'
             '    let fast_sc = flow! { from i in 0..1000000000  drop 3  take_while i < 100  take 5  reduce sum(i * i) }\n'
             '    assert_eq(fast_sc, 135)\n'
             '    let (t3, t5) = flow! { from i in 1..20  tee { -> take 3 -> reduce sum(i) -> take_while i < 6 -> reduce sum(i) } }\n'
@@ -10635,7 +10652,7 @@ int64_t mixed_19(int64_t g0, double f0, int64_t g1, double f1, int64_t g2, doubl
     fn mixed_19(g0: i64, f0: f64, g1: i64, f1: f64, g2: i64, f2: f64, g3: i64, f3: f64, g4: i64, f4: f64, g5: i64, f5: f64, g6: i64, f6: f64, g7: i64, f7: f64, f8: f64, g8: i64, f9: f64) -> i64
 }}
 
-fn main() -> i64 needs {{ Ffi }} {{
+trusted fn main() -> i64 needs {{ Ffi }} {{
     let si = sum10_i64(1, 2, 3, 4, 5, 6, 7, 8, 9, 10)
     let sf = sum10_f64(1.0, 2.0, 3.0, 4.0, 5.0, 6.0, 7.0, 8.0, 9.0, 10.0)
     let sm = mixed_19(1, 1.0, 2, 2.0, 3, 3.0, 4, 4.0, 5, 5.0, 6, 6.0, 7, 7.0, 8, 8.0, 9.0, 9, 10.0)

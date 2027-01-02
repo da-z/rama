@@ -5173,11 +5173,11 @@ fn rc_scan_source_waivers(src: str, out_counts: Vec<i64>) -> i64 {
 }
 
 fn core_audit_cert(path: str, allow_ax: bool, receipt: bool) -> i64 {
-    if !file_exists(path) {
-        eprintln(f"[rama-core] FAIL: file not found: {path}")
+    let cert_src = read_file(path)
+    if cert_src is_a FileError {
+        eprintln(f"[rama-core] FAIL: {cert_src.message()}")
         return 1
     }
-    let cert_src: Vec<u8> = read_file(path)
     let stats = [0, 0, 0, 0, 0, 0, 0]
     if !rc_verify_cert_text(cert_src, allow_ax, stats) {
         return 1
@@ -5203,11 +5203,11 @@ fn core_audit_file(path: str, allow_ax: bool, receipt: bool) -> i64 {
     if path.ends_with(".ramacert") {
         return core_audit_cert(path, allow_ax, receipt)
     }
-    if !file_exists(path) {
-        eprintln(f"[rama-core] FAIL: file not found: {path}")
+    let src_bytes = read_file(path)
+    if src_bytes is_a FileError {
+        eprintln(f"[rama-core] FAIL: {src_bytes.message()}")
         return 1
     }
-    let src_bytes: Vec<u8> = read_file(path)
     let src = src_bytes.to_str()
     let sc = [0, 0, 0, 0]
     rc_scan_source_waivers(src, sc)
@@ -5223,13 +5223,12 @@ fn core_audit_file(path: str, allow_ax: bool, receipt: bool) -> i64 {
     let cert_path = f"/tmp/rama_core_{getpid()}.ramacert"
     let bin = "./stage1/rama"
     let (out, rc) = exec_capture_rc(bin, "prove", path, f"--emit-cert={cert_path}")
-    if rc != 0 || !file_exists(cert_path) {
+    let cert_src = read_file(cert_path)
+    remove_file(cert_path)
+    if rc != 0 || cert_src is_a FileError {
         eprintln(f"[rama-core] REJECT {path}: certificate producer failed ({rc}): {out}")
-        if file_exists(cert_path) { remove_file(cert_path) }
         return 1
     }
-    let cert_src: Vec<u8> = read_file(cert_path)
-    remove_file(cert_path)
     let stats = [0, 0, 0, 0, 0, 0, 0]
     if !rc_verify_cert_text(cert_src, allow_ax, stats) {
         eprintln(f"[rama-core] REJECT {path}: independent de Bruijn kernel rejected certificate")

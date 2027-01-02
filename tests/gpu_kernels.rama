@@ -177,17 +177,17 @@ trusted fn answer(questions: ptr, answers: ptr, flags: ptr, groups: i64) {
     }
 }
 
-fn load(gpu: Gpu, path: str) -> i64 {
-    let data: Vec<u8> = read_file(path)
+trusted fn load(gpu: Gpu, path: str) -> i64 {
+    let data = read_file(path) else { eprintln(f"cannot read {path}"); return 0 }
     let at = gpu.alloc(data.len())
     gpu.write(at, data.ptr(), data.len())
     return at
 }
 
-fn save(gpu: Gpu, at: i64, bytes: i64, path: str) {
+trusted fn save(gpu: Gpu, at: i64, bytes: i64, path: str) {
     let out = Vec<u8>.zeros(bytes)
     gpu.read(out.ptr(), at, bytes)
-    write_file(path, out)
+    write_file(path, out) else { eprintln(f"cannot write {path}") }
 }
 
 trusted fn main(args: Vec<str>) {

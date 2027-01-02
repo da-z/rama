@@ -146,7 +146,7 @@ struct RowChunkCtx {
     width: i64
 }
 
-fn row_chunk_worker(r: ParRange) -> i64 {
+trusted fn row_chunk_worker(r: ParRange) -> i64 {
     let ctx: RowChunkCtx = r.ctx
     let out = ctx.out
     let n = ctx.n
@@ -161,7 +161,7 @@ fn row_chunk_worker(r: ParRange) -> i64 {
     return 0
 }
 
-fn row_direct_worker(r: ParRange) -> i64 {
+trusted fn row_direct_worker(r: ParRange) -> i64 {
     let ctx: RowChunkCtx = r.ctx
     let out = ctx.out
     let w = ctx.width
@@ -172,7 +172,7 @@ fn row_direct_worker(r: ParRange) -> i64 {
 }
 
 /// Parallel row-numbering via verified disjoint chunks (mirrors `chunks.goose`).
-pub fn number_rows_chunked(pixels: Vec, rows: i64, n_threads: i64) -> Vec {
+pub trusted fn number_rows_chunked(pixels: Vec, rows: i64, n_threads: i64) -> Vec {
     let n = vec_len(pixels)
     let out = vec_zeros(n)
     if n == 0 || rows <= 0 { return out }
@@ -184,7 +184,7 @@ pub fn number_rows_chunked(pixels: Vec, rows: i64, n_threads: i64) -> Vec {
 }
 
 /// Direct parallel index tabulation `out[i] = i / width` (mirrors `chunks.goose`).
-pub fn number_rows(pixels: Vec, width: i64, n_threads: i64) -> Vec {
+pub trusted fn number_rows(pixels: Vec, width: i64, n_threads: i64) -> Vec {
     let n = vec_len(pixels)
     let out = vec_zeros(n)
     if n == 0 || width <= 0 { return out }
@@ -235,7 +235,7 @@ fn verify_partition(n: i64, size: i64) {
     }
 }
 
-fn verify_row_numbering(rows: i64, width: i64, n_threads: i64) {
+trusted fn verify_row_numbering(rows: i64, width: i64, n_threads: i64) {
     let n = rows * width
     let pixels = vec_zeros(n)
     let a = number_rows_chunked(pixels, rows, n_threads)
@@ -249,7 +249,7 @@ fn verify_row_numbering(rows: i64, width: i64, n_threads: i64) {
     }
 }
 
-fn run_tests() {
+trusted fn run_tests() {
     let ns = [0, 1, 2, 3, 7, 8, 9, 15, 16, 17, 63, 64, 65, 100, 1000]
     let sizes = [1, 2, 3, 4, 7, 8, 16, 64, 1000]
     for ni in 0..vec_len(ns) {
@@ -276,7 +276,7 @@ struct ChunkBenchCtx {
     sums: Vec
 }
 
-fn chunk_bench_worker(r: ParRange) -> i64 {
+trusted fn chunk_bench_worker(r: ParRange) -> i64 {
     let ctx: ChunkBenchCtx = r.ctx
     mut acc = 0
     for i in r.start..r.end {
@@ -296,7 +296,7 @@ fn chunk_bench_worker(r: ParRange) -> i64 {
     return 0
 }
 
-fn run_bench(args: Vec<str>) -> i64 {
+trusted fn run_bench(args: Vec<str>) -> i64 {
     let threads = bench_detect_threads(args, 1, 32)
     let iters = 1000000
     let sums = vec_zeros(threads)

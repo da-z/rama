@@ -46,16 +46,19 @@ pub fn mime_type(path: str) -> str {
     return "application/octet-stream"
 }
 
+/// There is no such file, or it must not be served.
+pub struct NotServed
+
 /// Reads a static file strictly jailed inside `root_dir` via per-segment `openat(O_NOFOLLOW)`.
 /// Uses `O_NONBLOCK | O_CLOEXEC` on leaf opens so FIFOs cannot block before `fstat(S_ISREG)`.
-/// Returns a `Vec<u8>` handle on success (regular file <= `max_bytes`), or `0` on rejection/error.
-pub fn read_static(root_dir: str, rel: str, max_bytes: i64) -> Vec<u8> {
-    if !validate_static_rel(rel) || max_bytes < 0 { return 0 }
+/// Returns a `Vec<u8>` handle on success (regular file <= `max_bytes`), or `NotServed` on rejection or error.
+pub fn read_static(root_dir: str, rel: str, max_bytes: i64) -> Vec<u8> | NotServed {
+    if !validate_static_rel(rel) || max_bytes < 0 { return NotServed }
     let o_dir = OS_FOLDER | OS_PRIVATE
     let o_dir_nf = OS_FOLDER | OS_NO_LINK | OS_PRIVATE
     let o_leaf = OS_NO_LINK | OS_NO_WAIT | OS_PRIVATE
     mut dir_fd = sys_openat(OS_HERE, root_dir, o_dir)
-    if dir_fd < 0 { return 0 }
+    if dir_fd < 0 { return NotServed }
 
     mut pos = 0
     mut file_fd = -1
@@ -67,7 +70,7 @@ pub fn read_static(root_dir: str, rel: str, max_bytes: i64) -> Vec<u8> {
         if slash < n {
             let next_fd = sys_openat(dir_fd, seg, o_dir_nf)
             sys_close(dir_fd)
-            if next_fd < 0 { return 0 }
+            if next_fd < 0 { return NotServed }
             dir_fd = next_fd
             pos = slash + 1
         } else {
@@ -76,12 +79,12 @@ pub fn read_static(root_dir: str, rel: str, max_bytes: i64) -> Vec<u8> {
             break
         }
     }
-    if file_fd < 0 { return 0 }
+    if file_fd < 0 { return NotServed }
 
     let st = sys_fstat(file_fd)
     if !st.ok || !sys_is_reg(st.mode) || st.size < 0 || st.size > max_bytes {
         sys_close(file_fd)
-        return 0
+        return NotServed
     }
 
     let out = Vec<u8>.with_cap(st.size + 1)
@@ -91,12 +94,12 @@ pub fn read_static(root_dir: str, rel: str, max_bytes: i64) -> Vec<u8> {
         let nr = sys_fd_read_into(file_fd, out, chunk)
         if nr < 0 {
             sys_close(file_fd)
-            return 0
+            return NotServed
         }
         if nr == 0 { break }
         if out.len() > max_bytes {
             sys_close(file_fd)
-            return 0
+            return NotServed
         }
     }
     sys_close(file_fd)

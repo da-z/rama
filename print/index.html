@@ -16,7 +16,7 @@
                     h.classList.remove("sidebar-visible");
                 }
             })();
-            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.13</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
+            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.14</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
 <li class="chapter-item"><a href="/rama/whats-new/">What is new</a></li>
 <li class="chapter-item"><a href="/rama/book/ch00-00-introduction/">Introduction</a></li>
 <li class="chapter-item"><a href="/rama/tutorials/">Tutorials</a></li>
@@ -88,7 +88,7 @@ mkdir -p ~/.local/bin &amp;&amp; ln -sf ~/.rama/stage1/rama ~/.local/bin/rama</c
 <h2 id="index-what-makes-rama-different"><a class="header" href="#index-what-makes-rama-different">What makes Rama different</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Pillar</th><th>What it gives you</th><th>Measured baseline</th></tr></thead><tbody><tr><td>Small, uniform core</td><td>Few keywords, one canonical formatter, inferred local types, and a compact standard library</td><td>30-line Quicksort, against 31 to 46 lines in Rust, Goose, C, and Blood</td></tr>
 <tr><td>Formal correctness in proofs</td><td>Stratified universes, indexed families, <code>omega</code>, <code>ring</code>, 64-bit <code>bv_decide</code>, <code>simp</code>, <code>grind</code>, and independent <code>rama_core</code> replay</td><td>109-theorem self-hosted QTT metatheory, 0 axioms, 0 holes</td></tr>
-<tr><td>Memory safety and effects without a GC</td><td>Linear ownership, safe slice bounds checks, <code>@safe</code> / <code>trusted fn</code>, regions, and algebraic <code>proto</code> / <code>with</code> effects</td><td>No GC pauses; <a href="/rama/book/ch03-04-borrow-checker/">partly checked today</a></td></tr>
+<tr><td>Memory safety and effects without a GC</td><td>Bounds and range checks, <code>trusted fn</code> boundaries, deep-copied task values, <code>Mutex&lt;T&gt;</code>, linear ownership, regions, and algebraic <code>proto</code> / <code>with</code> effects</td><td>No GC pauses; <a href="/rama/book/ch03-04-borrow-checker/">compared with Rust</a></td></tr>
 <tr><td>Versioned extensions</td><td>File-scoped extensions (<code>use ext/flow@0.1.0</code>, <code>ext/html@0.1.0</code>, <code>ext/sql@0.1.0</code>) with zero core bloat</td><td>18 self-documenting extensions, zero-axiom proofs</td></tr>
 <tr><td>Direct native compilation and self-hosting</td><td>Writes x86-64 machine code directly, with no libc or LLVM; ARM64, RISC-V, and WebAssembly are partial, and GPU kernels compile to SPIR-V and PTX</td><td>2.6 ms compile, 4.58 ms Quicksort (200k <code>i64</code>), 5.4 KiB static ELF64</td></tr>
 </tbody></table></div>
@@ -116,11 +116,28 @@ mkdir -p ~/.local/bin &amp;&amp; ln -sf ~/.rama/stage1/rama ~/.local/bin/rama</c
 <hr>
 <h1 id="whats-new-what-is-new"><a class="header" href="#whats-new-what-is-new">What is new</a></h1>
 <p>Rama is an alpha project: every version can change the language. Updates count up the last number: 0.1.1, 0.1.2, and so on. Each version below lists what is new and, under &quot;Upgrade&quot;, what to change in your code. <code>rama --version</code> prints the version you have.</p>
+<h2 id="whats-new-0-1-14"><a class="header" href="#whats-new-0-1-14">0.1.14</a></h2>
+<ul><li><strong>Memory safety outside of <code>trusted fn</code>:</strong> outside of a <code>trusted fn</code>, a program cannot reach memory that does not belong to it. The compiler rejects unsafe code, or a runtime check stops the program with a message. About 200 attack programs are now a permanent part of the test suite, and about 10,000 generated random programs ran without a crash and with the same output at <code>-O0</code> and <code>-O2</code>. Honest limits remain: this is tested rather than formally proved, there has been no outside review yet, <code>trusted fn</code>, C functions, and trusted library code sit outside these checks, division by zero and endless recursion still end the program without a message (without damaging memory), and data is still freed only when its thread ends (so a program making 20 million short lists uses 2.9 GB).</li>
+<li><strong>Raw memory and C calls stay in <code>trusted fn</code>:</strong> outside of a <code>trusted fn</code>, nothing turns into a <code>ptr</code> or comes from one, functions taking a <code>ptr</code> and <code>extern</code> C functions can only be called from a <code>trusted fn</code>, and <code>trusted struct</code> values or structs holding a <code>ptr</code> can only be built and changed there (<code>unsafe_op</code>, <code>type_mismatch</code>).</li>
+<li><strong>Tasks copy values and <code>Mutex&lt;T&gt;</code> owns its data:</strong> values given to <code>Task.spawn</code>, <code>Scope.spawn</code>, <code>ThreadPool.submit</code>, <code>Channel.send</code>, <code>Mutex.new</code>, and <code>Mutex.set</code> are copied with everything in them so two tasks never change the same data by accident. Numbers and strings are not copied since they never change, and <code>Mutex&lt;T&gt;</code>, <code>Channel&lt;T&gt;</code>, and <code>AtomicInt</code> are shared. Types holding a <code>ptr</code> cannot cross to a task (<code>not_copied</code>) unless marked <code>trusted struct</code>. <code>Task&lt;T&gt;.join()</code> returns <code>T</code>, and <code>copy(x)</code> (built on <code>#copy</code>) makes a deep copy. <code>Mutex&lt;T&gt;</code> owns its value (<code>with visits.lock() as held { held.value += 1 }</code>, <code>visits.get()</code>, <code>visits.set(x)</code>), rejecting values that escape (<code>leaves_lock</code>), shared values entering (<code>enters_lock</code>), and <code>lock()</code> outside <code>with</code> (<code>needs_with</code>). <code>Channel&lt;T&gt;</code> adds <code>recv() -&gt; T | Closed</code>, <code>recv_or(x)</code>, <code>try_recv() -&gt; T | Nothing</code>, and <code>close()</code>.</li>
+<li><strong>No hidden nothing and stricter checks:</strong> <code>0</code> is no longer a list, struct, or string. A value of unknown type cannot become a list, string, or struct, unknown type names are errors, a bare <code>Vec</code> outside of <code>trusted fn</code> means <code>Vec&lt;i64&gt;</code>, <code>Vec.zeros(n)</code> works only for numbers and <code>bool</code>, enum variants with fields require values, <code>pop()</code> on an empty list stops the program with exit code 104, arithmetic works only on numbers (<code>&quot;ab&quot; * 3</code> still repeats a string), and tuple destructuring checks the length.</li>
+<li><strong>Small numbers stay in range:</strong> places of type <code>u8</code>, <code>i8</code>, <code>u16</code>, <code>i16</code>, <code>u32</code>, and <code>i32</code> reject constants that do not fit at compile time (<code>out_of_range</code>, such as <code>`n` is `u8`, which holds 0 to 255, not 300</code>) and stop the program with exit code 106 when a computed value does not fit (skipped when the compiler sees it fits, as in <code>x &amp; 255</code> or <code>bytes[i]</code>). Elements of <code>Vec&lt;u8&gt;</code> keep the lowest 8 bits of a computed number, and <code>i64</code> still wraps around.</li>
+<li><strong>File functions return <code>FileError</code>:</strong> <code>read_file(path)</code> returns <code>Vec&lt;u8&gt; | FileError</code>, <code>write_file(path, data)</code> returns <code>unit | FileError</code>, and <code>list_dir(path)</code> returns <code>Vec&lt;str&gt; | FileError</code>. <code>struct FileError { task, path, code }</code> provides <code>message()</code>, <code>is_missing()</code>, and <code>is_forbidden()</code>. Ignoring the error is a compile error (<code>unhandled_error</code>); previously, a missing file looked like an empty one.</li>
+<li><strong>Generic structs and function values:</strong> structs and <code>impl</code> blocks can take type parameters (<code>struct Stack&lt;T&gt; { items: Vec&lt;T&gt; }</code>, <code>impl&lt;T&gt; Stack&lt;T&gt; { .. }</code>, <code>Stack&lt;str&gt; { .. }</code>, <code>Stack&lt;str&gt;.new(..)</code>), with types inferred from fields, arguments, or annotations. Function values have type <code>Fn&lt;A, B&gt;</code> and can be called from variables (<code>f(x)</code>), fields (<code>(point.f)(x)</code>), or lists (<code>list[0](x)</code>) for single-parameter functions.</li>
+<li><strong>Compile speed:</strong> compiling the compiler itself takes the same time as before; a tiny program takes about 4.4 ms instead of 3.9 ms because the prelude grew.</li>
+</ul>
+<h3 id="whats-new-upgrade"><a class="header" href="#whats-new-upgrade">Upgrade</a></h3>
+<ul><li><strong><code>read_file</code>, <code>write_file</code>, and <code>list_dir</code>:</strong> handle the <code>FileError</code> with <code>?</code>, <code>else { .. }</code>, or <code>match</code> (<code>unhandled_error</code>).</li>
+<li><strong>C calls and raw memory:</strong> wrap <code>extern</code> C calls and <code>ptr</code> code in a small <code>trusted fn</code> (or mark <code>trusted fn main</code>), and replace <code>vec_get</code>, <code>vec_len</code>, and <code>vec_push</code> on <code>ptr</code> with <code>list[i]</code>, <code>list.len()</code>, and <code>list.push(x)</code>.</li>
+<li><strong>Tasks, locks, and channels:</strong> move shared data inside <code>Mutex&lt;T&gt;</code> (<code>let visits = Mutex.new(0)</code>, <code>with visits.lock() as held { held.value += 1 }</code>) instead of keeping a <code>Mutex</code> next to data, give <code>Task&lt;T&gt;</code> and <code>Channel&lt;T&gt;</code> their type, remove <code>free()</code> calls on <code>Channel</code>, <code>AtomicInt</code>, and <code>StmRef</code>, and mark callers of <code>ParPool</code> and <code>par_for</code> as <code>trusted fn</code> for now.</li>
+<li><strong>Removed names and small changes:</strong> <code>Result</code>, <code>Option</code>, <code>Ok</code>, <code>Err</code>, <code>Some</code>, and <code>None</code> are no longer in the prelude (write union types like <code>i64 | MyError</code> or <code>i64 | Missing</code>, or define your own <code>enum</code>); <code>stack_vec_*</code> is gone; <code>flow!</code> uses <code>Vec&lt;i64&gt;</code> instead of <code>ptr</code>; <code>query reach(1, 4)</code> is a <code>bool</code>, while <code>query reach(1, ?x)</code> still counts the answers.</li>
+<li><strong>Small integers:</strong> fix constants or computed values outside the range of <code>u8</code>, <code>i8</code>, <code>u16</code>, <code>i16</code>, <code>u32</code>, or <code>i32</code> (<code>out_of_range</code> at compile time, exit code 106 at runtime).</li>
+</ul>
 <h2 id="whats-new-0-1-13"><a class="header" href="#whats-new-0-1-13">0.1.13</a></h2>
 <ul><li><strong>One file for the operating system (<code>std/os/system.rama</code>):</strong> everything Rama asks of the operating system now lives in <code>std/os/system.rama</code> and nowhere else, including <code>os_read</code>, <code>os_write</code>, <code>os_open</code>, <code>os_take</code> for memory, <code>os_start</code> for programs, <code>os_wait_while</code> and <code>os_wake</code>, sockets, and <code>os_watcher</code>. Errors are the same negative numbers on every system, such as <code>OS_MISSING</code> and <code>OS_TRY_AGAIN</code>. Programs started with <code>exec_status</code>, <code>exec_capture</code>, and <code>exec_capture_rc</code> no longer get the other open files of the program that starts them. This is groundwork for FreeBSD, Windows, and macOS, where each system will get a file with the same functions; Rama still builds for Linux x86-64 only. Programs normally use <code>std/prelude</code>, <code>std/sys</code>, <code>std/process</code>, <code>std/sync</code>, and the other standard modules rather than calling <code>std/os/system</code> directly.</li>
 <li><strong>Smaller programs:</strong> Hello world is now 1,824 bytes, down from 2,008 bytes. A system call with a fixed number now puts its values straight into registers, and a function is written into the program only when code that is itself written calls it.</li>
 </ul>
-<h3 id="whats-new-upgrade"><a class="header" href="#whats-new-upgrade">Upgrade</a></h3>
+<h3 id="whats-new-upgrade-2"><a class="header" href="#whats-new-upgrade-2">Upgrade</a></h3>
 <p>If your code uses <code>std/sys</code>, update the renamed constants, functions, and struct:</p>
 <div class="table-wrapper"><table><thead><tr><th>Old name</th><th>New name</th></tr></thead><tbody><tr><td><code>SYS_AT_FDCWD</code></td><td><code>OS_HERE</code></td></tr>
 <tr><td><code>SYS_O_NONBLOCK</code></td><td><code>OS_NO_WAIT</code></td></tr>
@@ -150,7 +167,7 @@ mkdir -p ~/.local/bin &amp;&amp; ln -sf ~/.rama/stage1/rama ~/.local/bin/rama</c
 <li><strong>Columns are right after characters such as <code>ü</code>:</strong> most editors count columns in UTF-16. The server answered in bytes, whatever the editor asked for.</li>
 <li><strong>Files for Sublime Text</strong> in <code>editors/sublime</code>, and setups of the language server for Neovim and Emacs.</li>
 </ul>
-<h3 id="whats-new-upgrade-2"><a class="header" href="#whats-new-upgrade-2">Upgrade</a></h3>
+<h3 id="whats-new-upgrade-3"><a class="header" href="#whats-new-upgrade-3">Upgrade</a></h3>
 <ul><li><code>schema</code> lines inside <code>sql!</code> blocks are gone. Replace each one with a <code>@sql.Table</code> struct that describes the table once, such as <code>@sql.Table struct Hut { id: i64, name: str }</code>, and import it with <code>use</code> in files that query it.</li>
 </ul>
 <h2 id="whats-new-0-1-10"><a class="header" href="#whats-new-0-1-10">0.1.10</a></h2>
@@ -162,7 +179,7 @@ mkdir -p ~/.local/bin &amp;&amp; ln -sf ~/.rama/stage1/rama ~/.local/bin/rama</c
 <li><strong>Forged proof certificates are tested again:</strong> the 45 forgeries in the test suite had a wrong first line and were refused for that alone. With the right one, all are still refused, each for its own reason, and 21 new ones are too.</li>
 <li><strong>README:</strong> a quick taste of Rama, whose examples the test suite runs.</li>
 </ul>
-<h3 id="whats-new-upgrade-3"><a class="header" href="#whats-new-upgrade-3">Upgrade</a></h3>
+<h3 id="whats-new-upgrade-4"><a class="header" href="#whats-new-upgrade-4">Upgrade</a></h3>
 <ul><li><code>ext/prover</code> is gone, because <code>cubical! { theorem .. by ring }</code> only repeated what <code>proof</code> does: write <code>proof name(..) : .. { ring }</code>. Its proofs about an interval and about paths are in <code>examples/paths.rama</code>.</li>
 </ul>
 <h2 id="whats-new-0-1-9"><a class="header" href="#whats-new-0-1-9">0.1.9</a></h2>
@@ -175,7 +192,7 @@ mkdir -p ~/.local/bin &amp;&amp; ln -sf ~/.rama/stage1/rama ~/.local/bin/rama</c
 <li><strong><code>x.to_f64()</code> and <code>x.to_i64()</code></strong> work on every number. <code>to_f64</code> of a value that is an <code>f64</code> already is an error; it used to read the bits as a whole number.</li>
 <li>Messages of extensions no longer start with <code>ERR:</code>.</li>
 </ul>
-<h3 id="whats-new-upgrade-4"><a class="header" href="#whats-new-upgrade-4">Upgrade</a></h3>
+<h3 id="whats-new-upgrade-5"><a class="header" href="#whats-new-upgrade-5">Upgrade</a></h3>
 <ul><li>A <code>match</code> on numbers, texts, or truth values needs a last arm <code>_ =&gt; ..</code>.</li>
 <li>Write <code>return</code> before the last value of a function, or <code>fn name(..) -&gt; T = value</code> when it is the only one. <code>main</code> can still end without <code>return 0</code>.</li>
 <li><code>ml!</code>: comments are <code>(* .. *)</code>, not <code>--</code>. Compare with <code>=</code>, not <code>==</code>. Call a function with <code>f a b</code>, not <code>f(a, b)</code>. <code>let limit = 30</code> is a constant, and a function without parameters is <code>let limit () = 30</code>.</li>
@@ -188,7 +205,7 @@ mkdir -p ~/.local/bin &amp;&amp; ln -sf ~/.rama/stage1/rama ~/.local/bin/rama</c
 <li><strong>An <code>impl</code> keeps the promise of its <code>proto</code>:</strong> when a method of a <code>proto</code> says <code>needs { Clock }</code>, an <code>impl</code> that also uses the network is an error, even if only its code shows it.</li>
 <li><strong><code>clj!</code>:</strong> in conditions, <code>0</code> and <code>&quot;&quot;</code> are true, as in Clojure. Only <code>false</code> and a missing value are not.</li>
 </ul>
-<h3 id="whats-new-upgrade-5"><a class="header" href="#whats-new-upgrade-5">Upgrade</a></h3>
+<h3 id="whats-new-upgrade-6"><a class="header" href="#whats-new-upgrade-6">Upgrade</a></h3>
 <ul><li><code>ext/blood_traits</code> is gone: delete its <code>use</code> line. The compiler checks the same: a missing method is <code>missing_method</code>, and needing more than the <code>proto</code> allows is <code>extra_need</code>.</li>
 <li><code>n += 1.5</code> for a whole number <code>n</code>, and <code>x += 1</code> for a fraction <code>x</code>, are errors. Before, they gave wrong numbers. Write <code>x += 1.0</code>.</li>
 <li>Conditions: write <code>n != 0</code> for <code>n</code>, <code>!text.is_empty()</code> for <code>text</code>, <code>list.len() &gt; 0</code> for <code>list</code>, and <code>(a &amp; b) == 0</code> for <code>a &amp; b == 0</code>.</li>
@@ -200,7 +217,7 @@ mkdir -p ~/.local/bin &amp;&amp; ln -sf ~/.rama/stage1/rama ~/.local/bin/rama</c
 <li><strong><code>std/deflate</code>:</strong> <code>deflate</code> and <code>inflate</code>, the compression of gzip, zlib, and PNG, written in Rama. Packing runs at about 75 MB/s, unpacking at 400 MB/s.</li>
 <li><strong>Book:</strong> code in headings has the font and size of the heading, and only its own color.</li>
 </ul>
-<h3 id="whats-new-upgrade-6"><a class="header" href="#whats-new-upgrade-6">Upgrade</a></h3>
+<h3 id="whats-new-upgrade-7"><a class="header" href="#whats-new-upgrade-7">Upgrade</a></h3>
 <ul><li><code>#gpu_code()</code> gives a <code>PackedFile</code> instead of a text. <code>gpu.load(#gpu_code())</code> stays as it is. To see the text, add <code>use std/deflate</code> and write <code>#gpu_code().text()</code>.</li>
 </ul>
 <h2 id="whats-new-0-1-6"><a class="header" href="#whats-new-0-1-6">0.1.6</a></h2>
@@ -684,7 +701,7 @@ rama run
 <p>The file holds a few constants:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">const</span> <span class="tok-ty">NAME</span> = <span class="tok-str">&quot;huts&quot;</span>
 <span class="tok-kw">const</span> <span class="tok-ty">VERSION</span> = <span class="tok-str">&quot;0.1.0&quot;</span>
-<span class="tok-kw">const</span> <span class="tok-ty">RAMA</span> = <span class="tok-str">&quot;0.1.13&quot;</span>
+<span class="tok-kw">const</span> <span class="tok-ty">RAMA</span> = <span class="tok-str">&quot;0.1.14&quot;</span>
 </code></pre></div>
 <div class="table-wrapper"><table><thead><tr><th>Constant</th><th>Meaning</th></tr></thead><tbody><tr><td><code>NAME</code></td><td>The name of the program in <code>build/</code>. Without it, the name of the folder</td></tr>
 <tr><td><code>VERSION</code></td><td>The version of your program</td></tr>
@@ -714,11 +731,13 @@ fn main() {
 <tr><td><code>rama lsp</code></td><td>Answer the questions of an <a href="#editors">editor</a></td></tr>
 </tbody></table></div>
 <h2 id="ch01-04-tooling-c-libraries-outside-or-inside-the-program"><a class="header" href="#ch01-04-tooling-c-libraries-outside-or-inside-the-program">C libraries, outside or inside the program</a></h2>
-<p>An <code>extern</code> block names a C library and its functions:</p>
+<p>An <code>extern</code> block names a C library and its functions. Because the compiler cannot check C code, calls to an <code>extern</code> function must live in a <code>trusted fn</code>:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">extern</span> <span class="tok-str">&quot;libm.so.6&quot;</span> { <span class="tok-kw">fn</span> hypot(x: <span class="tok-ty">f64</span>, y: <span class="tok-ty">f64</span>) -&gt; <span class="tok-ty">f64</span> }
 
+<span class="tok-kw">trusted</span> <span class="tok-kw">fn</span> direct_way(a: <span class="tok-ty">f64</span>, b: <span class="tok-ty">f64</span>) -&gt; <span class="tok-ty">f64</span> = hypot(a, b)
+
 <span class="tok-kw">fn</span> main() {
-<span class="guide"> </span>   <span class="tok-kw">let</span> way = hypot(<span class="tok-num">3.0</span>, <span class="tok-num">4.0</span>)
+<span class="guide"> </span>   <span class="tok-kw">let</span> way = direct_way(<span class="tok-num">3.0</span>, <span class="tok-num">4.0</span>)
 <span class="guide"> </span>   println(<span class="tok-str">f&quot;The direct way is {way} km long&quot;</span>)
 }
 </code></pre></div>
@@ -856,6 +875,7 @@ count += <span class="tok-num">1</span>
 <tr><td><code>Map</code></td><td>String-keyed hash map</td><td>Literal <code>{&quot;k&quot;: &quot;v&quot;}</code>, <code>.get(k)</code>, <code>.set(k, v)</code>, <code>.has(k)</code></td></tr>
 <tr><td><code>(A, B, ...)</code></td><td>Stack/register tuple</td><td>Destructured with <code>let (a, b) = pair_fn()</code></td></tr>
 </tbody></table></div>
+<p>Smaller integer types (<code>u8</code>, <code>i8</code>, <code>u16</code>, <code>i16</code>, <code>u32</code>, and <code>i32</code>) stay in their range. A constant that does not fit is a compile error (<code>out_of_range</code>), and a computed value that does not fit stops the program with exit code <code>106</code> (skipped when the compiler sees that it fits, such as <code>x &amp; 255</code> or <code>bytes[i]</code>). Elements of <code>Vec&lt;u8&gt;</code> keep the lowest 8 bits of a computed number, and <code>i64</code> wraps around.</p>
 <h2 id="ch02-01-variables-and-types-text-and-emoji"><a class="header" href="#ch02-01-variables-and-types-text-and-emoji">Text and emoji</a></h2>
 <p>A <code>str</code> holds bytes in UTF-8. What a reader sees as one character can take many of them, and several codes: 👩‍🚀 is a woman, an invisible joiner, and a rocket. <code>std/unicode</code> knows the rules:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">use</span> std/unicode
@@ -893,7 +913,7 @@ count += <span class="tok-num">1</span>
 </code></pre></div>
 <p><code>[]</code> also works wherever the type is already given: for a result, a field, or a value passed to a function.</p>
 <p>All items have the same type. <code>[1, &quot;x&quot;]</code> is an error, unless you ask for a list of several types with <code>let mixed: Vec&lt;i64 | str&gt; = [1, &quot;x&quot;]</code>.</p>
-<p>When you know how long a list will get, <code>Vec&lt;str&gt;.with_cap(1000)</code> sets the space aside at once.</p>
+<p>When you know how long a list will get, <code>Vec&lt;str&gt;.with_cap(1000)</code> sets the space aside at once. Outside of a <code>trusted fn</code>, a bare <code>Vec</code> means <code>Vec&lt;i64&gt;</code>, <code>Vec.zeros(n)</code> works only for numbers and <code>bool</code>, and calling <code>pop()</code> on an empty list stops the program with exit code <code>104</code>.</p>
 <blockquote><p>[!IMPORTANT] In proofs, keep <code>Int</code> and <code>i64</code> distinct. <code>omega</code> and <code>ring</code> reason over exact mathematical integers for <code>Int</code>, while <code>i64</code> in <code>omega</code> requires explicit bounds proving no signed 64-bit overflow (or use <code>bv_decide</code> for bit-exact two's-complement arithmetic).</p></blockquote>
 <hr>
 <h1 id="ch02-02-functions-functions-lambdas-and-pipelines"><a class="header" href="#ch02-02-functions-functions-lambdas-and-pipelines">Functions, lambdas, and pipelines</a></h1>
@@ -929,6 +949,17 @@ count += <span class="tok-num">1</span>
 }
 </code></pre></div>
 <p>In <code>compute(3)</code>, <code>3 |&gt; double</code> yields <code>6</code>, <code>|&gt; add(10)</code> yields <code>16</code>, and <code>|&gt; |v| v * v</code> returns <code>256</code>.</p>
+<h2 id="ch02-02-functions-functions-as-values"><a class="header" href="#ch02-02-functions-functions-as-values">Functions as values</a></h2>
+<p>A function taking one parameter has the type <code>Fn&lt;A, B&gt;</code>, where <code>A</code> is the parameter type and <code>B</code> is the result type. You can store a function in a variable or parameter (<code>f(x)</code>), in a struct field (<code>(point.f)(x)</code>), or in a list (<code>list[0](x)</code>):</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">fn</span> twice(f: <span class="tok-ty">Fn</span>&lt;<span class="tok-ty">i64</span>, <span class="tok-ty">i64</span>&gt;, x: <span class="tok-ty">i64</span>) -&gt; <span class="tok-ty">i64</span> = f(f(x))
+<span class="tok-kw">fn</span> plus_three(x: <span class="tok-ty">i64</span>) -&gt; <span class="tok-ty">i64</span> = x + <span class="tok-num">3</span>
+
+<span class="tok-kw">test</span> <span class="tok-str">&quot;function values&quot;</span> {
+<span class="guide"> </span>   <span class="tok-kw">let</span> steps: <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">Fn</span>&lt;<span class="tok-ty">i64</span>, <span class="tok-ty">i64</span>&gt;&gt; = [plus_three]
+<span class="guide"> </span>   assert_eq(twice(steps[<span class="tok-num">0</span>], <span class="tok-num">10</span>), <span class="tok-num">16</span>)
+}
+</code></pre></div>
+<p>So far only functions with one parameter can be called through a value.</p>
 <hr>
 <h1 id="ch02-03-control-flow-control-flow-and-pattern-matching"><a class="header" href="#ch02-03-control-flow-control-flow-and-pattern-matching">Control flow and pattern matching</a></h1>
 <h2 id="ch02-03-control-flow-if-expressions"><a class="header" href="#ch02-03-control-flow-if-expressions"><code>if</code> expressions</a></h2>
@@ -1017,7 +1048,7 @@ count += <span class="tok-num">1</span>
 <p>Because the prefix tells readers where a name comes from, give functions short names: <code>json.parse</code> is clearer than <code>json.json_parse</code>.</p>
 <hr>
 <h1 id="ch03-00-ownership-memory-safety-ownership-and-regions"><a class="header" href="#ch03-00-ownership-memory-safety-ownership-and-regions">Memory safety, ownership, and regions</a></h1>
-<p>Rama wants to be memory safe without a garbage collector and without lifetime annotations. Today it checks moves, indexes, and, in <code>@safe</code> functions, slices and raw memory. It does not find every mistake yet: <a href="/rama/book/ch03-04-borrow-checker/">Compared with the borrow checker of Rust</a> lists what is missing.</p>
+<p>Outside of a <code>trusted fn</code>, a Rama program cannot reach memory that does not belong to it, without a garbage collector and without lifetime annotations. The compiler checks types, moves, locks, and task boundaries, and runtime checks catch out-of-bounds indexes and out-of-range small integers. <a href="/rama/book/ch03-04-borrow-checker/">Compared with the borrow checker of Rust</a> explains what is checked and what limits remain.</p>
 <ul><li><a href="/rama/book/ch03-01-move-semantics/">3.1 Linear ownership and move semantics</a></li>
 <li><a href="/rama/book/ch03-02-safe-and-trusted/">3.2 Safe slices, <code>@safe</code>, and <code>trusted fn</code></a></li>
 <li><a href="/rama/book/ch03-03-regions/">3.3 Arenas, regions, and <code>checkfree fn</code></a></li>
@@ -1094,7 +1125,7 @@ count += <span class="tok-num">1</span>
 </code></pre></div>
 <div class="answers"><details class="answer"><summary>The bag ends up with two maps.</summary><p>The loop would read the list while it grows, and never end.</p></details><details class="answer"><summary>It rejects <code>pour</code>, because <code>from</code> could be the same list as <code>into</code>.</summary><p><code>pour</code> is fine, and works with two different bags. The mistake is in the call.</p></details><details class="answer right"><summary>It rejects the call.</summary><p>A value that one parameter may change belongs to that parameter alone until the call ends.</p><pre><code>trip.rama:5: error[aliased_mut_borrow]: `bag` is passed to `pour` twice, and one of the parameters is `mut`: pass two different values</code></pre></details></div><hr>
 <h1 id="ch03-02-safe-and-trusted-safe-slices-safe-and-trusted-fn"><a class="header" href="#ch03-02-safe-and-trusted-safe-slices-safe-and-trusted-fn">Safe slices, <code>@safe</code>, and <code>trusted fn</code></a></h1>
-<p>Raw operations work on memory by address or call the operating system: <code>#alloc</code>, <code>#load64</code>, <code>#store64</code>, <code>#syscall6</code>, and others. The compiler cannot check them, so they start with <code>#</code> and work only in a <code>trusted fn</code>. <a href="/rama/book/appendix-at-reference/">Appendix C</a> lists all of them.</p>
+<p>Raw operations work on memory by address or call the operating system: <code>#alloc</code>, <code>#load64</code>, <code>#store64</code>, <code>#syscall6</code>, and others. The compiler cannot check them, so they start with <code>#</code> and work only in a <code>trusted fn</code>. Outside of a <code>trusted fn</code>, nothing can turn into a <code>ptr</code> or come from one, <code>extern</code> C functions and functions with a <code>ptr</code> parameter cannot be called, and a <code>trusted struct</code> or a struct holding a <code>ptr</code> cannot be built or changed. <a href="/rama/book/appendix-at-reference/">Appendix C</a> lists all primitives.</p>
 <p>Keep a <code>trusted fn</code> small, and give its callers a safe function:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">trusted</span> <span class="tok-kw">fn</span> process_id() -&gt; <span class="tok-ty">i64</span> = <span class="tok-attr">#syscall0</span>(<span class="tok-num">39</span>)
 
@@ -1111,11 +1142,16 @@ count += <span class="tok-num">1</span>
 }
 </code></pre></div>
 <h2 id="ch03-02-safe-and-trusted-what-is-checked"><a class="header" href="#ch03-02-safe-and-trusted-what-is-checked">What is checked</a></h2>
-<div class="table-wrapper"><table><thead><tr><th>Error code</th><th>What it prevents</th></tr></thead><tbody><tr><td><code>unsafe_op</code></td><td>A raw operation outside of a <code>trusted fn</code></td></tr>
+<div class="table-wrapper"><table><thead><tr><th>Error code</th><th>What it prevents</th></tr></thead><tbody><tr><td><code>unsafe_op</code></td><td>A raw operation, <code>extern</code> C call, <code>ptr</code> function call, or <code>trusted struct</code> construction outside of a <code>trusted fn</code></td></tr>
 <tr><td><code>slice_escape</code> (<code>@safe</code>)</td><td>Returning a borrowed slice <code>v[a..b]</code> beyond the lifetime of its owning vector</td></tr>
 <tr><td><code>slice_invalidation</code> (<code>@safe</code>)</td><td>Resizing or mutating <code>v</code> while a slice <code>v[a..b]</code> is still live</td></tr>
-<tr><td>Exit code <code>104</code></td><td>An index outside of a list or a text. The program stops and says where: <code>FAIL trips.rama:12: index 10 is outside of the list, which has 3 items</code></td></tr>
+<tr><td><code>leaves_lock</code>, <code>enters_lock</code>, <code>needs_with</code></td><td>A value leaving a <code>Mutex&lt;T&gt;</code> lock, a shared value entering it, or calling <code>lock()</code> outside of <code>with</code></td></tr>
+<tr><td><code>not_copied</code></td><td>Passing a type holding a <code>ptr</code> (not a <code>trusted struct</code>) to a task, channel, mutex, or <code>copy()</code></td></tr>
+<tr><td><code>out_of_range</code></td><td>A constant that does not fit in <code>u8</code>, <code>i8</code>, <code>u16</code>, <code>i16</code>, <code>u32</code>, or <code>i32</code></td></tr>
+<tr><td><code>reserved_name</code></td><td>Declaring a name that starts with <code>__with_</code>, which belongs to the compiler</td></tr>
+<tr><td>Exit code <code>104</code></td><td>An index outside of a list or a text, or <code>pop()</code> on an empty list. The program stops and says where: <code>FAIL trips.rama:12: index 10 is outside of the list, which has 3 items</code></td></tr>
 <tr><td>Exit code <code>105</code></td><td>Asking for memory of a negative size, or for more than there is</td></tr>
+<tr><td>Exit code <code>106</code></td><td>A computed value that does not fit in <code>u8</code>, <code>i8</code>, <code>u16</code>, <code>i16</code>, <code>u32</code>, or <code>i32</code>, such as <code>FAIL file.rama:2: </code>a<code> holds 0 to 255, not 260</code></td></tr>
 </tbody></table></div>
 <hr>
 <h1 id="ch03-03-regions-arenas-regions-and-checkfree-fn"><a class="header" href="#ch03-03-regions-arenas-regions-and-checkfree-fn">Arenas, regions, and <code>checkfree fn</code></a></h1>
@@ -1153,7 +1189,7 @@ count += <span class="tok-num">1</span>
 <p>New lists, texts, structs, and values of several types take memory, and so does <code>push</code>, because a list can get longer. C code and functions in variables are refused, since the compiler cannot look into them. Pass lists that have room already, as <code>mix</code> does.</p>
 <hr>
 <h1 id="ch03-04-borrow-checker-compared-with-the-borrow-checker-of-rust"><a class="header" href="#ch03-04-borrow-checker-compared-with-the-borrow-checker-of-rust">Compared with the borrow checker of Rust</a></h1>
-<p>Rust proves at compile time that no reference outlives its data and that two threads never change the same value by accident. The price is annotations. Rama has no borrow checker of this kind and no lifetime annotations. Its code is shorter, and today it also checks less.</p>
+<p>Rust proves at compile time that no reference outlives its data and that two threads never change the same value by accident. The price is annotations. Rama has no borrow checker of this kind and no lifetime annotations. Instead, it keeps raw memory inside <code>trusted fn</code>, copies data sent to tasks, and puts shared state inside <code>Mutex&lt;T&gt;</code>. Its code is shorter, and its trade-offs are different.</p>
 <h2 id="ch03-04-borrow-checker-a-hard-case-in-rust"><a class="header" href="#ch03-04-borrow-checker-a-hard-case-in-rust">A hard case in Rust</a></h2>
 <p>This code sends a message and tries again when the connection is closed. The client is shared, sending is asynchronous, and the function that sends is a parameter:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rust</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rust"><span class="tok-com">// Exists only to tell the compiler that `R` lives as long as `&#39;lt`</span>
@@ -1196,15 +1232,15 @@ count += <span class="tok-num">1</span>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">use</span> std/sync
 
 <span class="tok-kw">struct</span> <span class="tok-ty">Message</span> { text: <span class="tok-ty">str</span> }
-<span class="tok-kw">struct</span> <span class="tok-ty">Client</span> { mutex: <span class="tok-ty">Mutex</span>, tries: <span class="tok-ty">i64</span> }
+<span class="tok-kw">struct</span> <span class="tok-ty">Client</span> { tries: <span class="tok-ty">Mutex</span>&lt;<span class="tok-ty">i64</span>&gt; }
 <span class="tok-kw">struct</span> <span class="tok-ty">ConnectionClosed</span>
 <span class="tok-kw">impl</span> <span class="tok-ty">Error</span> <span class="tok-kw">for</span> <span class="tok-ty">ConnectionClosed</span> { <span class="tok-kw">fn</span> message(self) -&gt; <span class="tok-ty">str</span> = <span class="tok-str">&quot;connection closed&quot;</span> }
 
 <span class="tok-kw">impl</span> <span class="tok-ty">Client</span> {
 <span class="guide"> </span>   <span class="tok-kw">fn</span> send(self, message: <span class="tok-ty">Message</span>) -&gt; <span class="tok-ty">str</span> | <span class="tok-ty">ConnectionClosed</span> {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">with</span> self.mutex.lock() {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   self.tries += <span class="tok-num">1</span>
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">if</span> self.tries &lt; <span class="tok-num">3</span> { <span class="tok-kw">return</span> <span class="tok-ty">ConnectionClosed</span> }
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">with</span> self.tries.lock() <span class="tok-kw">as</span> tries {
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   tries.value += <span class="tok-num">1</span>
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">if</span> tries.value &lt; <span class="tok-num">3</span> { <span class="tok-kw">return</span> <span class="tok-ty">ConnectionClosed</span> }
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-str">f&quot;got {message.text}&quot;</span>
 <span class="guide"> </span>   <span class="guide"> </span>   }
 <span class="guide"> </span>   }
@@ -1219,33 +1255,33 @@ count += <span class="tok-num">1</span>
 }
 
 <span class="tok-kw">fn</span> main() {
-<span class="guide"> </span>   <span class="tok-kw">let</span> client = <span class="tok-ty">Client</span> { mutex: <span class="tok-ty">Mutex</span>.new(), tries: <span class="tok-num">0</span> }
+<span class="guide"> </span>   <span class="tok-kw">let</span> client = <span class="tok-ty">Client</span> { tries: <span class="tok-ty">Mutex</span>.new(<span class="tok-num">0</span>) }
 <span class="guide"> </span>   println(client.retry(<span class="tok-ty">Message</span> { text: <span class="tok-str">&quot;hello&quot;</span> }) <span class="tok-kw">else</span> { <span class="tok-str">&quot;gave up&quot;</span> }) <span class="tok-com">// got hello</span>
 }
 </code></pre></div>
 <p>Both print <code>got hello</code>. The Rust version does more: it is asynchronous, and it works for any type of reply and any function that sends. Rust without these two is about as short as Rama and needs no <code>Arc</code> and no lifetimes.</p>
 <h2 id="ch03-04-borrow-checker-the-guarantees-are-not-the-same"><a class="header" href="#ch03-04-borrow-checker-the-guarantees-are-not-the-same">The guarantees are not the same</a></h2>
-<p>For this code, the Rust compiler proves more than the Rama compiler does today:</p>
+<p>Both compilers stop the mistakes below, though they use different mechanisms:</p>
 <div class="table-wrapper"><table><thead><tr><th>What could go wrong here</th><th>Rust</th><th>Rama</th></tr></thead><tbody><tr><td>A <code>return</code> leaves the lock closed for others</td><td>Cannot happen</td><td>Cannot happen: <code>with</code> releases it</td></tr>
 <tr><td>The caller ignores <code>ConnectionClosed</code></td><td>Warning</td><td>Compile error</td></tr>
 <tr><td>The message is gone before the reply arrives</td><td>Compile error</td><td>Cannot happen, as data stays until its thread ends</td></tr>
-<tr><td>Code changes <code>tries</code> without the lock</td><td>Compile error</td><td><strong>Not found</strong></td></tr>
-<tr><td>Two threads share the client without a lock</td><td>Compile error</td><td><strong>Not found</strong></td></tr>
+<tr><td>Code changes <code>tries</code> without the lock</td><td>Compile error</td><td>Compile error: <code>Mutex&lt;T&gt;</code> owns its value, and <code>lock()</code> works only in <code>with</code></td></tr>
+<tr><td>Two threads share the client without a lock</td><td>Compile error</td><td>Cannot happen: tasks get a copy of ordinary values, and share only <code>Mutex&lt;T&gt;</code>, <code>Channel&lt;T&gt;</code>, and <code>AtomicInt</code></td></tr>
 </tbody></table></div>
-<p>In Rust, <code>Mutex&lt;Client&gt;</code> owns the client, and the only way to it is the lock. In Rama, the mutex stands next to the data, and you have to remember it. A <code>Mutex&lt;T&gt;</code> that owns its data is planned.</p>
+<p>In both languages, <code>Mutex&lt;T&gt;</code> owns its value, and Rama blocks values from leaving the <code>with</code> lock (<code>leaves_lock</code>) or shared values from entering it (<code>enters_lock</code>). Rust still does several things better: it shares read-only references across functions and threads without copying, frees memory as soon as a value goes out of scope, and rests on a design studied and proven in production for years. Rama's memory safety is tested with about 200 attack programs and about 10,000 generated random programs, not formally proved and not yet reviewed by outside auditors.</p>
 <h2 id="ch03-04-borrow-checker-what-is-checked-in-general"><a class="header" href="#ch03-04-borrow-checker-what-is-checked-in-general">What is checked in general</a></h2>
-<div class="table-wrapper"><table><thead><tr><th>Mistake</th><th>Rust</th><th>Rama</th></tr></thead><tbody><tr><td>Index out of bounds</td><td>Stops the program</td><td>Stops the program</td></tr>
+<div class="table-wrapper"><table><thead><tr><th>Mistake</th><th>Rust</th><th>Rama</th></tr></thead><tbody><tr><td>Index out of bounds or <code>pop()</code> on empty list</td><td>Stops the program</td><td>Stops the program (exit code <code>104</code>)</td></tr>
+<tr><td>Small integer out of range</td><td>Stops in debug builds</td><td>Compile error (<code>out_of_range</code>) or stops the program (exit code <code>106</code>)</td></tr>
 <tr><td>Use after <code>move</code></td><td>Compile error</td><td>Compile error</td></tr>
 <tr><td><code>push</code> while a slice is in use</td><td>Compile error</td><td>Compile error in <code>@safe</code> functions</td></tr>
 <tr><td>Use of ordinary data after it is freed</td><td>Compile error</td><td>Cannot happen, as the data stays until its thread ends</td></tr>
 <tr><td>Use of raw memory after it is released</td><td>Needs <code>unsafe</code></td><td>Needs a <code>trusted fn</code></td></tr>
-<tr><td>Two threads change the same value</td><td>Compile error</td><td><strong>Not found</strong></td></tr>
+<tr><td>Two threads change the same value</td><td>Compile error</td><td>Cannot happen outside of <code>trusted fn</code>: task values are copied, and shared state lives behind <code>Mutex&lt;T&gt;</code>, <code>Channel&lt;T&gt;</code>, or <code>AtomicInt</code></td></tr>
 </tbody></table></div>
-<p>Keeping the data until the thread ends costs memory: a program that makes 20 million short lists, one after the other, uses 2.9 GB.</p>
+<p>Outside of these checks sit <code>trusted fn</code>, C functions, and trusted library code. Division by zero and endless recursion still end the program without a message, though they damage no memory. Keeping data until the thread ends costs memory: a program that makes 20 million short lists, one after the other, uses 2.9 GB.</p>
 <h2 id="ch03-04-borrow-checker-what-is-planned"><a class="header" href="#ch03-04-borrow-checker-what-is-planned">What is planned</a></h2>
 <ul><li>Every block owns its data and frees it at the end.</li>
-<li>The compiler infers how long a reference may live, without annotations, and rejects a reference that outlives its data.</li>
-<li>A value given to another thread is moved, read-only, or inside a <code>Mutex&lt;T&gt;</code> that owns it.</li>
+<li>Reading shared data in tasks without a copy.</li>
 </ul>
 <hr>
 <h1 id="ch04-00-structs-and-enums-structs-enums-and-algebraic-effects"><a class="header" href="#ch04-00-structs-and-enums-structs-enums-and-algebraic-effects">Structs, enums, and algebraic effects</a></h1>
@@ -1322,6 +1358,22 @@ count += <span class="tok-num">1</span>
 }
 </code></pre></div>
 <p>A default value must be known while compiling: a number, text, a <code>const</code>, an enum value, a list, or another struct. Every struct gets its own copy of a list.</p>
+<h2 id="ch04-01-structs-generic-structs"><a class="header" href="#ch04-01-structs-generic-structs">Generic structs</a></h2>
+<p>Structs and their <code>impl</code> blocks can take type parameters. The compiler infers the type from the fields, the arguments, or an annotation, and you can also write it directly as <code>Stack&lt;str&gt; { .. }</code> or <code>Stack&lt;str&gt;.new(..)</code>:</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">struct</span> <span class="tok-ty">Stack</span>&lt;<span class="tok-ty">T</span>&gt; { items: <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">T</span>&gt; }
+
+<span class="tok-kw">impl</span>&lt;<span class="tok-ty">T</span>&gt; <span class="tok-ty">Stack</span>&lt;<span class="tok-ty">T</span>&gt; {
+<span class="guide"> </span>   <span class="tok-kw">fn</span> new() -&gt; <span class="tok-ty">Stack</span>&lt;<span class="tok-ty">T</span>&gt; = <span class="tok-ty">Stack</span> { items: [] }
+<span class="guide"> </span>   <span class="tok-kw">fn</span> put(self, x: <span class="tok-ty">T</span>) { self.items.push(x) }
+<span class="guide"> </span>   <span class="tok-kw">fn</span> top(self) -&gt; <span class="tok-ty">T</span> = self.items[self.items.len() - <span class="tok-num">1</span>]
+}
+
+<span class="tok-kw">test</span> <span class="tok-str">&quot;generic struct&quot;</span> {
+<span class="guide"> </span>   <span class="tok-kw">let</span> names = <span class="tok-ty">Stack</span>&lt;<span class="tok-ty">str</span>&gt;.new()
+<span class="guide"> </span>   names.put(<span class="tok-str">&quot;Ada&quot;</span>)
+<span class="guide"> </span>   assert_eq(names.top(), <span class="tok-str">&quot;Ada&quot;</span>)
+}
+</code></pre></div>
 <h2 id="ch04-01-structs-generic-functions"><a class="header" href="#ch04-01-structs-generic-functions">Generic functions</a></h2>
 <p>Generic functions specialize cleanly at compile time:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">fn</span> identity&lt;<span class="tok-ty">T</span>&gt;(x: <span class="tok-ty">T</span>) -&gt; <span class="tok-ty">T</span> {
@@ -1586,6 +1638,21 @@ count += <span class="tok-num">1</span>
 </code></pre></div>
 <p>A call whose errors nobody looks at does not compile. To ignore them on purpose, write <code>save(x) else { }</code>.</p>
 <p>A function without a result of its own gives <code>() | IoError</code>. It may end without a <code>return</code>.</p>
+<h2 id="ch04-04-errors-file-errors"><a class="header" href="#ch04-04-errors-file-errors">File errors</a></h2>
+<p><code>read_file(path)</code> returns <code>Vec&lt;u8&gt; | FileError</code>, <code>write_file(path, data)</code> returns <code>unit | FileError</code>, and <code>list_dir(path)</code> returns <code>Vec&lt;str&gt; | FileError</code>. <code>struct FileError { task, path, code }</code> provides <code>message()</code>, <code>is_missing()</code>, and <code>is_forbidden()</code>:</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">fn</span> first_line(path: <span class="tok-ty">str</span>) -&gt; <span class="tok-ty">str</span> | <span class="tok-ty">FileError</span> {
+<span class="guide"> </span>   <span class="tok-kw">let</span> bytes = read_file(path)?
+<span class="guide"> </span>   <span class="tok-kw">for</span> line <span class="tok-kw">in</span> bytes.to_str().split(<span class="tok-str">&#39;\n&#39;</span>) { <span class="tok-kw">return</span> line }
+<span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-str">&quot;&quot;</span>
+}
+
+<span class="tok-kw">test</span> <span class="tok-str">&quot;missing file&quot;</span> {
+<span class="guide"> </span>   assert_eq(first_line(<span class="tok-str">&quot;/no/such/file&quot;</span>) <span class="tok-kw">else</span> { <span class="tok-str">&quot;no file&quot;</span> }, <span class="tok-str">&quot;no file&quot;</span>)
+<span class="guide"> </span>   <span class="tok-kw">let</span> found = read_file(<span class="tok-str">&quot;/no/such/file&quot;</span>)
+<span class="guide"> </span>   assert(found <span class="tok-kw">is_a</span> <span class="tok-ty">FileError</span> &amp;&amp; found.is_missing())
+}
+</code></pre></div>
+<p>Ignoring a <code>FileError</code> from <code>read_file</code>, <code>write_file</code>, or <code>list_dir</code> is a compile error (<code>unhandled_error</code>).</p>
 <h2 id="ch04-04-errors-values-of-several-types"><a class="header" href="#ch04-04-errors-values-of-several-types">Values of several types</a></h2>
 <p>The types in such a list do not have to be errors. <code>is_a</code> asks which one a value is, and inside of the block the variable has that type:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">struct</span> <span class="tok-ty">NotFound</span>
@@ -1738,7 +1805,7 @@ rama run tools/rama_core.rama -- --cert meta.ramacert
 <hr>
 <h1 id="ch06-01-concurrency-parallel-tasks-stm-and-persistent-structures"><a class="header" href="#ch06-01-concurrency-parallel-tasks-stm-and-persistent-structures">Parallel tasks, STM, and persistent structures</a></h1>
 <p>The standard library provides zero-libc concurrency and immutable data modules:</p>
-<ul><li><code>std/sync.rama</code>: OS-thread <code>Task.spawn</code> and <code>join</code>, <code>Scope</code>, <code>ParPool</code>, and <code>par_for</code> built directly on Linux <code>clone</code> and <code>futex</code>, with a private arena for each thread. Linux only for now.</li>
+<ul><li><code>std/sync.rama</code>: OS-thread <code>Task&lt;T&gt;</code> (<code>Task.spawn</code>, <code>join</code>), <code>Scope</code>, <code>ThreadPool</code>, <code>Channel&lt;T&gt;</code> (<code>send</code>, <code>recv</code>, <code>recv_or</code>, <code>try_recv</code>, <code>close</code>), <code>Mutex&lt;T&gt;</code> (<code>new</code>, <code>with m.lock() as held</code>, <code>get</code>, <code>set</code>), <code>AtomicInt</code>, and <code>ParPool</code>/<code>par_for</code> (which need a <code>trusted fn</code> for now). Values sent to tasks, channels, or mutexes are deep-copied (<code>copy(x)</code>), while <code>Mutex&lt;T&gt;</code>, <code>Channel&lt;T&gt;</code>, and <code>AtomicInt</code> are shared. Linux only for now.</li>
 <li><code>std/stm.rama</code>: Clojure-style Software Transactional Memory (<code>StmRef</code>, <code>stm_transfer</code>) with 10 formally proved conservation invariants.</li>
 <li><code>std/pds.rama</code>: Arena-backed persistent <code>PVec</code> and collision-chained <code>PMap</code> with structural sharing and 13 formal proofs.</li>
 <li><code>ext/flow@0.1.0</code>: Declarative <code>par N [chunk C]</code> pipelines with kernel-verified monoids and lock-free <code>mmap</code>-backed parallel <code>foldcat</code> (see <a href="/rama/extensions/flow/">Section 7.1</a>).</li>
@@ -1808,7 +1875,7 @@ rama build --target spirv kernel.rama -o kernel.spv
 <h1 id="ext-flow-ext-flow0-1-0-data-streams-in-one-loop-in-parallel-and-event-logs"><a class="header" href="#ext-flow-ext-flow0-1-0-data-streams-in-one-loop-in-parallel-and-event-logs"><code>ext/flow@0.1.0</code> — data streams in one loop, in parallel, and event logs</a></h1>
 <p><code>ext/flow@0.1.0</code> brings a declarative dataflow, parallel reducer, and stateful-topology language (<code>flow! { ... }</code>) directly into Rama. It fuses three classic ideas under one compile-time grammar and one formal proof kernel:</p>
 <ol><li><strong>Zero-allocation CPS stream fusion</strong> (expression position) — multi-emit expansion (<code>emit</code>), filtering (<code>where</code> / <code>remove</code>), short-circuiting sequence reducers (<code>take</code>, <code>drop</code>, <code>take_while</code>), multi-way <code>tee</code> fan-out, and <code>group by</code> aggregations compiled into a single nested native loop with zero intermediate vectors.</li>
-<li><strong>Parallel <code>fold</code> and <code>foldcat</code></strong> (top-level <code>pipeline ... par N [chunk C]</code>) — separating per-element <code>reducef</code> from monoidal cross-partition <code>combinef</code>, configurable chunk granularity (default <code>chunk 512</code> — skips OS-thread spawning completely when <code>n &lt;= chunk</code>), order-preserving lock-free parallel <code>foldcat(expr)</code> backed by per-worker <code>mmap</code> buffers (zero shared allocator contention), and kernel-verified <code>reduce monoid(M, x)</code>. Order-dependent stages (<code>take</code>, <code>drop</code>, <code>take_while</code>) and non-monoid sinks (<code>collect</code>, combiner-free <code>fold</code>) are statically rejected under <code>par N</code>.</li>
+<li><strong>Parallel <code>fold</code> and <code>foldcat</code></strong> (top-level <code>pipeline ... par N [chunk C]</code>) — separating per-element <code>reducef</code> from monoidal cross-partition <code>combinef</code>, configurable chunk granularity (default <code>chunk 512</code> — skips OS-thread spawning completely when <code>n &lt;= chunk</code>), parallel <code>foldcat(expr)</code> that keeps the order, and kernel-verified <code>reduce monoid(M, x)</code>. Order-dependent stages (<code>take</code>, <code>drop</code>, <code>take_while</code>) and non-monoid sinks (<code>collect</code>, combiner-free <code>fold</code>) are statically rejected under <code>par N</code>.</li>
 <li><strong>Kernel-checked custom monoids</strong> (top-level <code>monoid M(id = E) |a, b| = body</code>) — emits a <code>total fn</code> plus four real proof obligations (<code>id_left</code>, <code>id_right</code>, <code>assoc</code>, <code>comm</code>) verified by Rama's proof kernel, plus native <code>M_id()</code> / <code>M_run(a, b)</code> for <code>par N</code> pipelines.</li>
 <li><strong>Red Planet Labs-style event-sourced services</strong> (top-level <code>service Name { ... }</code>) — append-only <code>depot</code> logs, materialized <code>state</code> tables with compile-time single-writer ownership, <code>on</code> ingestion topologies, reactive <code>derive</code> queries checked for DAG acyclicity via Kahn's algorithm, and deterministic crash-recovery <code>replay</code>.</li>
 </ol>
@@ -1827,7 +1894,7 @@ rama build --target spirv kernel.rama -o kernel.spv
 <tr><td><code>reduce monoid(M, e)</code></td><td>Kernel-proved user <code>monoid M</code> reduction</td><td>Yes</td></tr>
 <tr><td><code>reduce fold(id = E, |a, x| step, combine = |l, r| comb)</code></td><td>One step for each item, and <code>combine</code> for the results of two threads</td><td>Yes</td></tr>
 <tr><td><code>reduce fold(init, |a, x| step)</code></td><td>Sequential left fold</td><td>Sequential only (compile error under <code>par</code>)</td></tr>
-<tr><td><code>foldcat(e)</code></td><td>Order-preserving parallel concat (per-worker <code>mmap</code> + concat)</td><td>Yes</td></tr>
+<tr><td><code>foldcat(e)</code></td><td>Joins the lists of all tasks in order</td><td>Yes</td></tr>
 <tr><td><code>collect(e)</code> / <code>group by k -&gt; agg(v)</code></td><td>Materialize <code>Vec</code> or <code>FlowMap</code></td><td>Sequential only</td></tr>
 <tr><td><code>tee { -&gt; ... -&gt; ... }</code></td><td>Single-pass multi-sink fan-out returning tuple</td><td>Yes (all branches parallel-safe)</td></tr>
 </tbody></table></div>
@@ -1835,7 +1902,7 @@ rama build --target spirv kernel.rama -o kernel.spv
 <h3 id="ext-flow-example-1-inline-multi-emit-tee-fan-out-short-circuiting-reducers"><a class="header" href="#ext-flow-example-1-inline-multi-emit-tee-fan-out-short-circuiting-reducers">Example 1 — Inline Multi-Emit, <code>tee</code> Fan-Out &amp; Short-Circuiting Reducers</a></h3>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">use</span> ext/flow@<span class="tok-num">0.1.0</span>
 
-<span class="tok-kw">fn</span> analyze(xs: <span class="tok-ty">ptr</span>) -&gt; (<span class="tok-ty">i64</span>, <span class="tok-ty">i64</span>, <span class="tok-ty">FlowMap</span>) {
+<span class="tok-kw">fn</span> analyze(xs: <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">i64</span>&gt;) -&gt; (<span class="tok-ty">i64</span>, <span class="tok-ty">i64</span>, <span class="tok-ty">FlowMap</span>) {
 <span class="guide"> </span>   <span class="tok-com">// Single fused loop: zero intermediate vectors allocated!</span>
 <span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-mac">flow!</span> {
 <span class="guide"> </span>   <span class="guide"> </span>   from x <span class="tok-kw">in</span> xs
@@ -1851,7 +1918,7 @@ rama build --target spirv kernel.rama -o kernel.spv
 <span class="guide"> </span>   }
 }
 
-<span class="tok-kw">fn</span> first_five_squares() -&gt; <span class="tok-ty">ptr</span> {
+<span class="tok-kw">fn</span> first_five_squares() -&gt; <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">i64</span>&gt; {
 <span class="guide"> </span>   <span class="tok-com">// Short-circuits after 5 items via `break` instead of scanning 1,000,000 elements!</span>
 <span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-mac">flow!</span> {
 <span class="guide"> </span>   <span class="guide"> </span>   from i <span class="tok-kw">in</span> <span class="tok-num">0</span>..<span class="tok-num">1000000</span>
@@ -1871,7 +1938,7 @@ rama build --target spirv kernel.rama -o kernel.spv
 <span class="blank guide"></span>
 <span class="guide"> </span>   <span class="tok-com">// Parallel sum-of-squares with separate per-element `step` and cross-partition `combine`,</span>
 <span class="guide"> </span>   <span class="tok-com">// plus a kernel-verified `add_m` reducer and order-preserving parallel `foldcat`!</span>
-<span class="guide"> </span>   pipeline par_analytics(n: <span class="tok-ty">i64</span>) par <span class="tok-num">4</span> chunk <span class="tok-num">256</span> -&gt; (<span class="tok-ty">i64</span>, <span class="tok-ty">i64</span>, <span class="tok-ty">ptr</span>) {
+<span class="guide"> </span>   pipeline par_analytics(n: <span class="tok-ty">i64</span>) par <span class="tok-num">4</span> chunk <span class="tok-num">256</span> -&gt; (<span class="tok-ty">i64</span>, <span class="tok-ty">i64</span>, <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">i64</span>&gt;) {
 <span class="guide"> </span>   <span class="guide"> </span>   from i <span class="tok-kw">in</span> <span class="tok-num">0</span>..n
 <span class="guide"> </span>   <span class="guide"> </span>   remove (i % <span class="tok-num">5</span>) == <span class="tok-num">0</span>
 <span class="guide"> </span>   <span class="guide"> </span>   tee {
@@ -1935,21 +2002,15 @@ rama build --target spirv kernel.rama -o kernel.spv
 <p>Right-identity law for <code>foldcat</code> list concatenation (<code>append(xs, []) == xs</code>).</p>
 <h3 id="ext-flow-proof-flow-foldcat-assocxs-flowlist-ys-flowlist-zs-flowlist"><a class="header" href="#ext-flow-proof-flow-foldcat-assocxs-flowlist-ys-flowlist-zs-flowlist"><code>proof flow_foldcat_assoc(xs: FlowList, ys: FlowList, zs: FlowList)</code></a></h3>
 <p>Associativity law for <code>foldcat</code> list concatenation — justifies order-preserving parallel <code>foldcat</code>.</p>
-<h2 id="ext-flow-section-2-runtime-engine-flowmap-chunked-os-thread-scheduler-lock-free-foldcat-buffers"><a class="header" href="#ext-flow-section-2-runtime-engine-flowmap-chunked-os-thread-scheduler-lock-free-foldcat-buffers">Section 2 — Runtime Engine (<code>FlowMap</code>, Chunked OS-Thread Scheduler &amp; Lock-Free <code>foldcat</code> Buffers)</a></h2>
-<p>All parallel runtime helpers use direct Linux <code>clone</code>/<code>futex</code>/<code>mmap</code>/<code>munmap</code> syscalls with cache-line-padded (64-byte) per-worker slots. Worker threads never touch Rama's non-atomic bump allocator, guaranteeing zero data races and zero false sharing.</p>
+<h2 id="ext-flow-section-2-what-the-generated-code-calls"><a class="header" href="#ext-flow-section-2-what-the-generated-code-calls">Section 2 — What the generated code calls</a></h2>
+<p>A <code>pipeline .. par N</code> gives each of its tasks a copy of its parameters and of the list it reads, and a part of the range. Each task returns its results, which are then put together in order. So the tasks share nothing, and the generated code follows the same rules as code that you write.</p>
 <h3 id="ext-flow-pub-struct-flowmap"><a class="header" href="#ext-flow-pub-struct-flowmap"><code>pub struct FlowMap</code></a></h3>
-<p>Flat open-addressed <code>i64 -&gt; i64</code> materialized state &amp; <code>group by</code> table.</p>
-<h3 id="ext-flow-pub-trusted-fn-fl-par-trampolineslot-ptr-i64"><a class="header" href="#ext-flow-pub-trusted-fn-fl-par-trampolineslot-ptr-i64"><code>pub trusted fn fl_par_trampoline(slot: ptr) -&gt; i64</code></a></h3>
-<p>Zero-libc OS-thread trampoline for <code>flow!</code> <code>par N</code> workers. Slot layout (64 bytes, cache-line aligned): [0] start, [8] end, [16] tid, [24] ctx, [32] fn_ptr, [48] stack_ptr</p>
-<h3 id="ext-flow-pub-trusted-fn-fl-pbuf-pushmeta-ptr-v-i64-i64"><a class="header" href="#ext-flow-pub-trusted-fn-fl-pbuf-pushmeta-ptr-v-i64-i64"><code>pub trusted fn fl_pbuf_push(meta: ptr, v: i64) -&gt; i64</code></a></h3>
-<p>Thread-safe per-worker <code>mmap</code>-backed buffer push for parallel <code>foldcat(expr)</code>. <code>meta</code> layout (cache-line padded 64B per worker): <code>[0] data_ptr, [8] len, [16] cap</code>. Takes memory from the system, since tasks must not share the memory of lists.</p>
-<h3 id="ext-flow-pub-trusted-fn-fl-pbuf-concat-freemeta-arr-ptr-nt-i64-ptr"><a class="header" href="#ext-flow-pub-trusted-fn-fl-pbuf-concat-freemeta-arr-ptr-nt-i64-ptr"><code>pub trusted fn fl_pbuf_concat_free(meta_arr: ptr, nt: i64) -&gt; ptr</code></a></h3>
-<p>Concatenate per-worker <code>foldcat</code> buffers in exact partition order <code>0..nt</code> into a Rama <code>Vec</code>, then give back every buffer.</p>
-<h3 id="ext-flow-pub-trusted-fn-fl-par-run-chunkedn-i64-nt-in-i64-chunk-in-i64-worker-fn-i64-ctx-ptr-i64"><a class="header" href="#ext-flow-pub-trusted-fn-fl-par-run-chunkedn-i64-nt-in-i64-chunk-in-i64-worker-fn-i64-ctx-ptr-i64"><code>pub trusted fn fl_par_run_chunked(n: i64, nt_in: i64, chunk_in: i64, worker_fn: i64, ctx: ptr) -&gt; i64</code></a></h3>
-<p>Partition <code>0..n</code> across at most <code>nt_in</code> OS threads in parts of <code>chunk_in</code> granularity: when <code>n &lt;= chunk_in</code>, runs directly on the caller thread with zero thread spawns!</p>
-<h3 id="ext-flow-pub-fn-fl-par-runn-i64-nt-in-i64-worker-fn-i64-ctx-ptr-i64"><a class="header" href="#ext-flow-pub-fn-fl-par-runn-i64-nt-in-i64-worker-fn-i64-ctx-ptr-i64"><code>pub fn fl_par_run(n: i64, nt_in: i64, worker_fn: i64, ctx: ptr) -&gt; i64</code></a></h3>
-<p>Partition <code>0..n</code> across <code>nt_in</code> OS threads with chunk size 1 (backwards-compatible wrapper).</p>
-<h3 id="ext-flow-fn-fl-parse-exprp-flparser-mode-i64-str"><a class="header" href="#ext-flow-fn-fl-parse-exprp-flparser-mode-i64-str"><code>fn fl_parse_expr(p: FlParser, mode: i64) -&gt; str</code></a></h3>
+<p>A table from <code>i64</code> to <code>i64</code>, for <code>state</code> and <code>group by</code></p>
+<h3 id="ext-flow-pub-trusted-fn-fl-runa-copied-rwork-fna-r-parts-veca-vecr"><a class="header" href="#ext-flow-pub-trusted-fn-fl-runa-copied-rwork-fna-r-parts-veca-vecr"><code>pub trusted fn fl_run&lt;A: Copied, R&gt;(work: Fn&lt;A, R&gt;, parts: Vec&lt;A&gt;) -&gt; Vec&lt;R&gt;</code></a></h3>
+<p>Runs <code>work</code> for each of <code>parts</code> at the same time, and returns the results in the same order. The first part needs no task.</p>
+<h3 id="ext-flow-pub-fn-fl-partsn-i64-most-i64-chunk-i64-i64-if-n-chunk-1-else-minmost-n-chunk-1-chunk"><a class="header" href="#ext-flow-pub-fn-fl-partsn-i64-most-i64-chunk-i64-i64-if-n-chunk-1-else-minmost-n-chunk-1-chunk"><code>pub fn fl_parts(n: i64, most: i64, chunk: i64) -&gt; i64 = if n &lt;= chunk { 1 } else { min(most, (n + chunk - 1) / chunk) }</code></a></h3>
+<p>How many tasks are worth it for <code>n</code> items in portions of <code>chunk</code>, with <code>most</code> at most</p>
+<h3 id="ext-flow-trusted-fn-fl-parse-exprp-flparser-mode-i64-str"><a class="header" href="#ext-flow-trusted-fn-fl-parse-exprp-flparser-mode-i64-str"><code>trusted fn fl_parse_expr(p: FlParser, mode: i64) -&gt; str</code></a></h3>
 <p>Parse a host Rama expression stopping at depth-0 flow delimiters. <code>mode</code>: 0 = pipeline clause expr; 1 = stop at <code>..</code> or pipeline kw; 2 = stop at <code>,</code>/<code>)</code>/<code>]</code>/<code>}</code>/<code>;</code>; 3 = stop at <code>-&gt;</code> or newline/stmt kw (derive/monoid RHS).</p>
 <h2 id="ext-flow-section-3-compiler-for-streams-in-one-loop-comptime"><a class="header" href="#ext-flow-section-3-compiler-for-streams-in-one-loop-comptime">Section 3 — Compiler for streams in one loop (<code>comptime</code>)</a></h2>
 <p><code>flow!</code> parses stream stages into an intermediate representation (<code>FlBranch</code>) and lowers them via continuation-passing style directly into flat Rama loops:</p>
@@ -1957,17 +2018,17 @@ rama build --target spirv kernel.rama -o kernel.spv
 <li>Top-level <code>take N</code> and <code>take_while cond</code> emit early <code>break</code> instructions for true O(k) short-circuiting; nested or <code>tee</code>-scoped instances use per-branch counters/latches.</li>
 <li>Under <code>par N [chunk C]</code>, only proved commutative monoids (<code>sum</code>, <code>count</code>, <code>min</code>, <code>max</code>, <code>xor</code>, <code>monoid(M, e)</code>), <code>fold(..., combine = ...)</code>, and order-preserving <code>foldcat(e)</code> are accepted; order-dependent stages are statically rejected.</li>
 </ul>
-<h3 id="ext-flow-fn-fl-emit-cps-stagesp-flparser-br-flbranch-idx-i64-can-break-bool-leaf-code-str-out-ptr-ind-str"><a class="header" href="#ext-flow-fn-fl-emit-cps-stagesp-flparser-br-flbranch-idx-i64-can-break-bool-leaf-code-str-out-ptr-ind-str"><code>fn fl_emit_cps_stages(p: FlParser, br: FlBranch, idx: i64, can_break: bool, leaf_code: str, out: ptr, ind: str)</code></a></h3>
+<h3 id="ext-flow-trusted-fn-fl-emit-cps-stagesp-flparser-br-flbranch-idx-i64-can-break-bool-leaf-code-str-out-ptr-ind-str"><a class="header" href="#ext-flow-trusted-fn-fl-emit-cps-stagesp-flparser-br-flbranch-idx-i64-can-break-bool-leaf-code-str-out-ptr-ind-str"><code>trusted fn fl_emit_cps_stages(p: FlParser, br: FlBranch, idx: i64, can_break: bool, leaf_code: str, out: ptr, ind: str)</code></a></h3>
 <p>Emit nested CPS stages starting at <code>idx</code>, invoking <code>leaf_code</code> inside the innermost stage! <code>can_break</code> is true ONLY in top-level single-branch stages before any inner <code>emit</code> loop.</p>
-<h3 id="ext-flow-fn-fl-parse-body-branchesp-flparser-common-flbranch-branches-ptr-allow-upsert-bool"><a class="header" href="#ext-flow-fn-fl-parse-body-branchesp-flparser-common-flbranch-branches-ptr-allow-upsert-bool"><code>fn fl_parse_body_branches(p: FlParser, common: FlBranch, branches: ptr, allow_upsert: bool)</code></a></h3>
+<h3 id="ext-flow-trusted-fn-fl-parse-body-branchesp-flparser-common-flbranch-branches-ptr-allow-upsert-bool"><a class="header" href="#ext-flow-trusted-fn-fl-parse-body-branchesp-flparser-common-flbranch-branches-ptr-allow-upsert-bool"><code>trusted fn fl_parse_body_branches(p: FlParser, common: FlBranch, branches: ptr, allow_upsert: bool)</code></a></h3>
 <p>Parse common stages + either single sink or <code>tee { -&gt; ... }</code> into <code>branches</code> vec.</p>
-<h3 id="ext-flow-fn-fl-compile-inlinep-flparser-str"><a class="header" href="#ext-flow-fn-fl-compile-inlinep-flparser-str"><code>fn fl_compile_inline(p: FlParser) -&gt; str</code></a></h3>
+<h3 id="ext-flow-trusted-fn-fl-compile-inlinep-flparser-str"><a class="header" href="#ext-flow-trusted-fn-fl-compile-inlinep-flparser-str"><code>trusted fn fl_compile_inline(p: FlParser) -&gt; str</code></a></h3>
 <p>Form 1: Inline CPS-fused expression <code>flow! { from x in src ... }</code></p>
 <h3 id="ext-flow-trusted-fn-fl-compile-pipelinep-flparser-out-ptr"><a class="header" href="#ext-flow-trusted-fn-fl-compile-pipelinep-flparser-out-ptr"><code>trusted fn fl_compile_pipeline(p: FlParser, out: ptr)</code></a></h3>
 <p>Form 2: Top-level verified parallel (or sequential) pipeline: <code>pipeline name(p0: i64, ...) [par N] -&gt; RetTy { from v in lo..hi | src ... }</code></p>
-<h3 id="ext-flow-fn-fl-compile-monoidp-flparser-out-ptr"><a class="header" href="#ext-flow-fn-fl-compile-monoidp-flparser-out-ptr"><code>fn fl_compile_monoid(p: FlParser, out: ptr)</code></a></h3>
+<h3 id="ext-flow-trusted-fn-fl-compile-monoidp-flparser-out-ptr"><a class="header" href="#ext-flow-trusted-fn-fl-compile-monoidp-flparser-out-ptr"><code>trusted fn fl_compile_monoid(p: FlParser, out: ptr)</code></a></h3>
 <p>Form 3: Top-level kernel-verified custom commutative monoid: <code>monoid name(id = E) |a, b| = body</code> -&gt; emits <code>total fn</code> + 4 real <code>proof</code> obligations checked by Rama!</p>
-<h3 id="ext-flow-fn-fl-compile-servicep-flparser-out-ptr"><a class="header" href="#ext-flow-fn-fl-compile-servicep-flparser-out-ptr"><code>fn fl_compile_service(p: FlParser, out: ptr)</code></a></h3>
+<h3 id="ext-flow-trusted-fn-fl-compile-servicep-flparser-out-ptr"><a class="header" href="#ext-flow-trusted-fn-fl-compile-servicep-flparser-out-ptr"><code>trusted fn fl_compile_service(p: FlParser, out: ptr)</code></a></h3>
 <p>Form 4: Top-level event-sourced <code>depot -&gt; state -&gt; on -&gt; derive -&gt; replay</code> service! Enforces compile-time single-writer state ownership, arity safety, and DAG acyclicity!</p>
 <h2 id="ext-flow-section-4-extension-entry-hooks-ext-version-ext-dsl-name-ext-highlight-ext-dsl"><a class="header" href="#ext-flow-section-4-extension-entry-hooks-ext-version-ext-dsl-name-ext-highlight-ext-dsl">Section 4 — Extension Entry Hooks (<code>ext_version</code>, <code>ext_dsl_name</code>, <code>ext_highlight</code>, <code>ext_dsl</code>)</a></h2>
 <h3 id="ext-flow-pub-comptime-fn-ext-version-str-return-0-1-0"><a class="header" href="#ext-flow-pub-comptime-fn-ext-version-str-return-0-1-0"><code>pub comptime fn ext_version() -&gt; str { return &quot;0.1.0&quot; }</code></a></h3>
@@ -1978,7 +2039,7 @@ rama build --target spirv kernel.rama -o kernel.spv
 <p>Static syntax metadata for editors and LSP clients.</p>
 <h3 id="ext-flow-pub-comptime-fn-ext-highlightbody-str-str"><a class="header" href="#ext-flow-pub-comptime-fn-ext-highlightbody-str-str"><code>pub comptime fn ext_highlight(body: str) -&gt; str</code></a></h3>
 <p>Dynamic LSP semantic-token highlighter (<code>&lt;rel_line&gt; &lt;col&gt; &lt;len&gt; &lt;tokenType&gt;</code>).</p>
-<h3 id="ext-flow-pub-comptime-fn-ext-dsl-name-str-body-str-str"><a class="header" href="#ext-flow-pub-comptime-fn-ext-dsl-name-str-body-str-str"><code>pub comptime fn ext_dsl(_name: str, body: str) -&gt; str</code></a></h3>
+<h3 id="ext-flow-pub-comptime-fn-ext-dsl-name-str-body-str-str-fl-compilebody"><a class="header" href="#ext-flow-pub-comptime-fn-ext-dsl-name-str-body-str-str-fl-compilebody"><code>pub comptime fn ext_dsl(_name: str, body: str) -&gt; str = fl_compile(body)</code></a></h3>
 <p>Compile-time elaborator for both inline <code>flow! { from ... }</code> and top-level <code>flow! { pipeline ... | service ... | monoid ... }</code> declarations!</p>
 <hr>
 <h1 id="ext-atelier-ext-atelier0-1-0-declarative-vector-graphics-bzier-path-dsl"><a class="header" href="#ext-atelier-ext-atelier0-1-0-declarative-vector-graphics-bzier-path-dsl"><code>ext/atelier@0.1.0</code> — Declarative Vector Graphics &amp; Bézier Path DSL</a></h1>
@@ -2066,25 +2127,25 @@ rama build --target spirv kernel.rama -o kernel.spv
 <p>SVG synthesis state holding viewport dimensions, transform stack, clip definitions, and buffers.</p>
 <h3 id="ext-atelier-pub-fn-at2-sinmdeg-i64-i64"><a class="header" href="#ext-atelier-pub-fn-at2-sinmdeg-i64-i64"><code>pub fn at2_sin(mdeg: i64) -&gt; i64</code></a></h3>
 <p>Fixed-point sine for angle in millidegrees (<code>360000</code> = 360 deg), scaled by <code>100000</code>.</p>
-<h3 id="ext-atelier-pub-fn-at2-reset-stylec-at2canvas-i64"><a class="header" href="#ext-atelier-pub-fn-at2-reset-stylec-at2canvas-i64"><code>pub fn at2_reset_style(c: At2Canvas) -&gt; i64</code></a></h3>
+<h3 id="ext-atelier-pub-trusted-fn-at2-reset-stylec-at2canvas-i64"><a class="header" href="#ext-atelier-pub-trusted-fn-at2-reset-stylec-at2canvas-i64"><code>pub trusted fn at2_reset_style(c: At2Canvas) -&gt; i64</code></a></h3>
 <p>Reset per-element paint state before every declarative primitive.</p>
 <h2 id="ext-atelier-section-3-recursive-descent-lexer-scene-compiler-extension-hooks-comptime"><a class="header" href="#ext-atelier-section-3-recursive-descent-lexer-scene-compiler-extension-hooks-comptime">Section 3 — Recursive-Descent Lexer, Scene Compiler &amp; Extension Hooks (<code>comptime</code>)</a></h2>
 <p>Parses <code>atelier! { ... }</code> blocks at compile time, resolves <code>#RRGGBB</code> literals and palette symbols, checks balanced <code>layer</code> and <code>path</code> syntax, and emits native Rama code plus LSP semantic tokens via <code>ext_highlight</code>.</p>
-<h3 id="ext-atelier-fn-at2-parse-exprp-at2parser-stop-mode-i64-str"><a class="header" href="#ext-atelier-fn-at2-parse-exprp-at2parser-stop-mode-i64-str"><code>fn at2_parse_expr(p: At2Parser, stop_mode: i64) -&gt; str</code></a></h3>
+<h3 id="ext-atelier-trusted-fn-at2-parse-exprp-at2parser-stop-mode-i64-str"><a class="header" href="#ext-atelier-trusted-fn-at2-parse-exprp-at2parser-stop-mode-i64-str"><code>trusted fn at2_parse_expr(p: At2Parser, stop_mode: i64) -&gt; str</code></a></h3>
 <p>Parse a host Rama expression stopping at depth-0 clause/statement delimiters. <code>stop_mode</code>: 0 = stop at clause/stmt/braces/commas/semis/domain ops; 1 = stop at <code>{</code> only (<code>if</code> cond); 2 = stop at <code>..</code> (<code>for</code> start); 3 = stop at <code>x</code> (<code>canvas</code> width); 4 = stop at <code>deg</code> (angle); 5 = stop at statement boundary (<code>let</code> RHS, allows inline <code>if ... { ... } else { ... }</code>).</p>
-<h3 id="ext-atelier-fn-at2-parse-ptp-at2parser-out-xy-ptr"><a class="header" href="#ext-atelier-fn-at2-parse-ptp-at2parser-out-xy-ptr"><code>fn at2_parse_pt(p: At2Parser, out_xy: ptr)</code></a></h3>
+<h3 id="ext-atelier-trusted-fn-at2-parse-ptp-at2parser-out-xy-ptr"><a class="header" href="#ext-atelier-trusted-fn-at2-parse-ptp-at2parser-out-xy-ptr"><code>trusted fn at2_parse_pt(p: At2Parser, out_xy: ptr)</code></a></h3>
 <p>Parse a 2D point: <code>(x, y)</code> or <code>polar(r, mdeg)</code>. Stores <code>[x_expr, y_expr]</code> into <code>out_xy</code>.</p>
 <h3 id="ext-atelier-fn-at2-parse-colorp-at2parser-str"><a class="header" href="#ext-atelier-fn-at2-parse-colorp-at2parser-str"><code>fn at2_parse_color(p: At2Parser) -&gt; str</code></a></h3>
 <p>Parse a color literal <code>#RRGGBB</code> or color expression.</p>
-<h3 id="ext-atelier-fn-at2-parse-paintp-at2parser-out-co-ptr"><a class="header" href="#ext-atelier-fn-at2-parse-paintp-at2parser-out-co-ptr"><code>fn at2_parse_paint(p: At2Parser, out_co: ptr)</code></a></h3>
+<h3 id="ext-atelier-trusted-fn-at2-parse-paintp-at2parser-out-co-ptr"><a class="header" href="#ext-atelier-trusted-fn-at2-parse-paintp-at2parser-out-co-ptr"><code>trusted fn at2_parse_paint(p: At2Parser, out_co: ptr)</code></a></h3>
 <p>Parse <code>color[@op%]</code> into <code>out_co = [col_expr, op_expr]</code>.</p>
 <h3 id="ext-atelier-fn-at2-parse-anglep-at2parser-str"><a class="header" href="#ext-atelier-fn-at2-parse-anglep-at2parser-str"><code>fn at2_parse_angle(p: At2Parser) -&gt; str</code></a></h3>
 <p>Parse an angle expression with mandatory <code>deg</code> unit (e.g. <code>-32deg</code>, <code>148deg</code>).</p>
 <h3 id="ext-atelier-fn-at2-parse-weight10p-at2parser-str"><a class="header" href="#ext-atelier-fn-at2-parse-weight10p-at2parser-str"><code>fn at2_parse_weight10(p: At2Parser) -&gt; str</code></a></h3>
 <p>Parse a stroke weight (<code>1.4</code> -&gt; <code>14</code>, <code>2</code> -&gt; <code>20</code>, or <code>(expr)</code>) in tenths of a pixel.</p>
-<h3 id="ext-atelier-fn-at2-parse-stylesp-at2parser-out-ptr-indent-str"><a class="header" href="#ext-atelier-fn-at2-parse-stylesp-at2parser-out-ptr-indent-str"><code>fn at2_parse_styles(p: At2Parser, out: ptr, indent: str)</code></a></h3>
+<h3 id="ext-atelier-trusted-fn-at2-parse-stylesp-at2parser-out-ptr-indent-str"><a class="header" href="#ext-atelier-trusted-fn-at2-parse-stylesp-at2parser-out-ptr-indent-str"><code>trusted fn at2_parse_styles(p: At2Parser, out: ptr, indent: str)</code></a></h3>
 <p>Parse inline declarative style clauses (<code>fill paint</code>, <code>stroke paint [weight] [dash expr]</code>).</p>
-<h3 id="ext-atelier-fn-at2-parse-path-bodyp-at2parser-out-ptr-indent-str"><a class="header" href="#ext-atelier-fn-at2-parse-path-bodyp-at2parser-out-ptr-indent-str"><code>fn at2_parse_path_body(p: At2Parser, out: ptr, indent: str)</code></a></h3>
+<h3 id="ext-atelier-trusted-fn-at2-parse-path-bodyp-at2parser-out-ptr-indent-str"><a class="header" href="#ext-atelier-trusted-fn-at2-parse-path-bodyp-at2parser-out-ptr-indent-str"><code>trusted fn at2_parse_path_body(p: At2Parser, out: ptr, indent: str)</code></a></h3>
 <p>Parse the Metafont/TikZ-style Bézier path mini-language inside <code>path ... { ... }</code>.</p>
 <h3 id="ext-atelier-pub-comptime-fn-ext-version-str"><a class="header" href="#ext-atelier-pub-comptime-fn-ext-version-str"><code>pub comptime fn ext_version() -&gt; str</code></a></h3>
 <p>Extension semantic version verified fail-closed by <code>use ext/atelier@0.1.0</code>.</p>
@@ -2094,7 +2155,7 @@ rama build --target spirv kernel.rama -o kernel.spv
 <p>Declarative token metadata for editor syntax highlighting (Zed / Tree-sitter / LSP).</p>
 <h3 id="ext-atelier-pub-comptime-fn-ext-highlightbody-str-str"><a class="header" href="#ext-atelier-pub-comptime-fn-ext-highlightbody-str-str"><code>pub comptime fn ext_highlight(body: str) -&gt; str</code></a></h3>
 <p>Dynamic LSP semantic-token highlighter (<code>&lt;rel_line&gt; &lt;col&gt; &lt;len&gt; &lt;tokenType&gt;</code>).</p>
-<h3 id="ext-atelier-pub-comptime-fn-ext-dsl-name-str-body-str-str"><a class="header" href="#ext-atelier-pub-comptime-fn-ext-dsl-name-str-body-str-str"><code>pub comptime fn ext_dsl(_name: str, body: str) -&gt; str</code></a></h3>
+<h3 id="ext-atelier-pub-comptime-fn-ext-dsl-name-str-body-str-str-at2-compilebody"><a class="header" href="#ext-atelier-pub-comptime-fn-ext-dsl-name-str-body-str-str-at2-compilebody"><code>pub comptime fn ext_dsl(_name: str, body: str) -&gt; str = at2_compile(body)</code></a></h3>
 <p>Compile-time declarative elaborator for <code>atelier! { ... }</code> 2.0 scenes.</p>
 <hr>
 <h1 id="ext-sql-ext-sql0-1-0-sql-that-the-compiler-checks-for-any-database"><a class="header" href="#ext-sql-ext-sql0-1-0-sql-that-the-compiler-checks-for-any-database">ext/sql@0.1.0: SQL That the Compiler Checks, for Any Database</a></h1>
@@ -2293,17 +2354,17 @@ rama build --static huts.rama -o huts
 <p>An open transaction. Closing it rolls back unless <code>commit()</code> succeeded.</p>
 <h3 id="ext-sqlite-pub-trusted-fn-sqlite-openpath-str-sqlitedb"><a class="header" href="#ext-sqlite-pub-trusted-fn-sqlite-openpath-str-sqlitedb"><code>pub trusted fn sqlite_open(path: str) -&gt; SqliteDb</code></a></h3>
 <p>Opens the SQLite database at <code>path</code>, or a private in-memory one for <code>&quot;:memory:&quot;</code>.</p>
-<h3 id="ext-sqlite-fn-sqlite-faildb-sqlitedb-rc-i64-i64"><a class="header" href="#ext-sqlite-fn-sqlite-faildb-sqlitedb-rc-i64-i64"><code>fn sqlite_fail(db: SqliteDb, rc: i64) -&gt; i64</code></a></h3>
+<h3 id="ext-sqlite-trusted-fn-sqlite-faildb-sqlitedb-rc-i64-i64"><a class="header" href="#ext-sqlite-trusted-fn-sqlite-faildb-sqlitedb-rc-i64-i64"><code>trusted fn sqlite_fail(db: SqliteDb, rc: i64) -&gt; i64</code></a></h3>
 <p>Records the current SQLite error message and returns <code>-rc</code>.</p>
-<h3 id="ext-sqlite-fn-sqlite-bindstmt-ptr-ps-sqlparams-i64"><a class="header" href="#ext-sqlite-fn-sqlite-bindstmt-ptr-ps-sqlparams-i64"><code>fn sqlite_bind(stmt: ptr, ps: SqlParams) -&gt; i64</code></a></h3>
+<h3 id="ext-sqlite-trusted-fn-sqlite-bindstmt-ptr-ps-sqlparams-i64"><a class="header" href="#ext-sqlite-trusted-fn-sqlite-bindstmt-ptr-ps-sqlparams-i64"><code>trusted fn sqlite_bind(stmt: ptr, ps: SqlParams) -&gt; i64</code></a></h3>
 <p>Binds every value in <code>ps</code> to the prepared statement <code>stmt</code>.</p>
 <h3 id="ext-sqlite-trusted-fn-sqlite-step-alldb-sqlitedb-stmt-sql-str-ps-sqlparams-rows-vecsqlrow-i64"><a class="header" href="#ext-sqlite-trusted-fn-sqlite-step-alldb-sqlitedb-stmt-sql-str-ps-sqlparams-rows-vecsqlrow-i64"><code>trusted fn sqlite_step_all(db: SqliteDb, stmt_sql: str, ps: SqlParams, rows: Vec&lt;SqlRow&gt;) -&gt; i64</code></a></h3>
 <p>Runs one statement to completion, appending result rows to <code>rows</code>. Returns <code>0</code> or <code>-rc</code>.</p>
 <h3 id="ext-sqlite-fn-sqlite-controldb-sqlitedb-stmt-sql-str-i64"><a class="header" href="#ext-sqlite-fn-sqlite-controldb-sqlitedb-stmt-sql-str-i64"><code>fn sqlite_control(db: SqliteDb, stmt_sql: str) -&gt; i64 =</code></a></h3>
 <p>Runs one parameterless control statement such as <code>BEGIN</code>.</p>
-<h3 id="ext-sqlite-fn-sqlite-undo-blockdb-sqlitedb-i64"><a class="header" href="#ext-sqlite-fn-sqlite-undo-blockdb-sqlitedb-i64"><code>fn sqlite_undo_block(db: SqliteDb) -&gt; i64</code></a></h3>
+<h3 id="ext-sqlite-trusted-fn-sqlite-undo-blockdb-sqlitedb-i64"><a class="header" href="#ext-sqlite-trusted-fn-sqlite-undo-blockdb-sqlitedb-i64"><code>trusted fn sqlite_undo_block(db: SqliteDb) -&gt; i64</code></a></h3>
 <p>Undoes a failed block while keeping the message of the error that caused it.</p>
-<h3 id="ext-sqlite-fn-sqlite-rundb-sqlitedb-q-sqlquery-rows-vecsqlrow-i64"><a class="header" href="#ext-sqlite-fn-sqlite-rundb-sqlitedb-q-sqlquery-rows-vecsqlrow-i64"><code>fn sqlite_run(db: SqliteDb, q: SqlQuery, rows: Vec&lt;SqlRow&gt;) -&gt; i64</code></a></h3>
+<h3 id="ext-sqlite-trusted-fn-sqlite-rundb-sqlitedb-q-sqlquery-rows-vecsqlrow-i64"><a class="header" href="#ext-sqlite-trusted-fn-sqlite-rundb-sqlitedb-q-sqlquery-rows-vecsqlrow-i64"><code>trusted fn sqlite_run(db: SqliteDb, q: SqlQuery, rows: Vec&lt;SqlRow&gt;) -&gt; i64</code></a></h3>
 <p>Runs a script so that it either completes or changes nothing. A savepoint makes this work both on its own and inside an open transaction. A single statement is already atomic.</p>
 <h3 id="ext-sqlite-fn-execself-q-sqlquery-i64-sqlite-runself-q"><a class="header" href="#ext-sqlite-fn-execself-q-sqlquery-i64-sqlite-runself-q"><code>fn exec(self, q: SqlQuery) -&gt; i64 = sqlite_run(self, q, [])</code></a></h3>
 <p>Runs a script atomically. Returns how many rows its last statement changed, or a negative error code.</p>
@@ -2311,9 +2372,9 @@ rama build --static huts.rama -o huts
 <p>Runs a script atomically and returns the rows of its <code>SELECT</code>. On failure the result is empty and <code>error()</code> is not.</p>
 <h3 id="ext-sqlite-fn-errorself-str"><a class="header" href="#ext-sqlite-fn-errorself-str"><code>fn error(self) -&gt; str</code></a></h3>
 <p>Returns the message of the last failed operation, or <code>&quot;&quot;</code> after a success.</p>
-<h3 id="ext-sqlite-pub-fn-beginself-sqlitetx"><a class="header" href="#ext-sqlite-pub-fn-beginself-sqlitetx"><code>pub fn begin(self) -&gt; SqliteTx</code></a></h3>
+<h3 id="ext-sqlite-pub-trusted-fn-beginself-sqlitetx"><a class="header" href="#ext-sqlite-pub-trusted-fn-beginself-sqlitetx"><code>pub trusted fn begin(self) -&gt; SqliteTx</code></a></h3>
 <p>Starts a transaction for use with <code>with db.begin() as tx { ... }</code>. Transactions do not nest: a second <code>begin()</code> returns an inactive transaction whose operations all fail.</p>
-<h3 id="ext-sqlite-pub-fn-closeself-i64"><a class="header" href="#ext-sqlite-pub-fn-closeself-i64"><code>pub fn close(self) -&gt; i64</code></a></h3>
+<h3 id="ext-sqlite-pub-trusted-fn-closeself-i64"><a class="header" href="#ext-sqlite-pub-trusted-fn-closeself-i64"><code>pub trusted fn close(self) -&gt; i64</code></a></h3>
 <p>Closes the database, rolling back any open transaction. Closing twice is harmless.</p>
 <h3 id="ext-sqlite-fn-execself-q-sqlquery-i64"><a class="header" href="#ext-sqlite-fn-execself-q-sqlquery-i64"><code>fn exec(self, q: SqlQuery) -&gt; i64</code></a></h3>
 <p>Runs a script inside this transaction. A failed script is undone; earlier ones are kept.</p>
@@ -2321,11 +2382,11 @@ rama build --static huts.rama -o huts
 <p>Runs a script inside this transaction and returns the rows of its <code>SELECT</code>.</p>
 <h3 id="ext-sqlite-fn-errorself-str-self-db-error"><a class="header" href="#ext-sqlite-fn-errorself-str-self-db-error"><code>fn error(self) -&gt; str = self.db.error()</code></a></h3>
 <p>Returns the message of the last failed operation.</p>
-<h3 id="ext-sqlite-fn-is-liveself-bool"><a class="header" href="#ext-sqlite-fn-is-liveself-bool"><code>fn is_live(self) -&gt; bool</code></a></h3>
+<h3 id="ext-sqlite-trusted-fn-is-liveself-bool"><a class="header" href="#ext-sqlite-trusted-fn-is-liveself-bool"><code>trusted fn is_live(self) -&gt; bool</code></a></h3>
 <p>True while this transaction is open. SQLite ends one by itself after errors such as a full disk; running on regardless would save each later statement on its own.</p>
 <h3 id="ext-sqlite-pub-fn-commitself-i64"><a class="header" href="#ext-sqlite-pub-fn-commitself-i64"><code>pub fn commit(self) -&gt; i64</code></a></h3>
 <p>Saves the transaction. Returns <code>0</code>, or a negative error code after rolling back.</p>
-<h3 id="ext-sqlite-pub-fn-closeself-i64-2"><a class="header" href="#ext-sqlite-pub-fn-closeself-i64-2"><code>pub fn close(self) -&gt; i64</code></a></h3>
+<h3 id="ext-sqlite-pub-trusted-fn-closeself-i64-2"><a class="header" href="#ext-sqlite-pub-trusted-fn-closeself-i64-2"><code>pub trusted fn close(self) -&gt; i64</code></a></h3>
 <p>Rolls back unless <code>commit()</code> succeeded. <code>with</code> calls this on every exit.</p>
 <hr>
 <h1 id="ext-postgres-ext-postgres0-1-0-postgresql"><a class="header" href="#ext-postgres-ext-postgres0-1-0-postgresql">ext/postgres@0.1.0: PostgreSQL</a></h1>
@@ -2783,6 +2844,7 @@ rama build --static huts.rama -o huts
 <tr><td><code>#load_f32(p, offset)</code></td><td>Reads a 32-bit float and returns it as <code>f64</code></td><td>No</td></tr>
 <tr><td><code>#store_f32(p, offset, value)</code></td><td>Rounds an <code>f64</code> to 32 bits and writes it</td><td>No</td></tr>
 <tr><td><code>#same(a, b)</code></td><td><code>true</code> when both names mean the same object in memory</td><td>Yes</td></tr>
+<tr><td><code>#copy(x)</code></td><td>Returns a deep copy of <code>x</code> with copies of every list and struct inside it (used by <code>copy(x)</code>). Rejects types holding a <code>ptr</code> unless marked <code>trusted struct</code></td><td>Yes</td></tr>
 </tbody></table></div>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">trusted</span> <span class="tok-kw">fn</span> main() {
 <span class="guide"> </span>   <span class="tok-kw">let</span> p = <span class="tok-attr">#alloc</span>(<span class="tok-num">16</span>)

@@ -16,7 +16,7 @@
                     h.classList.remove("sidebar-visible");
                 }
             })();
-            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.13</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
+            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.14</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
 <li class="chapter-item"><a href="/rama/whats-new/">What is new</a></li>
 <li class="chapter-item"><a href="/rama/book/ch00-00-introduction/">Introduction</a></li>
 <li class="chapter-item"><a href="/rama/tutorials/">Tutorials</a></li>
@@ -184,6 +184,21 @@
 </code></pre></div>
 <p>A call whose errors nobody looks at does not compile. To ignore them on purpose, write <code>save(x) else { }</code>.</p>
 <p>A function without a result of its own gives <code>() | IoError</code>. It may end without a <code>return</code>.</p>
+<h2 id="file-errors"><a class="header" href="#file-errors">File errors</a></h2>
+<p><code>read_file(path)</code> returns <code>Vec&lt;u8&gt; | FileError</code>, <code>write_file(path, data)</code> returns <code>unit | FileError</code>, and <code>list_dir(path)</code> returns <code>Vec&lt;str&gt; | FileError</code>. <code>struct FileError { task, path, code }</code> provides <code>message()</code>, <code>is_missing()</code>, and <code>is_forbidden()</code>:</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">fn</span> first_line(path: <span class="tok-ty">str</span>) -&gt; <span class="tok-ty">str</span> | <span class="tok-ty">FileError</span> {
+<span class="guide"> </span>   <span class="tok-kw">let</span> bytes = read_file(path)?
+<span class="guide"> </span>   <span class="tok-kw">for</span> line <span class="tok-kw">in</span> bytes.to_str().split(<span class="tok-str">&#39;\n&#39;</span>) { <span class="tok-kw">return</span> line }
+<span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-str">&quot;&quot;</span>
+}
+
+<span class="tok-kw">test</span> <span class="tok-str">&quot;missing file&quot;</span> {
+<span class="guide"> </span>   assert_eq(first_line(<span class="tok-str">&quot;/no/such/file&quot;</span>) <span class="tok-kw">else</span> { <span class="tok-str">&quot;no file&quot;</span> }, <span class="tok-str">&quot;no file&quot;</span>)
+<span class="guide"> </span>   <span class="tok-kw">let</span> found = read_file(<span class="tok-str">&quot;/no/such/file&quot;</span>)
+<span class="guide"> </span>   assert(found <span class="tok-kw">is_a</span> <span class="tok-ty">FileError</span> &amp;&amp; found.is_missing())
+}
+</code></pre></div>
+<p>Ignoring a <code>FileError</code> from <code>read_file</code>, <code>write_file</code>, or <code>list_dir</code> is a compile error (<code>unhandled_error</code>).</p>
 <h2 id="values-of-several-types"><a class="header" href="#values-of-several-types">Values of several types</a></h2>
 <p>The types in such a list do not have to be errors. <code>is_a</code> asks which one a value is, and inside of the block the variable has that type:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">struct</span> <span class="tok-ty">NotFound</span>

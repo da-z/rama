@@ -1,0 +1,120 @@
+//! # Rama Columnar SoA DataFrame (`std/df.rama`)
+//!
+//! Flat Structure-of-Arrays (SoA) columnar table over `Vec<f64>` columns with
+//! summary statistics (`sum`, `mean`, `min_val`, `max_val`), row filtering,
+//! and zero-axiom column-alignment proofs.
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Column Alignment Proofs
+// =============================================================================
+
+/// Column alignment certificate: every column in a DataFrame must match `nrows`.
+@pure
+pub total fn df_col_aligned(col_len: i64, nrows: i64) -> bool {
+    return col_len >= 0 && col_len == nrows
+}
+
+/// Valid row/column coordinate inside a DataFrame.
+@pure
+pub total fn df_cell_ok(col: i64, row: i64, ncols: i64, nrows: i64) -> bool {
+    return col >= 0 && col < ncols && row >= 0 && row < nrows
+}
+
+proof df_aligned_accepts() : df_col_aligned(10, 10) == true { refl }
+proof df_aligned_rejects_neg() : df_col_aligned(-1, -1) == false { refl }
+proof df_aligned_rejects_mismatch() : df_col_aligned(9, 10) == false { refl }
+proof df_cell_accepts() : df_cell_ok(0, 0, 2, 5) == true { refl }
+proof df_cell_rejects_neg_col() : df_cell_ok(-1, 0, 2, 5) == false { refl }
+proof df_cell_rejects_oob_col() : df_cell_ok(2, 0, 2, 5) == false { refl }
+proof df_cell_rejects_neg_row() : df_cell_ok(0, -1, 2, 5) == false { refl }
+proof df_cell_rejects_oob_row() : df_cell_ok(0, 5, 2, 5) == false { refl }
+
+/// Filtering a table with `k <= m <= nrows` matching rows never exceeds the source row count.
+proof df_filter_bounded(k: i64, m: i64, nrows: i64, h1: 0 <= k, h2: k <= m, h3: m <= nrows) : k <= nrows { omega }
+
+// =============================================================================
+// 2. Columnar `DataFrame` (SoA over `Vec<f64>`)
+// =============================================================================
+
+pub struct DataFrame {
+    pub names: Vec<str>,
+    pub cols: Vec, // Vec of Vec<f64> pointers
+    pub nrows: i64
+}
+
+impl DataFrame {
+    pub fn new() -> DataFrame {
+        return DataFrame { names: [], cols: [], nrows: 0 }
+    }
+
+    pub fn add_col(self, name: str, data: Vec<f64>) {
+        if self.cols.len() == 0 {
+            self.nrows = data.len()
+        } else {
+            assert(df_col_aligned(data.len(), self.nrows))
+        }
+        self.names.push(name)
+        self.cols.push(data)
+    }
+
+    pub fn ncols(self) -> i64 { return self.cols.len() }
+
+    pub fn col_idx(self, name: str) -> i64 {
+        for i in 0..self.names.len() {
+            if str_eq(self.names[i], name) { return i }
+        }
+        return -1
+    }
+
+    pub fn col(self, name: str) -> Vec<f64> {
+        let ci = self.col_idx(name)
+        assert(ci >= 0)
+        return self.cols[ci]
+    }
+
+    pub fn sum(self, name: str) -> f64 {
+        let v = self.col(name)
+        mut s = 0.0
+        for i in 0..v.len() { s = s + v[i] }
+        return s
+    }
+
+    pub fn mean(self, name: str) -> f64 {
+        let v = self.col(name)
+        if v.len() == 0 { return 0.0 }
+        return self.sum(name) / to_f64(v.len())
+    }
+
+    pub fn min_val(self, name: str) -> f64 {
+        let v = self.col(name)
+        assert(v.len() > 0)
+        mut m = v[0]
+        for i in 1..v.len() { if v[i] < m { m = v[i] } }
+        return m
+    }
+
+    pub fn max_val(self, name: str) -> f64 {
+        let v = self.col(name)
+        assert(v.len() > 0)
+        mut m = v[0]
+        for i in 1..v.len() { if v[i] > m { m = v[i] } }
+        return m
+    }
+
+    /// Filter rows where column `name` > `thresh`, returning a new aligned DataFrame.
+    pub fn filter_gt(self, name: str, thresh: f64) -> DataFrame {
+        let key_v = self.col(name)
+        let keep: Vec = []
+        for r in 0..self.nrows {
+            if key_v[r] > thresh { keep.push(r) }
+        }
+        let out = DataFrame.new()
+        for c in 0..self.cols.len() {
+            let src: Vec<f64> = self.cols[c]
+            let dst = Vec<f64>.with_cap(keep.len())
+            for k in 0..keep.len() { dst.push(src[keep[k]]) }
+            out.add_col(self.names[c], dst)
+        }
+        return out
+    }
+}

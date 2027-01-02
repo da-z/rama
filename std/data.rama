@@ -1,0 +1,190 @@
+//! One description of a type for every format.
+//!
+//! A type with `impl Data` turns into a `Value` and back. Formats such as JSON only know `Value`, so they work with
+//! every such type, and a type works with every format.
+
+use std/float
+
+/// Data of any kind, as it is written in JSON and similar formats
+pub enum Value {
+    Null,
+    Bool(bool),
+    Number(str), // its text, so that no digit is lost
+    Text(str),
+    List(Vec<Value>),
+    Record(Vec<str>, Vec<Value>) // names and values, in the order they were written
+}
+
+/// Data that does not fit a type; `place` says where, as in `huts[2].price`.
+pub struct DataError { place: str, problem: str }
+
+impl Error for DataError {
+    fn message(self) -> str = if self.place.len() == 0 { self.problem } else { f"{self.place}: {self.problem}" }
+}
+
+/// What a type looks like as data
+pub proto Data {
+    fn to_data(self) -> Value
+    fn from_data(v: Value) -> Self | DataError
+}
+
+pub fn wrong(wanted: str, found: Value) -> DataError {
+    let what = match found {
+        Null => "nothing",
+        Bool(b) => f"{b}",
+        Number(n) => n,
+        Text(t) => if t.len() < 40 { f"\"{t}\"" } else { "text" },
+        List(_l) => "a list",
+        Record(_n, _v) => "a record"
+    }
+    return DataError { place: "", problem: f"expected {wanted}, found {what}" }
+}
+
+impl Data for str {
+    fn to_data(self) -> Value = Text(self)
+    fn from_data(v: Value) -> str | DataError {
+        return match v { Text(t) => t, _ => wrong("text", v) }
+    }
+}
+
+impl Data for bool {
+    fn to_data(self) -> Value = Bool(self)
+    fn from_data(v: Value) -> bool | DataError {
+        return match v { Bool(b) => b, _ => wrong("true or false", v) }
+    }
+}
+
+impl Data for i64 {
+    fn to_data(self) -> Value = Number(f"{self}")
+    fn from_data(v: Value) -> i64 | DataError {
+        let text = match v { Number(n) => n, _ => "" }
+        if !is_whole(text) { return wrong("a whole number", v) }
+        return text.to_int()
+    }
+}
+
+impl Data for f64 {
+    fn to_data(self) -> Value {
+        let text = f64_to_str(self)
+        return if text.contains("n") { Null } else { Number(text) } // `nan` and `inf` have no digits
+    }
+    fn from_data(v: Value) -> f64 | DataError {
+        let text = match v { Number(n) => n, _ => "" }
+        let x = f64_read(text) else { return wrong("a number", v) }
+        return x
+    }
+}
+
+impl Data for Value {
+    fn to_data(self) -> Value = self
+    fn from_data(v: Value) -> Value | DataError = v
+}
+
+fn is_whole(text: str) -> bool {
+    let from = if text.starts_with("-") { 1 } else { 0 }
+    let size = text.len() - from
+    if size < 1 || size > 19 { return false }
+    for i in from..text.len() { if text[i] < '0' || text[i] > '9' { return false } }
+    return size < 19 || f"{text.to_int()}" == text // 19 digits may be too many
+}
+
+impl<T: Data> Data for Vec<T> {
+    fn to_data(self) -> Value {
+        let out = Vec<Value>.with_cap(self.len())
+        for item in self { out.push(item.to_data()) }
+        return List(out)
+    }
+    fn from_data(v: Value) -> Vec<T> | DataError {
+        let items = match v { List(l) => l, _ => { return wrong("a list", v) } }
+        let out = Vec<T>.with_cap(items.len())
+        for i in 0..items.len() {
+            let item = T.from_data(items[i])
+            if item is_a DataError { return item.inside(f"[{i}]") }
+            out.push(item)
+        }
+        return out
+    }
+}
+
+/// The field `name` of a record as a `T`
+pub fn read_field<T: Data>(v: Value, name: str) -> T | DataError {
+    let field = T.from_data(v.get(name))
+    if field is_a DataError { return field.inside(name) }
+    return field
+}
+
+/// The same, or `fallback` when the field is missing or null
+pub fn read_field_or<T: Data>(v: Value, name: str, fallback: T) -> T | DataError {
+    return match v.get(name) { Null => fallback, _ => read_field<T>(v, name) }
+}
+
+pub fn read_as<T: Data>(v: Value) -> T | DataError = T.from_data(v)
+
+pub fn check_record(v: Value) -> bool | DataError {
+    return match v { Record(_n, _v) => true, _ => wrong("a record", v) }
+}
+
+/// The name of an enum variant, which stands alone or in front of its values
+pub fn variant_name(v: Value) -> str {
+    return match v { Text(t) => t, Record(names, _v) => if names.len() == 1 { names[0] } else { "" }, _ => "" }
+}
+
+/// Does `v` have the `n` values of the variant `name`?
+pub fn check_variant(v: Value, name: str, n: i64) -> bool | DataError {
+    let given = match v { Text(_t) => 0, _ => 1 }
+    if n == 0 { return if given == 0 { true } else { DataError { place: name, problem: "this takes no value" } } }
+    if given == 0 { return DataError { place: name, problem: if n == 1 { "this needs a value" } else { f"this needs a list of {n} values" } } }
+    if n == 1 { return true }
+    return match variant_value(v) {
+        List(items) => if items.len() == n { true } else { DataError { place: name, problem: f"expected {n} values, found {items.len()}" } },
+        _ => DataError { place: name, problem: f"this needs a list of {n} values" }
+    }
+}
+
+pub fn variant_value(v: Value) -> Value {
+    return match v { Record(_n, values) => if values.len() == 1 { values[0] } else { Null }, _ => Null }
+}
+
+impl DataError {
+    /// The same error, seen from the outside of a field or a list
+    fn inside(self, outer: str) -> DataError {
+        let dot = if self.place.len() == 0 || self.place[0] == '[' { "" } else { "." }
+        return DataError { place: f"{outer}{dot}{self.place}", problem: self.problem }
+    }
+}
+
+impl Value {
+    /// The field of a record, or `Null`
+    pub fn get(self, name: str) -> Value {
+        return match self {
+            Record(names, values) => {
+                mut i = names.len() - 1 // of two fields with one name, the last counts
+                while i >= 0 && names[i] != name { i -= 1 }
+                if i >= 0 { values[i] } else { Null }
+            },
+            _ => Null
+        }
+    }
+
+    /// The text, or `other` when this is no text
+    pub fn text_or(self, other: str) -> str = match self { Text(t) => t, _ => other }
+
+    /// The whole number, or `other` when this is no number
+    pub fn int_or(self, other: i64) -> i64 = match self { Number(n) => n.to_int(), _ => other }
+
+    /// The items of a list, and none when this is no list
+    pub fn items(self) -> Vec<Value> = match self { List(l) => l, _ => [] }
+
+    /// The item of a list, or `Null`
+    pub fn at(self, i: i64) -> Value {
+        return match self {
+            List(items) => if i >= 0 && i < items.len() { items[i] } else { Null },
+            _ => Null
+        }
+    }
+
+    /// Items of a list, fields of a record, bytes of a text, or 0
+    pub fn len(self) -> i64 {
+        return match self { List(items) => items.len(), Record(names, _v) => names.len(), Text(t) => t.len(), _ => 0 }
+    }
+}

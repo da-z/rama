@@ -1,0 +1,378 @@
+//! # ext/sqlite@0.1.0: SQLite
+//!
+//! `sql!(db) { .. }` with the dialect of SQLite, and a driver on top of `libsqlite3.so.0`. See `ext/sql` for how to write
+//! SQL in Rama; this page shows what belongs to SQLite.
+//!
+//! - **Opening:** `sqlite_open("huts.db")` opens a file, and `sqlite_open(":memory:")` a database that lives as long as
+//!   the program. After a failure, `db.error()` is not empty.
+//! - **All or nothing:** a block runs completely or changes nothing, and `with db.begin() as tx { .. }` does the same for
+//!   several blocks.
+//! - **New IDs:** `INSERT .. RETURNING id` gives the ID of a new row; `db.exec` returns how many rows changed.
+//! - **Types:** `INT` and its relatives are whole numbers, `REAL` has fractions, `TEXT` is text, and `BOOLEAN` is the
+//!   whole number 0 or 1. Any other word is accepted as a type, as SQLite does.
+//! - **Only in SQLite:** `RETURNING`, `ON CONFLICT .. DO UPDATE`, `INSERT OR IGNORE`, `REPLACE INTO`, `||`, `PRAGMA`, and
+//!   functions such as `GROUP_CONCAT` and `JSON_EXTRACT`.
+//!
+//! ## SQLite Inside the Program
+//!
+//! Normally the system must have `libsqlite3.so.0`. To ship one file that needs nothing, build SQLite once and then use
+//! `--static`:
+//!
+//! ```bash
+//! sh tools/sqlite/build.sh
+//! rama build --static huts.rama -o huts
+//! ```
+//!
+//! The program grows by 1.3 MB and contains SQLite 3.55 with full-text search, R-trees, and math functions. Only the
+//! time modifier `localtime` is missing. This is also the way to use SQLite in several tasks at once, with one
+//! connection for each: the library of the system needs threads of the C library, which Rama does not start.
+//!
+//! ## Examples
+//!
+//! ### Create, Fill, and Query a Table
+//!
+//! ```rama
+//! use ext/sqlite@0.1.0
+//!
+//! fn demo() -> str {
+//!     with sqlite_open(":memory:") as db {
+//!         let added = sql!(db) {
+//!             CREATE TABLE hut (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL NOT NULL);
+//!             INSERT INTO hut (name, price) VALUES ('Falcon Hut', 34.5), ('Reed Hut', 28.0);
+//!         }
+//!         if added < 0 { return db.error() }
+//!         let limit = 20.0
+//!         let rows = sql!(db) {
+//!             schema hut (id INT, name TEXT, price REAL);
+//!             SELECT name FROM hut WHERE price < $limit;
+//!         }
+//!         return rows[0].col(0)
+//!     }
+//! }
+//! ```
+//!
+//! ### Group Several Blocks in One Transaction
+//!
+//! Every early `return` rolls back, because `tx` closes before `commit()` ran.
+//!
+//! ```rama
+//! use ext/sqlite@0.1.0
+//!
+//! fn transfer(db: SqliteDb, from: i64, to: i64, amount: i64) -> i64 {
+//!     with db.begin() as tx {
+//!         let taken = sql!(tx) {
+//!             schema account (id INT, balance INT);
+//!             UPDATE account SET balance = balance - $amount WHERE id = $from;
+//!         }
+//!         if taken != 1 { return -1 }
+//!         let added = sql!(tx) {
+//!             schema account (id INT, balance INT);
+//!             UPDATE account SET balance = balance + $amount WHERE id = $to;
+//!         }
+//!         if added != 1 { return -1 }
+//!         return tx.commit()
+//!     }
+//! }
+//! ```
+//!
+//! ### Join Two Tables
+//!
+//! ```rama
+//! use ext/sqlite@0.1.0
+//!
+//! fn guests_per_hut(db: SqliteDb, least: i64) -> Vec<SqlRow> {
+//!     return sql!(db) {
+//!         schema hut (id INT, name TEXT);
+//!         schema stay (hut_id INT, guest TEXT, nights INT);
+//!         SELECT hut.name, COUNT(*) AS guests, SUM(nights) AS nights
+//!         FROM hut LEFT JOIN stay ON stay.hut_id = hut.id
+//!         GROUP BY hut.name
+//!         HAVING COUNT(*) >= $least
+//!         ORDER BY nights DESC;
+//!     }
+//! }
+//! ```
+//!
+//! ### Add a Row or Change It
+//!
+//! ```rama
+//! use ext/sqlite@0.1.0
+//!
+//! fn count_visit(db: SqliteDb, page: str) -> i64 {
+//!     let rows = sql!(db) {
+//!         schema visits (page TEXT, total INT);
+//!         INSERT INTO visits (page, total) VALUES ($page, 1)
+//!         ON CONFLICT (page) DO UPDATE SET total = total + 1
+//!         RETURNING total;
+//!     }
+//!     return rows[0].col(0).to_int()
+//! }
+//! ```
+
+use ext/sql/0.1.0/core
+use ext/sql/0.1.0/check
+use ext/sql/0.1.0/syntax
+use ext/sqlite/0.1.0/dialect
+
+pub comptime fn ext_version() -> str = "0.1.0"
+pub comptime fn ext_dsl_name() -> str = "sql"
+pub comptime fn ext_highlight(body: str) -> str = sql_dialect_syntax(sqlite_dialect()).highlight(body)
+pub comptime fn ext_dsl(_name: str, body: str) -> str = sql_compile(sqlite_dialect(), "sqlite", body)
+
+/// Marks the types that understand the SQL of SQLite. `sql!` of this extension runs only on them.
+pub proto SqliteSql { }
+
+pub fn sqlite_exec<D: SqlDb + SqliteSql>(db: D, q: SqlQuery) -> i64 = db.exec(q)
+pub fn sqlite_query<D: SqlDb + SqliteSql>(db: D, q: SqlQuery) -> Vec<SqlRow> = db.query(q)
+
+//! ## The Driver
+
+extern "libsqlite3.so.0" {
+    fn sqlite3_open(filename: str, ppDb: ptr) -> i64
+    fn sqlite3_close(db: ptr) -> i64
+    fn sqlite3_prepare_v2(db: ptr, zSql: str, nByte: i64, ppStmt: ptr, pzTail: ptr) -> i64
+    fn sqlite3_bind_int64(stmt: ptr, idx: i64, val: i64) -> i64
+    fn sqlite3_bind_text(stmt: ptr, idx: i64, val: str, nByte: i64, dtor: i64) -> i64
+    fn sqlite3_bind_double(stmt: ptr, idx: i64, val: f64) -> i64
+    fn sqlite3_step(stmt: ptr) -> i64
+    fn sqlite3_column_count(stmt: ptr) -> i64
+    fn sqlite3_column_text(stmt: ptr, col: i64) -> ptr
+    fn sqlite3_finalize(stmt: ptr) -> i64
+    fn sqlite3_errmsg(db: ptr) -> ptr
+    fn sqlite3_changes(db: ptr) -> i64
+    fn sqlite3_get_autocommit(db: ptr) -> i64
+}
+
+// Result codes of SQLite
+const SQLITE_MISUSE = 21
+const SQLITE_ROW = 100
+const SQLITE_DONE = 101
+
+/// An open SQLite database. `handle` is `0` when opening failed or after `close()`.
+pub struct SqliteDb {
+    pub handle: ptr,
+    pub path: str,
+    pub message: str
+}
+
+/// An open transaction. Closing it rolls back unless `commit()` succeeded.
+pub struct SqliteTx {
+    pub db: SqliteDb,
+    pub active: bool
+}
+
+/// Opens the SQLite database at `path`, or a private in-memory one for `":memory:"`.
+pub trusted fn sqlite_open(path: str) -> SqliteDb {
+    let box = alloc(8)
+    store64(box, 0, 0)
+    let rc = sqlite3_open(path, box) & 4294967295
+    let h = load64(box, 0)
+    if rc != 0 {
+        let why = if h != 0 { str_concat(sqlite3_errmsg(h), "") } else { "out of memory" }
+        if h != 0 { let _ = sqlite3_close(h) }
+        return SqliteDb { handle: 0, path, message: why }
+    }
+    return SqliteDb { handle: h, path, message: "" }
+}
+
+/// Records the current SQLite error message and returns `-rc`.
+fn sqlite_fail(db: SqliteDb, rc: i64) -> i64 {
+    db.message = str_concat(sqlite3_errmsg(db.handle), "")
+    return -rc
+}
+
+/// Binds every value in `ps` to the prepared statement `stmt`.
+fn sqlite_bind(stmt: ptr, ps: SqlParams) -> i64 {
+    for i in 0..ps.tags.len() {
+        let tag = ps.tags[i]
+        let rc = if tag == 1 { sqlite3_bind_int64(stmt, i + 1, ps.ints[i]) }
+        else if tag == 2 { sqlite3_bind_text(stmt, i + 1, ps.texts[i], -1, -1) }
+        else if tag == 4 { sqlite3_bind_int64(stmt, i + 1, ps.ints[i]) }
+        else { sqlite3_bind_double(stmt, i + 1, ps.reals[i]) }
+        let code = rc & 4294967295
+        if code != 0 { return code }
+    }
+    return 0
+}
+
+/// Runs one statement to completion, appending result rows to `rows`. Returns `0` or `-rc`.
+trusted fn sqlite_step_all(db: SqliteDb, stmt_sql: str, ps: SqlParams, rows: Vec<SqlRow>) -> i64 {
+    let box = alloc(16)
+    store64(box, 0, 0)
+    store64(box, 8, 0)
+    let prc = sqlite3_prepare_v2(db.handle, stmt_sql, -1, box, box + 8) & 4294967295
+    if prc != 0 { return sqlite_fail(db, prc) }
+    let stmt = load64(box, 0)
+    if stmt == 0 { return 0 }
+    mut rc = sqlite_bind(stmt, ps)
+    if rc == 0 {
+        let ncols = sqlite3_column_count(stmt) & 4294967295
+        rc = sqlite3_step(stmt) & 4294967295
+        while rc == SQLITE_ROW {
+            let cells: Vec<str> = []
+            let nulls: Vec<bool> = []
+            for c in 0..ncols {
+                let cell = sqlite3_column_text(stmt, c)
+                cells.push(if cell == 0 { "" } else { str_concat(cell, "") })
+                nulls.push(cell == 0)
+            }
+            rows.push(SqlRow { cells, nulls })
+            rc = sqlite3_step(stmt) & 4294967295
+        }
+        if rc == SQLITE_DONE { rc = 0 }
+    }
+    let out = if rc != 0 { sqlite_fail(db, rc) } else { 0 }
+    let _ = sqlite3_finalize(stmt)
+    return out
+}
+
+/// Runs one parameterless control statement such as `BEGIN`.
+fn sqlite_control(db: SqliteDb, stmt_sql: str) -> i64 =
+sqlite_step_all(db, stmt_sql, SqlParams { }, [])
+
+/// Undoes a failed block while keeping the message of the error that caused it.
+fn sqlite_undo_block(db: SqliteDb) -> i64 {
+    let why = db.message
+    let _ = sqlite_control(db, "ROLLBACK TO rama_block")
+    let _ = sqlite_control(db, "RELEASE rama_block")
+    db.message = why
+    return 0
+}
+
+/// Runs a script so that it either completes or changes nothing. A savepoint makes this work
+/// both on its own and inside an open transaction. A single statement is already atomic.
+fn sqlite_run(db: SqliteDb, q: SqlQuery, rows: Vec<SqlRow>) -> i64 {
+    if db.handle == 0 { return -SQLITE_MISUSE }
+    if !q.fits(sqlite_dialect()) {
+        db.message = f"this query is for {q.dialect}, and the database is SQLite"
+        return -SQLITE_MISUSE
+    }
+    db.message = ""
+    let n = q.stmts.len()
+    let grouped = n > 1
+    if grouped {
+        let rc = sqlite_control(db, "SAVEPOINT rama_block")
+        if rc < 0 { return rc }
+    }
+    mut result = 0
+    for i in 0..n {
+        let (text, params) = q.statement(i, sqlite_dialect())
+        let rc = sqlite_step_all(db, text, params, rows)
+        if rc < 0 {
+            if grouped { sqlite_undo_block(db) }
+            return rc
+        }
+        let kw = str_read_ident(text, 0)
+        result = if str_eq_ci(kw, "INSERT") || str_eq_ci(kw, "REPLACE") || str_eq_ci(kw, "UPDATE") || str_eq_ci(kw, "DELETE") { sqlite3_changes(db.handle) & 4294967295 }
+        else { 0 }
+    }
+    if grouped {
+        // Outside a transaction, this release is the commit and can still fail.
+        let rc = sqlite_control(db, "RELEASE rama_block")
+        if rc < 0 {
+            sqlite_undo_block(db)
+            return rc
+        }
+    }
+    return result
+}
+
+impl SqliteSql for SqliteDb { }
+
+impl SqlDb for SqliteDb {
+    /// Runs a script atomically. Returns how many rows its last statement changed, or a negative error code.
+    fn exec(self, q: SqlQuery) -> i64 = sqlite_run(self, q, [])
+
+    /// Runs a script atomically and returns the rows of its `SELECT`. On failure the result is
+    /// empty and `error()` is not.
+    fn query(self, q: SqlQuery) -> Vec<SqlRow> {
+        let rows: Vec<SqlRow> = []
+        if sqlite_run(self, q, rows) < 0 { return [] }
+        return rows
+    }
+
+    /// Returns the message of the last failed operation, or `""` after a success.
+    fn error(self) -> str {
+        if self.handle == 0 && self.message.len() == 0 { return "database is closed" }
+        return self.message
+    }
+}
+
+impl SqliteDb {
+    /// Starts a transaction for use with `with db.begin() as tx { ... }`. Transactions do not
+    /// nest: a second `begin()` returns an inactive transaction whose operations all fail.
+    pub fn begin(self) -> SqliteTx {
+        if self.handle == 0 { return SqliteTx { db: self, active: false } }
+        self.message = ""
+        return SqliteTx { db: self, active: sqlite_control(self, "BEGIN") == 0 }
+    }
+
+    /// Closes the database, rolling back any open transaction. Closing twice is harmless.
+    pub fn close(self) -> i64 {
+        if self.handle == 0 { return 0 }
+        let rc = sqlite3_close(self.handle) & 4294967295
+        if rc != 0 { return sqlite_fail(self, rc) }
+        self.handle = 0
+        return 0
+    }
+}
+
+impl SqliteSql for SqliteTx { }
+
+impl SqlDb for SqliteTx {
+    /// Runs a script inside this transaction. A failed script is undone; earlier ones are kept.
+    fn exec(self, q: SqlQuery) -> i64 {
+        if !self.is_live() { return self.refuse() }
+        return self.db.exec(q)
+    }
+
+    /// Runs a script inside this transaction and returns the rows of its `SELECT`.
+    fn query(self, q: SqlQuery) -> Vec<SqlRow> {
+        if !self.is_live() {
+            self.refuse()
+            return []
+        }
+        return self.db.query(q)
+    }
+
+    /// Returns the message of the last failed operation.
+    fn error(self) -> str = self.db.error()
+}
+
+impl SqliteTx {
+    /// True while this transaction is open. SQLite ends one by itself after errors such as a full
+    /// disk; running on regardless would save each later statement on its own.
+    fn is_live(self) -> bool {
+        if !self.active || self.db.handle == 0 { return false }
+        if (sqlite3_get_autocommit(self.db.handle) & 4294967295) == 0 { return true }
+        self.active = false
+        return false
+    }
+
+    fn refuse(self) -> i64 {
+        if self.db.message.len() == 0 { self.db.message = "transaction is not active" }
+        return -SQLITE_MISUSE
+    }
+
+    /// Saves the transaction. Returns `0`, or a negative error code after rolling back.
+    pub fn commit(self) -> i64 {
+        if !self.is_live() { return self.refuse() }
+        let rc = sqlite_control(self.db, "COMMIT")
+        if rc < 0 {
+            self.close()
+            return rc
+        }
+        self.active = false
+        return 0
+    }
+
+    /// Rolls back unless `commit()` succeeded. `with` calls this on every exit.
+    pub fn close(self) -> i64 {
+        if !self.is_live() { return 0 }
+        self.active = false
+        let why = self.db.message
+        let rc = sqlite_control(self.db, "ROLLBACK")
+        self.db.message = why
+        return rc
+    }
+}

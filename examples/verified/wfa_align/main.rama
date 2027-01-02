@@ -1,0 +1,641 @@
+//! # Long-Read Wavefront Alignment (WFA2) & Anchor Chaining DP (`examples/verified/wfa_align/main.rama`)
+//!
+//! Pure-Rama (zero C glue, zero axioms) implementation of two core long-read genomics kernels:
+//! 1. **WFA2 affine-gap alignment** (`x=4, o=6, e=2`) with an 8-slot even-score ring buffer,
+//!    64-bit word-wise XOR + `ctz64` LCP extension (`8` bases/word), exact scalar Gotoh parity check,
+//!    and `ParPool` multi-core execution (`K reads/s`).
+//! 2. **Minimap2-style anchor chaining DP** over 512 sorted minimizer anchors per read with a
+//!    64-anchor lookback window and `ParPool` multi-core execution (`M anchors/s`).
+
+use std/sync
+use examples/verified/bench_util
+
+const WFA_PEN_X = 4
+const WFA_PEN_O = 6
+const WFA_PEN_E = 2
+const WFA_NEG = -1000000
+const WFA_HALF = 64
+const WFA_STRIDE = 128
+const WFA_RING_SIZE = 1024
+const WFA_MAX_S = 200
+const WFA_READ_LEN = 1024
+const WFA_READ_STRIDE = 1032
+const CHAIN_ANCHORS = 512
+const CHAIN_WIN = 64
+const CHAIN_MAX_DIST = 5000
+
+// =============================================================================
+// 1. Live Verified Predicates & Zero-Axiom Proofs
+// =============================================================================
+
+/// Diagonal `k` lies inside the reachable wavefront cone `-s <= k <= s` at score `s >= 0`.
+@pure
+pub total fn wfa_diag_in_wave(k: i64, s: i64) -> bool {
+    return s >= 0 && k >= -s && k <= s
+}
+
+/// Shifted diagonal index `k + half` stays within `[0, stride)`.
+@pure
+pub total fn wfa_band_idx_ok(k: i64, half: i64, stride: i64) -> bool {
+    return k + half >= 0 && k + half < stride
+}
+
+/// WFA2 insertion wavefront recurrence: `I_{s,k} = max(M_{s-o-e,k-1}, I_{s-e,k-1}) + 1`.
+@pure
+pub total fn wfa_next_i(m_open: i64, i_ext: i64) -> i64 {
+    let best = if m_open >= i_ext { m_open } else { i_ext }
+    return best + 1
+}
+
+/// WFA2 deletion wavefront recurrence: `D_{s,k} = max(M_{s-o-e,k+1}, D_{s-e,k+1})`.
+@pure
+pub total fn wfa_next_d(m_open: i64, d_ext: i64) -> i64 {
+    return if m_open >= d_ext { m_open } else { d_ext }
+}
+
+/// WFA2 match/mismatch wavefront recurrence: `M_{s,k} = max(M_{s-x,k} + 1, I_{s,k}, D_{s,k})`.
+@pure
+pub total fn wfa_next_m(m_sub: i64, ins: i64, del: i64) -> i64 {
+    let sub1 = m_sub + 1
+    let id_max = if ins >= del { ins } else { del }
+    return if sub1 >= id_max { sub1 } else { id_max }
+}
+
+/// Minimap2 non-overlapping anchor gain `min(min(dq, dr), w)`.
+@pure
+pub total fn chain_alpha(dq: i64, dr: i64, w: i64) -> i64 {
+    let span = if dq <= dr { dq } else { dr }
+    return if span <= w { span } else { w }
+}
+
+/// Symmetric diagonal gap distance `|dq - dr|`.
+@pure
+pub total fn chain_gap_diff(dq: i64, dr: i64) -> i64 {
+    return if dq >= dr { dq - dr } else { dr - dq }
+}
+
+/// Valid lookback predecessor `j` for anchor `i` within window `win`.
+@pure
+pub total fn chain_pred_valid(j: i64, i: i64, win: i64) -> bool {
+    return j >= 0 && j < i && i - j <= win
+}
+
+proof wfa_wave_accepts_origin() : wfa_diag_in_wave(0, 0) == true { refl }
+proof wfa_wave_accepts_lo_edge() : wfa_diag_in_wave(-4, 4) == true { refl }
+proof wfa_wave_accepts_hi_edge() : wfa_diag_in_wave(4, 4) == true { refl }
+proof wfa_wave_rejects_neg_s() : wfa_diag_in_wave(0, -1) == false { refl }
+proof wfa_wave_rejects_below() : wfa_diag_in_wave(-5, 4) == false { refl }
+proof wfa_wave_rejects_above() : wfa_diag_in_wave(5, 4) == false { refl }
+
+proof wfa_band_accepts_min() : wfa_band_idx_ok(-64, 64, 128) == true { refl }
+proof wfa_band_accepts_max() : wfa_band_idx_ok(63, 64, 128) == true { refl }
+proof wfa_band_rejects_lo() : wfa_band_idx_ok(-65, 64, 128) == false { refl }
+proof wfa_band_rejects_hi() : wfa_band_idx_ok(64, 64, 128) == false { refl }
+
+proof wfa_next_i_witness() : wfa_next_i(10, 12) == 13 { refl }
+proof wfa_next_d_witness() : wfa_next_d(10, 12) == 12 { refl }
+proof wfa_next_m_picks_ins() : wfa_next_m(10, 12, 9) == 12 { refl }
+proof wfa_next_m_picks_sub() : wfa_next_m(15, 12, 9) == 16 { refl }
+
+proof chain_alpha_picks_dq() : chain_alpha(15, 20, 19) == 15 { refl }
+proof chain_alpha_picks_w() : chain_alpha(25, 20, 10) == 10 { refl }
+proof chain_gap_diff_pos() : chain_gap_diff(25, 10) == 15 { refl }
+proof chain_gap_diff_neg() : chain_gap_diff(10, 25) == 15 { refl }
+
+proof chain_pred_accepts_win() : chain_pred_valid(10, 74, 64) == true { refl }
+proof chain_pred_rejects_neg() : chain_pred_valid(-1, 10, 64) == false { refl }
+proof chain_pred_rejects_far() : chain_pred_valid(9, 74, 64) == false { refl }
+proof chain_pred_rejects_self() : chain_pred_valid(64, 64, 64) == false { refl }
+
+/// Any diagonal `k in [-64, 63]` maps into non-negative ring-slot offset `k + 64 >= 0`.
+proof wfa_diag_offset_nonneg(k: i64, h1: -64 <= k, h2: k <= 63) : 0 <= k + 64 { omega }
+
+/// Any diagonal `k in [-64, 63]` maps strictly below the ring-slot stride `128`.
+proof wfa_diag_offset_lt_stride(k: i64, h1: -64 <= k, h2: k <= 63) : k + 64 < 128 { omega }
+
+/// Even-step WFA2 score advances strictly monotonically (`s < s + 2`).
+proof wfa_score_monotone_step(s: Int, h1: 0 <= s) : s < s + 2 { omega }
+
+/// Mismatch penalty strictly increases alignment score (`s < s + 4`).
+proof wfa_score_monotone_mismatch(s: Int, h1: 0 <= s) : s < s + 4 { omega }
+
+/// Gap-open + first-extend penalty strictly increases alignment score (`s < s + 8`).
+proof wfa_score_monotone_gap_open(s: Int, h1: 0 <= s) : s < s + 8 { omega }
+
+/// LCP extension with non-negative advance `adv >= 0` never decreases horizontal reach `h`.
+proof wfa_lcp_monotone(h: Int, adv: Int, h1: 0 <= h, h2: 0 <= adv) : h <= h + adv { omega }
+
+/// Diagonal coordinate invariant: `(h - k) + k == h`.
+proof wfa_diag_coord_roundtrip(h: i64, k: i64) : Eq((h - k) + k, h) { ring }
+
+/// Predecessor transitivity: `0 <= j < i < n` guarantees `j < n` for safe DP table indexing.
+proof chain_pred_in_array(j: i64, i: i64, n: i64, h1: 0 <= j, h2: j < i, h3: i < n) : j < n { omega }
+
+/// Lookback window lower bound: for `i >= 64` and `i - 64 <= j`, predecessor index `j` is non-negative.
+proof chain_window_nonneg(j: i64, i: i64, h1: i - 64 <= j, h2: 64 <= i) : 0 <= j { omega }
+
+/// Anchor gain upper bound: `alpha <= w` implies `prev_f + alpha <= prev_f + w`.
+proof chain_gain_upper(prev_f: Int, alpha: Int, w: Int, h1: alpha <= w) : prev_f + alpha <= prev_f + w { omega }
+
+// =============================================================================
+// 2. Deterministic PRNG & Exact Gotoh Affine-Gap Reference
+// =============================================================================
+
+trusted fn xs64_next(seed_box: ptr) -> i64 {
+    mut s = load64(seed_box, 0)
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    store64(seed_box, 0, s)
+    return s
+}
+
+fn dna_base_char(idx: i64) -> i64 {
+    if idx == 0 { return 'A' }
+    if idx == 1 { return 'C' }
+    if idx == 2 { return 'G' }
+    return 'T'
+}
+
+fn vec32_filled(n: i64, val: i64) -> Vec<i32> {
+    let v = Vec<i32>.with_cap(n)
+    for _ in 0..n { v.push(val) }
+    return v
+}
+
+/// Exact scalar Gotoh affine-gap DP reference (`x=4, o=6, e=2`) for validating WFA2 score parity.
+fn gotoh_ref(q_bytes: Vec<u8>, q_off: i64, t_bytes: Vec<u8>, t_off: i64, n: i64, m: i64) -> i64 {
+    let cols = m + 1
+    let inf = 1000000000
+    let dm = vec32_filled((n + 1) * cols, inf)
+    let di = vec32_filled((n + 1) * cols, inf)
+    let dd = vec32_filled((n + 1) * cols, inf)
+    dm[0] = 0
+    for j in 1..cols {
+        let v = WFA_PEN_O + j * WFA_PEN_E
+        di[j] = v
+        dm[j] = v
+    }
+    for i in 1..n + 1 {
+        let v = WFA_PEN_O + i * WFA_PEN_E
+        dd[i * cols] = v
+        dm[i * cols] = v
+    }
+    for i in 1..n + 1 {
+        let qc = bytes_get(q_bytes, q_off + i - 1)
+        for j in 1..cols {
+            let idx = i * cols + j
+            let up = (i - 1) * cols + j
+            let lf = idx - 1
+            let dg = up - 1
+            let i1 = dm[lf] + WFA_PEN_O + WFA_PEN_E
+            let i2 = di[lf] + WFA_PEN_E
+            let iv = if i1 < i2 { i1 } else { i2 }
+            di[idx] = iv
+            let d1 = dm[up] + WFA_PEN_O + WFA_PEN_E
+            let d2 = dd[up] + WFA_PEN_E
+            let dv = if d1 < d2 { d1 } else { d2 }
+            dd[idx] = dv
+            let cost = if qc == bytes_get(t_bytes, t_off + j - 1) { 0 } else { WFA_PEN_X }
+            let sub = dm[dg] + cost
+            let id_min = if iv < dv { iv } else { dv }
+            dm[idx] = if sub < id_min { sub } else { id_min }
+        }
+    }
+    return dm[n * cols + m]
+}
+
+// =============================================================================
+// 3. WFA2 Engine (64-bit XOR + `ctz64` LCP & 8-Slot Even-Score Ring Buffer)
+// =============================================================================
+
+/// 64-bit word-at-a-time Longest Common Prefix extension (`8` bases per XOR + `ctz64`).
+/// Callers ensure `q_ptr` and `t_ptr` each have at least 8 bytes of zero padding past `q_len`/`t_len`.
+trusted fn lcp_extend_u64(q_ptr: ptr, t_ptr: ptr, q_len: i64, t_len: i64, h_in: i64, v_in: i64) -> i64 {
+    mut h = h_in
+    mut v = v_in
+    let rem_t = t_len - h
+    let rem_q = q_len - v
+    mut rem = if rem_t < rem_q { rem_t } else { rem_q }
+    while rem >= 8 {
+        let diff = load64(q_ptr, v) ^ load64(t_ptr, h)
+        if diff != 0 {
+            return h + (ctz64(diff) >> 3)
+        }
+        h += 8
+        v += 8
+        rem -= 8
+    }
+    if rem > 0 {
+        let diff = load64(q_ptr, v) ^ load64(t_ptr, h)
+        if diff == 0 { return h + rem }
+        let adv = ctz64(diff) >> 3
+        return h + (if adv < rem { adv } else { rem })
+    }
+    return h
+}
+
+/// Allocates one per-worker WFA2 state block (`ws` + `slot_cfg`, zero worker-side allocs).
+/// `ws` layout: [0]=wm [8]=wi [16]=wd [24]=neg_slot [32]=s_lo [40]=s_hi [48]=dlo [56]=dhi [64]=slot_cfg
+trusted fn wfa_worker_state_new(neg_slot: Vec<i32>) -> ptr {
+    let ws = alloc(72)
+    let wm = vec32_filled(WFA_RING_SIZE, WFA_NEG)
+    let wi = vec32_filled(WFA_RING_SIZE, WFA_NEG)
+    let wd = vec32_filled(WFA_RING_SIZE, WFA_NEG)
+    let slot_cfg = alloc(80)
+    store64(slot_cfg, 56, wm)
+    store64(slot_cfg, 64, wi)
+    store64(slot_cfg, 72, wd)
+    store64(ws, 0, wm)
+    store64(ws, 8, wi)
+    store64(ws, 16, wd)
+    store64(ws, 24, neg_slot)
+    store64(ws, 32, vec32_filled(8, 1))
+    store64(ws, 40, vec32_filled(8, -1))
+    store64(ws, 48, 0)
+    store64(ws, 56, 0)
+    store64(ws, 64, slot_cfg)
+    return ws
+}
+
+/// Inner diagonal wavefront update over `[k_start, k_end)` (`<=6` args for `-O2` register IR).
+trusted fn wfa_update_slot(slot_cfg: ptr, cur: i64, k_start: i64, k_end: i64) {
+    let m_x: Vec<i32> = load64(slot_cfg, 0)
+    let sx_off = load64(slot_cfg, 8)
+    let m_o: Vec<i32> = load64(slot_cfg, 16)
+    let so_off = load64(slot_cfg, 24)
+    let i_e: Vec<i32> = load64(slot_cfg, 32)
+    let d_e: Vec<i32> = load64(slot_cfg, 40)
+    let se_off = load64(slot_cfg, 48)
+    let wm: Vec<i32> = load64(slot_cfg, 56)
+    let wi: Vec<i32> = load64(slot_cfg, 64)
+    let wd: Vec<i32> = load64(slot_cfg, 72)
+
+    for z in k_start - 4..k_start {
+        wm[cur + z] = WFA_NEG
+        wi[cur + z] = WFA_NEG
+        wd[cur + z] = WFA_NEG
+    }
+    for dk in k_start..k_end {
+        let mo_i = m_o[so_off + dk - 1]
+        let ie = i_e[se_off + dk - 1]
+        let iv = (if mo_i >= ie { mo_i } else { ie }) + 1
+        let mo_d = m_o[so_off + dk + 1]
+        let de = d_e[se_off + dk + 1]
+        let dv = if mo_d >= de { mo_d } else { de }
+        let ms = m_x[sx_off + dk] + 1
+        let id_m = if iv >= dv { iv } else { dv }
+        let mv = if ms >= id_m { ms } else { id_m }
+        wi[cur + dk] = iv
+        wd[cur + dk] = dv
+        wm[cur + dk] = mv
+    }
+    for z in k_end..k_end + 4 {
+        wm[cur + z] = WFA_NEG
+        wi[cur + z] = WFA_NEG
+        wd[cur + z] = WFA_NEG
+    }
+}
+
+fn wfa_clear_dirty(wm: Vec<i32>, wi: Vec<i32>, wd: Vec<i32>, cl_lo: i64, cl_hi: i64) {
+    if cl_lo >= cl_hi { return }
+    for sl in 0..8 {
+        let base = sl * WFA_STRIDE
+        for z in cl_lo..cl_hi {
+            wm[base + z] = WFA_NEG
+            wi[base + z] = WFA_NEG
+            wd[base + z] = WFA_NEG
+        }
+    }
+}
+
+/// Exact WFA2 affine-gap alignment returning the optimal penalty score `s` (`<=6` args for `-O2` IR).
+trusted fn wfa2_align_score(q_ptr: ptr, t_ptr: ptr, m: i64, n: i64, max_s: i64, ws: ptr) -> i64 {
+    let wm: Vec<i32> = load64(ws, 0)
+    let wi: Vec<i32> = load64(ws, 8)
+    let wd: Vec<i32> = load64(ws, 16)
+    let neg_slot: Vec<i32> = load64(ws, 24)
+    let s_lo: Vec<i32> = load64(ws, 32)
+    let s_hi: Vec<i32> = load64(ws, 40)
+    let slot_cfg = load64(ws, 64)
+
+    let target_k = n - m
+    for sl in 0..8 {
+        s_lo[sl] = 1
+        s_hi[sl] = -1
+    }
+    wfa_clear_dirty(wm, wi, wd, load64(ws, 48), load64(ws, 56))
+    mut min_w = WFA_HALF - 4
+    mut max_w = WFA_HALF + 5
+
+    let h0 = lcp_extend_u64(q_ptr, t_ptr, m, n, 0, 0)
+    wm[WFA_HALF] = h0
+    s_lo[0] = 0
+    s_hi[0] = 0
+    if target_k == 0 && h0 >= n {
+        store64(ws, 48, min_w)
+        store64(ws, 56, max_w)
+        return 0
+    }
+
+    mut s = 2
+    while s <= max_s {
+        let cur_slot = (s >> 1) & 7
+        let cur = cur_slot * WFA_STRIDE
+        let sx_slot = ((s - WFA_PEN_X) >> 1) & 7
+        let so_slot = ((s - WFA_PEN_O - WFA_PEN_E) >> 1) & 7
+        let se_slot = ((s - WFA_PEN_E) >> 1) & 7
+
+        let has_x = s >= WFA_PEN_X && s_lo[sx_slot] <= s_hi[sx_slot]
+        let has_o = s >= WFA_PEN_O + WFA_PEN_E && s_lo[so_slot] <= s_hi[so_slot]
+        let has_e = s >= WFA_PEN_O + 2 * WFA_PEN_E && s_lo[se_slot] <= s_hi[se_slot]
+
+        if !(has_x || has_o || has_e) {
+            s_lo[cur_slot] = 1
+            s_hi[cur_slot] = -1
+            s += 2
+            continue
+        }
+
+        mut next_lo = WFA_HALF
+        mut next_hi = -WFA_HALF
+        if has_x {
+            if s_lo[sx_slot] < next_lo { next_lo = s_lo[sx_slot] }
+            if s_hi[sx_slot] > next_hi { next_hi = s_hi[sx_slot] }
+        }
+        if has_o {
+            if s_lo[so_slot] - 1 < next_lo { next_lo = s_lo[so_slot] - 1 }
+            if s_hi[so_slot] + 1 > next_hi { next_hi = s_hi[so_slot] + 1 }
+        }
+        if has_e {
+            if s_lo[se_slot] - 1 < next_lo { next_lo = s_lo[se_slot] - 1 }
+            if s_hi[se_slot] + 1 > next_hi { next_hi = s_hi[se_slot] + 1 }
+        }
+        let lo_k = if next_lo > -WFA_HALF + 4 { next_lo } else { -WFA_HALF + 4 }
+        let hi_k = if next_hi < WFA_HALF - 20 { next_hi } else { WFA_HALF - 20 }
+        s_lo[cur_slot] = lo_k
+        s_hi[cur_slot] = hi_k
+
+        let k_start = WFA_HALF + lo_k
+        let k_end = WFA_HALF + hi_k + 1
+        if k_start - 4 < min_w { min_w = k_start - 4 }
+        if k_end + 4 > max_w { max_w = k_end + 4 }
+
+        store64(slot_cfg, 0, if has_x { wm } else { neg_slot })
+        store64(slot_cfg, 8, if has_x { sx_slot * WFA_STRIDE } else { 0 })
+        store64(slot_cfg, 16, if has_o { wm } else { neg_slot })
+        store64(slot_cfg, 24, if has_o { so_slot * WFA_STRIDE } else { 0 })
+        store64(slot_cfg, 32, if has_e { wi } else { neg_slot })
+        store64(slot_cfg, 40, if has_e { wd } else { neg_slot })
+        store64(slot_cfg, 48, if has_e { se_slot * WFA_STRIDE } else { 0 })
+        wfa_update_slot(slot_cfg, cur, k_start, k_end)
+
+        for dk in k_start..k_end {
+            let h = wm[cur + dk]
+            if h >= 0 {
+                let diag = dk - WFA_HALF
+                let v = h - diag
+                if v >= 0 && v <= m && h <= n {
+                    let h2 = lcp_extend_u64(q_ptr, t_ptr, m, n, h, v)
+                    wm[cur + dk] = h2
+                    if diag == target_k && h2 >= n {
+                        store64(ws, 48, min_w)
+                        store64(ws, 56, max_w)
+                        return s
+                    }
+                }
+            }
+        }
+        s += 2
+    }
+    store64(ws, 48, min_w)
+    store64(ws, 56, max_w)
+    return max_s
+}
+
+// =============================================================================
+// 4. Minimap2-Style Anchor Chaining DP (Branchless `-O2` Register IR)
+// =============================================================================
+
+/// Exact Minimap2-style anchor chaining DP over `n` sorted anchors with a 64-anchor lookback window.
+fn chain_anchors_dp(aq: Vec<i32>, ar: Vec<i32>, aw: Vec<i32>, base: i64, n: i64, f_out: Vec<i32>) -> i64 {
+    mut best_overall = 0
+    for i in 0..n {
+        let qi = aq[base + i]
+        let ri = ar[base + i]
+        let wi = aw[base + i]
+        mut best = wi
+        let j_start = if i > CHAIN_WIN { i - CHAIN_WIN } else { 0 }
+        mut j = j_start
+        while j < i {
+            let idx = base + j
+            let dq = qi - aq[idx]
+            let dr = ri - ar[idx]
+            if dq > 0 && dr > 0 && dq < CHAIN_MAX_DIST && dr < CHAIN_MAX_DIST {
+                let d = dq - dr
+                let mask = -(d >> 63)
+                let dd = (d ^ mask) - mask
+                let span = dr + (d & mask)
+                let sw = span - wi
+                let alpha = wi + (sw & -(sw >> 63))
+                let pen = (dd >> 4) + (((-dd) >> 63) << 1)
+                let sc = f_out[j] + alpha - pen
+                if sc > best { best = sc }
+            }
+            j += 1
+        }
+        f_out[i] = best
+        if best > best_overall { best_overall = best }
+    }
+    return best_overall
+}
+
+// =============================================================================
+// 5. ParPool Workers (Zero Heap Allocation Inside Workers)
+// =============================================================================
+
+// WFA2 ParPool context layout (8-byte slots):
+//   [0] q_ptr  [8] t_ptr  [16] tile_reads  [24] w_ws_ptrs  [32] w_sums
+trusted fn wfa_par_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let tid = r.tid
+    let q_base = load64(ctx, 0)
+    let t_base = load64(ctx, 8)
+    let tile_reads = load64(ctx, 16)
+    let ws = load64(load64(ctx, 24), tid * 8)
+    let w_sums = load64(ctx, 32)
+
+    mut ssum = 0
+    for idx in r.start..r.end {
+        let off = (idx % tile_reads) * WFA_READ_STRIDE
+        ssum += wfa2_align_score(q_base + off, t_base + off, WFA_READ_LEN, WFA_READ_LEN, WFA_MAX_S, ws)
+    }
+    store64(w_sums, tid * 8, ssum)
+    return 0
+}
+
+// Chaining ParPool context layout (8-byte slots):
+//   [0] aq  [8] ar  [16] aw  [24] tile_chains  [32] w_f_ptrs  [40] w_sums
+trusted fn chain_par_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let tid = r.tid
+    let aq: Vec<i32> = load64(ctx, 0)
+    let ar: Vec<i32> = load64(ctx, 8)
+    let aw: Vec<i32> = load64(ctx, 16)
+    let tile_chains = load64(ctx, 24)
+    let f_loc: Vec<i32> = load64(load64(ctx, 32), tid * 8)
+    let w_sums = load64(ctx, 40)
+
+    mut csum = 0
+    for c in r.start..r.end {
+        let base = (c % tile_chains) * CHAIN_ANCHORS
+        csum += chain_anchors_dp(aq, ar, aw, base, CHAIN_ANCHORS, f_loc)
+    }
+    store64(w_sums, tid * 8, csum)
+    return 0
+}
+
+// =============================================================================
+// 6. Workload Builder, Verification & Main Entry
+// =============================================================================
+
+fn verify_kernels() {
+    assert(wfa_diag_in_wave(0, 0))
+    assert(wfa_band_idx_ok(-64, WFA_HALF, WFA_STRIDE))
+    assert_eq(wfa_next_i(10, 12), 13)
+    assert_eq(wfa_next_d(10, 12), 12)
+    assert_eq(wfa_next_m(10, 12, 9), 12)
+    assert_eq(chain_alpha(15, 20, 19), 15)
+    assert_eq(chain_gap_diff(25, 10), 15)
+    assert_eq(chain_gap_diff(10, 25), 15)
+    assert(chain_pred_valid(10, 74, CHAIN_WIN))
+}
+
+trusted fn build_read_tiles(tile_reads: i64, q_buf: Vec<u8>, t_buf: Vec<u8>, seed_box: ptr) {
+    for r in 0..tile_reads {
+        let base = r * WFA_READ_STRIDE
+        for i in 0..WFA_READ_LEN {
+            let b = dna_base_char(xs64_next(seed_box) & 3)
+            bytes_set(q_buf, base + i, b)
+            bytes_set(t_buf, base + i, b)
+        }
+        // Inject 1 deletion at pos 80, 1 insertion at pos 160, and 12 SNPs.
+        for k in 80..WFA_READ_LEN - 1 {
+            bytes_set(t_buf, base + k, bytes_get(t_buf, base + k + 1))
+        }
+        bytes_set(t_buf, base + WFA_READ_LEN - 1, 'C')
+        mut k_ins = WFA_READ_LEN - 1
+        while k_ins > 160 {
+            bytes_set(t_buf, base + k_ins, bytes_get(t_buf, base + k_ins - 1))
+            k_ins -= 1
+        }
+        bytes_set(t_buf, base + 160, 'T')
+        for _ in 0..12 {
+            let pos = xs64_next(seed_box) & (WFA_READ_LEN - 1)
+            let cur = bytes_get(t_buf, base + pos)
+            bytes_set(t_buf, base + pos, if cur == 'A' { 'G' } else { 'A' })
+        }
+    }
+}
+
+trusted fn build_anchor_tiles(tile_chains: i64, aq: Vec<i32>, ar: Vec<i32>, aw: Vec<i32>, seed_box: ptr) {
+    for c in 0..tile_chains {
+        let base = c * CHAIN_ANCHORS
+        mut qpos = 20
+        mut rpos = 20
+        for a in 0..CHAIN_ANCHORS {
+            qpos += 15 + (xs64_next(seed_box) & 31)
+            rpos += 15 + (xs64_next(seed_box) & 31)
+            aq[base + a] = qpos
+            ar[base + a] = rpos
+            aw[base + a] = 15 + (xs64_next(seed_box) & 7)
+        }
+    }
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+    let bench = bench_is_bench_mode(args)
+    let n_threads = if bench { bench_detect_threads(args, 16, 64) } else { 2 }
+    let n_reads = if bench { 32768 } else { 512 }
+    let n_chain_reads = if bench { 16384 } else { 256 }
+    let tile_reads = if n_reads < 256 { n_reads } else { 256 }
+    let tile_chains = if n_chain_reads < 64 { n_chain_reads } else { 64 }
+
+    let seed_box = alloc(8)
+    store64(seed_box, 0, 0x5746413220260001)
+    let q_buf = bytes_zeros(tile_reads * WFA_READ_STRIDE + 8)
+    let t_buf = bytes_zeros(tile_reads * WFA_READ_STRIDE + 8)
+    build_read_tiles(tile_reads, q_buf, t_buf, seed_box)
+
+    // Exact Gotoh affine-gap DP parity validation on first 8 reads (256-bp prefix).
+    let neg_slot = vec32_filled(WFA_STRIDE, WFA_NEG)
+    let ref_ws = wfa_worker_state_new(neg_slot)
+    for r in 0..8 {
+        let off = r * WFA_READ_STRIDE
+        let s_wfa = wfa2_align_score(bytes_ptr(q_buf) + off, bytes_ptr(t_buf) + off, 256, 256, WFA_MAX_S, ref_ws)
+        let s_got = gotoh_ref(q_buf, off, t_buf, off, 256, 256)
+        assert_eq(s_wfa, s_got)
+    }
+
+    let aq = vec32_filled(tile_chains * CHAIN_ANCHORS, 0)
+    let ar = vec32_filled(tile_chains * CHAIN_ANCHORS, 0)
+    let aw = vec32_filled(tile_chains * CHAIN_ANCHORS, 19)
+    build_anchor_tiles(tile_chains, aq, ar, aw, seed_box)
+
+    // Pre-allocate all per-worker scratch buffers before spawning ParPool workers.
+    let w_ws_ptrs = alloc(n_threads * 8)
+    let w_f_ptrs = alloc(n_threads * 8)
+    let w_wfa_sums = alloc(n_threads * 8)
+    let w_chn_sums = alloc(n_threads * 8)
+    for t in 0..n_threads {
+        store64(w_ws_ptrs, t * 8, wfa_worker_state_new(neg_slot))
+        store64(w_f_ptrs, t * 8, vec32_filled(CHAIN_ANCHORS, 0))
+        store64(w_wfa_sums, t * 8, 0)
+        store64(w_chn_sums, t * 8, 0)
+    }
+
+    let wfa_ctx = alloc(40)
+    store64(wfa_ctx, 0, bytes_ptr(q_buf))
+    store64(wfa_ctx, 8, bytes_ptr(t_buf))
+    store64(wfa_ctx, 16, tile_reads)
+    store64(wfa_ctx, 24, w_ws_ptrs)
+    store64(wfa_ctx, 32, w_wfa_sums)
+
+    let chn_ctx = alloc(48)
+    store64(chn_ctx, 0, aq)
+    store64(chn_ctx, 8, ar)
+    store64(chn_ctx, 16, aw)
+    store64(chn_ctx, 24, tile_chains)
+    store64(chn_ctx, 32, w_f_ptrs)
+    store64(chn_ctx, 40, w_chn_sums)
+
+    let pool = ParPool.new(n_threads)
+    let t0 = clock_ns()
+    pool.run(n_reads, wfa_par_worker, wfa_ctx)
+    let t1 = clock_ns()
+    pool.run(n_chain_reads, chain_par_worker, chn_ctx)
+    let t2 = clock_ns()
+    pool.close()
+
+    mut wfa_sum = 0
+    mut chn_sum = 0
+    for t in 0..n_threads {
+        wfa_sum += load64(w_wfa_sums, t * 8)
+        chn_sum += load64(w_chn_sums, t * 8)
+    }
+
+    if bench {
+        let dt_wfa = t1 - t0
+        let dt_chn = t2 - t1
+        let kreads_s = (to_f64(n_reads) * 1000000.0) / to_f64(dt_wfa)
+        let manchors_s = (to_f64(n_chain_reads * CHAIN_ANCHORS) * 1000.0) / to_f64(dt_chn)
+        bench_emit("wfa_align:wfa2", n_threads, kreads_s, "K reads/s", dt_wfa, f"sum={wfa_sum}")
+        bench_emit("wfa_align:chain", n_threads, manchors_s, "M anchors/s", dt_chn, f"sum={chn_sum}")
+    } else {
+        assert_eq(wfa_sum, 32488)
+        assert_eq(chn_sum, 2053588)
+        println("PASS wfa_align")
+    }
+    return 0
+}

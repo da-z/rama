@@ -1,0 +1,71 @@
+//! # rama-web Express-Style REST + MiniJinja + JWT Example (`apps/web/examples/express_rest.rama`)
+//!
+//! Idiomatic Rama rewrite of `honk/examples/express_rest.goose`.
+//! Zero libc, zero external dependencies, single static ELF64 binary.
+//!
+//! Run: `./stage1/rama run apps/web/examples/express_rest.rama`
+
+use apps/web/web as web
+use std/sys
+use std/clock
+use ext/json@0.1.0 as json
+
+fn build_templates() -> web.MjEnv {
+    let env = web.MjEnv.new()
+    env.add_template("base.html", r#"<!doctype html><html><head><title>{% block title %}rama-web{% endblock %}</title></head><body>{% block body %}{% endblock %}</body></html>"#)
+    env.add_template("index.html", r#"{% extends "base.html" %}{% block title %}{{ title }}{% endblock %}{% block body %}<h1>{{ title | upper }}</h1><ul>{% for it in items %}<li>{{ loop.index }}. {{ it }}</li>{% endfor %}</ul>{% endblock %}"#)
+    return env
+}
+
+struct RestApp { page: web.MjEnv }
+
+impl web.HttpHandler for RestApp {
+    fn handle(self, cx: web.Cx) {
+        cx.security_headers().cors("*")
+
+        if cx.get("/") {
+            let ctx = web.MjCtx.new().set("title", "rama-web").set("items", "radix,minijinja,jwt,epoll")
+            cx.render(self.page, "index.html", ctx)
+            return
+        }
+
+        if cx.get("/health") {
+            cx.json(json! { "status": "ok", "framework": "rama-web", "ts": Clock.now_ns() / 1_000_000_000 })
+            return
+        }
+
+        if cx.scope("/api") {
+            if cx.get("/items/:id") {
+                let id = cx.param_i64("id", 0 - 1)
+                if id < 0 { cx.bad_request("invalid id"); return }
+                cx.json(json! { "id": id, "query": cx.query_param("q") })
+                return
+            }
+            if cx.post("/items") {
+                cx.created(json! { "created": true, "body": cx.body() })
+                return
+            }
+            if cx.get("/me") {
+                if !cx.require_jwt_hs256("demo-secret") { return }
+                cx.json(cx.user)
+                return
+            }
+            cx.end_scope()
+        }
+
+        if cx.get("/events") {
+            let out = cx.stream("text/event-stream")
+            out.event(r#"{"n":1}"#)
+            out.event(r#"{"ok":true}"#)
+            out.close()
+            return
+        }
+    }
+}
+
+fn main(args: Vec<str>) -> i64 {
+    let server = web.listen(web.Config.from_args(args, 8080)) else { eprintln("rama-web: the port is already in use"); return 1 }
+    println(f"rama-web listening on http://127.0.0.1:{server.port}/")
+    with Clock = SystemClock { web.serve(server, RestApp { page: build_templates() }) }
+    return 0
+}

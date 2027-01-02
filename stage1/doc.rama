@@ -1,0 +1,512 @@
+//! # Rama Stage-1 Pure-Rama Literate Documentation Engine & HTTP Server (`stage1/doc.rama`)
+//!
+//! Written 100% in pure Rama with zero libc. Extracts literate `//!` and `///`
+//! Markdown from any `.rama` file (defaulting to the Rama Language Specification
+//! `spec/rama_spec.rama`) or plain `.md` document, renders GitHub-Flavored Markdown
+//! including tables and code blocks to HTML, and serves documentation over HTTP
+//! via direct Linux TCP syscalls (`rama doc --serve [--port 8080]`).
+
+use stage1/ext
+
+fn s1_html_escape(s: str) -> str {
+    let n = str_len(s)
+    let out = bytes_new(n + 32)
+    mut i = 0
+    while i < n {
+        let c = str_byte(s, i)
+        if c == '&' { bytes_push_str(out, "&amp;") }
+        else if c == '<' { bytes_push_str(out, "&lt;") }
+        else if c == '>' { bytes_push_str(out, "&gt;") }
+        else if c == '"' { bytes_push_str(out, "&quot;") }
+        else { bytes_push(out, c) }
+        i += 1
+    }
+    return bytes_to_str(out)
+}
+
+fn s1_doc_inline_html(s: str) -> str {
+    let n = str_len(s)
+    let out = bytes_new(n + 32)
+    mut i = 0
+    while i < n {
+        let c = str_byte(s, i)
+        if c == '`' {
+            let close = str_find_byte(s, i + 1, '`')
+            if close > i {
+                bytes_push_str(out, "<code>")
+                bytes_push_str(out, s1_html_escape(str_slice(s, i + 1, close - i - 1)))
+                bytes_push_str(out, "</code>")
+                i = close + 1
+                continue
+            }
+        }
+        if c == '*' && i + 1 < n && str_byte(s, i + 1) == '*' {
+            let close = str_find(s, i + 2, "**")
+            if close > i + 1 {
+                bytes_push_str(out, "<strong>")
+                bytes_push_str(out, s1_html_escape(str_slice(s, i + 2, close - i - 2)))
+                bytes_push_str(out, "</strong>")
+                i = close + 2
+                continue
+            }
+        }
+        if c == '*' && i + 1 < n && str_byte(s, i + 1) != ' ' && str_byte(s, i + 1) != '*' {
+            let close = str_find_byte(s, i + 1, '*')
+            if close > i + 1 {
+                bytes_push_str(out, "<em>")
+                bytes_push_str(out, s1_html_escape(str_slice(s, i + 1, close - i - 1)))
+                bytes_push_str(out, "</em>")
+                i = close + 1
+                continue
+            }
+        }
+        if c == '&' { bytes_push_str(out, "&amp;") }
+        else if c == '<' { bytes_push_str(out, "&lt;") }
+        else if c == '>' { bytes_push_str(out, "&gt;") }
+        else if c == '"' { bytes_push_str(out, "&quot;") }
+        else { bytes_push(out, c) }
+        i += 1
+    }
+    return bytes_to_str(out)
+}
+
+fn s1_doc_is_table_sep(line: str) -> bool {
+    let t = str_trim(line)
+    if str_len(t) < 3 || str_byte(t, 0) != '|' { return false }
+    mut has_dash = false
+    mut i = 0
+    while i < str_len(t) {
+        let c = str_byte(t, i)
+        if c == '-' { has_dash = true }
+        else if c != '|' && c != ':' && c != ' ' && c != '\t' { return false }
+        i += 1
+    }
+    return has_dash
+}
+
+trusted fn s1_doc_emit_table_row(out: ptr, line: str, tag: str) -> i64 {
+    let t = str_trim(line)
+    mut inner = t
+    if str_starts_with(inner, "|") { inner = str_slice(inner, 1, str_len(inner) - 1) }
+    if str_ends_with(inner, "|") { inner = str_slice(inner, 0, str_len(inner) - 1) }
+    bytes_push_str(out, "<tr>")
+    let n = str_len(inner)
+    let cell = bytes_new(64)
+    mut i = 0
+    while i <= n {
+        if i == n || (str_byte(inner, i) == '|' && (i == 0 || str_byte(inner, i - 1) != '\\')) {
+            let cs = str_trim(bytes_to_str(cell))
+            bytes_push_str(out, f"<{tag}>{s1_doc_inline_html(cs)}</{tag}>")
+            store64(cell, 8, 0)
+            i += 1
+            continue
+        }
+        if str_byte(inner, i) == '\\' && i + 1 < n && str_byte(inner, i + 1) == '|' {
+            bytes_push(cell, '|')
+            i += 2
+            continue
+        }
+        bytes_push(cell, str_byte(inner, i))
+        i += 1
+    }
+    bytes_push_str(out, "</tr>\n")
+    return 0
+}
+
+/// Whether a line starts a declaration, such as `pub trusted fn read(..`.
+fn s1_starts_decl(line: str) -> bool {
+    for word in line.split(' ') {
+        if word == "pub" || word == "trusted" || word == "total" || word == "checkfree" || word == "comptime" { continue }
+        return word == "fn" || word == "proof" || word == "struct" || word == "enum" || word == "inductive" || word == "const" || word == "proto"
+    }
+    return false
+}
+
+/// Extract literate Markdown from a `.rama` file (preserving `//!` sections and `///` + signature blocks),
+/// or return raw Markdown if `path` ends with `.md`.
+trusted fn s1_doc_extract_md(path: str, sym_filter: str) -> str {
+    let fb = read_file(path)
+    if fb == 0 { return "" }
+    let raw = bytes_to_str(fb)
+    if str_ends_with(path, ".md") { return raw }
+
+    let lines = str_split_byte(raw, '\n')
+    let out = bytes_new(2048)
+    let item_doc = bytes_new(512)
+    mut i = 0
+    while i < vec_len(lines) {
+        let line: str = vec_get(lines, i)
+        let t = str_trim(line)
+        if str_starts_with(t, "//!") {
+            if str_len(sym_filter) == 0 {
+                mut body = str_slice(t, 3, str_len(t) - 3)
+                if str_starts_with(body, " ") { body = str_slice(body, 1, str_len(body) - 1) }
+                bytes_push_str(out, body)
+                bytes_push(out, '\n')
+            }
+            i += 1
+            continue
+        }
+        if str_starts_with(t, "///") {
+            mut body = str_slice(t, 3, str_len(t) - 3)
+            if str_starts_with(body, " ") { body = str_slice(body, 1, str_len(body) - 1) }
+            bytes_push_str(item_doc, body)
+            bytes_push(item_doc, '\n')
+            i += 1
+            continue
+        }
+        if str_len(t) == 0 {
+            store64(item_doc, 8, 0)
+            i += 1
+            continue
+        }
+        let is_decl = s1_starts_decl(t)
+        if is_decl {
+            let match_sym = str_len(sym_filter) == 0 || str_contains(t, sym_filter)
+            if match_sym && (bytes_len(item_doc) > 0 || str_len(sym_filter) > 0) {
+                bytes_push_str(out, f"\n### `{t}`\n\n")
+                if bytes_len(item_doc) > 0 {
+                    bytes_push_str(out, bytes_to_str(item_doc))
+                    bytes_push(out, '\n')
+                }
+            }
+            store64(item_doc, 8, 0)
+        }
+        i += 1
+    }
+    return bytes_to_str(out)
+}
+
+/// Convert GitHub-Flavored Markdown (headings, tables, fenced code blocks, blockquotes, lists, paragraphs) to HTML.
+fn s1_md_to_html(md: str) -> str {
+    let lines = str_split_byte(md, '\n')
+    let n = vec_len(lines)
+    let out = bytes_new(str_len(md) * 2 + 256)
+    mut in_code = false
+    mut in_list = false
+    mut i = 0
+    while i < n {
+        let line: str = vec_get(lines, i)
+        let t = str_trim(line)
+        if str_starts_with(t, "```") {
+            if in_list { bytes_push_str(out, "</ul>\n"); in_list = false }
+            if !in_code {
+                bytes_push_str(out, "<pre><code>")
+                in_code = true
+            } else {
+                bytes_push_str(out, "</code></pre>\n")
+                in_code = false
+            }
+            i += 1
+            continue
+        }
+        if in_code {
+            bytes_push_str(out, s1_html_escape(line))
+            bytes_push(out, '\n')
+            i += 1
+            continue
+        }
+        if str_len(t) == 0 {
+            if in_list { bytes_push_str(out, "</ul>\n"); in_list = false }
+            i += 1
+            continue
+        }
+        // GFM table (`| ... |` followed by `| --- |`)
+        if str_starts_with(t, "|") && i + 1 < n && s1_doc_is_table_sep(vec_get(lines, i + 1)) {
+            if in_list { bytes_push_str(out, "</ul>\n"); in_list = false }
+            bytes_push_str(out, "<table><thead>\n")
+            s1_doc_emit_table_row(out, t, "th")
+            bytes_push_str(out, "</thead><tbody>\n")
+            i += 2
+            while i < n {
+                let rl = str_trim(vec_get(lines, i))
+                if !str_starts_with(rl, "|") { break }
+                s1_doc_emit_table_row(out, rl, "td")
+                i += 1
+            }
+            bytes_push_str(out, "</tbody></table>\n")
+            continue
+        }
+        if str_starts_with(t, "### ") {
+            if in_list { bytes_push_str(out, "</ul>\n"); in_list = false }
+            bytes_push_str(out, f"<h3>{s1_doc_inline_html(str_slice(t, 4, str_len(t) - 4))}</h3>\n")
+            i += 1; continue
+        }
+        if str_starts_with(t, "## ") {
+            if in_list { bytes_push_str(out, "</ul>\n"); in_list = false }
+            bytes_push_str(out, f"<h2>{s1_doc_inline_html(str_slice(t, 3, str_len(t) - 3))}</h2>\n")
+            i += 1; continue
+        }
+        if str_starts_with(t, "# ") {
+            if in_list { bytes_push_str(out, "</ul>\n"); in_list = false }
+            bytes_push_str(out, f"<h1>{s1_doc_inline_html(str_slice(t, 2, str_len(t) - 2))}</h1>\n")
+            i += 1; continue
+        }
+        if str_starts_with(t, "> ") {
+            if in_list { bytes_push_str(out, "</ul>\n"); in_list = false }
+            bytes_push_str(out, f"<blockquote>{s1_doc_inline_html(str_slice(t, 2, str_len(t) - 2))}</blockquote>\n")
+            i += 1; continue
+        }
+        if str_starts_with(t, "![") {
+            let rb = str_find_byte(t, 2, ']')
+            if rb > 2 && rb + 1 < str_len(t) && str_byte(t, rb + 1) == '(' && str_ends_with(t, ")") {
+                let alt = s1_html_escape(str_slice(t, 2, rb - 2))
+                let raw_src = str_slice(t, rb + 2, str_len(t) - rb - 3)
+                if !str_contains(raw_src, "..") && !str_contains(raw_src, ":") &&
+                (str_ends_with(raw_src, ".svg") || str_ends_with(raw_src, ".png")) {
+                    let href = if str_starts_with(raw_src, "/") { raw_src } else { str_concat("/", raw_src) }
+                    if in_list { bytes_push_str(out, "</ul>\n"); in_list = false }
+                    bytes_push_str(out, f"<figure><img src=\"{s1_html_escape(href)}\" alt=\"{alt}\" style=\"max-width:100%;border-radius:8px\"></figure>\n")
+                    i += 1; continue
+                }
+            }
+        }
+        if str_starts_with(t, "- ") {
+            if !in_list { bytes_push_str(out, "<ul>\n"); in_list = true }
+            bytes_push_str(out, f"<li>{s1_doc_inline_html(str_slice(t, 2, str_len(t) - 2))}</li>\n")
+            i += 1; continue
+        }
+        if in_list { bytes_push_str(out, "</ul>\n"); in_list = false }
+        bytes_push_str(out, f"<p>{s1_doc_inline_html(t)}</p>\n")
+        i += 1
+    }
+    if in_code { bytes_push_str(out, "</code></pre>\n") }
+    if in_list { bytes_push_str(out, "</ul>\n") }
+    return bytes_to_str(out)
+}
+
+// The file of an extension named like `json` or `json@0.1.0`, or ""
+trusted fn s1_doc_resolve_ext_path(spec: str) -> str = if spec.contains("/") { "" } else { s1_resolve_use_path(f"ext/{spec}", ".", ".", alloc(8)) }
+
+fn s1_doc_wrap_page(title: str, body_html: str) -> str {
+    let nav = "<nav><a href=\"/\">Index</a> | <a href=\"/spec\">Language Spec</a> | <a href=\"/proofs\">Canonical Proofs</a> | <a href=\"/art\">Logo</a> | <a href=\"/std\">Stdlib</a> | <a href=\"/ext\">Extensions</a> | <a href=\"/ext/flow\">Flow</a> | <a href=\"/ext/atelier\">Atelier</a> | <a href=\"/ext/prover\">Prover</a> | <a href=\"/ext/sql\">SQL</a></nav>"
+    let css = "body{font-family:system-ui,sans-serif;max-width:960px;margin:2rem auto;padding:0 1rem;line-height:1.6;color:#1b1f23}nav{padding:.6rem 0;border-bottom:1px solid #d0d7de;margin-bottom:1.5rem}nav a{margin-right:.6rem;text-decoration:none;color:#0969da}table{border-collapse:collapse;width:100%;margin:1rem 0}th,td{border:1px solid #d0d7de;padding:.4rem .7rem;text-align:left}th{background:#f6f8fa}pre{background:#f6f8fa;padding:.9rem;overflow:auto;border-radius:4px}code{font-family:ui-monospace,monospace;font-size:.92em}blockquote{border-left:3px solid #0969da;margin:1rem 0;padding:.2rem 1rem;color:#57606a}figure{margin:1.2rem 0;text-align:center}"
+    return f"<!doctype html><html><head><meta charset=\"utf-8\"><title>{s1_html_escape(title)} — Rama Doc</title><style>{css}</style></head><body>{nav}<main>{body_html}</main></body></html>\n"
+}
+
+fn s1_doc_route_html(req_path: str) -> str {
+    if req_path == "/" {
+        let idx_md = "# Rama Documentation Server\n\nServed directly by self-hosted `stage1/rama doc --serve`.\n\n| Document | Path |\n| --- | --- |\n| Rama Language Specification | `/spec` (`spec/rama_spec.rama`) |\n| Canonical Lean 4 / Rocq Proofs | `/proofs` (`spec/canonical_proofs.rama`) |\n| Overview and Five Pillars | `/definition` (`README.md`) |\n| Standard Library | `/std` (`std/prelude.rama`) |\n| Literate Extensions Catalog | `/ext` (all extensions with runnable examples) |\n| Flagship DSLs | `/ext/flow`, `/ext/atelier`, `/ext/prover`, `/ext/sql`, `/ext/html`, `/ext/xml`, `/ext/json` |\n| Wiki | `/wiki/Home`, `/wiki/Architecture`, `/wiki/Extensions` |\n"
+        return s1_doc_wrap_page("Index", s1_md_to_html(idx_md))
+    }
+    if req_path == "/ext" {
+        let ext_md = "# Rama Versioned Extensions (Literate Documentation)\n\nEvery extension is a self-documenting, formally proved `.rama` library extracted directly by `rama doc <ext>`.\n\n| Extension | DSL / Hook | Route | Source |\n| --- | --- | --- | --- |\n| `ext/flow@0.1.0` | `flow!` CPS stream fusion, Clojure Reducers `par`/`chunk`/`foldcat`, event-sourced `service` | `/ext/flow` | `ext/flow/0.1.0/ext.rama` |\n| `ext/atelier@0.1.0` | `atelier!` declarative vector graphics & Bézier paths | `/ext/atelier` | `ext/atelier/0.1.0/ext.rama` |\n| `ext/prover@0.1.0` | `cubical!` De Morgan interval paths & theorem elaborator | `/ext/prover` | `ext/prover/0.1.0/ext.rama` |\n| `ext/sql@0.1.0` | `sql!` compile-time typed SQL + in-memory SQLite (`libsqlite3.so.0`) + `$var:TYPE` prepared params | `/ext/sql` | `ext/sql/0.1.0/ext.rama` |\n| `ext/html@0.1.0` | `html!` / `html_into!` compile-time validated, auto-escaped HTML5 DSL built on `ext/xml@0.1.0` | `/ext/html` | `ext/html/0.1.0/ext.rama` |\n| `ext/xml@0.1.0` | `xml!` / `xml_str!` / `xml_query!` quasi-quoted XML with `{expr}` auto-escaping & fragments | `/ext/xml` | `ext/xml/0.1.0/ext.rama` |\n| `ext/json@0.1.0` | `json!` / `jq!` literals & pipelines | `/ext/json` | `ext/json/0.1.0/ext.rama` |\n| `ext/clj@0.1.0` | `clj!` Clojure functions in a Rama file | `/ext/clj` | `ext/clj/0.1.0/ext.rama` |\n| `ext/ml@0.1.0` | `ml!` OCaml / Haskell functional dialect | `/ext/ml` | `ext/ml/0.1.0/ext.rama` |\n| `ext/blood_traits@0.1.0` | `ext_check` trait & effect-boundary verifier | `/ext/blood_traits` | `ext/blood_traits/0.1.0/ext.rama` |\n| `ext/noheap@0.1.0` | `ext_check` zero-heap `checkfree fn` verifier | `/ext/noheap` | `ext/noheap/0.1.0/ext.rama` |\n"
+        return s1_doc_wrap_page("Extensions", s1_md_to_html(ext_md))
+    }
+    mut target = ""
+    mut title = "Rama"
+    if req_path == "/spec" { target = "spec/rama_spec.rama"; title = "Language Specification" }
+    else if req_path == "/proofs" { target = "spec/canonical_proofs.rama"; title = "Canonical Proofs" }
+    else if req_path == "/art" { target = "art/README.md"; title = "Rama logo" }
+    else if req_path == "/rune" { target = "apps/rune/README.md"; title = "Rama-Rune UI" }
+    else if req_path == "/definition" { target = "README.md"; title = "Rama Overview" }
+    else if req_path == "/std" { target = "std/prelude.rama"; title = "Standard Library" }
+    else if str_starts_with(req_path, "/ext/") {
+        let spec = str_slice(req_path, 5, str_len(req_path) - 5)
+        let resolved = s1_doc_resolve_ext_path(spec)
+        if str_len(resolved) > 0 {
+            target = resolved
+            title = f"ext/{spec}"
+        }
+    } else if str_starts_with(req_path, "/wiki/") {
+        let pg = str_slice(req_path, 6, str_len(req_path) - 6)
+        if !str_contains(pg, "..") && !str_contains(pg, "/") {
+            target = f"wiki/{pg}.md"
+            title = f"Wiki: {pg}"
+        }
+    } else if str_starts_with(req_path, "/file/") {
+        let rel = str_slice(req_path, 6, str_len(req_path) - 6)
+        if str_len(rel) > 0 && !str_contains(rel, "..") && str_byte(rel, 0) != '/' && str_byte(rel, 0) != '.' &&
+        !str_contains(rel, "/.") && (str_ends_with(rel, ".rama") || str_ends_with(rel, ".md")) {
+            target = rel
+            title = rel
+        }
+    }
+    if str_len(target) == 0 || !file_exists(target) {
+        return ""
+    }
+    let md = s1_doc_extract_md(target, "")
+    return s1_doc_wrap_page(title, s1_md_to_html(md))
+}
+
+trusted fn s1_write_all_fd(fd: i64, s: str) -> i64 {
+    let n = str_len(s)
+    mut done = 0
+    while done < n {
+        // sendto(fd, buf, len, MSG_NOSIGNAL=0x4000, NULL, 0) prevents SIGPIPE on client disconnect
+        let w = syscall6(44, fd, s + done, n - done, 16384, 0, 0)
+        if w <= 0 { break }
+        done += w
+    }
+    return done
+}
+
+fn s1_send_http(cfd: i64, status: str, ctype: str, body: str, send_body: bool) -> i64 {
+    let hdr = f"HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {str_len(body)}\r\nConnection: close\r\n\r\n"
+    s1_write_all_fd(cfd, hdr)
+    if send_body { s1_write_all_fd(cfd, body) }
+    return 0
+}
+
+trusted fn s1_doc_serve(port: i64) -> i64 {
+    if port < 1 || port > 65535 {
+        eprintln("rama doc --serve: port must be in 1..65535")
+        return 2
+    }
+    let sfd = syscall3(41, 2, 1, 0)
+    if sfd < 0 { eprintln("rama doc --serve: socket() failed"); return 1 }
+    let one = alloc(8)
+    store32(one, 0, 1)
+    syscall5(54, sfd, 1, 2, one, 4)
+
+    // struct sockaddr_in (16 bytes): AF_INET=2, htons(port), 127.0.0.1 (0x0100007f)
+    let addr = alloc(16)
+    store64(addr, 0, 0)
+    store64(addr, 8, 0)
+    store8(addr, 0, 2)
+    store8(addr, 1, 0)
+    store8(addr, 2, (port >> 8) & 255)
+    store8(addr, 3, port & 255)
+    store8(addr, 4, 127)
+    store8(addr, 5, 0)
+    store8(addr, 6, 0)
+    store8(addr, 7, 1)
+
+    if syscall3(49, sfd, addr, 16) != 0 {
+        syscall1(3, sfd)
+        eprintln(f"rama doc --serve: bind(127.0.0.1:{port}) failed")
+        return 1
+    }
+    if syscall2(50, sfd, 16) != 0 {
+        syscall1(3, sfd)
+        eprintln("rama doc --serve: listen() failed")
+        return 1
+    }
+    println(f"rama doc server listening on http://127.0.0.1:{port}/")
+
+    let req_buf = alloc(4096)
+    let tv = alloc(16)
+    store64(tv, 0, 3)
+    store64(tv, 8, 0)
+
+    loop {
+        let cfd = syscall3(43, sfd, 0, 0)
+        if cfd < 0 {
+            if cfd == -4 { continue }
+            break
+        }
+        // 3s SO_RCVTIMEO (20) and SO_SNDTIMEO (21) on SOL_SOCKET (1)
+        syscall5(54, cfd, 1, 20, tv, 16)
+        syscall5(54, cfd, 1, 21, tv, 16)
+        let nr = syscall3(0, cfd, req_buf, 4095)
+        if nr > 0 {
+            store8(req_buf, nr, 0)
+            let req = str_slice(req_buf, 0, nr)
+            let eol = str_find_byte(req, 0, '\n')
+            let line_end = if eol >= 0 { eol } else { str_len(req) }
+            let rline = str_trim(str_slice(req, 0, line_end))
+            let sp1 = str_find_byte(rline, 0, ' ')
+            let sp2 = if sp1 > 0 { str_find_byte(rline, sp1 + 1, ' ') } else { -1 }
+            if sp1 <= 0 || sp2 <= sp1 {
+                s1_send_http(cfd, "400 Bad Request", "text/plain; charset=utf-8", "400 Bad Request\n", true)
+            } else {
+                let method = str_slice(rline, 0, sp1)
+                let is_get = str_eq(method, "GET")
+                let is_head = str_eq(method, "HEAD")
+                if !is_get && !is_head {
+                    s1_send_http(cfd, "405 Method Not Allowed", "text/plain; charset=utf-8", "405 Method Not Allowed\n", true)
+                } else {
+                    mut path = str_slice(rline, sp1 + 1, sp2 - sp1 - 1)
+                    let qpos = str_find_byte(path, 0, '?')
+                    if qpos >= 0 { path = str_slice(path, 0, qpos) }
+                    mut svg_file = ""
+                    if str_eq(path, "/art/rama_wordmark.svg") || str_eq(path, "/rama_wordmark.svg") { svg_file = "art/rama_wordmark.svg" }
+                    else if str_eq(path, "/art/rama_mark.svg") || str_eq(path, "/rama_mark.svg") { svg_file = "art/rama_mark.svg" }
+                    if str_len(svg_file) > 0 {
+                        let sb = read_file(svg_file)
+                        if sb != 0 {
+                            s1_send_http(cfd, "200 OK", "image/svg+xml", bytes_to_str(sb), is_get)
+                        } else {
+                            s1_send_http(cfd, "404 Not Found", "text/html; charset=utf-8", "<h1>404 Not Found</h1>\n", is_get)
+                        }
+                    } else {
+                        let html = s1_doc_route_html(path)
+                        if str_len(html) > 0 {
+                            s1_send_http(cfd, "200 OK", "text/html; charset=utf-8", html, is_get)
+                        } else {
+                            s1_send_http(cfd, "404 Not Found", "text/html; charset=utf-8", "<h1>404 Not Found</h1>\n", is_get)
+                        }
+                    }
+                }
+            }
+        }
+        syscall1(3, cfd)
+    }
+    syscall1(3, sfd)
+    return 0
+}
+
+fn s1_parse_port(s: str) -> i64 {
+    let n = str_len(s)
+    if n == 0 || n > 5 { return -1 }
+    mut v = 0
+    mut i = 0
+    while i < n {
+        let d = str_byte(s, i) - '0'
+        if d < 0 || d > 9 { return -1 }
+        v = v * 10 + d
+        i += 1
+    }
+    if v < 1 || v > 65535 { return -1 }
+    return v
+}
+
+pub fn s1_cmd_doc(args: Vec<str>) -> i64 {
+    mut target = "spec/rama_spec.rama"
+    if !file_exists(target) && file_exists("../spec/rama_spec.rama") {
+        target = "../spec/rama_spec.rama"
+    }
+    mut sym_f = ""
+    mut as_html = false
+    mut do_serve = false
+    mut port = 8080
+    mut di = 1
+    while di < args.len() {
+        let a = args[di]
+        if (str_eq(a, "--symbol") || str_eq(a, "-s")) && di + 1 < args.len() {
+            di += 1
+            sym_f = args[di]
+        } else if str_eq(a, "--html") {
+            as_html = true
+        } else if str_eq(a, "--serve") {
+            do_serve = true
+        } else if str_eq(a, "--port") && di + 1 < args.len() {
+            di += 1
+            port = s1_parse_port(args[di])
+            if port < 0 {
+                eprintln("rama doc --serve: invalid --port (expected integer 1..65535)")
+                return 2
+            }
+        } else if str_len(a) > 0 && str_byte(a, 0) != '-' {
+            target = a
+        }
+        di += 1
+    }
+    if do_serve { return s1_doc_serve(port) }
+    if target.starts_with("ext/") && !target.ends_with(".rama") {
+        let spec = target[4..]
+        let resolved = s1_doc_resolve_ext_path(spec)
+        if str_len(resolved) > 0 { target = resolved }
+    }
+    let md = s1_doc_extract_md(target, sym_f)
+    if str_len(md) == 0 {
+        eprintln(f"rama doc: no documentation found for '{target}'")
+        return 1
+    }
+    if as_html {
+        print(s1_doc_wrap_page(target, s1_md_to_html(md)))
+    } else {
+        print(md)
+    }
+    return 0
+}

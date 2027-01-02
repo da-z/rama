@@ -1,0 +1,37 @@
+//! # Blackwell `f32` Ewald/PME Short-Range + Lennard-Jones GPU Kernel (`kernel_pme_f32.rama`)
+//!
+//! Evaluates direct-space Ewald/PME `erfc(alpha * r) / r`, radial force factor, and
+//! Lennard-Jones `r^-12 - r^-6` energy and force on 16,777,216 biomolecular pairs.
+
+@gpu
+fn kernel(a: f64, b: f64) -> f64 {
+    let r2 = fma_f64(a, 0.88, 0.09)
+    let qq = fma_f64(b, 2.0, -1.0)
+    let c12 = fma_f64(b, 0.002, 0.001)
+    let c6 = fma_f64(a, 0.04, 0.02)
+
+    let inv_r = rsqrt(r2)
+    let r = r2 * inv_r
+    let inv_r2 = inv_r * inv_r
+    let x = 3.1234 * r
+    let ex2 = exp_approx(-(x * x))
+    let t = 1.0 / fma_f64(0.3275911, x, 1.0)
+    let poly = fma_f64(
+    t,
+    fma_f64(
+    t,
+    fma_f64(t, fma_f64(t, 1.0614054, -1.4531520), 1.4214137),
+    -0.28449674
+    ),
+    0.25482959
+    )
+    let erfc_x = (t * poly) * ex2
+    let g_ewald = fma_f64(1.1283792 * x, ex2, erfc_x)
+
+    let e_coul = (qq * erfc_x) * inv_r
+    let f_coul = ((qq * g_ewald) * inv_r) * inv_r2
+    let inv_r6 = (inv_r2 * inv_r2) * inv_r2
+    let e_lj = inv_r6 * fma_f64(c12, inv_r6, -c6)
+    let f_lj = (inv_r2 * inv_r6) * fma_f64(12.0 * c12, inv_r6, -6.0 * c6)
+    return fma_f64(0.01, f_coul + f_lj, e_coul + e_lj)
+}

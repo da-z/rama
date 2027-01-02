@@ -1,0 +1,203 @@
+-- Core-Rama: Quantitative Dependent + Homoiconic Syntax and Multiplicity Semiring.
+-- Formal specification of Core-Rama's AST, multiplicities {0, 1, omega}, types, and erasure.
+
+from Prim.Native.Nat use ℕ
+from std.Bool use Bool, cond, false, true
+from std.Path use refl, ◌≡◌
+
+-- Usage multiplicities in Quantitative Type Theory:
+-- M0: erased / ghost (proofs, type indices, invariants; zero runtime cost)
+-- M1: linear / unique (memory safety, in-place mutation, deterministic cleanup)
+-- MW: unrestricted / omega (pure copyable values)
+pub data Mult : Type 0 where
+  M0 : Mult
+  M1 : Mult
+  MW : Mult
+
+abbrev pub mult-add : Mult → Mult → Mult
+mult-add M0 m = m
+mult-add M1 M0 = M1
+mult-add M1 M1 = MW
+mult-add M1 MW = MW
+mult-add MW M0 = MW
+mult-add MW M1 = MW
+mult-add MW MW = MW
+
+abbrev pub mult-mul : Mult → Mult → Mult
+mult-mul M0 m = M0
+mult-mul M1 m = m
+mult-mul MW M0 = M0
+mult-mul MW M1 = MW
+mult-mul MW MW = MW
+
+abbrev pub mult-le : Mult → Mult → Bool
+mult-le M0 M0 = true
+mult-le M0 M1 = false
+mult-le M0 MW = true
+mult-le M1 M0 = false
+mult-le M1 M1 = true
+mult-le M1 MW = true
+mult-le MW M0 = false
+mult-le MW M1 = false
+mult-le MW MW = true
+
+-- Semiring laws for usage multiplicities.
+
+pub mult-add-comm : (a b : Mult) → mult-add a b ≡ mult-add b a
+mult-add-comm M0 M0 = refl
+mult-add-comm M0 M1 = refl
+mult-add-comm M0 MW = refl
+mult-add-comm M1 M0 = refl
+mult-add-comm M1 M1 = refl
+mult-add-comm M1 MW = refl
+mult-add-comm MW M0 = refl
+mult-add-comm MW M1 = refl
+mult-add-comm MW MW = refl
+
+pub mult-add-zero-r : (a : Mult) → mult-add a M0 ≡ a
+mult-add-zero-r M0 = refl
+mult-add-zero-r M1 = refl
+mult-add-zero-r MW = refl
+
+pub mult-add-assoc : (a b c : Mult) → mult-add (mult-add a b) c ≡ mult-add a (mult-add b c)
+mult-add-assoc M0 b c = refl
+mult-add-assoc M1 M0 c = refl
+mult-add-assoc M1 M1 M0 = refl
+mult-add-assoc M1 M1 M1 = refl
+mult-add-assoc M1 M1 MW = refl
+mult-add-assoc M1 MW M0 = refl
+mult-add-assoc M1 MW M1 = refl
+mult-add-assoc M1 MW MW = refl
+mult-add-assoc MW M0 c = refl
+mult-add-assoc MW M1 M0 = refl
+mult-add-assoc MW M1 M1 = refl
+mult-add-assoc MW M1 MW = refl
+mult-add-assoc MW MW M0 = refl
+mult-add-assoc MW MW M1 = refl
+mult-add-assoc MW MW MW = refl
+
+pub mult-mul-comm : (a b : Mult) → mult-mul a b ≡ mult-mul b a
+mult-mul-comm M0 M0 = refl
+mult-mul-comm M0 M1 = refl
+mult-mul-comm M0 MW = refl
+mult-mul-comm M1 M0 = refl
+mult-mul-comm M1 M1 = refl
+mult-mul-comm M1 MW = refl
+mult-mul-comm MW M0 = refl
+mult-mul-comm MW M1 = refl
+mult-mul-comm MW MW = refl
+
+pub mult-mul-one-r : (a : Mult) → mult-mul a M1 ≡ a
+mult-mul-one-r M0 = refl
+mult-mul-one-r M1 = refl
+mult-mul-one-r MW = refl
+
+pub mult-mul-zero-r : (a : Mult) → mult-mul a M0 ≡ M0
+mult-mul-zero-r M0 = refl
+mult-mul-zero-r M1 = refl
+mult-mul-zero-r MW = refl
+
+pub mult-distrib-l : (a b c : Mult) → mult-mul a (mult-add b c) ≡ mult-add (mult-mul a b) (mult-mul a c)
+mult-distrib-l M0 b c = refl
+mult-distrib-l M1 b c = refl
+mult-distrib-l MW M0 c = refl
+mult-distrib-l MW M1 M0 = refl
+mult-distrib-l MW M1 M1 = refl
+mult-distrib-l MW M1 MW = refl
+mult-distrib-l MW MW M0 = refl
+mult-distrib-l MW MW M1 = refl
+mult-distrib-l MW MW MW = refl
+
+-- Core-Rama types: integers, booleans, unit, proof-irrelevant Prop,
+-- quantitative function arrows, quantitative pairs, and homoiconic Code<T>.
+pub data Ty : Type 0 where
+  TInt : Ty
+  TBool : Ty
+  TUnit : Ty
+  TProp : Ty
+  TFun : Mult → Ty → Ty → Ty
+  TPair : Mult → Ty → Ty → Ty
+  TCode : Ty → Ty
+
+-- Core-Rama expressions (de Bruijn indexed).
+pub data Expr : Type 0 where
+  EVar : ℕ → Expr
+  EInt : ℕ → Expr
+  EBool : Bool → Expr
+  EUnit : Expr
+  EProof : Expr
+  EAdd : Expr → Expr → Expr
+  EMul : Expr → Expr → Expr
+  ELt : Expr → Expr → Expr
+  EIf : Expr → Expr → Expr → Expr
+  ELam : Mult → Ty → Expr → Expr
+  EApp : Mult → Expr → Expr → Expr
+  EPair : Mult → Expr → Expr → Expr
+  EFst : Expr → Expr
+  ESnd : Expr → Expr
+  EQuote : Expr → Expr
+  ESplice : Expr → Expr
+
+abbrev pub is-val : Expr → Bool
+is-val (EInt n) = true
+is-val (EBool b) = true
+is-val EUnit = true
+is-val EProof = true
+is-val (ELam m t body) = true
+is-val (EPair m a b) = cond (is-val a) (is-val b) false
+is-val (EQuote e) = true
+is-val (EVar x) = false
+is-val (EAdd a b) = false
+is-val (EMul a b) = false
+is-val (ELt a b) = false
+is-val (EIf c t e) = false
+is-val (EApp m f a) = false
+is-val (EFst p) = false
+is-val (ESnd p) = false
+is-val (ESplice e) = false
+
+-- Proof erasure: deletes 0-multiplicity proofs and ghost arguments before codegen.
+abbrev pub erase : Expr → Expr
+erase (EVar x) = EVar x
+erase (EInt n) = EInt n
+erase (EBool b) = EBool b
+erase EUnit = EUnit
+erase EProof = EUnit
+erase (EAdd a b) = EAdd (erase a) (erase b)
+erase (EMul a b) = EMul (erase a) (erase b)
+erase (ELt a b) = ELt (erase a) (erase b)
+erase (EIf c t e) = EIf (erase c) (erase t) (erase e)
+erase (ELam m ty body) = ELam m ty (erase body)
+erase (EApp M0 f a) = EApp M0 (erase f) EUnit
+erase (EApp M1 f a) = EApp M1 (erase f) (erase a)
+erase (EApp MW f a) = EApp MW (erase f) (erase a)
+erase (EPair M0 a b) = EPair M0 EUnit (erase b)
+erase (EPair M1 a b) = EPair M1 (erase a) (erase b)
+erase (EPair MW a b) = EPair MW (erase a) (erase b)
+erase (EFst p) = EFst (erase p)
+erase (ESnd p) = ESnd (erase p)
+erase (EQuote e) = EQuote (erase e)
+erase (ESplice e) = ESplice (erase e)
+
+-- Erasure is idempotent: erasing an already erased program changes nothing.
+pub erase-idempotent : (e : Expr) → erase (erase e) ≡ erase e
+erase-idempotent (EVar x) = refl
+erase-idempotent (EInt n) = refl
+erase-idempotent (EBool b) = refl
+erase-idempotent EUnit = refl
+erase-idempotent EProof = refl
+erase-idempotent (EAdd a b) = rw (erase-idempotent a, erase-idempotent b) refl
+erase-idempotent (EMul a b) = rw (erase-idempotent a, erase-idempotent b) refl
+erase-idempotent (ELt a b) = rw (erase-idempotent a, erase-idempotent b) refl
+erase-idempotent (EIf c t e) = rw (erase-idempotent c, erase-idempotent t, erase-idempotent e) refl
+erase-idempotent (ELam m ty body) = rw (erase-idempotent body) refl
+erase-idempotent (EApp M0 f a) = rw (erase-idempotent f) refl
+erase-idempotent (EApp M1 f a) = rw (erase-idempotent f, erase-idempotent a) refl
+erase-idempotent (EApp MW f a) = rw (erase-idempotent f, erase-idempotent a) refl
+erase-idempotent (EPair M0 a b) = rw (erase-idempotent b) refl
+erase-idempotent (EPair M1 a b) = rw (erase-idempotent a, erase-idempotent b) refl
+erase-idempotent (EPair MW a b) = rw (erase-idempotent a, erase-idempotent b) refl
+erase-idempotent (EFst p) = rw (erase-idempotent p) refl
+erase-idempotent (ESnd p) = rw (erase-idempotent p) refl
+erase-idempotent (EQuote e) = rw (erase-idempotent e) refl
+erase-idempotent (ESplice e) = rw (erase-idempotent e) refl

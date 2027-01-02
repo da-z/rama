@@ -1,0 +1,166 @@
+//! # Syntax Definitions for Language Extensions (`std/syntax.rama`)
+//!
+//! A `Syntax` describes how to color the inside of an extension's `name! { ... }` blocks. One
+//! definition drives every highlighter: the language server calls `highlight`, and
+//! `tools/syntax_gen.rama` and the website use the definitions listed in
+//! `spec/ext_syntax.rama`.
+//!
+//! An extension that embeds another language starts from that language's definition and adds its
+//! own words, so nothing is copied:
+//!
+//! ```rama
+//! use ext/sql/0.1.0/syntax
+//!
+//! pub comptime fn ext_highlight(body: str) -> str {
+//!     return sql_syntax().named("ledger").keywords("POST VOID").highlight(body)
+//! }
+//! ```
+
+/// Token kinds, numbered as in the language server's legend.
+const SYN_TYPE = 1
+const SYN_FUNCTION = 4
+const SYN_PARAM = 5
+const SYN_NAME = 6
+const SYN_PROPERTY = 7
+const SYN_KEYWORD = 8
+const SYN_COMMENT = 9
+const SYN_STRING = 10
+const SYN_NUMBER = 11
+const SYN_OPERATOR = 12
+
+/// Highlighting rules for one embedded language. Word lists are separated by spaces.
+pub struct Syntax {
+    pub names: str,
+    pub keyword_list: str,
+    pub type_list: str,
+    pub comment_start: str,
+    pub quote_chars: str,
+    pub param_char: str,
+    pub operator_chars: str,
+    pub any_case: bool,
+    pub embedded_scope: str
+}
+
+pub fn syntax_join(a: str, b: str) -> str = if a.len() == 0 { b } else { f"{a} {b}" }
+
+/// Returns whether `list`, whose words are separated by single spaces, contains `w`.
+pub fn syntax_has_word(list: str, w: str, any_case: bool) -> bool {
+    mut from = 0
+    while from + w.len() <= list.len() {
+        mut i = 0
+        while i < w.len() && (list[from + i] == w[i] || (any_case && to_lower_ascii(list[from + i]) == to_lower_ascii(w[i]))) { i += 1 }
+        if i == w.len() && (from + i == list.len() || list[from + i] == ' ') { return true }
+        while from < list.len() && list[from] != ' ' { from += 1 }
+        from += 1
+    }
+    return false
+}
+
+/// Returns `s` as a quoted JSON string.
+pub fn syntax_json_str(s: str) -> str {
+    let out: Vec<u8> = []
+    out.append("\"")
+    for i in 0..s.len() {
+        if s[i] == '"' || s[i] == '\\' { out.append("\\") }
+        out.append(s[i..i + 1])
+    }
+    out.append("\"")
+    return out.to_str()
+}
+
+impl Syntax {
+    /// Starts a definition for the blocks in `names`, such as `"sql"` or `"html html_into"`.
+    pub fn new(names: str) -> Syntax {
+        return Syntax {
+            names,
+            keyword_list: "",
+            type_list: "",
+            comment_start: "//",
+            quote_chars: "\"",
+            param_char: "",
+            operator_chars: "",
+            any_case: false,
+            embedded_scope: ""
+        }
+    }
+
+    /// Renames the definition. Use it when extending another language's syntax.
+    pub fn named(self, names: str) -> Syntax { self.names = names; return self }
+
+    /// Adds keywords.
+    pub fn keywords(self, words: str) -> Syntax {
+        self.keyword_list = syntax_join(self.keyword_list, words)
+        return self
+    }
+
+    /// Adds type names.
+    pub fn types(self, words: str) -> Syntax {
+        self.type_list = syntax_join(self.type_list, words)
+        return self
+    }
+
+    /// Sets the text that starts a line comment.
+    pub fn comment(self, start: str) -> Syntax { self.comment_start = start; return self }
+
+    /// Sets the characters that open and close a string.
+    pub fn quotes(self, chars: str) -> Syntax { self.quote_chars = chars; return self }
+
+    /// Sets the character that starts a `$name:TYPE` parameter.
+    pub fn param(self, start: str) -> Syntax { self.param_char = start; return self }
+
+    /// Sets the characters colored as operators.
+    pub fn operators(self, chars: str) -> Syntax { self.operator_chars = chars; return self }
+
+    /// Uses another TextMate grammar, such as `text.html.basic`, in editors that color with one.
+    pub fn embeds(self, scope: str) -> Syntax { self.embedded_scope = scope; return self }
+
+    /// Matches keywords and types in any letter case.
+    pub fn ignore_case(self) -> Syntax { self.any_case = true; return self }
+
+    /// Scans `body` and returns one `<line> <column> <length> <kind>` line per token.
+    pub fn highlight(self, body: str) -> str { return self.highlight_at(body, 0, 0) }
+
+    /// Like `highlight`, for a `body` that starts at `first_line` and `first_column` of a larger text.
+    pub fn highlight_at(self, body: str, first_line: i64, first_column: i64) -> str {
+        let out: Vec<u8> = []
+        let n = body.len()
+        let comment_byte = if self.comment_start.len() > 0 { self.comment_start[0] } else { -1 }
+        let param_byte = if self.param_char.len() > 0 { self.param_char[0] } else { -1 }
+        mut line = first_line
+        mut line_start = -first_column
+        mut i = 0
+        while i < n {
+            let c = body[i]
+            if c == '\n' { line += 1; i += 1; line_start = i; continue }
+            let st = i
+            mut kind = 0
+            if c == comment_byte && str_starts_with(body[i..], self.comment_start) {
+                while i < n && body[i] != '\n' { i += 1 }
+                kind = SYN_COMMENT
+            } else if self.quote_chars.find_byte(c) >= 0 {
+                i += 1
+                while i < n && body[i] != c && body[i] != '\n' { i += 1 }
+                if i < n && body[i] == c { i += 1 }
+                kind = SYN_STRING
+            } else if c == param_byte {
+                i += 1
+                while i < n && (is_ident_char(body[i]) || body[i] == '.' || body[i] == ':') { i += 1 }
+                kind = SYN_PARAM
+            } else if is_digit(c) {
+                while i < n && (is_digit(body[i]) || (body[i] == '.' && i + 1 < n && is_digit(body[i + 1]))) { i += 1 }
+                kind = SYN_NUMBER
+            } else if is_ident_start(c) {
+                while i < n && is_ident_char(body[i]) { i += 1 }
+                let w = body[st..i]
+                kind = if syntax_has_word(self.keyword_list, w, self.any_case) { SYN_KEYWORD }
+                else if syntax_has_word(self.type_list, w, self.any_case) { SYN_TYPE }
+                else { SYN_NAME }
+            } else {
+                i += 1
+                if self.operator_chars.find_byte(c) >= 0 { kind = SYN_OPERATOR }
+            }
+            if kind > 0 { out.append(f"{line} {st - line_start} {i - st} {kind}\n") }
+        }
+        return out.to_str()
+    }
+}

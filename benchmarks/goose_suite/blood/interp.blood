@@ -1,0 +1,69 @@
+namespace bench_interp
+
+fn xs_next(x: u64) -> u64 {
+    let v: u64 = x
+    v = v ^ (v << 13)
+    v = v ^ (v >> 7)
+    v = v ^ (v << 17)
+    return v
+}
+
+fn build(mut tags: Vec<i32>, mut ea: Vec<i32>, mut eb: Vec<i32>, depth: i64, seed: u64) -> i32 {
+    let s = xs_next(seed)
+    if depth == 0 {
+        let id = tags.len().to_i32()
+        tags.push(0)
+        ea.push((s % 1000).to_i32())
+        eb.push(0)
+        return id
+    }
+    let k = s % 8
+    if k < 1 {
+        let a = build(mut tags, mut ea, mut eb, depth - 1, s)
+        let id = tags.len().to_i32()
+        tags.push(3)
+        ea.push(a)
+        eb.push(0)
+        return id
+    }
+    let a = build(mut tags, mut ea, mut eb, depth - 1, s)
+    let b = build(mut tags, mut ea, mut eb, depth - 1, xs_next(s))
+    let id = tags.len().to_i32()
+    if k < 5 { tags.push(1) } else { tags.push(2) }
+    ea.push(a)
+    eb.push(b)
+    return id
+}
+
+fn eval_node(tags: Vec<i32>, ea: Vec<i32>, eb: Vec<i32>, id: i32, p: i64) -> i64 {
+    let m: i64 = 1000003
+    let u = id.to_u64()
+    let t = tags[u]
+    if t == 0 { return (ea[u].to_i64() + p) % m }
+    if t == 3 { return (m - eval_node(tags, ea, eb, ea[u], p)) % m }
+    let va = eval_node(tags, ea, eb, ea[u], p)
+    let vb = eval_node(tags, ea, eb, eb[u], p)
+    if t == 1 { return (va + vb) % m }
+    return (va * vb) % m
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let cap: u64 = 1 << 21
+    let tags = Vec<i32>.with_capacity(cap)
+    let ea = Vec<i32>.with_capacity(cap)
+    let eb = Vec<i32>.with_capacity(cap)
+    let root = build(mut tags, mut ea, mut eb, 20, 12345)
+    let total: i64 = 0
+    let p: i64 = 0
+    while p < 8 {
+        total = (total + eval_node(tags, ea, eb, root, p)) % 1000003
+        p = p + 1
+    }
+    let msg = "${tags.len()}\n${total}\n"
+    try {
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())?
+    } catch {
+        std.sys.IoError { .. } => { return 1 },
+    }
+    return 0
+}

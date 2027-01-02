@@ -1,0 +1,130 @@
+//! # rama-web Inertia.js v1/v2/v3 Protocol (`apps/web/inertia.rama`)
+//!
+//! Builds RFC 8259 + HTML-script-safe Inertia page objects (`component`, `props`, `url`,
+//! `version`, top-level `flash`, `clearHistory`, `encryptHistory`, `preserveFragment`,
+//! `deferredProps`, `mergeProps`, `prependProps`, `deepMergeProps`, `matchPropsOn`,
+//! `onceProps`, `scrollProps`), renders v3 `<script data-page="app" type="application/json">`
+//! bootstrap tags with `\u003c`/`\u003e`/`\u0026` XSS escaping, collapses `//evil.com`
+//! open-redirect prefixes, and parses comma-separated Inertia partial/reset headers.
+
+use apps/web/core
+use ext/html@0.1.0
+use ext/json@0.1.0 as json
+
+pub struct InertiaOpts {
+    flash_json: str,
+    clear_history: bool,
+    encrypt_history: bool,
+    preserve_fragment: bool,
+    deferred_props_json: str,
+    merge_props_json: str,
+    prepend_props_json: str,
+    deep_merge_props_json: str,
+    match_props_on_json: str,
+    once_props_json: str,
+    scroll_props_json: str
+}
+
+impl InertiaOpts {
+    pub fn empty() -> InertiaOpts {
+        return InertiaOpts {
+            flash_json: "",
+            clear_history: false,
+            encrypt_history: false,
+            preserve_fragment: false,
+            deferred_props_json: "",
+            merge_props_json: "",
+            prepend_props_json: "",
+            deep_merge_props_json: "",
+            match_props_on_json: "",
+            once_props_json: "",
+            scroll_props_json: ""
+        }
+    }
+}
+
+pub struct Inertia {
+    _tag: i64
+}
+
+fn inertia_opt_field(out: Vec<u8>, key: str, raw_val: str) -> i64 {
+    if !raw_val.is_empty() {
+        out.append(rf#","{key}":"#).append(raw_val)
+    }
+    return 0
+}
+
+impl Inertia {
+    /// Escapes `<`, `>`, and `&` inside pre-serialized JSON to prevent `</script>` breakout.
+    pub fn escape_script_json(raw_json: str) -> str {
+        let out = Vec<u8>.with_cap(raw_json.len() + 16)
+        for c in raw_json {
+            match c {
+                '<' => out.append("\\u003c"),
+                '>' => out.append("\\u003e"),
+                '&' => out.append("\\u0026"),
+                _ => out.push(c)
+            }
+        }
+        return out.to_str()
+    }
+
+    /// Builds an Inertia v3 `<script data-page="app" type="application/json">...</script>` tag.
+    pub fn script_tag(page_json: str, app_id: str) -> str {
+        let id = if !app_id.is_empty() { app_id } else { "app" }
+        let safe = Inertia.escape_script_json(page_json)
+        return html! { <script data-page={id} type="application/json">{!safe}</script> }
+    }
+
+    /// Enforces a safe relative URL path: must begin with `/`, rejects `\` (`/\evil.com`),
+    /// external schemes (`https://`, `javascript:`), and control bytes, and collapses leading `//`.
+    pub fn safe_url(url: str) -> str {
+        if url.is_empty() || url[0] != '/' { return "/" }
+        for b in url {
+            if b <= 31 || b == '\\' { return "/" }
+        }
+        if url.starts_with("//") {
+            mut i = 0
+            while i < url.len() && url[i] == '/' { i += 1 }
+            if i >= url.len() { return "/" }
+            return str_concat("/", url[i..])
+        }
+        return url
+    }
+
+    /// Serializes a full Inertia v1/v2/v3 page object.
+    pub fn page_json_v3(component: str, props_json: str, url: str, version: str, opts: InertiaOpts) -> str {
+        let safe_u = Inertia.safe_url(url)
+        let props = if !props_json.is_empty() { props_json } else { "{}" }
+        let out = Vec<u8>.with_cap(256)
+        out.append(rf#"{{"component":{json.write(component)},"props":{props},"url":{json.write(safe_u)},"version":{json.write(version)}"#)
+        if opts.clear_history { out.append(r#","clearHistory":true"#) }
+        if opts.encrypt_history { out.append(r#","encryptHistory":true"#) }
+        if opts.preserve_fragment { out.append(r#","preserveFragment":true"#) }
+        inertia_opt_field(out, "flash", opts.flash_json)
+        inertia_opt_field(out, "deferredProps", opts.deferred_props_json)
+        inertia_opt_field(out, "mergeProps", opts.merge_props_json)
+        inertia_opt_field(out, "prependProps", opts.prepend_props_json)
+        inertia_opt_field(out, "deepMergeProps", opts.deep_merge_props_json)
+        inertia_opt_field(out, "matchPropsOn", opts.match_props_on_json)
+        inertia_opt_field(out, "onceProps", opts.once_props_json)
+        inertia_opt_field(out, "scrollProps", opts.scroll_props_json)
+        out.push('}')
+        return out.to_str()
+    }
+
+    /// Serializes a standard Inertia v1/v2 page object.
+    pub fn page_json(component: str, props_json: str, url: str, version: str) -> str {
+        return Inertia.page_json_v3(component, props_json, url, version, InertiaOpts.empty())
+    }
+
+    /// Checks whether `prop` appears in a comma-separated Inertia header value.
+    pub fn csv_has(csv: str, prop: str) -> bool {
+        if prop.is_empty() { return false }
+        for item in csv.split(',') {
+            let s: str = item
+            if s.trim() == prop { return true }
+        }
+        return false
+    }
+}

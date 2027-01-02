@@ -1,0 +1,1832 @@
+// =============================================================================
+// Rama v0.47 Stage-1 Target-Independent 3-Address IR + Linear-Scan Regalloc
+// Pure-Rama mirror of stage0/ir_multi.c driving native multi-function
+// `aarch64-linux` (ARM64) and `riscv64-linux` (RV64IM) ELF64 backends.
+// =============================================================================
+
+use stage1/lex
+use stage1/parse
+use stage1/targets
+
+const MIR1_NOP = 0
+const MIR1_LABEL = 1
+const MIR1_MOV = 2
+const MIR1_IMM = 3
+const MIR1_ADD = 4
+const MIR1_SUB = 5
+const MIR1_MUL = 6
+const MIR1_SDIV = 7
+const MIR1_SMOD = 8
+const MIR1_AND = 9
+const MIR1_OR = 10
+const MIR1_XOR = 11
+const MIR1_SHL = 12
+const MIR1_SHR = 13
+const MIR1_NEG = 14
+const MIR1_NOT = 15
+const MIR1_CMP_SET = 16
+const MIR1_LOAD64 = 17
+const MIR1_STORE64 = 18
+const MIR1_JMP = 19
+const MIR1_JCC = 20
+const MIR1_JZ = 21
+const MIR1_JNZ = 22
+const MIR1_CALL = 23
+const MIR1_RET = 24
+const MIR1_SYSCALL = 25
+const MIR1_VEC_ADD4 = 26
+
+const MIR1_MAX_INSTS = 2048
+const MIR1_MAX_VREGS = 512
+const MIR1_MAX_LABELS = 256
+const MIR1_MAX_CALLS = 128
+const MIR1_MAX_FNS = 4096
+
+struct S1MIr {
+    ast: S1Ast,
+    insts: ptr, // 6 * i64 = 48B per inst: op(0), aux(8), dst(16), a(24), b(32), imm(40)
+    n_insts: i64,
+    calls: ptr, // 10 * i64 = 80B per call: sym(0), nargs(8), args[0..7](16..72)
+    n_calls: i64,
+    n_vregs: i64,
+    n_labels: i64,
+    overflow: i64,
+    items: ptr, // module items, to resolve call targets
+    bad_line: i64, // first construct this backend cannot compile (0 = none)
+    bad_what: str,
+    var_syms: ptr,
+    var_vregs: ptr,
+    n_vars: i64,
+    loop_cont: ptr,
+    loop_brk: ptr,
+    loop_depth: i64,
+    v_reg: ptr,
+    v_spill: ptr,
+    has_call: i64,
+    used_cs: ptr,
+    n_spills: i64,
+}
+
+trusted fn mir1_new(ast: S1Ast, items: ptr) -> S1MIr {
+    return S1MIr {
+        ast,
+        insts: alloc(MIR1_MAX_INSTS * 48),
+        n_insts: 0,
+        calls: alloc(MIR1_MAX_CALLS * 80),
+        n_calls: 0,
+        n_vregs: 0,
+        n_labels: 0,
+        overflow: 0,
+        items,
+        bad_line: 0,
+        bad_what: "",
+        var_syms: alloc(128 * 8),
+        var_vregs: alloc(128 * 8),
+        n_vars: 0,
+        loop_cont: alloc(16 * 8),
+        loop_brk: alloc(16 * 8),
+        loop_depth: 0,
+        v_reg: alloc(MIR1_MAX_VREGS * 8),
+        v_spill: alloc(MIR1_MAX_VREGS * 8),
+        has_call: 0,
+        used_cs: alloc(12 * 8),
+        n_spills: 0,
+    }
+}
+
+fn mir1_new_vreg(ir: S1MIr) -> i64 {
+    if ir.n_vregs >= MIR1_MAX_VREGS - 2 { ir.overflow = 1; return 0 }
+    let r = ir.n_vregs
+    ir.n_vregs = r + 1
+    return r
+}
+
+fn mir1_new_label(ir: S1MIr) -> i64 {
+    if ir.n_labels >= MIR1_MAX_LABELS - 2 { ir.overflow = 1; return 0 }
+    let l = ir.n_labels
+    ir.n_labels = l + 1
+    return l
+}
+
+trusted fn mir1_emit(ir: S1MIr, op: i64, dst: i64, a: i64, b: i64, imm: i64, aux: i64) {
+    if ir.n_insts >= MIR1_MAX_INSTS - 2 { ir.overflow = 1; return }
+    let off = ir.n_insts * 48
+    store64(ir.insts, off, op)
+    store64(ir.insts, off + 8, aux)
+    store64(ir.insts, off + 16, dst)
+    store64(ir.insts, off + 24, a)
+    store64(ir.insts, off + 32, b)
+    store64(ir.insts, off + 40, imm)
+    ir.n_insts = ir.n_insts + 1
+}
+
+trusted fn mir1_find_var(ir: S1MIr, sm: i64) -> i64 {
+    mut i = ir.n_vars - 1
+    while i >= 0 {
+        if load64(ir.var_syms, i * 8) == sm { return load64(ir.var_vregs, i * 8) }
+        i -= 1
+    }
+    return -1
+}
+
+fn mir1_cc_for_op(op: i64, jump_if_true: i64) -> i64 {
+    if op == TK_EQEQ { return if jump_if_true != 0 { 0 } else { 1 } }
+    if op == TK_NEQ { return if jump_if_true != 0 { 1 } else { 0 } }
+    if op == TK_LT { return if jump_if_true != 0 { 2 } else { 5 } }
+    if op == TK_LE { return if jump_if_true != 0 { 3 } else { 4 } }
+    if op == TK_GT { return if jump_if_true != 0 { 4 } else { 3 } }
+    if op == TK_GE { return if jump_if_true != 0 { 5 } else { 2 } }
+    return 255
+}
+
+fn mir1_uses_call_table(op: i64) -> i64 {
+    if op == MIR1_CALL || op == MIR1_SYSCALL || op == MIR1_VEC_ADD4 { return 1 }
+    return 0
+}
+
+fn mir1_is_syscall(nm: str, na: i64) -> i64 {
+    if nm == "syscall0" && na == 1 { return 1 }
+    if nm == "syscall1" && na == 2 { return 1 }
+    if nm == "syscall2" && na == 3 { return 1 }
+    if nm == "syscall3" && na == 4 { return 1 }
+    if nm == "syscall4" && na == 5 { return 1 }
+    if nm == "syscall5" && na == 6 { return 1 }
+    if nm == "syscall6" && na == 7 { return 1 }
+    return 0
+}
+
+fn mir1_lower_branch(ir: S1MIr, cond: i64, target_lbl: i64, jump_if_true: i64) {
+    if cond == 0 || ir.overflow != 0 { return }
+    let ast = ir.ast
+    let k = nd_kind(ast, cond)
+    if k == ND1_UNOP && nd_op(ast, cond) == TK_BANG {
+        mir1_lower_branch(ir, nd_a(ast, cond), target_lbl, if jump_if_true != 0 { 0 } else { 1 })
+        return
+    }
+    if k == ND1_BINOP {
+        let op = nd_op(ast, cond)
+        if op == TK_ANDAND {
+            if jump_if_true == 0 {
+                mir1_lower_branch(ir, nd_a(ast, cond), target_lbl, 0)
+                mir1_lower_branch(ir, nd_b(ast, cond), target_lbl, 0)
+            } else {
+                let l_skip = mir1_new_label(ir)
+                mir1_lower_branch(ir, nd_a(ast, cond), l_skip, 0)
+                mir1_lower_branch(ir, nd_b(ast, cond), target_lbl, 1)
+                mir1_emit(ir, MIR1_LABEL, -1, -1, -1, l_skip, 0)
+            }
+            return
+        }
+        if op == TK_OROR {
+            if jump_if_true != 0 {
+                mir1_lower_branch(ir, nd_a(ast, cond), target_lbl, 1)
+                mir1_lower_branch(ir, nd_b(ast, cond), target_lbl, 1)
+            } else {
+                let l_ok = mir1_new_label(ir)
+                mir1_lower_branch(ir, nd_a(ast, cond), l_ok, 1)
+                mir1_lower_branch(ir, nd_b(ast, cond), target_lbl, 0)
+                mir1_emit(ir, MIR1_LABEL, -1, -1, -1, l_ok, 0)
+            }
+            return
+        }
+        let cc = mir1_cc_for_op(op, jump_if_true)
+        if cc != 255 {
+            if (nd_flags(ast, cond) & 1) != 0 { mir1_unsupported(ir, nd_line(ast, cond), "floating point"); return }
+            let va = mir1_lower_expr(ir, nd_a(ast, cond))
+            let vb = mir1_lower_expr(ir, nd_b(ast, cond))
+            mir1_emit(ir, MIR1_JCC, -1, va, vb, target_lbl, cc)
+            return
+        }
+    }
+    let vc = mir1_lower_expr(ir, cond)
+    mir1_emit(ir, if jump_if_true != 0 { MIR1_JNZ } else { MIR1_JZ }, -1, vc, -1, target_lbl, 0)
+}
+
+// Records the first construct the backend cannot compile. The emitter reports it and stops.
+fn mir1_unsupported(ir: S1MIr, line: i64, what: str) -> i64 {
+    if ir.bad_line == 0 { ir.bad_line = if line != 0 { line } else { 1 }; ir.bad_what = what }
+    let z = mir1_new_vreg(ir)
+    mir1_emit(ir, MIR1_IMM, z, -1, -1, 0, 0)
+    return z
+}
+
+fn mir1_fn_exists(ir: S1MIr, sm: i64) -> bool {
+    for i in 0..vec_len(ir.items) {
+        let f = vec_get(ir.items, i)
+        if nd_kind(ir.ast, f) == ND1_FN && nd_sym(ir.ast, f) == sm { return true }
+    }
+    return false
+}
+
+trusted fn mir1_lower_expr(ir: S1MIr, nd: i64) -> i64 {
+    if nd == 0 || ir.overflow != 0 {
+        let z = mir1_new_vreg(ir)
+        mir1_emit(ir, MIR1_IMM, z, -1, -1, 0, 0)
+        return z
+    }
+    let ast = ir.ast
+    let k = nd_kind(ast, nd)
+    if k == ND1_INT || k == ND1_BOOL {
+        let d = mir1_new_vreg(ir)
+        mir1_emit(ir, MIR1_IMM, d, -1, -1, nd_ival(ast, nd), 0)
+        return d
+    }
+    if k == ND1_IDENT {
+        let v = mir1_find_var(ir, nd_sym(ast, nd))
+        if v >= 0 { return v }
+        return mir1_unsupported(ir, nd_line(ast, nd), "this name")
+    }
+    if k == ND1_MOVE { return mir1_lower_expr(ir, nd_a(ast, nd)) }
+    if k == ND1_UNOP {
+        if (nd_flags(ast, nd) & 1) != 0 { return mir1_unsupported(ir, nd_line(ast, nd), "floating point") }
+        if nd_op(ast, nd) != TK_MINUS && nd_op(ast, nd) != TK_BANG { return mir1_unsupported(ir, nd_line(ast, nd), "this operator") }
+        let va = mir1_lower_expr(ir, nd_a(ast, nd))
+        let d = mir1_new_vreg(ir)
+        mir1_emit(ir, if nd_op(ast, nd) == TK_MINUS { MIR1_NEG } else { MIR1_NOT }, d, va, -1, 0, 0)
+        return d
+    }
+    if k == ND1_BINOP {
+        let op = nd_op(ast, nd)
+        if (nd_flags(ast, nd) & 1) != 0 { return mir1_unsupported(ir, nd_line(ast, nd), "floating point") }
+        if op == TK_ANDAND || op == TK_OROR {
+            let d = mir1_new_vreg(ir)
+            let l_false = mir1_new_label(ir)
+            let l_end = mir1_new_label(ir)
+            mir1_lower_branch(ir, nd, l_false, 0)
+            mir1_emit(ir, MIR1_IMM, d, -1, -1, 1, 0)
+            mir1_emit(ir, MIR1_JMP, -1, -1, -1, l_end, 0)
+            mir1_emit(ir, MIR1_LABEL, -1, -1, -1, l_false, 0)
+            mir1_emit(ir, MIR1_IMM, d, -1, -1, 0, 0)
+            mir1_emit(ir, MIR1_LABEL, -1, -1, -1, l_end, 0)
+            return d
+        }
+        let va = mir1_lower_expr(ir, nd_a(ast, nd))
+        let vb = mir1_lower_expr(ir, nd_b(ast, nd))
+        let d = mir1_new_vreg(ir)
+        if op == TK_PLUS { mir1_emit(ir, MIR1_ADD, d, va, vb, 0, 0) }
+        else if op == TK_MINUS { mir1_emit(ir, MIR1_SUB, d, va, vb, 0, 0) }
+        else if op == TK_STAR { mir1_emit(ir, MIR1_MUL, d, va, vb, 0, 0) }
+        else if op == TK_SLASH { mir1_emit(ir, MIR1_SDIV, d, va, vb, 0, 0) }
+        else if op == TK_PERCENT { mir1_emit(ir, MIR1_SMOD, d, va, vb, 0, 0) }
+        else if op == TK_AMP { mir1_emit(ir, MIR1_AND, d, va, vb, 0, 0) }
+        else if op == TK_PIPE { mir1_emit(ir, MIR1_OR, d, va, vb, 0, 0) }
+        else if op == TK_CARET { mir1_emit(ir, MIR1_XOR, d, va, vb, 0, 0) }
+        else if op == TK_SHL { mir1_emit(ir, MIR1_SHL, d, va, vb, 0, 0) }
+        else if op == TK_SHR { mir1_emit(ir, MIR1_SHR, d, va, vb, 0, 0) }
+        else {
+            let cc = mir1_cc_for_op(op, 1)
+            if cc != 255 { mir1_emit(ir, MIR1_CMP_SET, d, va, vb, 0, cc) }
+            else { return mir1_unsupported(ir, nd_line(ast, nd), "this operator") }
+        }
+        return d
+    }
+    if k == ND1_IF {
+        let d = mir1_new_vreg(ir)
+        let l_else = mir1_new_label(ir)
+        let l_end = mir1_new_label(ir)
+        mir1_lower_branch(ir, nd_a(ast, nd), l_else, 0)
+        let vt = mir1_lower_expr(ir, nd_b(ast, nd))
+        mir1_emit(ir, MIR1_MOV, d, vt, -1, 0, 0)
+        if nd_c(ast, nd) != 0 {
+            mir1_emit(ir, MIR1_JMP, -1, -1, -1, l_end, 0)
+            mir1_emit(ir, MIR1_LABEL, -1, -1, -1, l_else, 0)
+            let ve = mir1_lower_expr(ir, nd_c(ast, nd))
+            mir1_emit(ir, MIR1_MOV, d, ve, -1, 0, 0)
+            mir1_emit(ir, MIR1_LABEL, -1, -1, -1, l_end, 0)
+        } else {
+            mir1_emit(ir, MIR1_LABEL, -1, -1, -1, l_else, 0)
+        }
+        return d
+    }
+    if k == ND1_BLOCK {
+        mut last_v = -1
+        let outer = ir.n_vars // names bound in the block end with it
+        let kl = nd_klen(ast, nd)
+        mut i = 0
+        while i < kl {
+            let st = nd_kid(ast, nd, i)
+            if i + 1 == kl && nd_kind(ast, st) == ND1_EXPR_STMT {
+                last_v = mir1_lower_expr(ir, nd_a(ast, st))
+            } else {
+                mir1_lower_stmt(ir, st)
+            }
+            i += 1
+        }
+        ir.n_vars = outer
+        if last_v >= 0 { return last_v }
+        let z = mir1_new_vreg(ir)
+        mir1_emit(ir, MIR1_IMM, z, -1, -1, 0, 0)
+        return z
+    }
+    if k == ND1_CALL {
+        let st_i = if nd_op(ast, nd) == 2 { 1 } else { 0 }
+        let kl = nd_klen(ast, nd)
+        let na = if kl > st_i { kl - st_i } else { 0 }
+        let sm = nd_sym(ast, nd)
+        let nm = if sm != 0 { s1_sym_str(ast.pool, sm) } else { "" }
+        if nm == "load64" && na == 2 {
+            let vp = mir1_lower_expr(ir, nd_kid(ast, nd, st_i))
+            let vo = mir1_lower_expr(ir, nd_kid(ast, nd, st_i + 1))
+            let addr = mir1_new_vreg(ir)
+            mir1_emit(ir, MIR1_ADD, addr, vp, vo, 0, 0)
+            let d = mir1_new_vreg(ir)
+            mir1_emit(ir, MIR1_LOAD64, d, addr, -1, 0, 0)
+            return d
+        }
+        if nm == "store64" && na == 3 {
+            let vp = mir1_lower_expr(ir, nd_kid(ast, nd, st_i))
+            let vo = mir1_lower_expr(ir, nd_kid(ast, nd, st_i + 1))
+            let vv = mir1_lower_expr(ir, nd_kid(ast, nd, st_i + 2))
+            let addr = mir1_new_vreg(ir)
+            mir1_emit(ir, MIR1_ADD, addr, vp, vo, 0, 0)
+            mir1_emit(ir, MIR1_STORE64, -1, addr, vv, 0, 0)
+            return vv
+        }
+        if nm == "vec_add4" && na == 3 {
+            if ir.n_calls >= MIR1_MAX_CALLS - 1 { ir.overflow = 1; return 0 }
+            let cid = ir.n_calls
+            ir.n_calls = cid + 1
+            let coff = cid * 80
+            store64(ir.calls, coff, 0)
+            store64(ir.calls, coff + 8, 3)
+            mut i = 0
+            while i < 3 {
+                let av = mir1_lower_expr(ir, nd_kid(ast, nd, st_i + i))
+                store64(ir.calls, coff + 16 + i * 8, av)
+                i += 1
+            }
+            mir1_emit(ir, MIR1_VEC_ADD4, -1, -1, -1, cid, 0)
+            let d = mir1_new_vreg(ir)
+            mir1_emit(ir, MIR1_MOV, d, load64(ir.calls, coff + 16), -1, 0, 0)
+            return d
+        }
+        if mir1_is_syscall(nm, na) != 0 {
+            if ir.n_calls >= MIR1_MAX_CALLS - 1 { ir.overflow = 1; return 0 }
+            let cid = ir.n_calls
+            ir.n_calls = cid + 1
+            let coff = cid * 80
+            store64(ir.calls, coff, 0)
+            store64(ir.calls, coff + 8, na)
+            mut i = 0
+            while i < na {
+                let av = mir1_lower_expr(ir, nd_kid(ast, nd, st_i + i))
+                store64(ir.calls, coff + 16 + i * 8, av)
+                i += 1
+            }
+            let d = mir1_new_vreg(ir)
+            mir1_emit(ir, MIR1_SYSCALL, d, -1, -1, cid, 0)
+            return d
+        }
+        if nd_op(ast, nd) == 1 || nd_op(ast, nd) == 3 || !mir1_fn_exists(ir, sm) {
+            return mir1_unsupported(ir, nd_line(ast, nd), if sm != 0 { nm } else { "this call" })
+        }
+        if na > 8 { return mir1_unsupported(ir, nd_line(ast, nd), "a call with more than 8 arguments") }
+        if ir.n_calls >= MIR1_MAX_CALLS - 1 { ir.overflow = 1; return 0 }
+        let cid = ir.n_calls
+        ir.n_calls = cid + 1
+        let coff = cid * 80
+        store64(ir.calls, coff, sm)
+        store64(ir.calls, coff + 8, na)
+        mut i = 0
+        while i < na {
+            let av = mir1_lower_expr(ir, nd_kid(ast, nd, st_i + i))
+            store64(ir.calls, coff + 16 + i * 8, av)
+            i += 1
+        }
+        let d = mir1_new_vreg(ir)
+        mir1_emit(ir, MIR1_CALL, d, -1, -1, cid, 0)
+        return d
+    }
+    if k == ND1_EXPR_STMT || k == ND1_LET || k == ND1_ASSIGN || k == ND1_WHILE || k == ND1_FOR ||
+    k == ND1_BREAK || k == ND1_CONTINUE || k == ND1_RETURN {
+        mir1_lower_stmt(ir, nd)
+        return mir1_lower_expr(ir, 0)
+    }
+    return mir1_unsupported(ir, nd_line(ast, nd), if k == ND1_STR { "a string" } else if k == ND1_FLOAT { "floating point" } else { "this expression" })
+}
+
+trusted fn mir1_lower_stmt(ir: S1MIr, nd: i64) {
+    if nd == 0 || ir.overflow != 0 { return }
+    let ast = ir.ast
+    let k = nd_kind(ast, nd)
+    if k == ND1_EXPR_STMT { mir1_lower_expr(ir, nd_a(ast, nd)); return }
+    if k == ND1_LET {
+        let val = mir1_lower_expr(ir, nd_a(ast, nd))
+        let v = mir1_new_vreg(ir)
+        mir1_emit(ir, MIR1_MOV, v, val, -1, 0, 0)
+        if ir.n_vars < 128 {
+            store64(ir.var_syms, ir.n_vars * 8, nd_sym(ast, nd))
+            store64(ir.var_vregs, ir.n_vars * 8, v)
+            ir.n_vars = ir.n_vars + 1
+        } else { ir.overflow = 1 }
+        return
+    }
+    if k == ND1_ASSIGN {
+        let lhs = nd_a(ast, nd)
+        if nd_kind(ast, lhs) == ND1_IDENT {
+            let dst = mir1_find_var(ir, nd_sym(ast, lhs))
+            if dst < 0 { mir1_unsupported(ir, nd_line(ast, nd), "this assignment"); return }
+            let val = mir1_lower_expr(ir, nd_b(ast, nd))
+            let op = nd_op(ast, nd)
+            if op == TK_ASSIGN { mir1_emit(ir, MIR1_MOV, dst, val, -1, 0, 0) }
+            else if op == TK_PLUS_EQ { mir1_emit(ir, MIR1_ADD, dst, dst, val, 0, 0) }
+            else if op == TK_MINUS_EQ { mir1_emit(ir, MIR1_SUB, dst, dst, val, 0, 0) }
+            else { mir1_unsupported(ir, nd_line(ast, nd), "this assignment operator") }
+            if (nd_flags(ast, nd) & 1) != 0 { mir1_unsupported(ir, nd_line(ast, nd), "floating point") }
+        } else {
+            mir1_unsupported(ir, nd_line(ast, nd), "assignment to an element or field")
+        }
+        return
+    }
+    if k == ND1_IF {
+        let l_else = mir1_new_label(ir)
+        let l_end = mir1_new_label(ir)
+        mir1_lower_branch(ir, nd_a(ast, nd), l_else, 0)
+        mir1_lower_stmt(ir, nd_b(ast, nd))
+        if nd_c(ast, nd) != 0 {
+            mir1_emit(ir, MIR1_JMP, -1, -1, -1, l_end, 0)
+            mir1_emit(ir, MIR1_LABEL, -1, -1, -1, l_else, 0)
+            mir1_lower_stmt(ir, nd_c(ast, nd))
+            mir1_emit(ir, MIR1_LABEL, -1, -1, -1, l_end, 0)
+        } else {
+            mir1_emit(ir, MIR1_LABEL, -1, -1, -1, l_else, 0)
+        }
+        return
+    }
+    if k == ND1_WHILE {
+        let l_top = mir1_new_label(ir)
+        let l_end = mir1_new_label(ir)
+        mir1_emit(ir, MIR1_LABEL, -1, -1, -1, l_top, 0)
+        mir1_lower_branch(ir, nd_a(ast, nd), l_end, 0)
+        let d = ir.loop_depth
+        ir.loop_depth = d + 1
+        store64(ir.loop_cont, d * 8, l_top)
+        store64(ir.loop_brk, d * 8, l_end)
+        mir1_lower_stmt(ir, nd_b(ast, nd))
+        ir.loop_depth = d
+        mir1_emit(ir, MIR1_JMP, -1, -1, -1, l_top, 0)
+        mir1_emit(ir, MIR1_LABEL, -1, -1, -1, l_end, 0)
+        return
+    }
+    if k == ND1_FOR {
+        if nd_op(ast, nd) != 0 { mir1_unsupported(ir, nd_line(ast, nd), "a loop over a collection"); return }
+        let saved_v = ir.n_vars
+        let v_init = mir1_lower_expr(ir, nd_a(ast, nd))
+        let iv = mir1_new_vreg(ir)
+        mir1_emit(ir, MIR1_MOV, iv, v_init, -1, 0, 0)
+        let v_end = mir1_lower_expr(ir, nd_b(ast, nd))
+        let ev = mir1_new_vreg(ir)
+        mir1_emit(ir, MIR1_MOV, ev, v_end, -1, 0, 0)
+        if ir.n_vars < 128 {
+            store64(ir.var_syms, ir.n_vars * 8, nd_sym(ast, nd))
+            store64(ir.var_vregs, ir.n_vars * 8, iv)
+            ir.n_vars = ir.n_vars + 1
+        }
+        let l_body = mir1_new_label(ir)
+        let l_cont = mir1_new_label(ir)
+        let l_end = mir1_new_label(ir)
+        mir1_emit(ir, MIR1_JCC, -1, iv, ev, l_end, 5)
+        mir1_emit(ir, MIR1_LABEL, -1, -1, -1, l_body, 0)
+        let d = ir.loop_depth
+        ir.loop_depth = d + 1
+        store64(ir.loop_cont, d * 8, l_cont)
+        store64(ir.loop_brk, d * 8, l_end)
+        mir1_lower_stmt(ir, nd_c(ast, nd))
+        ir.loop_depth = d
+        mir1_emit(ir, MIR1_LABEL, -1, -1, -1, l_cont, 0)
+        let one = mir1_new_vreg(ir)
+        mir1_emit(ir, MIR1_IMM, one, -1, -1, 1, 0)
+        mir1_emit(ir, MIR1_ADD, iv, iv, one, 0, 0)
+        mir1_emit(ir, MIR1_JCC, -1, iv, ev, l_body, 2)
+        mir1_emit(ir, MIR1_LABEL, -1, -1, -1, l_end, 0)
+        ir.n_vars = saved_v
+        return
+    }
+    if k == ND1_BREAK {
+        if ir.loop_depth > 0 { mir1_emit(ir, MIR1_JMP, -1, -1, -1, load64(ir.loop_brk, (ir.loop_depth - 1) * 8), 0) }
+        return
+    }
+    if k == ND1_CONTINUE {
+        if ir.loop_depth > 0 { mir1_emit(ir, MIR1_JMP, -1, -1, -1, load64(ir.loop_cont, (ir.loop_depth - 1) * 8), 0) }
+        return
+    }
+    if k == ND1_RETURN {
+        mut rv = if nd_a(ast, nd) != 0 { mir1_lower_expr(ir, nd_a(ast, nd)) } else { -1 }
+        if rv < 0 { rv = mir1_new_vreg(ir); mir1_emit(ir, MIR1_IMM, rv, -1, -1, 0, 0) }
+        mir1_emit(ir, MIR1_RET, -1, rv, -1, 0, 0)
+        return
+    }
+    if k == ND1_BLOCK {
+        let outer = ir.n_vars
+        let kl = nd_klen(ast, nd)
+        mut i = 0
+        while i < kl { mir1_lower_stmt(ir, nd_kid(ast, nd, i)); i += 1 }
+        ir.n_vars = outer
+        return
+    }
+    mir1_lower_expr(ir, nd)
+}
+
+trusted fn mir1_opt_copy_dce(ir: S1MIr, nparams: i64) {
+    let defs = alloc(MIR1_MAX_VREGS * 8)
+    let uses = alloc(MIR1_MAX_VREGS * 8)
+    let repl = alloc(MIR1_MAX_VREGS * 8)
+    mut pass = 0
+    while pass < 2 {
+        mut v = 0
+        while v < ir.n_vregs {
+            store64(defs, v * 8, if v < nparams { 1 } else { 0 })
+            store64(uses, v * 8, 0)
+            store64(repl, v * 8, v)
+            v += 1
+        }
+        mut i = 0
+        while i < ir.n_insts {
+            let off = i * 48
+            let op = load64(ir.insts, off)
+            if op != MIR1_NOP {
+                let dst = load64(ir.insts, off + 16)
+                let a = load64(ir.insts, off + 24)
+                let b = load64(ir.insts, off + 32)
+                if dst >= 0 { store64(defs, dst * 8, load64(defs, dst * 8) + 1) }
+                if a >= 0 { store64(uses, a * 8, load64(uses, a * 8) + 1) }
+                if b >= 0 { store64(uses, b * 8, load64(uses, b * 8) + 1) }
+                if mir1_uses_call_table(op) != 0 {
+                    let coff = load64(ir.insts, off + 40) * 80
+                    let na = load64(ir.calls, coff + 8)
+                    mut k = 0
+                    while k < na {
+                        let av = load64(ir.calls, coff + 16 + k * 8)
+                        if av >= 0 { store64(uses, av * 8, load64(uses, av * 8) + 1) }
+                        k += 1
+                    }
+                }
+            }
+            i += 1
+        }
+        i = 0
+        while i < ir.n_insts {
+            let off = i * 48
+            let op = load64(ir.insts, off)
+            let dst = load64(ir.insts, off + 16)
+            let a = load64(ir.insts, off + 24)
+            if op == MIR1_MOV && dst >= nparams && a >= 0 &&
+            load64(defs, dst * 8) == 1 && load64(defs, a * 8) == 1 {
+                mut r = a
+                while load64(repl, r * 8) != r { r = load64(repl, r * 8) }
+                store64(repl, dst * 8, r)
+                store64(ir.insts, off, MIR1_NOP)
+            }
+            i += 1
+        }
+        i = 0
+        while i < ir.n_insts {
+            let off = i * 48
+            let op = load64(ir.insts, off)
+            if op != MIR1_NOP {
+                let dst = load64(ir.insts, off + 16)
+                let a = load64(ir.insts, off + 24)
+                let b = load64(ir.insts, off + 32)
+                if a >= 0 {
+                    mut r = a
+                    while load64(repl, r * 8) != r { r = load64(repl, r * 8) }
+                    store64(ir.insts, off + 24, r)
+                }
+                if b >= 0 {
+                    mut r = b
+                    while load64(repl, r * 8) != r { r = load64(repl, r * 8) }
+                    store64(ir.insts, off + 32, r)
+                }
+                if mir1_uses_call_table(op) != 0 {
+                    let coff = load64(ir.insts, off + 40) * 80
+                    let na = load64(ir.calls, coff + 8)
+                    mut k = 0
+                    while k < na {
+                        let av = load64(ir.calls, coff + 16 + k * 8)
+                        if av >= 0 {
+                            mut r = av
+                            while load64(repl, r * 8) != r { r = load64(repl, r * 8) }
+                            store64(ir.calls, coff + 16 + k * 8, r)
+                        }
+                        k += 1
+                    }
+                }
+                if dst >= 0 && load64(uses, dst * 8) == 0 && op >= MIR1_MOV && op <= MIR1_CMP_SET &&
+                op != MIR1_SDIV && op != MIR1_SMOD {
+                    store64(ir.insts, off, MIR1_NOP)
+                }
+            }
+            i += 1
+        }
+        pass += 1
+    }
+}
+
+trusted fn mir1_regalloc(ir: S1MIr, nparams: i64, caller_regs: ptr, n_caller: i64, callee_regs: ptr, n_callee: i64) {
+    let v_start = alloc(MIR1_MAX_VREGS * 8)
+    let v_end = alloc(MIR1_MAX_VREGS * 8)
+    let v_call = alloc(MIR1_MAX_VREGS * 8)
+    let lbl_pos = alloc(MIR1_MAX_LABELS * 8)
+    mut i = 0
+    while i < ir.n_vregs {
+        store64(v_start, i * 8, if i < nparams { -1 } else { 1000000 })
+        store64(v_end, i * 8, if i < nparams { 0 } else { -1 })
+        store64(v_call, i * 8, 0)
+        store64(ir.v_reg, i * 8, -1)
+        store64(ir.v_spill, i * 8, 0)
+        i += 1
+    }
+    i = 0
+    while i < ir.n_labels { store64(lbl_pos, i * 8, -1); i += 1 }
+    ir.has_call = 0
+    i = 0
+    while i < ir.n_insts {
+        let off = i * 48
+        let op = load64(ir.insts, off)
+        let dst = load64(ir.insts, off + 16)
+        let a = load64(ir.insts, off + 24)
+        let b = load64(ir.insts, off + 32)
+        let imm = load64(ir.insts, off + 40)
+        if op == MIR1_LABEL && imm >= 0 && imm < ir.n_labels { store64(lbl_pos, imm * 8, i) }
+        if dst >= 0 {
+            if i < load64(v_start, dst * 8) { store64(v_start, dst * 8, i) }
+            if i > load64(v_end, dst * 8) { store64(v_end, dst * 8, i) }
+        }
+        if a >= 0 {
+            if i < load64(v_start, a * 8) { store64(v_start, a * 8, i) }
+            if i > load64(v_end, a * 8) { store64(v_end, a * 8, i) }
+        }
+        if b >= 0 {
+            if i < load64(v_start, b * 8) { store64(v_start, b * 8, i) }
+            if i > load64(v_end, b * 8) { store64(v_end, b * 8, i) }
+        }
+        if mir1_uses_call_table(op) != 0 {
+            if op != MIR1_VEC_ADD4 { ir.has_call = 1 }
+            let coff = imm * 80
+            let na = load64(ir.calls, coff + 8)
+            mut k = 0
+            while k < na {
+                let av = load64(ir.calls, coff + 16 + k * 8)
+                if av >= 0 {
+                    if i < load64(v_start, av * 8) { store64(v_start, av * 8, i) }
+                    if i > load64(v_end, av * 8) { store64(v_end, av * 8, i) }
+                }
+                k += 1
+            }
+        }
+        i += 1
+    }
+    mut pass = 0
+    while pass < 4 {
+        mut ch = 0
+        i = 0
+        while i < ir.n_insts {
+            let off = i * 48
+            let op = load64(ir.insts, off)
+            if op == MIR1_JMP || op == MIR1_JCC || op == MIR1_JZ || op == MIR1_JNZ {
+                let tgt = load64(ir.insts, off + 40)
+                if tgt >= 0 && tgt < ir.n_labels {
+                    let lp = load64(lbl_pos, tgt * 8)
+                    if lp >= 0 && lp < i {
+                        mut v = 0
+                        while v < ir.n_vregs {
+                            let vs = load64(v_start, v * 8)
+                            let ve = load64(v_end, v * 8)
+                            if vs <= lp && ve >= lp && ve < i {
+                                store64(v_end, v * 8, i)
+                                ch = 1
+                            }
+                            v += 1
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+        if ch == 0 { break }
+        pass += 1
+    }
+    i = 0
+    while i < ir.n_insts {
+        let op = load64(ir.insts, i * 48)
+        if op == MIR1_CALL || op == MIR1_SYSCALL {
+            mut v = 0
+            while v < ir.n_vregs {
+                if load64(v_start, v * 8) < i && load64(v_end, v * 8) > i { store64(v_call, v * 8, 1) }
+                v += 1
+            }
+        }
+        i += 1
+    }
+    let order = alloc(MIR1_MAX_VREGS * 8)
+    mut n_ord = 0
+    mut v = 0
+    while v < ir.n_vregs {
+        if load64(v_end, v * 8) >= load64(v_start, v * 8) {
+            store64(order, n_ord * 8, v)
+            n_ord += 1
+        }
+        v += 1
+    }
+    i = 1
+    while i < n_ord {
+        let key = load64(order, i * 8)
+        mut j = i - 1
+        while j >= 0 && load64(v_start, load64(order, j * 8) * 8) > load64(v_start, key * 8) {
+            store64(order, (j + 1) * 8, load64(order, j * 8))
+            j -= 1
+        }
+        store64(order, (j + 1) * 8, key)
+        i += 1
+    }
+    let active = alloc(32 * 8)
+    mut n_act = 0
+    let reg_busy = alloc(32 * 8)
+    i = 0
+    while i < 32 { store64(reg_busy, i * 8, 0); i += 1 }
+    i = 0
+    while i < 12 { store64(ir.used_cs, i * 8, 0); i += 1 }
+    ir.n_spills = 0
+    mut oi = 0
+    while oi < n_ord {
+        let vv = load64(order, oi * 8)
+        mut w = 0
+        mut a = 0
+        while a < n_act {
+            let av = load64(active, a * 8)
+            if load64(v_end, av * 8) < load64(v_start, vv * 8) {
+                store64(reg_busy, load64(ir.v_reg, av * 8) * 8, 0)
+            } else {
+                store64(active, w * 8, av)
+                w += 1
+            }
+            a += 1
+        }
+        n_act = w
+        mut chosen = -1
+        if load64(v_call, vv * 8) == 0 {
+            mut r = 0
+            while r < n_caller {
+                let cr = load64(caller_regs, r * 8)
+                if load64(reg_busy, cr * 8) == 0 { chosen = cr; break }
+                r += 1
+            }
+        }
+        if chosen < 0 {
+            mut r = 0
+            while r < n_callee {
+                let cr = load64(callee_regs, r * 8)
+                if load64(reg_busy, cr * 8) == 0 {
+                    chosen = cr
+                    store64(ir.used_cs, r * 8, 1)
+                    break
+                }
+                r += 1
+            }
+        }
+        if chosen >= 0 {
+            store64(ir.v_reg, vv * 8, chosen)
+            store64(reg_busy, chosen * 8, 1)
+            store64(active, n_act * 8, vv)
+            n_act += 1
+        } else {
+            ir.n_spills = ir.n_spills + 1
+            store64(ir.v_spill, vv * 8, ir.n_spills * 8)
+        }
+        oi += 1
+    }
+}
+
+trusted fn mir1_dce_walk(ast: S1Ast, nd: i64, fn_syms: ptr, fn_used: ptr, n_fns: i64, q: ptr, qlen_box: ptr) {
+    if nd == 0 { return }
+    if nd_kind(ast, nd) == ND1_CALL && nd_sym(ast, nd) != 0 {
+        let sm = nd_sym(ast, nd)
+        mut i = 0
+        while i < n_fns {
+            if load64(fn_syms, i * 8) == sm && load64(fn_used, i * 8) == 0 {
+                store64(fn_used, i * 8, 1)
+                let ql = load64(qlen_box, 0)
+                store64(q, ql * 8, i)
+                store64(qlen_box, 0, ql + 1)
+            }
+            i += 1
+        }
+    }
+    mir1_dce_walk(ast, nd_a(ast, nd), fn_syms, fn_used, n_fns, q, qlen_box)
+    mir1_dce_walk(ast, nd_b(ast, nd), fn_syms, fn_used, n_fns, q, qlen_box)
+    mir1_dce_walk(ast, nd_c(ast, nd), fn_syms, fn_used, n_fns, q, qlen_box)
+    let kl = nd_klen(ast, nd)
+    mut i = 0
+    while i < kl {
+        mir1_dce_walk(ast, nd_kid(ast, nd, i), fn_syms, fn_used, n_fns, q, qlen_box)
+        i += 1
+    }
+}
+
+trusted fn mir1_mark_reachable(ast: S1Ast, fn_syms: ptr, fn_nodes: ptr, fn_used: ptr, n_fns: i64, main_idx: i64) {
+    let q = alloc(MIR1_MAX_FNS * 8)
+    let qlen_box = alloc(8)
+    store64(fn_used, main_idx * 8, 1)
+    store64(q, 0, main_idx)
+    store64(qlen_box, 0, 1)
+    mut qh = 0
+    while qh < load64(qlen_box, 0) {
+        let fi = load64(q, qh * 8)
+        qh += 1
+        mir1_dce_walk(ast, nd_a(ast, load64(fn_nodes, fi * 8)), fn_syms, fn_used, n_fns, q, qlen_box)
+    }
+}
+
+// =============================================================================
+// Target 1: AArch64 (ARM64) Linear-Scan Native Emitter (AAPCS64)
+// =============================================================================
+
+fn m1_a64_mov_rr(rd: i64, rm: i64) -> i64 {
+    return 0xAA0003E0 | (rm << 16) | rd
+}
+
+fn m1_a64_mov_imm64(cb: ptr, rd: i64, val: i64) {
+    if val < 0 && val >= -65536 {
+        let inv = (val ^ -1) & 0xFFFF
+        bytes_push_u32(cb, 0x92800000 | (inv << 5) | rd)
+        return
+    }
+    bytes_push_u32(cb, 0xD2800000 | ((val & 0xFFFF) << 5) | rd)
+    let h1 = (val >> 16) & 0xFFFF
+    let h2 = (val >> 32) & 0xFFFF
+    let h3 = (val >> 48) & 0xFFFF
+    if h1 != 0 { bytes_push_u32(cb, 0xF2A00000 | (h1 << 5) | rd) }
+    if h2 != 0 { bytes_push_u32(cb, 0xF2C00000 | (h2 << 5) | rd) }
+    if h3 != 0 { bytes_push_u32(cb, 0xF2E00000 | (h3 << 5) | rd) }
+}
+
+fn m1_a64_ldr_sp(cb: ptr, rt: i64, off: i64) {
+    bytes_push_u32(cb, 0xF94003E0 | ((off >> 3) << 10) | rt)
+}
+
+fn m1_a64_str_sp(cb: ptr, rt: i64, off: i64) {
+    bytes_push_u32(cb, 0xF90003E0 | ((off >> 3) << 10) | rt)
+}
+
+trusted fn m1_a64_load_v(ir: S1MIr, cb: ptr, v: i64, scratch: i64) -> i64 {
+    let r = load64(ir.v_reg, v * 8)
+    if r >= 0 { return r }
+    m1_a64_ldr_sp(cb, scratch, load64(ir.v_spill, v * 8))
+    return scratch
+}
+
+trusted fn m1_a64_store_v(ir: S1MIr, cb: ptr, v: i64, src: i64) {
+    let r = load64(ir.v_reg, v * 8)
+    if r >= 0 {
+        if r != src { bytes_push_u32(cb, m1_a64_mov_rr(r, src)) }
+    } else {
+        m1_a64_str_sp(cb, src, load64(ir.v_spill, v * 8))
+    }
+}
+
+fn m1_a64_cond(cc: i64) -> i64 {
+    if cc == 0 { return 0x0 }
+    if cc == 1 { return 0x1 }
+    if cc == 2 { return 0xB }
+    if cc == 3 { return 0xD }
+    if cc == 4 { return 0xC }
+    if cc == 5 { return 0xA }
+    return 0x0
+}
+
+trusted fn m1_a64_emit_syscall(ir: S1MIr, cb: ptr, cid: i64, dst: i64) {
+    let coff = cid * 80
+    let na = load64(ir.calls, coff + 8)
+    mut cconf = 0
+    mut k = 0
+    while k < na {
+        let av = load64(ir.calls, coff + 16 + k * 8)
+        let sr = load64(ir.v_reg, av * 8)
+        if sr >= 0 {
+            mut jj = 0
+            while jj < k {
+                let dr = if jj == 0 { 8 } else { jj - 1 }
+                if sr == dr { cconf = 1 }
+                jj += 1
+            }
+        }
+        k += 1
+    }
+    if cconf != 0 {
+        let tsz = (na * 8 + 15) & -16
+        bytes_push_u32(cb, 0xD10003FF | (tsz << 10))
+        k = 0
+        while k < na {
+            let av = load64(ir.calls, coff + 16 + k * 8)
+            let sr = load64(ir.v_reg, av * 8)
+            let r = if sr >= 0 { sr } else { 16 }
+            if sr < 0 { m1_a64_ldr_sp(cb, 16, load64(ir.v_spill, av * 8) + tsz) }
+            m1_a64_str_sp(cb, r, k * 8)
+            k += 1
+        }
+        k = 0
+        while k < na {
+            let dr = if k == 0 { 8 } else { k - 1 }
+            m1_a64_ldr_sp(cb, dr, k * 8)
+            k += 1
+        }
+        bytes_push_u32(cb, 0x910003FF | (tsz << 10))
+    } else {
+        k = 0
+        while k < na {
+            let dr = if k == 0 { 8 } else { k - 1 }
+            let av = load64(ir.calls, coff + 16 + k * 8)
+            let sr = load64(ir.v_reg, av * 8)
+            if sr >= 0 { if sr != dr { bytes_push_u32(cb, m1_a64_mov_rr(dr, sr)) } }
+            else { m1_a64_ldr_sp(cb, dr, load64(ir.v_spill, av * 8)) }
+            k += 1
+        }
+    }
+    bytes_push_u32(cb, 0xD4000001)
+    m1_a64_store_v(ir, cb, dst, 0)
+}
+
+trusted fn m1_a64_emit_vec_add4(ir: S1MIr, cb: ptr, cid: i64) {
+    let coff = cid * 80
+    let ra = m1_a64_load_v(ir, cb, load64(ir.calls, coff + 24), 16)
+    bytes_push_u32(cb, 0x3DC00000 | (ra << 5))
+    let rb = m1_a64_load_v(ir, cb, load64(ir.calls, coff + 32), 17)
+    bytes_push_u32(cb, 0x3DC00001 | (rb << 5))
+    bytes_push_u32(cb, 0x4EA18400)
+    let rd = m1_a64_load_v(ir, cb, load64(ir.calls, coff + 16), 16)
+    bytes_push_u32(cb, 0x3D800000 | (rd << 5))
+}
+
+pub trusted fn t1_emit_aarch64_ir(ast: S1Ast, items: ptr, out_path: str) -> i64 {
+    let fn_syms = alloc(MIR1_MAX_FNS * 8)
+    let fn_nodes = alloc(MIR1_MAX_FNS * 8)
+    let fn_offs = alloc(MIR1_MAX_FNS * 8)
+    let fn_used = alloc(MIR1_MAX_FNS * 8)
+    mut n_fns = 0
+    let main_sym = s1_intern(ast.pool, "main")
+    mut main_idx = -1
+    mut ii = 0
+    while ii < vec_len(items) && n_fns < MIR1_MAX_FNS {
+        let nd = vec_get(items, ii)
+        if nd_kind(ast, nd) == ND1_FN {
+            let sm = nd_sym(ast, nd)
+            if sm == main_sym { main_idx = n_fns }
+            store64(fn_syms, n_fns * 8, sm)
+            store64(fn_nodes, n_fns * 8, nd)
+            store64(fn_offs, n_fns * 8, 0)
+            store64(fn_used, n_fns * 8, 0)
+            n_fns += 1
+        }
+        ii += 1
+    }
+    if main_idx < 0 { s1_err(ast, 1, "missing_main", "no main function"); return 0 }
+    mir1_mark_reachable(ast, fn_syms, fn_nodes, fn_used, n_fns, main_idx)
+
+    let cb = bytes_new(4096)
+    let cfix_pos = vec_new()
+    let cfix_sym = vec_new()
+
+    let start_bl = bytes_len(cb)
+    bytes_push_u32(cb, 0x94000000) // bl main
+    bytes_push_u32(cb, 0xD2800BC8) // movz x8, #94
+    bytes_push_u32(cb, 0xD4000001) // svc #0
+
+    let caller_regs = alloc(15 * 8)
+    store64(caller_regs, 0, 0); store64(caller_regs, 8, 1); store64(caller_regs, 16, 2); store64(caller_regs, 24, 3)
+    store64(caller_regs, 32, 4); store64(caller_regs, 40, 5); store64(caller_regs, 48, 6); store64(caller_regs, 56, 7)
+    store64(caller_regs, 64, 9); store64(caller_regs, 72, 10); store64(caller_regs, 80, 11); store64(caller_regs, 88, 12)
+    store64(caller_regs, 96, 13); store64(caller_regs, 104, 14); store64(caller_regs, 112, 15)
+    let callee_regs = alloc(8 * 8)
+    store64(callee_regs, 0, 19); store64(callee_regs, 8, 20); store64(callee_regs, 16, 21); store64(callee_regs, 24, 22)
+    store64(callee_regs, 32, 23); store64(callee_regs, 40, 24); store64(callee_regs, 48, 25); store64(callee_regs, 56, 26)
+
+    let cs_off = alloc(8 * 8)
+    let lbl_off = alloc(MIR1_MAX_LABELS * 8)
+    let jp_pos = alloc(MIR1_MAX_INSTS * 8)
+    let jp_lbl = alloc(MIR1_MAX_INSTS * 8)
+    let jp_kind = alloc(MIR1_MAX_INSTS * 8)
+    let jp_aux = alloc(MIR1_MAX_INSTS * 8)
+
+    mut fi = 0
+    while fi < n_fns {
+        if load64(fn_used, fi * 8) != 0 {
+            let fn_nd = load64(fn_nodes, fi * 8)
+            store64(fn_offs, fi * 8, bytes_len(cb))
+            let ir = mir1_new(ast, items)
+            let kl = nd_klen(ast, fn_nd)
+            let nparams = if kl <= 8 { kl } else { 8 }
+            mut p = 0
+            while p < nparams {
+                let pv = mir1_new_vreg(ir)
+                store64(ir.var_syms, ir.n_vars * 8, nd_sym(ast, nd_kid(ast, fn_nd, p)))
+                store64(ir.var_vregs, ir.n_vars * 8, pv)
+                ir.n_vars = ir.n_vars + 1
+                p += 1
+            }
+            if kl > 8 { mir1_unsupported(ir, nd_line(ast, fn_nd), "a function with more than 8 parameters") }
+            if nd_b(ast, fn_nd) != 0 { mir1_unsupported(ir, nd_line(ast, fn_nd), "'requires' and 'ensures'") }
+            mir1_lower_stmt(ir, nd_a(ast, fn_nd))
+            if ir.bad_line != 0 {
+                s1_err(ast, ir.bad_line, "unsupported_on_target", f"{ir.bad_what} is not supported on aarch64-linux yet (in function '{s1_sym_str(ast.pool, nd_sym(ast, fn_nd))}')")
+                return 0
+            }
+            if ir.overflow != 0 {
+                s1_err(ast, nd_line(ast, fn_nd), "ir_overflow", "IR capacity exceeded")
+                return 0
+            }
+            mir1_opt_copy_dce(ir, nparams)
+            mir1_regalloc(ir, nparams, caller_regs, 15, callee_regs, 8)
+
+            mut n_cs = 0
+            mut k = 0
+            while k < 8 {
+                if load64(ir.used_cs, k * 8) != 0 { n_cs += 1 }
+                store64(cs_off, k * 8, 0)
+                k += 1
+            }
+            let frameless = if ir.has_call == 0 && ir.n_spills == 0 && n_cs == 0 { 1 } else { 0 }
+            mut frame = 0
+            if frameless == 0 {
+                mut slot = 16
+                k = 0
+                while k < 8 {
+                    if load64(ir.used_cs, k * 8) != 0 { store64(cs_off, k * 8, slot); slot += 8 }
+                    k += 1
+                }
+                mut v = 0
+                while v < ir.n_vregs {
+                    if load64(ir.v_reg, v * 8) < 0 && load64(ir.v_spill, v * 8) > 0 {
+                        store64(ir.v_spill, v * 8, load64(ir.v_spill, v * 8) + slot - 8)
+                    }
+                    v += 1
+                }
+                slot += ir.n_spills * 8
+                frame = (slot + 15) & -16
+                bytes_push_u32(cb, 0xD10003FF | (frame << 10)) // sub sp, sp, #frame
+                bytes_push_u32(cb, 0xA9007BFD) // stp x29, x30, [sp]
+                bytes_push_u32(cb, 0x910003FD) // mov x29, sp
+                k = 0
+                while k < 8 {
+                    if load64(ir.used_cs, k * 8) != 0 { m1_a64_str_sp(cb, load64(callee_regs, k * 8), load64(cs_off, k * 8)) }
+                    k += 1
+                }
+            }
+            mut conflict = 0
+            p = 0
+            while p < nparams {
+                let dr = load64(ir.v_reg, p * 8)
+                if dr >= 0 && dr != p {
+                    mut q = p + 1
+                    while q < nparams {
+                        if dr == q { conflict = 1 }
+                        q += 1
+                    }
+                }
+                p += 1
+            }
+            if conflict != 0 {
+                let tmp_sz = (nparams * 8 + 15) & -16
+                bytes_push_u32(cb, 0xD10003FF | (tmp_sz << 10))
+                p = 0
+                while p < nparams { m1_a64_str_sp(cb, p, p * 8); p += 1 }
+                p = 0
+                while p < nparams {
+                    m1_a64_ldr_sp(cb, 16, p * 8)
+                    let dr = load64(ir.v_reg, p * 8)
+                    if dr >= 0 { bytes_push_u32(cb, m1_a64_mov_rr(dr, 16)) }
+                    else { m1_a64_str_sp(cb, 16, load64(ir.v_spill, p * 8) + tmp_sz) }
+                    p += 1
+                }
+                bytes_push_u32(cb, 0x910003FF | (tmp_sz << 10))
+            } else {
+                p = 0
+                while p < nparams { m1_a64_store_v(ir, cb, p, p); p += 1 }
+            }
+
+            mut l = 0
+            while l < ir.n_labels { store64(lbl_off, l * 8, -1); l += 1 }
+            mut n_jp = 0
+
+            mut i = 0
+            while i < ir.n_insts {
+                let off = i * 48
+                let op = load64(ir.insts, off)
+                let aux = load64(ir.insts, off + 8)
+                let dst = load64(ir.insts, off + 16)
+                let a = load64(ir.insts, off + 24)
+                let b = load64(ir.insts, off + 32)
+                let imm = load64(ir.insts, off + 40)
+                if op == MIR1_LABEL { store64(lbl_off, imm * 8, bytes_len(cb)) }
+                else if op == MIR1_MOV {
+                    let ra = m1_a64_load_v(ir, cb, a, 16)
+                    m1_a64_store_v(ir, cb, dst, ra)
+                } else if op == MIR1_IMM {
+                    let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { 16 }
+                    m1_a64_mov_imm64(cb, dr, imm)
+                    if load64(ir.v_reg, dst * 8) < 0 { m1_a64_str_sp(cb, dr, load64(ir.v_spill, dst * 8)) }
+                } else if op >= MIR1_ADD && op <= MIR1_SHR {
+                    let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { 16 }
+                    let rn = m1_a64_load_v(ir, cb, a, 16)
+                    let rm = m1_a64_load_v(ir, cb, b, 17)
+                    if op == MIR1_ADD { bytes_push_u32(cb, 0x8B000000 | (rm << 16) | (rn << 5) | dr) }
+                    else if op == MIR1_SUB { bytes_push_u32(cb, 0xCB000000 | (rm << 16) | (rn << 5) | dr) }
+                    else if op == MIR1_MUL { bytes_push_u32(cb, 0x9B007C00 | (rm << 16) | (rn << 5) | dr) }
+                    else if op == MIR1_SDIV { bytes_push_u32(cb, 0x9AC00C00 | (rm << 16) | (rn << 5) | dr) }
+                    else if op == MIR1_SMOD {
+                        // Use unallocated x8 for quotient so spilled dividend in x16 (rn) is never clobbered
+                        bytes_push_u32(cb, 0x9AC00C00 | (rm << 16) | (rn << 5) | 8)
+                        bytes_push_u32(cb, 0x9B008000 | (rm << 16) | (rn << 10) | (8 << 5) | dr)
+                    }
+                    else if op == MIR1_AND { bytes_push_u32(cb, 0x8A000000 | (rm << 16) | (rn << 5) | dr) }
+                    else if op == MIR1_OR { bytes_push_u32(cb, 0xAA000000 | (rm << 16) | (rn << 5) | dr) }
+                    else if op == MIR1_XOR { bytes_push_u32(cb, 0xCA000000 | (rm << 16) | (rn << 5) | dr) }
+                    else if op == MIR1_SHL { bytes_push_u32(cb, 0x9AC02000 | (rm << 16) | (rn << 5) | dr) }
+                    else { bytes_push_u32(cb, 0x9AC02400 | (rm << 16) | (rn << 5) | dr) }
+                    if load64(ir.v_reg, dst * 8) < 0 { m1_a64_str_sp(cb, dr, load64(ir.v_spill, dst * 8)) }
+                } else if op == MIR1_NEG {
+                    let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { 16 }
+                    let ra = m1_a64_load_v(ir, cb, a, 16)
+                    bytes_push_u32(cb, 0xCB0003E0 | (ra << 16) | dr)
+                    if load64(ir.v_reg, dst * 8) < 0 { m1_a64_str_sp(cb, dr, load64(ir.v_spill, dst * 8)) }
+                } else if op == MIR1_NOT {
+                    let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { 16 }
+                    let ra = m1_a64_load_v(ir, cb, a, 16)
+                    bytes_push_u32(cb, 0xF100001F | (ra << 5))
+                    bytes_push_u32(cb, 0x9A9F17E0 | dr)
+                    if load64(ir.v_reg, dst * 8) < 0 { m1_a64_str_sp(cb, dr, load64(ir.v_spill, dst * 8)) }
+                } else if op == MIR1_CMP_SET {
+                    let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { 16 }
+                    let ra = m1_a64_load_v(ir, cb, a, 16)
+                    let rb = m1_a64_load_v(ir, cb, b, 17)
+                    bytes_push_u32(cb, 0xEB00001F | (rb << 16) | (ra << 5))
+                    let inv_c = m1_a64_cond(aux) ^ 1
+                    bytes_push_u32(cb, 0x9A9F07E0 | (inv_c << 12) | dr)
+                    if load64(ir.v_reg, dst * 8) < 0 { m1_a64_str_sp(cb, dr, load64(ir.v_spill, dst * 8)) }
+                } else if op == MIR1_LOAD64 {
+                    let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { 16 }
+                    let ra = m1_a64_load_v(ir, cb, a, 16)
+                    bytes_push_u32(cb, 0xF9400000 | (ra << 5) | dr)
+                    if load64(ir.v_reg, dst * 8) < 0 { m1_a64_str_sp(cb, dr, load64(ir.v_spill, dst * 8)) }
+                } else if op == MIR1_STORE64 {
+                    let ra = m1_a64_load_v(ir, cb, a, 16)
+                    let rb = m1_a64_load_v(ir, cb, b, 17)
+                    bytes_push_u32(cb, 0xF9000000 | (ra << 5) | rb)
+                } else if op == MIR1_JMP {
+                    store64(jp_pos, n_jp * 8, bytes_len(cb))
+                    store64(jp_lbl, n_jp * 8, imm)
+                    store64(jp_kind, n_jp * 8, 0)
+                    store64(jp_aux, n_jp * 8, 0)
+                    n_jp += 1
+                    bytes_push_u32(cb, 0x14000000)
+                } else if op == MIR1_JCC {
+                    let ra = m1_a64_load_v(ir, cb, a, 16)
+                    let rb = m1_a64_load_v(ir, cb, b, 17)
+                    bytes_push_u32(cb, 0xEB00001F | (rb << 16) | (ra << 5))
+                    let cc = m1_a64_cond(aux)
+                    store64(jp_pos, n_jp * 8, bytes_len(cb))
+                    store64(jp_lbl, n_jp * 8, imm)
+                    store64(jp_kind, n_jp * 8, 1)
+                    store64(jp_aux, n_jp * 8, cc)
+                    n_jp += 1
+                    bytes_push_u32(cb, 0x54000000 | cc)
+                } else if op == MIR1_JZ || op == MIR1_JNZ {
+                    let ra = m1_a64_load_v(ir, cb, a, 16)
+                    store64(jp_pos, n_jp * 8, bytes_len(cb))
+                    store64(jp_lbl, n_jp * 8, imm)
+                    store64(jp_kind, n_jp * 8, if op == MIR1_JZ { 2 } else { 3 })
+                    store64(jp_aux, n_jp * 8, ra)
+                    n_jp += 1
+                    bytes_push_u32(cb, (if op == MIR1_JZ { 0xB4000000 } else { 0xB5000000 }) | ra)
+                } else if op == MIR1_CALL {
+                    let coff = imm * 80
+                    let tsym = load64(ir.calls, coff)
+                    let na = load64(ir.calls, coff + 8)
+                    mut cconf = 0
+                    k = 0
+                    while k < na {
+                        let av = load64(ir.calls, coff + 16 + k * 8)
+                        let sr = load64(ir.v_reg, av * 8)
+                        if sr >= 0 && sr < k { cconf = 1 }
+                        k += 1
+                    }
+                    if cconf != 0 {
+                        let tsz = (na * 8 + 15) & -16
+                        bytes_push_u32(cb, 0xD10003FF | (tsz << 10))
+                        k = 0
+                        while k < na {
+                            let av = load64(ir.calls, coff + 16 + k * 8)
+                            let sr = load64(ir.v_reg, av * 8)
+                            let r = if sr >= 0 { sr } else { 16 }
+                            if sr < 0 { m1_a64_ldr_sp(cb, 16, load64(ir.v_spill, av * 8) + tsz) }
+                            m1_a64_str_sp(cb, r, k * 8)
+                            k += 1
+                        }
+                        k = 0
+                        while k < na { m1_a64_ldr_sp(cb, k, k * 8); k += 1 }
+                        bytes_push_u32(cb, 0x910003FF | (tsz << 10))
+                    } else {
+                        k = 0
+                        while k < na {
+                            let av = load64(ir.calls, coff + 16 + k * 8)
+                            let sr = load64(ir.v_reg, av * 8)
+                            if sr >= 0 { if sr != k { bytes_push_u32(cb, m1_a64_mov_rr(k, sr)) } }
+                            else { m1_a64_ldr_sp(cb, k, load64(ir.v_spill, av * 8)) }
+                            k += 1
+                        }
+                    }
+                    vec_push(cfix_pos, bytes_len(cb))
+                    vec_push(cfix_sym, tsym)
+                    bytes_push_u32(cb, 0x94000000)
+                    m1_a64_store_v(ir, cb, dst, 0)
+                } else if op == MIR1_SYSCALL {
+                    m1_a64_emit_syscall(ir, cb, imm, dst)
+                } else if op == MIR1_VEC_ADD4 {
+                    m1_a64_emit_vec_add4(ir, cb, imm)
+                } else if op == MIR1_RET {
+                    let ra = m1_a64_load_v(ir, cb, a, 0)
+                    if ra != 0 { bytes_push_u32(cb, m1_a64_mov_rr(0, ra)) }
+                    if frameless == 0 {
+                        k = 0
+                        while k < 8 {
+                            if load64(ir.used_cs, k * 8) != 0 { m1_a64_ldr_sp(cb, load64(callee_regs, k * 8), load64(cs_off, k * 8)) }
+                            k += 1
+                        }
+                        bytes_push_u32(cb, 0xA9407BFD)
+                        bytes_push_u32(cb, 0x910003FF | (frame << 10))
+                    }
+                    bytes_push_u32(cb, 0xD65F03C0)
+                }
+                i += 1
+            }
+            bytes_push_u32(cb, 0xD2800000)
+            if frameless == 0 {
+                k = 0
+                while k < 8 {
+                    if load64(ir.used_cs, k * 8) != 0 { m1_a64_ldr_sp(cb, load64(callee_regs, k * 8), load64(cs_off, k * 8)) }
+                    k += 1
+                }
+                bytes_push_u32(cb, 0xA9407BFD)
+                bytes_push_u32(cb, 0x910003FF | (frame << 10))
+            }
+            bytes_push_u32(cb, 0xD65F03C0)
+
+            let cp = bytes_ptr(cb)
+            mut j = 0
+            while j < n_jp {
+                let tgt = load64(lbl_off, load64(jp_lbl, j * 8) * 8)
+                if tgt >= 0 {
+                    let pos = load64(jp_pos, j * 8)
+                    let rel = (tgt - pos) / 4
+                    let jk = load64(jp_kind, j * 8)
+                    let ja = load64(jp_aux, j * 8)
+                    let ins = if jk == 0 { 0x14000000 | (rel & 0x03FFFFFF) }
+                    else if jk == 1 { 0x54000000 | ((rel & 0x7FFFF) << 5) | ja }
+                    else { (if jk == 2 { 0xB4000000 } else { 0xB5000000 }) | ((rel & 0x7FFFF) << 5) | ja }
+                    store32(cp, pos, ins)
+                }
+                j += 1
+            }
+        }
+        fi += 1
+    }
+
+    let cp = bytes_ptr(cb)
+    let main_rel = (load64(fn_offs, main_idx * 8) - start_bl) / 4
+    store32(cp, start_bl, 0x94000000 | (main_rel & 0x03FFFFFF))
+    mut ci = 0
+    while ci < vec_len(cfix_pos) {
+        let tsym = vec_get(cfix_sym, ci)
+        let pos = vec_get(cfix_pos, ci)
+        fi = 0
+        while fi < n_fns {
+            if load64(fn_syms, fi * 8) == tsym {
+                let rel = (load64(fn_offs, fi * 8) - pos) / 4
+                store32(cp, pos, 0x94000000 | (rel & 0x03FFFFFF))
+                break
+            }
+            fi += 1
+        }
+        ci += 1
+    }
+
+    return t1_write_generic_elf64(out_path, 183, 0x400000, cb)
+}
+
+// =============================================================================
+// Target 2: RISC-V 64-Bit (RV64IM) Linear-Scan Native Emitter (LP64 ABI)
+// =============================================================================
+
+fn m1_rv_r(f7: i64, rs2: i64, rs1: i64, f3: i64, rd: i64, op: i64) -> i64 {
+    return (f7 << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op
+}
+
+fn m1_rv_i(imm: i64, rs1: i64, f3: i64, rd: i64, op: i64) -> i64 {
+    return ((imm & 0xFFF) << 20) | (rs1 << 15) | (f3 << 12) | (rd << 7) | op
+}
+
+fn m1_rv_s(imm: i64, rs2: i64, rs1: i64, f3: i64, op: i64) -> i64 {
+    return (((imm >> 5) & 0x7F) << 25) | (rs2 << 20) | (rs1 << 15) | (f3 << 12) | ((imm & 0x1F) << 7) | op
+}
+
+fn m1_rv_b(off: i64, rs2: i64, rs1: i64, f3: i64) -> i64 {
+    return (((off >> 12) & 1) << 31) | (((off >> 5) & 0x3F) << 25) | (rs2 << 20) | (rs1 << 15) |
+    (f3 << 12) | (((off >> 1) & 0xF) << 8) | (((off >> 11) & 1) << 7) | 0x63
+}
+
+fn m1_rv_j(off: i64, rd: i64) -> i64 {
+    return (((off >> 20) & 1) << 31) | (((off >> 1) & 0x3FF) << 21) | (((off >> 11) & 1) << 20) |
+    (((off >> 12) & 0xFF) << 12) | (rd << 7) | 0x6F
+}
+
+fn m1_rv_mov_imm64(cb: ptr, rd: i64, val: i64) {
+    if val >= -2048 && val <= 2047 {
+        bytes_push_u32(cb, m1_rv_i(val, 0, 0, rd, 0x13))
+        return
+    }
+    if val >= -2147483648 && val <= 2147481599 {
+        let hi = ((val + 0x800) >> 12) & 0xFFFFF
+        bytes_push_u32(cb, (hi << 12) | (rd << 7) | 0x37)
+        if (val & 0xFFF) != 0 { bytes_push_u32(cb, m1_rv_i(val & 0xFFF, rd, 0, rd, 0x13)) }
+        return
+    }
+    // Exact 64-bit load: signed top 31 bits + three unsigned 11-bit chunks (bit 11 of ori is always 0)
+    // Rama `>>` is a logical shift on i64, so sign-extend hi31 explicitly when val < 0
+    mut hi31 = val >> 33
+    if val < 0 { hi31 = hi31 | (-2147483648) }
+    m1_rv_mov_imm64(cb, rd, hi31)
+    bytes_push_u32(cb, m1_rv_i(11, rd, 1, rd, 0x13))
+    bytes_push_u32(cb, m1_rv_i((val >> 22) & 0x7FF, rd, 6, rd, 0x13))
+    bytes_push_u32(cb, m1_rv_i(11, rd, 1, rd, 0x13))
+    bytes_push_u32(cb, m1_rv_i((val >> 11) & 0x7FF, rd, 6, rd, 0x13))
+    bytes_push_u32(cb, m1_rv_i(11, rd, 1, rd, 0x13))
+    bytes_push_u32(cb, m1_rv_i(val & 0x7FF, rd, 6, rd, 0x13))
+}
+
+fn m1_rv_ld_sp(cb: ptr, off: i64, rd: i64) {
+    if off >= -2048 && off <= 2047 {
+        bytes_push_u32(cb, m1_rv_i(off, 2, 3, rd, 0x03))
+        return
+    }
+    m1_rv_mov_imm64(cb, rd, off)
+    bytes_push_u32(cb, m1_rv_r(0, rd, 2, 0, rd, 0x33))
+    bytes_push_u32(cb, m1_rv_i(0, rd, 3, rd, 0x03))
+}
+
+fn m1_rv_sd_sp(cb: ptr, off: i64, rs: i64) {
+    if off >= -2048 && off <= 2047 {
+        bytes_push_u32(cb, m1_rv_s(off, rs, 2, 3, 0x23))
+        return
+    }
+    let tmp = if rs == 6 { 5 } else { 6 }
+    m1_rv_mov_imm64(cb, tmp, off)
+    bytes_push_u32(cb, m1_rv_r(0, tmp, 2, 0, tmp, 0x33))
+    bytes_push_u32(cb, m1_rv_s(0, rs, tmp, 3, 0x23))
+}
+
+trusted fn m1_rv_load_v(ir: S1MIr, cb: ptr, v: i64, scratch: i64) -> i64 {
+    let r = load64(ir.v_reg, v * 8)
+    if r >= 0 { return r }
+    m1_rv_ld_sp(cb, load64(ir.v_spill, v * 8), scratch)
+    return scratch
+}
+
+trusted fn m1_rv_store_v(ir: S1MIr, cb: ptr, v: i64, src: i64) {
+    let r = load64(ir.v_reg, v * 8)
+    if r >= 0 {
+        if r != src { bytes_push_u32(cb, m1_rv_i(0, src, 0, r, 0x13)) }
+    } else {
+        m1_rv_sd_sp(cb, load64(ir.v_spill, v * 8), src)
+    }
+}
+
+trusted fn m1_rv_emit_syscall(ir: S1MIr, cb: ptr, cid: i64, dst: i64) {
+    let coff = cid * 80
+    let na = load64(ir.calls, coff + 8)
+    mut cconf = 0
+    mut k = 0
+    while k < na {
+        let av = load64(ir.calls, coff + 16 + k * 8)
+        let sr = load64(ir.v_reg, av * 8)
+        if sr >= 0 {
+            mut jj = 0
+            while jj < k {
+                let dr = if jj == 0 { 17 } else { 10 + jj - 1 }
+                if sr == dr { cconf = 1 }
+                jj += 1
+            }
+        }
+        k += 1
+    }
+    if cconf != 0 {
+        let tsz = (na * 8 + 15) & -16
+        bytes_push_u32(cb, m1_rv_i(-tsz, 2, 0, 2, 0x13))
+        k = 0
+        while k < na {
+            let av = load64(ir.calls, coff + 16 + k * 8)
+            let sr = load64(ir.v_reg, av * 8)
+            let r = if sr >= 0 { sr } else { 5 }
+            if sr < 0 { m1_rv_ld_sp(cb, load64(ir.v_spill, av * 8) + tsz, 5) }
+            m1_rv_sd_sp(cb, k * 8, r)
+            k += 1
+        }
+        k = 0
+        while k < na {
+            let dr = if k == 0 { 17 } else { 10 + k - 1 }
+            m1_rv_ld_sp(cb, k * 8, dr)
+            k += 1
+        }
+        bytes_push_u32(cb, m1_rv_i(tsz, 2, 0, 2, 0x13))
+    } else {
+        k = 0
+        while k < na {
+            let dr = if k == 0 { 17 } else { 10 + k - 1 }
+            let av = load64(ir.calls, coff + 16 + k * 8)
+            let sr = load64(ir.v_reg, av * 8)
+            if sr >= 0 { if sr != dr { bytes_push_u32(cb, m1_rv_i(0, sr, 0, dr, 0x13)) } }
+            else { m1_rv_ld_sp(cb, load64(ir.v_spill, av * 8), dr) }
+            k += 1
+        }
+    }
+    bytes_push_u32(cb, 0x00000073)
+    m1_rv_store_v(ir, cb, dst, 10)
+}
+
+trusted fn m1_rv_emit_vec_add4(ir: S1MIr, cb: ptr, cid: i64) {
+    let coff = cid * 80
+    bytes_push_u32(cb, 0xCD027057)
+    let ra = m1_rv_load_v(ir, cb, load64(ir.calls, coff + 24), 5)
+    bytes_push_u32(cb, 0x02006087 | (ra << 15))
+    let rb = m1_rv_load_v(ir, cb, load64(ir.calls, coff + 32), 6)
+    bytes_push_u32(cb, 0x02006107 | (rb << 15))
+    bytes_push_u32(cb, 0x021100D7)
+    let rd = m1_rv_load_v(ir, cb, load64(ir.calls, coff + 16), 5)
+    bytes_push_u32(cb, 0x020060A7 | (rd << 15))
+}
+
+pub trusted fn t1_emit_riscv64_linux_ir(ast: S1Ast, items: ptr, out_path: str) -> i64 {
+    let fn_syms = alloc(MIR1_MAX_FNS * 8)
+    let fn_nodes = alloc(MIR1_MAX_FNS * 8)
+    let fn_offs = alloc(MIR1_MAX_FNS * 8)
+    let fn_used = alloc(MIR1_MAX_FNS * 8)
+    mut n_fns = 0
+    let main_sym = s1_intern(ast.pool, "main")
+    mut main_idx = -1
+    mut ii = 0
+    while ii < vec_len(items) && n_fns < MIR1_MAX_FNS {
+        let nd = vec_get(items, ii)
+        if nd_kind(ast, nd) == ND1_FN {
+            let sm = nd_sym(ast, nd)
+            if sm == main_sym { main_idx = n_fns }
+            store64(fn_syms, n_fns * 8, sm)
+            store64(fn_nodes, n_fns * 8, nd)
+            store64(fn_offs, n_fns * 8, 0)
+            store64(fn_used, n_fns * 8, 0)
+            n_fns += 1
+        }
+        ii += 1
+    }
+    if main_idx < 0 { s1_err(ast, 1, "missing_main", "no main function"); return 0 }
+    mir1_mark_reachable(ast, fn_syms, fn_nodes, fn_used, n_fns, main_idx)
+
+    let cb = bytes_new(4096)
+    let cfix_pos = vec_new()
+    let cfix_sym = vec_new()
+
+    let start_jal = bytes_len(cb)
+    bytes_push_u32(cb, m1_rv_j(0, 1))
+    bytes_push_u32(cb, m1_rv_i(94, 0, 0, 17, 0x13))
+    bytes_push_u32(cb, 0x00000073)
+
+    let caller_regs = alloc(13 * 8)
+    store64(caller_regs, 0, 10); store64(caller_regs, 8, 11); store64(caller_regs, 16, 12); store64(caller_regs, 24, 13)
+    store64(caller_regs, 32, 14); store64(caller_regs, 40, 15); store64(caller_regs, 48, 16); store64(caller_regs, 56, 17)
+    store64(caller_regs, 64, 7); store64(caller_regs, 72, 28); store64(caller_regs, 80, 29); store64(caller_regs, 88, 30)
+    store64(caller_regs, 96, 31)
+    let callee_regs = alloc(8 * 8)
+    store64(callee_regs, 0, 9); store64(callee_regs, 8, 18); store64(callee_regs, 16, 19); store64(callee_regs, 24, 20)
+    store64(callee_regs, 32, 21); store64(callee_regs, 40, 22); store64(callee_regs, 48, 23); store64(callee_regs, 56, 24)
+
+    let cs_off = alloc(8 * 8)
+    let lbl_off = alloc(MIR1_MAX_LABELS * 8)
+    let jp_pos = alloc(MIR1_MAX_INSTS * 8)
+    let jp_lbl = alloc(MIR1_MAX_INSTS * 8)
+    let jp_kind = alloc(MIR1_MAX_INSTS * 8)
+    let jp_r1 = alloc(MIR1_MAX_INSTS * 8)
+    let jp_r2 = alloc(MIR1_MAX_INSTS * 8)
+    let jp_f3 = alloc(MIR1_MAX_INSTS * 8)
+
+    mut fi = 0
+    while fi < n_fns {
+        if load64(fn_used, fi * 8) != 0 {
+            let fn_nd = load64(fn_nodes, fi * 8)
+            store64(fn_offs, fi * 8, bytes_len(cb))
+            let ir = mir1_new(ast, items)
+            let kl = nd_klen(ast, fn_nd)
+            let nparams = if kl <= 8 { kl } else { 8 }
+            mut p = 0
+            while p < nparams {
+                let pv = mir1_new_vreg(ir)
+                store64(ir.var_syms, ir.n_vars * 8, nd_sym(ast, nd_kid(ast, fn_nd, p)))
+                store64(ir.var_vregs, ir.n_vars * 8, pv)
+                ir.n_vars = ir.n_vars + 1
+                p += 1
+            }
+            if kl > 8 { mir1_unsupported(ir, nd_line(ast, fn_nd), "a function with more than 8 parameters") }
+            if nd_b(ast, fn_nd) != 0 { mir1_unsupported(ir, nd_line(ast, fn_nd), "'requires' and 'ensures'") }
+            mir1_lower_stmt(ir, nd_a(ast, fn_nd))
+            if ir.bad_line != 0 {
+                s1_err(ast, ir.bad_line, "unsupported_on_target", f"{ir.bad_what} is not supported on riscv64-linux yet (in function '{s1_sym_str(ast.pool, nd_sym(ast, fn_nd))}')")
+                return 0
+            }
+            if ir.overflow != 0 {
+                s1_err(ast, nd_line(ast, fn_nd), "ir_overflow", "IR capacity exceeded")
+                return 0
+            }
+            mir1_opt_copy_dce(ir, nparams)
+            mir1_regalloc(ir, nparams, caller_regs, 13, callee_regs, 8)
+
+            mut n_cs = 0
+            mut k = 0
+            while k < 8 {
+                if load64(ir.used_cs, k * 8) != 0 { n_cs += 1 }
+                store64(cs_off, k * 8, 0)
+                k += 1
+            }
+            let frameless = if ir.has_call == 0 && ir.n_spills == 0 && n_cs == 0 { 1 } else { 0 }
+            mut frame = 0
+            if frameless == 0 {
+                mut slot = 16
+                k = 0
+                while k < 8 {
+                    if load64(ir.used_cs, k * 8) != 0 { store64(cs_off, k * 8, slot); slot += 8 }
+                    k += 1
+                }
+                mut v = 0
+                while v < ir.n_vregs {
+                    if load64(ir.v_reg, v * 8) < 0 && load64(ir.v_spill, v * 8) > 0 {
+                        store64(ir.v_spill, v * 8, load64(ir.v_spill, v * 8) + slot - 8)
+                    }
+                    v += 1
+                }
+                slot += ir.n_spills * 8
+                frame = (slot + 15) & -16
+                bytes_push_u32(cb, m1_rv_i(-frame, 2, 0, 2, 0x13))
+                bytes_push_u32(cb, m1_rv_s(0, 1, 2, 3, 0x23))
+                bytes_push_u32(cb, m1_rv_s(8, 8, 2, 3, 0x23))
+                bytes_push_u32(cb, m1_rv_i(frame, 2, 0, 8, 0x13))
+                k = 0
+                while k < 8 {
+                    if load64(ir.used_cs, k * 8) != 0 { bytes_push_u32(cb, m1_rv_s(load64(cs_off, k * 8), load64(callee_regs, k * 8), 2, 3, 0x23)) }
+                    k += 1
+                }
+            }
+            mut conflict = 0
+            p = 0
+            while p < nparams {
+                let dr = load64(ir.v_reg, p * 8)
+                if dr >= 0 && dr != 10 + p {
+                    mut q = p + 1
+                    while q < nparams {
+                        if dr == 10 + q { conflict = 1 }
+                        q += 1
+                    }
+                }
+                p += 1
+            }
+            if conflict != 0 {
+                let tsz = (nparams * 8 + 15) & -16
+                bytes_push_u32(cb, m1_rv_i(-tsz, 2, 0, 2, 0x13))
+                p = 0
+                while p < nparams { bytes_push_u32(cb, m1_rv_s(p * 8, 10 + p, 2, 3, 0x23)); p += 1 }
+                p = 0
+                while p < nparams {
+                    bytes_push_u32(cb, m1_rv_i(p * 8, 2, 3, 5, 0x03))
+                    let dr = load64(ir.v_reg, p * 8)
+                    if dr >= 0 { bytes_push_u32(cb, m1_rv_i(0, 5, 0, dr, 0x13)) }
+                    else { m1_rv_sd_sp(cb, load64(ir.v_spill, p * 8) + tsz, 5) }
+                    p += 1
+                }
+                bytes_push_u32(cb, m1_rv_i(tsz, 2, 0, 2, 0x13))
+            } else {
+                p = 0
+                while p < nparams { m1_rv_store_v(ir, cb, p, 10 + p); p += 1 }
+            }
+
+            mut l = 0
+            while l < ir.n_labels { store64(lbl_off, l * 8, -1); l += 1 }
+            mut n_jp = 0
+
+            mut i = 0
+            while i < ir.n_insts {
+                let off = i * 48
+                let op = load64(ir.insts, off)
+                let aux = load64(ir.insts, off + 8)
+                let dst = load64(ir.insts, off + 16)
+                let a = load64(ir.insts, off + 24)
+                let b = load64(ir.insts, off + 32)
+                let imm = load64(ir.insts, off + 40)
+                if op == MIR1_LABEL { store64(lbl_off, imm * 8, bytes_len(cb)) }
+                else if op == MIR1_MOV {
+                    let ra = m1_rv_load_v(ir, cb, a, 5)
+                    m1_rv_store_v(ir, cb, dst, ra)
+                } else if op == MIR1_IMM {
+                    let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { 5 }
+                    m1_rv_mov_imm64(cb, dr, imm)
+                    if load64(ir.v_reg, dst * 8) < 0 { m1_rv_sd_sp(cb, load64(ir.v_spill, dst * 8), dr) }
+                } else if op >= MIR1_ADD && op <= MIR1_SHR {
+                    let rd = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { 5 }
+                    let r1 = m1_rv_load_v(ir, cb, a, 5)
+                    let r2 = m1_rv_load_v(ir, cb, b, 6)
+                    if op == MIR1_ADD { bytes_push_u32(cb, m1_rv_r(0x00, r2, r1, 0, rd, 0x33)) }
+                    else if op == MIR1_SUB { bytes_push_u32(cb, m1_rv_r(0x20, r2, r1, 0, rd, 0x33)) }
+                    else if op == MIR1_MUL { bytes_push_u32(cb, m1_rv_r(0x01, r2, r1, 0, rd, 0x33)) }
+                    else if op == MIR1_SDIV { bytes_push_u32(cb, m1_rv_r(0x01, r2, r1, 4, rd, 0x33)) }
+                    else if op == MIR1_SMOD { bytes_push_u32(cb, m1_rv_r(0x01, r2, r1, 6, rd, 0x33)) }
+                    else if op == MIR1_AND { bytes_push_u32(cb, m1_rv_r(0x00, r2, r1, 7, rd, 0x33)) }
+                    else if op == MIR1_OR { bytes_push_u32(cb, m1_rv_r(0x00, r2, r1, 6, rd, 0x33)) }
+                    else if op == MIR1_XOR { bytes_push_u32(cb, m1_rv_r(0x00, r2, r1, 4, rd, 0x33)) }
+                    else if op == MIR1_SHL { bytes_push_u32(cb, m1_rv_r(0x00, r2, r1, 1, rd, 0x33)) }
+                    else { bytes_push_u32(cb, m1_rv_r(0x00, r2, r1, 5, rd, 0x33)) }
+                    if load64(ir.v_reg, dst * 8) < 0 { m1_rv_sd_sp(cb, load64(ir.v_spill, dst * 8), rd) }
+                } else if op == MIR1_NEG {
+                    let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { 5 }
+                    let ra = m1_rv_load_v(ir, cb, a, 5)
+                    bytes_push_u32(cb, m1_rv_r(0x20, ra, 0, 0, dr, 0x33))
+                    if load64(ir.v_reg, dst * 8) < 0 { m1_rv_sd_sp(cb, load64(ir.v_spill, dst * 8), dr) }
+                } else if op == MIR1_NOT {
+                    let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { 5 }
+                    let ra = m1_rv_load_v(ir, cb, a, 5)
+                    bytes_push_u32(cb, m1_rv_i(1, ra, 3, dr, 0x13))
+                    if load64(ir.v_reg, dst * 8) < 0 { m1_rv_sd_sp(cb, load64(ir.v_spill, dst * 8), dr) }
+                } else if op == MIR1_CMP_SET {
+                    let rd = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { 5 }
+                    let r1 = m1_rv_load_v(ir, cb, a, 5)
+                    let r2 = m1_rv_load_v(ir, cb, b, 6)
+                    if aux == 0 { bytes_push_u32(cb, m1_rv_r(0x00, r2, r1, 4, rd, 0x33)); bytes_push_u32(cb, m1_rv_i(1, rd, 3, rd, 0x13)) }
+                    else if aux == 1 { bytes_push_u32(cb, m1_rv_r(0x00, r2, r1, 4, rd, 0x33)); bytes_push_u32(cb, m1_rv_r(0x00, rd, 0, 3, rd, 0x33)) }
+                    else if aux == 2 { bytes_push_u32(cb, m1_rv_r(0x00, r2, r1, 2, rd, 0x33)) }
+                    else if aux == 3 { bytes_push_u32(cb, m1_rv_r(0x00, r1, r2, 2, rd, 0x33)); bytes_push_u32(cb, m1_rv_i(1, rd, 4, rd, 0x13)) }
+                    else if aux == 4 { bytes_push_u32(cb, m1_rv_r(0x00, r1, r2, 2, rd, 0x33)) }
+                    else { bytes_push_u32(cb, m1_rv_r(0x00, r2, r1, 2, rd, 0x33)); bytes_push_u32(cb, m1_rv_i(1, rd, 4, rd, 0x13)) }
+                    if load64(ir.v_reg, dst * 8) < 0 { m1_rv_sd_sp(cb, load64(ir.v_spill, dst * 8), rd) }
+                } else if op == MIR1_LOAD64 {
+                    let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { 5 }
+                    let ra = m1_rv_load_v(ir, cb, a, 5)
+                    bytes_push_u32(cb, m1_rv_i(0, ra, 3, dr, 0x03))
+                    if load64(ir.v_reg, dst * 8) < 0 { m1_rv_sd_sp(cb, load64(ir.v_spill, dst * 8), dr) }
+                } else if op == MIR1_STORE64 {
+                    let ra = m1_rv_load_v(ir, cb, a, 5)
+                    let rb = m1_rv_load_v(ir, cb, b, 6)
+                    bytes_push_u32(cb, m1_rv_s(0, rb, ra, 3, 0x23))
+                } else if op == MIR1_JMP {
+                    store64(jp_pos, n_jp * 8, bytes_len(cb))
+                    store64(jp_lbl, n_jp * 8, imm)
+                    store64(jp_kind, n_jp * 8, 0)
+                    store64(jp_r1, n_jp * 8, 0)
+                    store64(jp_r2, n_jp * 8, 0)
+                    store64(jp_f3, n_jp * 8, 0)
+                    n_jp += 1
+                    bytes_push_u32(cb, m1_rv_j(0, 0))
+                } else if op == MIR1_JCC {
+                    let ra = m1_rv_load_v(ir, cb, a, 5)
+                    let rb = m1_rv_load_v(ir, cb, b, 6)
+                    mut r1 = ra
+                    mut r2 = rb
+                    mut f3 = 5
+                    if aux == 0 { f3 = 0 }
+                    else if aux == 1 { f3 = 1 }
+                    else if aux == 2 { f3 = 4 }
+                    else if aux == 3 { r1 = rb; r2 = ra; f3 = 5 }
+                    else if aux == 4 { r1 = rb; r2 = ra; f3 = 4 }
+                    store64(jp_pos, n_jp * 8, bytes_len(cb))
+                    store64(jp_lbl, n_jp * 8, imm)
+                    store64(jp_kind, n_jp * 8, 1)
+                    store64(jp_r1, n_jp * 8, r1)
+                    store64(jp_r2, n_jp * 8, r2)
+                    store64(jp_f3, n_jp * 8, f3)
+                    n_jp += 1
+                    bytes_push_u32(cb, m1_rv_b(0, r2, r1, f3))
+                } else if op == MIR1_JZ || op == MIR1_JNZ {
+                    let ra = m1_rv_load_v(ir, cb, a, 5)
+                    let f3 = if op == MIR1_JZ { 0 } else { 1 }
+                    store64(jp_pos, n_jp * 8, bytes_len(cb))
+                    store64(jp_lbl, n_jp * 8, imm)
+                    store64(jp_kind, n_jp * 8, 1)
+                    store64(jp_r1, n_jp * 8, ra)
+                    store64(jp_r2, n_jp * 8, 0)
+                    store64(jp_f3, n_jp * 8, f3)
+                    n_jp += 1
+                    bytes_push_u32(cb, m1_rv_b(0, 0, ra, f3))
+                } else if op == MIR1_CALL {
+                    let coff = imm * 80
+                    let tsym = load64(ir.calls, coff)
+                    let na = load64(ir.calls, coff + 8)
+                    mut cconf = 0
+                    k = 0
+                    while k < na {
+                        let av = load64(ir.calls, coff + 16 + k * 8)
+                        let sr = load64(ir.v_reg, av * 8)
+                        if sr >= 10 && sr < 10 + k { cconf = 1 }
+                        k += 1
+                    }
+                    if cconf != 0 {
+                        let tsz = (na * 8 + 15) & -16
+                        bytes_push_u32(cb, m1_rv_i(-tsz, 2, 0, 2, 0x13))
+                        k = 0
+                        while k < na {
+                            let av = load64(ir.calls, coff + 16 + k * 8)
+                            let sr = load64(ir.v_reg, av * 8)
+                            let r = if sr >= 0 { sr } else { 5 }
+                            if sr < 0 { m1_rv_ld_sp(cb, load64(ir.v_spill, av * 8) + tsz, 5) }
+                            m1_rv_sd_sp(cb, k * 8, r)
+                            k += 1
+                        }
+                        k = 0
+                        while k < na { m1_rv_ld_sp(cb, k * 8, 10 + k); k += 1 }
+                        bytes_push_u32(cb, m1_rv_i(tsz, 2, 0, 2, 0x13))
+                    } else {
+                        k = 0
+                        while k < na {
+                            let av = load64(ir.calls, coff + 16 + k * 8)
+                            let sr = load64(ir.v_reg, av * 8)
+                            if sr >= 0 { if sr != 10 + k { bytes_push_u32(cb, m1_rv_i(0, sr, 0, 10 + k, 0x13)) } }
+                            else { m1_rv_ld_sp(cb, load64(ir.v_spill, av * 8), 10 + k) }
+                            k += 1
+                        }
+                    }
+                    vec_push(cfix_pos, bytes_len(cb))
+                    vec_push(cfix_sym, tsym)
+                    bytes_push_u32(cb, m1_rv_j(0, 1))
+                    m1_rv_store_v(ir, cb, dst, 10)
+                } else if op == MIR1_SYSCALL {
+                    m1_rv_emit_syscall(ir, cb, imm, dst)
+                } else if op == MIR1_VEC_ADD4 {
+                    m1_rv_emit_vec_add4(ir, cb, imm)
+                } else if op == MIR1_RET {
+                    let ra = m1_rv_load_v(ir, cb, a, 10)
+                    if ra != 10 { bytes_push_u32(cb, m1_rv_i(0, ra, 0, 10, 0x13)) }
+                    if frameless == 0 {
+                        k = 0
+                        while k < 8 {
+                            if load64(ir.used_cs, k * 8) != 0 { bytes_push_u32(cb, m1_rv_i(load64(cs_off, k * 8), 2, 3, load64(callee_regs, k * 8), 0x03)) }
+                            k += 1
+                        }
+                        bytes_push_u32(cb, m1_rv_i(0, 2, 3, 1, 0x03))
+                        bytes_push_u32(cb, m1_rv_i(8, 2, 3, 8, 0x03))
+                        bytes_push_u32(cb, m1_rv_i(frame, 2, 0, 2, 0x13))
+                    }
+                    bytes_push_u32(cb, m1_rv_i(0, 1, 0, 0, 0x67))
+                }
+                i += 1
+            }
+            bytes_push_u32(cb, m1_rv_i(0, 0, 0, 10, 0x13))
+            if frameless == 0 {
+                k = 0
+                while k < 8 {
+                    if load64(ir.used_cs, k * 8) != 0 { bytes_push_u32(cb, m1_rv_i(load64(cs_off, k * 8), 2, 3, load64(callee_regs, k * 8), 0x03)) }
+                    k += 1
+                }
+                bytes_push_u32(cb, m1_rv_i(0, 2, 3, 1, 0x03))
+                bytes_push_u32(cb, m1_rv_i(8, 2, 3, 8, 0x03))
+                bytes_push_u32(cb, m1_rv_i(frame, 2, 0, 2, 0x13))
+            }
+            bytes_push_u32(cb, m1_rv_i(0, 1, 0, 0, 0x67))
+
+            let cp = bytes_ptr(cb)
+            mut j = 0
+            while j < n_jp {
+                let tgt = load64(lbl_off, load64(jp_lbl, j * 8) * 8)
+                if tgt >= 0 {
+                    let pos = load64(jp_pos, j * 8)
+                    let rel = tgt - pos
+                    let ins = if load64(jp_kind, j * 8) == 0 { m1_rv_j(rel, 0) }
+                    else { m1_rv_b(rel, load64(jp_r2, j * 8), load64(jp_r1, j * 8), load64(jp_f3, j * 8)) }
+                    store32(cp, pos, ins)
+                }
+                j += 1
+            }
+        }
+        fi += 1
+    }
+
+    let cp = bytes_ptr(cb)
+    let main_rel = load64(fn_offs, main_idx * 8) - start_jal
+    store32(cp, start_jal, m1_rv_j(main_rel, 1))
+    mut ci = 0
+    while ci < vec_len(cfix_pos) {
+        let tsym = vec_get(cfix_sym, ci)
+        let pos = vec_get(cfix_pos, ci)
+        fi = 0
+        while fi < n_fns {
+            if load64(fn_syms, fi * 8) == tsym {
+                let rel = load64(fn_offs, fi * 8) - pos
+                store32(cp, pos, m1_rv_j(rel, 1))
+                break
+            }
+            fi += 1
+        }
+        ci += 1
+    }
+
+    return t1_write_generic_elf64(out_path, 243, 0x10000, cb)
+}

@@ -1,0 +1,172 @@
+//! # rama-web Parameterized Query Filter Compiler (`apps/web/filter.rama`)
+//!
+//! Zero SQL injection by construction:
+//! - Every identifier passes the proved `ident_first_safe` (`[a-z_]`) and
+//!   `ident_byte_safe` (`[a-z0-9_]`) checks PLUS the caller's column allowlist.
+//! - Expressions such as `status = "open" && priority >= 2 || active = true` compile
+//!   into parameterized SQL (`status = ? AND priority >= ? OR active = ?`) with typed
+//!   bound parameters (never interpolated into SQL text).
+
+use apps/web/core
+
+pub const FLT_STR = 1
+pub const FLT_INT = 2
+pub const FLT_BOOL = 3
+
+pub struct FilterResult {
+    ok: bool,
+    sql: str,
+    kinds: Vec,
+    vals: Vec
+}
+
+impl FilterResult {
+    pub fn param_count(self) -> i64 = self.vals.len()
+    pub fn param_kind(self, idx: i64) -> i64 = self.kinds[idx]
+    pub fn param_val(self, idx: i64) -> str = self.vals[idx]
+}
+
+/// Validates a SQL/collection column identifier against the proved byte allowlist.
+@pure
+pub fn ident_valid(s: str) -> bool {
+    if s.is_empty() || s.len() > 64 || !ident_first_safe(s[0]) { return false }
+    for b in s {
+        if !ident_byte_safe(b) { return false }
+    }
+    return true
+}
+
+fn flt_col_allowed(col: str, allowed: ptr) -> bool {
+    if !ident_valid(col) { return false }
+    for item in allowed {
+        let a: str = item
+        if col == a { return true }
+    }
+    return false
+}
+
+fn flt_fail() -> FilterResult = FilterResult { ok: false, sql: "", kinds: vec_new(), vals: vec_new() }
+
+fn flt_skip_ws(expr: str, pos: i64) -> i64 {
+    let n = expr.len()
+    mut i = pos
+    while i < n && (expr[i] == ' ' || expr[i] == '\t') { i += 1 }
+    return i
+}
+
+/// Compiles `expr` (`ident op literal (( '&&' | '||' ) ident op literal)*`) into
+/// parameterized SQL (`?` placeholders) + typed bound parameters.
+pub fn filter_compile(expr: str, allowed_cols: Vec) -> FilterResult {
+    let n = expr.len()
+    if n <= 0 || n > 2_048 { return flt_fail() }
+    let sql = bytes_new(128)
+    let kinds = vec_new()
+    let vals = vec_new()
+    mut i = 0
+    mut clauses = 0
+
+    loop {
+        i = flt_skip_ws(expr, i)
+        if i >= n { return flt_fail() }
+
+        // 1. Column identifier
+        let c_start = i
+        while i < n && ident_byte_safe(expr[i]) { i += 1 }
+        if i == c_start { return flt_fail() }
+        let col = expr.slice(c_start, i - c_start)
+        if !flt_col_allowed(col, allowed_cols) { return flt_fail() }
+
+        i = flt_skip_ws(expr, i)
+        if i >= n { return flt_fail() }
+
+        // 2. Operator: = / ==, !=, <=, <, >=, >, ~
+        mut op_s = ""
+        let c0 = expr[i]
+        if c0 == '=' {
+            op_s = " = "
+            i += 1
+            if i < n && expr[i] == '=' { i += 1 }
+        } else if c0 == '!' && i + 1 < n && expr[i + 1] == '=' {
+            op_s = " != "
+            i += 2
+        } else if c0 == '<' {
+            if i + 1 < n && expr[i + 1] == '=' { op_s = " <= "; i += 2 }
+            else { op_s = " < "; i += 1 }
+        } else if c0 == '>' {
+            if i + 1 < n && expr[i + 1] == '=' { op_s = " >= "; i += 2 }
+            else { op_s = " > "; i += 1 }
+        } else if c0 == '~' {
+            op_s = " LIKE "
+            i += 1
+        } else {
+            return flt_fail()
+        }
+
+        i = flt_skip_ws(expr, i)
+        if i >= n { return flt_fail() }
+
+        // 3. Literal value: string, integer, or bool
+        let vc = expr[i]
+        if vc == '"' {
+            i += 1
+            let vb = bytes_new(32)
+            mut closed = false
+            while i < n {
+                let ch = expr[i]
+                if ch == '"' { i += 1; closed = true; break }
+                if ch == '\\' && i + 1 < n {
+                    i += 1
+                    bytes_push(vb, expr[i])
+                } else {
+                    bytes_push(vb, ch)
+                }
+                i += 1
+            }
+            if !closed { return flt_fail() }
+            vec_push(kinds, FLT_STR)
+            vec_push(vals, bytes_to_str(vb))
+        } else if (vc >= '0' && vc <= '9') || (vc == '-' && i + 1 < n && expr[i + 1] >= '0' && expr[i + 1] <= '9') {
+            let v_st = i
+            if vc == '-' { i += 1 }
+            let d_st = i
+            while i < n && expr[i] >= '0' && expr[i] <= '9' { i += 1 }
+            if i - d_st > 18 { return flt_fail() }
+            vec_push(kinds, FLT_INT)
+            vec_push(vals, expr.slice(v_st, i - v_st))
+        } else if i + 4 <= n && expr.slice(i, 4) == "true" {
+            i += 4
+            vec_push(kinds, FLT_BOOL)
+            vec_push(vals, "true")
+        } else if i + 5 <= n && expr.slice(i, 5) == "false" {
+            i += 5
+            vec_push(kinds, FLT_BOOL)
+            vec_push(vals, "false")
+        } else {
+            return flt_fail()
+        }
+
+        bytes_push_str(sql, col)
+        bytes_push_str(sql, op_s)
+        bytes_push_str(sql, "?")
+        clauses += 1
+        if clauses > 32 { return flt_fail() }
+
+        i = flt_skip_ws(expr, i)
+        if i >= n { break }
+
+        // 4. Boolean combinator: && or ||
+        if i + 1 < n && expr[i] == '&' && expr[i + 1] == '&' {
+            bytes_push_str(sql, " AND ")
+            i += 2
+        } else if i + 1 < n && expr[i] == '|' && expr[i + 1] == '|' {
+            bytes_push_str(sql, " OR ")
+            i += 2
+        } else {
+            return flt_fail()
+        }
+    }
+
+    let raw_sql = bytes_to_str(sql)
+    let out_sql = if clauses > 1 { rf#"({raw_sql})"# } else { raw_sql }
+    return FilterResult { ok: true, sql: out_sql, kinds, vals }
+}

@@ -1,0 +1,75 @@
+//! Notes when each kernel and copy of a program ran on the GPU. Only `rama profile` uses it; other programs do not hold it.
+//!
+//! The library CUPTI of the CUDA toolkit measures, and hands over buffers of records. They are in memory that the program
+//! shares with the profiler, which empties them while the program runs.
+
+use std/clock
+
+extern "libcupti.so" {
+    fn cuptiActivityRegisterCallbacks(give: ptr, take: ptr) -> i64
+    fn cuptiActivityEnableHWTrace(on: i64) -> i64
+    fn cuptiActivityEnable(kind: i64) -> i64
+    fn cuptiActivityFlushAll(how: i64) -> i64
+    fn cuptiActivityFlushPeriod(ms: i64) -> i64
+    fn cuptiGetTimestamp(out: ptr) -> i64
+    fn cuptiGetVersion(out: ptr) -> i64
+}
+
+// The shared memory: [0] a counter, [8] the host's clock and [16] CUPTI's at the same time, [24] its version,
+// [64] the state of each buffer: 0 free, -1 in use, otherwise the bytes of records + 1. The buffers follow.
+const GPU_TRACE_BUFFERS = 64
+const GPU_TRACE_BYTES = 4194304 // of a buffer
+const GPU_TRACE_HEAD = 4096
+
+// CUPTI calls these two from threads of its own, which know nothing of Rama. `give` finds a free buffer, `take` notes
+// its state. x86-64:
+//   give: mov rcx, MEMORY; mov r8, rdx
+//   next: mov eax, 1; lock xadd [rcx], rax; and eax, 63; mov r10, rax; xor eax, eax; mov rdx, -1
+//         lock cmpxchg [rcx + r10*8 + 64], rdx; je found; pause; jmp next
+//   found: shl r10, 22; lea rax, [rcx + r10 + 4096]; mov [rdi], rax; mov [rsi], 4194304; mov [r8], 0; ret
+//   take: mov rax, MEMORY; sub rdx, rax; sub rdx, 4096; shr rdx, 22; add r8, 1; mov [rax + rdx*8 + 64], r8; ret
+const GIVE = "48b988776655443322114989d0b801000000f0480fc10183e03f4989c231c048c7c2fffffffff04a0fb154d1407404f390ebda49c1e2164a8d84110010000048890748c7060000400049c70000000000c3"
+const TAKE = "48b888776655443322114829c24881ea0010000048c1ea164983c0014c8944d040c3"
+
+trusted fn put_code(to: ptr, hex: str, memory: ptr) {
+    let n = str_len(hex) / 2
+    for i in 0..n { #store8(to, i, hex_val(str_byte(hex, i * 2)) * 16 + hex_val(str_byte(hex, i * 2 + 1))) }
+    #store64(to, 2, memory)
+}
+
+trusted fn shared_memory() -> ptr {
+    let fd = env_get("RAMA_GPU_TRACE")
+    if fd == "" { return 0 }
+    let m = #syscall6(9, 0, GPU_TRACE_HEAD + GPU_TRACE_BUFFERS * GPU_TRACE_BYTES, 3, 1, str_to_int(fd), 0)
+    return if m < 0 && m > -4096 { 0 } else { m }
+}
+
+/// Before the driver starts
+pub trusted fn gpu_trace_start() {
+    let m = shared_memory()
+    if m == 0 || #load64(m, 8) != 0 { return }
+    let code = #syscall6(9, 0, 4096, 3, 0x22, -1, 0)
+    put_code(code, GIVE, m)
+    put_code(code + 128, TAKE, m)
+    #syscall3(10, code, 4096, 5) // from now on it can run, and not change
+    cuptiGetVersion(m + 24)
+    cuptiActivityRegisterCallbacks(code, code + 128)
+    cuptiActivityEnableHWTrace(1) // newer GPUs note the times by themselves, which slows kernels down much less
+    for kind in [10, 1, 2] { cuptiActivityEnable(kind) } // kernels, copies, filling
+    cuptiActivityFlushPeriod(100)
+    cuptiGetTimestamp(m + 16)
+    #store64(m, 8, clock_ns())
+}
+
+/// At the end of the program: hands over the rest, and waits until the profiler has read it.
+pub trusted fn gpu_trace_end() {
+    let m = shared_memory()
+    if m == 0 || #load64(m, 8) == 0 { return }
+    cuptiActivityFlushAll(1)
+    for _ in 0..2000 {
+        mut left = 0
+        for i in 0..GPU_TRACE_BUFFERS { if #load64(m, 64 + i * 8) > 0 { left += 1 } }
+        if left == 0 { return }
+        SystemClock.sleep_ns(1000000)
+    }
+}

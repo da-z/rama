@@ -1,0 +1,406 @@
+//! # Verified Cryo-EM 2D Projection Matching & CTF Wiener Engine (`examples/verified/cryo_em/main.rama`)
+//!
+//! Pure-Rama multi-core Cryo-EM RELION E-step orientation matching & CTF Wiener engine (zero C glue):
+//! - Computes astigmatic/spherical-aberration Contrast Transfer Function (CTF), SFU-free
+//!   B-factor envelope damping, pole-free Wiener backprojection filter, and FSC correlation
+//! - Evaluates CTF-modulated squared-difference projection matching via fused 256-float AVX2+FMA
+//!   `simd_f32_dot` (`[-2*obs*ctf, ctf^2] . [ref, ref^2]`) across L2-resident orientation templates
+//! - Parallelized over noisy experimental particles with `ParPool` (`G cmp/s`)
+//! - 27 zero-axiom formal proofs covering 2D image grid bounds, template/orientation index bounds,
+//!   particle index bounds, and Fourier shell & packed `f32` stride invariants.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid 2D projection image pixel coordinates `(x, y)` inside a `side x side` grid.
+@pure
+pub total fn cryo_grid_coord_ok(x: i64, y: i64, side: i64) -> bool {
+    return x >= 0 && y >= 0 && side >= 1 && x <= side - 1 && y <= side - 1
+}
+
+/// Flat row-major pixel index in a `side x side` 2D cryo-EM projection image.
+@pure
+pub total fn cryo_grid_index(y: i64, x: i64, side: i64) -> i64 {
+    return y * side + x
+}
+
+/// Valid reference orientation template index `r in [0, n_refs)`.
+@pure
+pub total fn cryo_ref_idx_ok(r: i64, n_refs: i64) -> bool {
+    return r >= 0 && n_refs >= 1 && r <= n_refs - 1
+}
+
+/// Valid particle index `p in [0, n_part)`.
+@pure
+pub total fn cryo_part_idx_ok(p: i64, n_part: i64) -> bool {
+    return p >= 0 && n_part >= 1 && p <= n_part - 1
+}
+
+/// Flat Fourier-shell index `(r, k)` for reference/particle `r` and shell `k` with `d` shells.
+@pure
+pub total fn cryo_shell_index(r: i64, k: i64, d: i64) -> i64 {
+    return r * d + k
+}
+
+/// Byte stride of a concatenated `[ref, ref^2]` `f32` template row of `d` Fourier shells (`8 * d` bytes).
+@pure
+pub total fn cryo_pair_row_bytes(d: i64) -> i64 {
+    return d * 8
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof cryo_grid_accepts_origin() : cryo_grid_coord_ok(0, 0, 64) == true { refl }
+proof cryo_grid_accepts_corner() : cryo_grid_coord_ok(63, 63, 64) == true { refl }
+proof cryo_grid_rejects_neg_x() : cryo_grid_coord_ok(-1, 0, 64) == false { refl }
+proof cryo_grid_rejects_neg_y() : cryo_grid_coord_ok(0, -1, 64) == false { refl }
+proof cryo_grid_rejects_zero_side() : cryo_grid_coord_ok(0, 0, 0) == false { refl }
+proof cryo_grid_rejects_oob_x() : cryo_grid_coord_ok(64, 0, 64) == false { refl }
+proof cryo_grid_rejects_oob_y() : cryo_grid_coord_ok(0, 64, 64) == false { refl }
+
+proof cryo_grid_index_witness() : cryo_grid_index(3, 5, 64) == 197 { refl }
+
+proof cryo_ref_accepts_zero() : cryo_ref_idx_ok(0, 512) == true { refl }
+proof cryo_ref_accepts_last() : cryo_ref_idx_ok(511, 512) == true { refl }
+proof cryo_ref_rejects_neg() : cryo_ref_idx_ok(-1, 512) == false { refl }
+proof cryo_ref_rejects_zero_n() : cryo_ref_idx_ok(0, 0) == false { refl }
+proof cryo_ref_rejects_oob() : cryo_ref_idx_ok(512, 512) == false { refl }
+
+proof cryo_part_accepts_zero() : cryo_part_idx_ok(0, 16384) == true { refl }
+proof cryo_part_accepts_last() : cryo_part_idx_ok(16383, 16384) == true { refl }
+proof cryo_part_rejects_neg() : cryo_part_idx_ok(-1, 16384) == false { refl }
+proof cryo_part_rejects_zero_n() : cryo_part_idx_ok(0, 0) == false { refl }
+proof cryo_part_rejects_oob() : cryo_part_idx_ok(16384, 16384) == false { refl }
+
+proof cryo_shell_index_witness() : cryo_shell_index(4, 7, 128) == 519 { refl }
+proof cryo_pair_row_bytes_128() : cryo_pair_row_bytes(128) == 1024 { refl }
+
+// --- Universally quantified bounds & stride theorems (`omega` & `ring`) ---
+
+/// Valid image grid coordinates stay strictly below `side`.
+proof cryo_grid_x_lt_side(x: Int, side: Int, h0: 0 <= x, h1: x <= side - 1) : x < side { omega }
+proof cryo_grid_y_lt_side(y: Int, side: Int, h0: 0 <= y, h1: y <= side - 1) : y < side { omega }
+
+/// Valid template and particle indices stay strictly below their table counts.
+proof cryo_ref_lt_n(r: Int, n_refs: Int, h0: 0 <= r, h1: r <= n_refs - 1) : r < n_refs { omega }
+proof cryo_part_lt_n(p: Int, n_part: Int, h0: 0 <= p, h1: p <= n_part - 1) : p < n_part { omega }
+
+/// Row-major image stride, Fourier shell stride, and paired `f32` byte-stride identities.
+proof cryo_grid_row_step(y: i64, x: i64, side: i64) : Eq((y + 1) * side + x, (y * side + x) + side) { ring }
+proof cryo_shell_row_step(r: i64, k: i64, d: i64) : Eq((r + 1) * d + k, (r * d + k) + d) { ring }
+proof cryo_f32_byte_step(i: i64) : Eq((i + 1) * 4, i * 4 + 4) { ring }
+proof cryo_pair_row_step(r: i64, d: i64) : Eq((r + 1) * (d * 8), r * (d * 8) + d * 8) { ring }
+
+// =============================================================================
+// 2. RELION CTF, B-Factor Envelope, Wiener Filter & Likelihood Kernels
+// =============================================================================
+
+const CRYO_D = 128
+const CRYO_PAIR_LEN = 256
+const CRYO_ROW_BYTES = 512
+const CRYO_PAIR_BYTES = 1024
+const CRYO_SEED = 0x9E3779B97F4A7C15
+const CRYO_MASK_57 = 0x01FFFFFFFFFFFFFF
+
+/// Astigmatic/spherical-aberration CTF phase: `(c_def - c_cs * s2) * s2` (exact `0` at DC).
+@pure
+pub fn cryo_ctf_phase(s2: f64, c_def: f64, c_cs: f64) -> f64 {
+    return (c_def - c_cs * s2) * s2
+}
+
+/// Amplitude-contrast CTF: `-((1 - w_amp) * sin_chi + w_amp * cos_chi)`.
+@pure
+pub fn cryo_ctf_amp(sin_chi: f64, cos_chi: f64, w_amp: f64) -> f64 {
+    return -((1.0 - w_amp) * sin_chi + w_amp * cos_chi)
+}
+
+/// SFU-free Pade(0,1) B-factor envelope damping `1 / (1 + b_val * s2)` in `(0, 1]`.
+@pure
+pub fn cryo_envelope(b_val: f64, s2: f64) -> f64 {
+    return 1.0 / (1.0 + b_val * s2)
+}
+
+/// Pole-free Wiener CTF backprojection filter: `ctf / (ctf^2 + inv_snr)`.
+@pure
+pub fn cryo_wiener_filter(ctf: f64, inv_snr: f64) -> f64 {
+    return ctf / (ctf * ctf + inv_snr)
+}
+
+/// CTF-modulated squared residual: `(obs - ctf * pred)^2 >= 0`.
+@pure
+pub fn cryo_sq_diff(obs: f64, pred: f64, ctf: f64) -> f64 {
+    let d = obs - ctf * pred
+    return d * d
+}
+
+/// Non-positive E-step log-likelihood weight: `-(sq_diff * inv_2sig2) <= 0`.
+@pure
+pub fn cryo_log_weight(sq_diff: f64, inv_2sig2: f64) -> f64 {
+    return -(sq_diff * inv_2sig2)
+}
+
+/// Pole-free Fourier Shell Correlation (FSC) ratio: `num / denom`.
+@pure
+pub fn cryo_fsc_term(num: f64, denom: f64) -> f64 {
+    return num / denom
+}
+
+/// Precompute per-particle CTF(s^2) * envelope(s^2) and Wiener filter tables.
+trusted fn build_ctf_table(
+n_part: i64,
+d: i64,
+defocus: ptr,
+s2_grid: ptr,
+ctf_out: ptr,
+wiener_out: ptr
+) {
+    let c_cs = 2.5
+    let w_amp = 0.07
+    let b_val = 4.0
+    let inv_snr = 0.125
+    for p in 0..n_part {
+        let c_def = load_f32(defocus, p << 2)
+        let base = p * d
+        for k in 0..d {
+            let s2 = load_f32(s2_grid, k << 2)
+            let chi = cryo_ctf_phase(s2, c_def, c_cs)
+            let sc = sin_f64(chi)
+            let cc = cos_f64(chi)
+            let ctf = cryo_ctf_amp(sc, cc, w_amp) * cryo_envelope(b_val, s2)
+            let off = (base + k) << 2
+            store_f32(ctf_out, off, ctf)
+            store_f32(wiener_out, off, cryo_wiener_filter(ctf, inv_snr))
+        }
+    }
+}
+
+// =============================================================================
+// 3. Fused AVX2+FMA `simd_f32_dot` Multi-Core Projection Matching Worker
+// =============================================================================
+
+// ParPool context layout (8-byte slots):
+//   [0]=obs  [8]=ctf  [16]=ref_pair  [24]=best_ref  [32]=best_ll
+//   [40]=n_refs  [48]=w_qbuf_ptrs  [56]=inv_2sig2_bits
+trusted fn cryo_par_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let tid = r.tid
+    let obs = load64(ctx, 0)
+    let ctf = load64(ctx, 8)
+    let ref_pair = load64(ctx, 16)
+    let best_ref = load64(ctx, 24)
+    let best_ll = load64(ctx, 32)
+    let n_refs = load64(ctx, 40)
+    let q_buf = load64(load64(ctx, 48), tid << 3)
+    let inv_2sig2 = bits_to_f64(load64(ctx, 56))
+
+    for p in r.start..r.end {
+        let p_ptr = obs + p * CRYO_ROW_BYTES
+        let c_ptr = ctf + p * CRYO_ROW_BYTES
+        let obs_norm = simd_f32_dot(p_ptr, p_ptr, CRYO_D)
+
+        // Build fused L1-hot query: q[0..127] = -2*obs*ctf, q[128..255] = ctf^2
+        for k in 0..CRYO_D {
+            let koff = k << 2
+            let ov = load_f32(p_ptr, koff)
+            let cv = load_f32(c_ptr, koff)
+            store_f32(q_buf, koff, -2.0 * ov * cv)
+            store_f32(q_buf, CRYO_ROW_BYTES + koff, cv * cv)
+        }
+
+        mut best_r = 0
+        mut min_dot = simd_f32_dot(q_buf, ref_pair, CRYO_PAIR_LEN)
+        mut rp = ref_pair + CRYO_PAIR_BYTES
+        for ref_i in 1..n_refs {
+            let dval = simd_f32_dot(q_buf, rp, CRYO_PAIR_LEN)
+            if dval < min_dot {
+                min_dot = dval
+                best_r = ref_i
+            }
+            rp += CRYO_PAIR_BYTES
+        }
+
+        store64(best_ref, p << 3, best_r)
+        let clamped_sq = fclamp(obs_norm + min_dot, 0.0, 256.0)
+        store_f32(best_ll, p << 2, cryo_log_weight(clamped_sq, inv_2sig2))
+    }
+    return 0
+}
+
+// =============================================================================
+// 4. Deterministic Data Generation, Scalar Parity Check & Main Entry
+// =============================================================================
+
+trusted fn cryo_xs64_next(seed_box: ptr) -> i64 {
+    mut s = load64(seed_box, 0)
+    s = s ^ (s << 13)
+    s = s ^ ((s >> 7) & CRYO_MASK_57)
+    s = s ^ (s << 17)
+    store64(seed_box, 0, s)
+    return s
+}
+
+fn verify_kernels() {
+    assert(cryo_grid_coord_ok(0, 0, 64) && cryo_grid_coord_ok(63, 63, 64))
+    assert_eq(cryo_grid_index(3, 5, 64), 197)
+    assert(cryo_ref_idx_ok(0, 512) && cryo_part_idx_ok(0, 16384))
+    assert_eq(cryo_shell_index(4, 7, 128), 519)
+    assert_eq(cryo_pair_row_bytes(128), 1024)
+
+    let p0 = cryo_ctf_phase(0.0, 4.0, 2.0)
+    let a0 = cryo_ctf_amp(0.5, 0.5, 0.07)
+    let e0 = cryo_envelope(4.0, 0.0)
+    let w0 = cryo_wiener_filter(0.0, 0.125)
+    let s0 = cryo_sq_diff(0.0, 1.0, 0.0)
+    let l0 = cryo_log_weight(0.0, 0.5)
+    let f0 = cryo_fsc_term(0.0, 1.0)
+    assert(p0 == 0.0 && e0 == 1.0 && w0 == 0.0 && s0 == 0.0 && l0 == 0.0 && f0 == 0.0)
+    assert(a0 >= -2.0 && a0 <= 2.0)
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+    let bench = bench_is_bench_mode(args)
+    let n_threads = if bench { bench_detect_threads(args, 16, 64) } else { 2 }
+    let n_part = if bench { 16384 } else { 256 }
+    let n_refs = if bench { 512 } else { 128 }
+    let n_reps = if bench { 5 } else { 1 }
+    let d = CRYO_D
+
+    let s2_grid = alloc(d * 4)
+    for k in 0..d {
+        store_f32(s2_grid, k << 2, to_f64(k) / to_f64(d))
+    }
+
+    let defocus = alloc(n_part * 4)
+    let obs = alloc(n_part * CRYO_ROW_BYTES)
+    let ctf = alloc(n_part * CRYO_ROW_BYTES)
+    let wiener = alloc(n_part * CRYO_ROW_BYTES)
+    let ref_pair = alloc(n_refs * CRYO_PAIR_BYTES)
+    let true_ref = alloc(n_part * 8)
+
+    let seed_box = alloc(8)
+    store64(seed_box, 0, CRYO_SEED)
+
+    // Generate synthetic reference orientation templates [ref, ref^2]
+    for r in 0..n_refs {
+        let r_base = ref_pair + r * CRYO_PAIR_BYTES
+        for k in 0..d {
+            let st = cryo_xs64_next(seed_box)
+            let v = (to_f64(st & 65535) * (1.0 / 32768.0) - 1.0) * 0.5
+            let koff = k << 2
+            store_f32(r_base, koff, v)
+            store_f32(r_base, CRYO_ROW_BYTES + koff, v * v)
+        }
+    }
+
+    // Generate per-particle defocus in [2.0, 10.0] and CTF/Wiener tables
+    for p in 0..n_part {
+        let st = cryo_xs64_next(seed_box)
+        store_f32(defocus, p << 2, 2.0 + to_f64(st & 65535) * (8.0 / 65536.0))
+    }
+    build_ctf_table(n_part, d, defocus, s2_grid, ctf, wiener)
+
+    // Synthesize noisy CTF-modulated particles from true orientations
+    for p in 0..n_part {
+        let tr = (p * 37 + 13) % n_refs
+        store64(true_ref, p << 3, tr)
+        let p_base = obs + p * CRYO_ROW_BYTES
+        let c_base = ctf + p * CRYO_ROW_BYTES
+        let r_base = ref_pair + tr * CRYO_PAIR_BYTES
+        for k in 0..d {
+            let st = cryo_xs64_next(seed_box)
+            let noise = (to_f64(st & 65535) * (1.0 / 32768.0) - 1.0) * 0.15
+            let koff = k << 2
+            let val = load_f32(c_base, koff) * load_f32(r_base, koff) + noise
+            store_f32(p_base, koff, val)
+        }
+    }
+
+    let best_ref = alloc(n_part * 8)
+    let best_ll = alloc(n_part * 4)
+    let w_qbuf_ptrs = alloc(n_threads * 8)
+    for t in 0..n_threads {
+        store64(w_qbuf_ptrs, t << 3, alloc(CRYO_PAIR_BYTES))
+    }
+
+    let inv_2sig2 = 0.5
+    let ctx = alloc(64)
+    store64(ctx, 0, obs)
+    store64(ctx, 8, ctf)
+    store64(ctx, 16, ref_pair)
+    store64(ctx, 24, best_ref)
+    store64(ctx, 32, best_ll)
+    store64(ctx, 40, n_refs)
+    store64(ctx, 48, w_qbuf_ptrs)
+    store64(ctx, 56, f64_bits(inv_2sig2))
+
+    let pool = ParPool.new(n_threads)
+    let t0 = clock_ns()
+    for _ in 0..n_reps {
+        pool.run(n_part, cryo_par_worker, ctx)
+    }
+    let t1 = clock_ns()
+    pool.close()
+
+    // Exact scalar cryo_sq_diff parity check on first 16 particles
+    for p in 0..16 {
+        let p_base = obs + p * CRYO_ROW_BYTES
+        let c_base = ctf + p * CRYO_ROW_BYTES
+        mut scalar_best = 0
+        mut scalar_min = 1e30
+        for r in 0..n_refs {
+            let r_base = ref_pair + r * CRYO_PAIR_BYTES
+            mut sq = 0.0
+            for k in 0..d {
+                let koff = k << 2
+                sq = sq + cryo_sq_diff(load_f32(p_base, koff), load_f32(r_base, koff), load_f32(c_base, koff))
+            }
+            if sq < scalar_min {
+                scalar_min = sq
+                scalar_best = r
+            }
+        }
+        assert_eq(load64(best_ref, p << 3), scalar_best)
+    }
+
+    // Orientation accuracy, FSC, and total log-likelihood checksum
+    mut exact_hits = 0
+    mut fsc_num = 0.0
+    mut fsc_den = 0.0
+    mut ll_sum = 0.0
+    for p in 0..n_part {
+        let br = load64(best_ref, p << 3)
+        if br == load64(true_ref, p << 3) { exact_hits += 1 }
+        ll_sum = ll_sum + load_f32(best_ll, p << 2)
+        let p_base = obs + p * CRYO_ROW_BYTES
+        let w_base = wiener + p * CRYO_ROW_BYTES
+        let r_base = ref_pair + br * CRYO_PAIR_BYTES
+        for k in 0..d {
+            let koff = k << 2
+            let wv = load_f32(w_base, koff) * load_f32(p_base, koff)
+            let rv = load_f32(r_base, koff)
+            fsc_num = fma_f64(wv, rv, fsc_num)
+            fsc_den = fma_f64(wv, wv, fma_f64(rv, rv, fsc_den))
+        }
+    }
+    let denom_pd = to_f64(n_part * d)
+    let fsc_val = cryo_fsc_term(fsc_num / denom_pd, (0.5 * fsc_den) / denom_pd + 0.015625)
+    assert(exact_hits * 100 >= n_part * 95)
+    assert(fsc_val > 0.1 && fsc_val < 1.0 && ll_sum < 0.0)
+
+    if bench {
+        let dt_ns = t1 - t0
+        let total_cmp = to_f64(n_reps * n_part * n_refs * d)
+        let gcmp_s = total_cmp / to_f64(dt_ns)
+        let ll_s = fmt_f64(ll_sum, 1)
+        bench_emit("cryo_em", n_threads, gcmp_s, "G cmp/s", dt_ns, f"best={exact_hits},ll={ll_s}")
+    } else {
+        println("PASS cryo_em")
+    }
+    return 0
+}

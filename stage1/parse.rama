@@ -1,0 +1,2511 @@
+// =============================================================================
+// Rama Stage-1 Self-Hosted Compiler — Flat SoA AST & LL(1) + Pratt Parser
+// Written in pure Rama.
+// =============================================================================
+
+use stage1/lex
+use stage1/marks
+use stage1/modules
+use std/source
+
+const FIELD1_BAD_DEFAULT = 1 // flags on a field of a struct declaration
+const FIELD1_IN_CHECK = 2
+const ND1_NONE = 0
+const ND1_PROG = 1
+const ND1_FN = 2
+const ND1_STRUCT = 3
+const ND1_ENUM = 4
+const ND1_INDUCTIVE = 5
+const ND1_PROOF = 6
+const ND1_IMPL = 8
+const ND1_PROTO = 9
+const ND1_FACT = 10
+const ND1_RULE = 11
+const ND1_USE = 12
+const ND1_DSL_BLOCK = 13
+const ND1_PARAM = 14
+const ND1_FIELD = 15
+const ND1_VARIANT = 16
+const ND1_ARM = 17
+const ND1_BLOCK = 18
+const ND1_LET = 19
+const ND1_ASSIGN = 20
+const ND1_IF = 21
+const ND1_WHILE = 22
+const ND1_FOR = 23
+const ND1_LOOP = 24
+const ND1_BREAK = 25
+const ND1_CONTINUE = 26
+const ND1_RETURN = 27
+const ND1_DEFER = 28
+const ND1_REGION = 29
+const ND1_PROVIDE = 30
+const ND1_EXPR_STMT = 31
+const ND1_INT = 32
+const ND1_BOOL = 33
+const ND1_STR = 34
+const ND1_IDENT = 35
+const ND1_BINOP = 36
+const ND1_UNOP = 37
+const ND1_CALL = 38
+const ND1_INDEX = 39
+const ND1_FIELD_GET = 40
+const ND1_STRUCT_LIT = 41
+const ND1_MATCH = 42
+const ND1_QUOTE = 43
+const ND1_SPLICE = 44
+const ND1_MOVE = 45
+const ND1_LAMBDA = 46
+const ND1_QUERY = 47
+const ND1_P_REFL = 48
+const ND1_P_SYM = 49
+const ND1_P_TRANS = 50
+const ND1_P_CONG = 51
+const ND1_P_RW = 52
+const ND1_P_RW_REV = 53
+const ND1_P_OMEGA = 54
+const ND1_P_DECIDE = 55
+const ND1_P_ABSURD = 56
+const ND1_P_SORRY = 57
+const ND1_P_EQ = 58
+const ND1_P_AND = 59
+const ND1_P_OR = 60
+const ND1_P_NOT = 61
+const ND1_P_IMP = 62
+const ND1_P_LE = 63
+const ND1_P_LT = 64
+const ND1_NEEDS = 65
+const ND1_CONTRACT = 66
+const ND1_FSTR = 67
+const ND1_TEST = 68
+const ND1_FUZZ = 69
+const ND1_CONST = 70
+const ND1_SLICE = 71
+const ND1_VEC_LIT = 72
+const ND1_MAP_LIT = 73
+const ND1_TUPLE_LIT = 74
+const ND1_LET_TUPLE = 75
+const ND1_FLOAT = 76
+const ND1_EXTERN = 77
+const ND1_P_FORALL = 78
+const ND1_IS_A = 80 // `x is_a T`: a = x, sym2 = T, flags = 1 for `is_not_a`; sema makes it a constant
+const ND1_RANGE = 79 // `(lo..hi)` value: a = lo, b = hi; lowered by sema to a counting loop
+
+const CALL1_FLAG_FLOAT_ASSERT = 16
+const FN1_FLAG_TOTAL = 1
+const FN1_FLAG_CHECKFREE = 2
+const FN1_FLAG_PUB = 4
+const FN1_FLAG_EXTERN = 8
+const FN1_FLAG_METHOD = 16
+const FN1_FLAG_GPU = 32
+const FN1_FLAG_AXIOM = 64
+const FN1_FLAG_COMPTIME = 128
+const CALL1_FLAG_INTRINSIC = 128 // `#name(...)`
+const ARM1_TYPE = 5 // the `op` of a pattern that names a type, as in `str as line`
+const CALL1_FLAG_TRY = 256 // a read that belongs to `value?`
+const FN1_FLAG_ABORTFREE = 256
+const FN1_FLAG_PURE = 512
+const FN1_FLAG_GENERIC = 1024
+const FN1_FLAG_TRUSTED = 2048
+const FN1_FLAG_SAFE = 4096
+const FN1_FLAG_OPAQUE = 8192
+const FN1_FLAG_SIMD = 16384
+const IMPL1_NO_BODY = 1 // `op` of an `impl` that the compiler completes
+const FN1_FLAG_KEPT = 32768 // a private function of an extension that the program calls through a public one
+const EXPR1_FLAG_MUT_ARG = 8192
+const ARM1_FLAG_BOOL = 1
+const VAR1_FLAG_NARROWED = 8 // the same value as the variable of this name before it, with fewer types
+
+// Node layout: 12 x i64 = 96 bytes per node stored in flat Vec of pointers
+struct S1Ast {
+    pool: S1Pool,
+    nodes: ptr, // Vec of node pointers
+    kids: ptr, // Vec of i64 child node indices
+    had_err: i64,
+    has_dsl: i64,
+    is_static: bool, // C libraries become a part of the program
+    capture_diags: i64,
+    block_line: i64, // the line of the extension block while its generated code is parsed, otherwise 0
+    diag_lines: ptr,
+    diag_codes: ptr,
+    diag_msgs: ptr,
+    filename: str,
+    files: Vec<str>, // files by number; line numbers carry the file number in their upper bits
+    mods: S1Modules, // files and how they use each other; see `modules.rama`
+    marks: Marks // the lines of the code, for the profiler
+}
+
+pub fn s1_ast_new(pool: S1Pool) -> S1Ast {
+    let a = S1Ast {
+        pool,
+        nodes: vec_new(),
+        kids: vec_new(),
+        had_err: 0,
+        has_dsl: 0,
+        is_static: false,
+        capture_diags: 0,
+        block_line: 0,
+        diag_lines: vec_new(),
+        diag_codes: vec_new(),
+        diag_msgs: vec_new(),
+        filename: "<input>",
+        files: [],
+        mods: s1_modules_new(),
+        marks: marks_new()
+    }
+    s1_nd_new(a, ND1_NONE, 0)
+    return a
+}
+
+pub trusted fn s1_nd_new(a: S1Ast, kind: i64, ln: i64) -> i64 {
+    let id = vec_len(a.nodes)
+    let p = alloc(96)
+    mut i = 0
+    while i < 12 { store64(p, i * 8, 0); i += 1 }
+    store64(p, 0, kind)
+    store64(p, 24, ln)
+    if kind == ND1_DSL_BLOCK { a.has_dsl = 1 }
+    vec_push(a.nodes, p)
+    return id
+}
+
+pub fn nd_ptr(a: S1Ast, id: i64) -> ptr { return vec_get(a.nodes, id) }
+pub trusted fn nd_kind(a: S1Ast, id: i64) -> i64 { return load64(nd_ptr(a, id), 0) }
+pub trusted fn nd_op(a: S1Ast, id: i64) -> i64 { return load64(nd_ptr(a, id), 8) }
+pub trusted fn nd_flags(a: S1Ast, id: i64) -> i64 { return load64(nd_ptr(a, id), 16) }
+pub trusted fn nd_line(a: S1Ast, id: i64) -> i64 { return load64(nd_ptr(a, id), 24) }
+pub trusted fn nd_sym(a: S1Ast, id: i64) -> i64 { return load64(nd_ptr(a, id), 32) }
+pub trusted fn nd_sym2(a: S1Ast, id: i64) -> i64 { return load64(nd_ptr(a, id), 40) }
+pub trusted fn nd_ival(a: S1Ast, id: i64) -> i64 { return load64(nd_ptr(a, id), 48) }
+pub trusted fn nd_a(a: S1Ast, id: i64) -> i64 { return load64(nd_ptr(a, id), 56) }
+pub trusted fn nd_b(a: S1Ast, id: i64) -> i64 { return load64(nd_ptr(a, id), 64) }
+pub trusted fn nd_c(a: S1Ast, id: i64) -> i64 { return load64(nd_ptr(a, id), 72) }
+trusted fn nd_koff(a: S1Ast, id: i64) -> i64 { return load64(nd_ptr(a, id), 80) }
+pub trusted fn nd_klen(a: S1Ast, id: i64) -> i64 { return load64(nd_ptr(a, id), 88) }
+
+pub trusted fn nd_set_kind(a: S1Ast, id: i64, v: i64) -> i64 { store64(nd_ptr(a, id), 0, v); return 0 }
+pub trusted fn nd_set_op(a: S1Ast, id: i64, v: i64) -> i64 { store64(nd_ptr(a, id), 8, v); return 0 }
+pub trusted fn nd_set_flags(a: S1Ast, id: i64, v: i64) -> i64 { store64(nd_ptr(a, id), 16, v); return 0 }
+pub trusted fn nd_set_sym(a: S1Ast, id: i64, v: i64) -> i64 { store64(nd_ptr(a, id), 32, v); return 0 }
+pub trusted fn nd_set_sym2(a: S1Ast, id: i64, v: i64) -> i64 { store64(nd_ptr(a, id), 40, v); return 0 }
+pub trusted fn nd_set_ival(a: S1Ast, id: i64, v: i64) -> i64 { store64(nd_ptr(a, id), 48, v); return 0 }
+pub trusted fn nd_set_a(a: S1Ast, id: i64, v: i64) -> i64 { store64(nd_ptr(a, id), 56, v); return 0 }
+pub trusted fn nd_set_b(a: S1Ast, id: i64, v: i64) -> i64 { store64(nd_ptr(a, id), 64, v); return 0 }
+pub trusted fn nd_set_c(a: S1Ast, id: i64, v: i64) -> i64 { store64(nd_ptr(a, id), 72, v); return 0 }
+
+pub trusted fn nd_set_kids(a: S1Ast, id: i64, v: ptr) -> i64 {
+    let off = vec_len(a.kids)
+    let n = vec_len(v)
+    mut i = 0
+    while i < n {
+        vec_push(a.kids, vec_get(v, i))
+        i += 1
+    }
+    store64(nd_ptr(a, id), 80, off)
+    store64(nd_ptr(a, id), 88, n)
+    return 0
+}
+
+pub fn nd_kid(a: S1Ast, id: i64, idx: i64) -> i64 {
+    return vec_get(a.kids, nd_koff(a, id) + idx)
+}
+
+pub trusted fn nd_copy(a: S1Ast, dst: i64, src: i64) -> i64 {
+    let dp = nd_ptr(a, dst)
+    let sp = nd_ptr(a, src)
+    mut i = 0
+    while i < 12 {
+        store64(dp, i * 8, load64(sp, i * 8))
+        i += 1
+    }
+    return 0
+}
+
+const LINE_BITS = 32
+
+// Numbers the file and stores its number in the line of every token, so that errors can name the file.
+pub fn s1_mark_file(a: S1Ast, toks: S1Toks, path: str) {
+    a.files.push(path)
+    let add = a.files.len() << LINE_BITS
+    for i in 0..vec_len(toks.line) { vec_set(toks.line, i, vec_get(toks.line, i) + add) }
+}
+
+pub fn s1_line_file(a: S1Ast, ln: i64) -> str {
+    let i = ln >> LINE_BITS
+    return if i > 0 && i <= a.files.len() { a.files[i - 1] } else { a.filename }
+}
+
+pub fn s1_err(a: S1Ast, line: i64, code: str, msg: str) -> i64 {
+    let full_ln = if a.block_line != 0 { a.block_line } else { line }
+    let ln = full_ln & ((1 << LINE_BITS) - 1)
+    a.had_err = 1
+    if a.capture_diags != 0 {
+        vec_push(a.diag_lines, ln)
+        vec_push(a.diag_codes, code)
+        vec_push(a.diag_msgs, msg)
+        return 0
+    }
+    eprint(s1_line_file(a, full_ln))
+    eprint(":")
+    eprint(int_to_str(ln))
+    eprint(": error[")
+    eprint(code)
+    eprint("]: ")
+    eprintln(msg)
+    return 0
+}
+
+/// Reports what the lexer found and returns whether the tokens can be parsed.
+pub fn s1_lex_ok(a: S1Ast, t: S1Toks) -> bool {
+    if t.had_err == 0 { return true }
+    a.had_err = 1
+    if t.err_msg.len() > 0 { s1_err(a, (a.files.len() << LINE_BITS) + t.err_line, "unterminated_dsl", t.err_msg) }
+    return t.err_msg.len() == 0
+}
+
+/// Like an error, but the program is still built.
+pub fn s1_warn(a: S1Ast, full_ln: i64, code: str, msg: str) {
+    let ln = full_ln & ((1 << LINE_BITS) - 1)
+    if a.capture_diags != 0 {
+        vec_push(a.diag_lines, ln)
+        vec_push(a.diag_codes, code)
+        vec_push(a.diag_msgs, msg)
+        return
+    }
+    eprintln(f"{s1_line_file(a, full_ln)}:{ln}: warning[{code}]: {msg}")
+}
+
+struct S1Parser {
+    ast: S1Ast,
+    toks: S1Toks,
+    cur: i64,
+    no_struct_lit: i64, // 0, or 1 + the first token after `if`, `match`, or `with`: a `{` there starts the block
+    pending_gt: i64,
+    type_consts: Vec<i64> // `const` items found inside of an `impl`
+}
+
+fn p_kind(p: S1Parser) -> i64 { return vec_get(p.toks.kind, p.cur) }
+fn p_kind2(p: S1Parser) -> i64 {
+    if p.cur + 1 < p.toks.count { return vec_get(p.toks.kind, p.cur + 1) }
+    return TK_EOF
+}
+fn p_kind3(p: S1Parser) -> i64 {
+    if p.cur + 2 < p.toks.count { return vec_get(p.toks.kind, p.cur + 2) }
+    return TK_EOF
+}
+fn p_line(p: S1Parser) -> i64 { return vec_get(p.toks.line, p.cur) }
+fn p_sym(p: S1Parser) -> i64 { return vec_get(p.toks.sym_id, p.cur) }
+fn p_ival(p: S1Parser) -> i64 { return vec_get(p.toks.ival, p.cur) }
+
+fn p_adv(p: S1Parser) -> i64 {
+    if p.cur + 1 < p.toks.count { p.cur = p.cur + 1 }
+    return 0
+}
+
+fn p_match(p: S1Parser, k: i64) -> bool {
+    if p_kind(p) == k { p_adv(p); return true }
+    return false
+}
+
+fn p_expect(p: S1Parser, k: i64, what: str) -> i64 {
+    if p_kind(p) == k { p_adv(p); return 1 }
+    s1_err(p.ast, p_line(p), "parse_expected", what)
+    return 0
+}
+
+fn p_skip_semi(p: S1Parser) -> i64 {
+    while p_kind(p) == TK_SEMI { p_adv(p) }
+    return 0
+}
+
+fn p_ident(p: S1Parser) -> i64 {
+    if p_kind(p) == TK_IDENT {
+        let s = p_sym(p)
+        p_adv(p)
+        return s
+    }
+    s1_err(p.ast, p_line(p), "parse_ident", "expected identifier")
+    if p_kind(p) != TK_EOF { p_adv(p) }
+    return 0
+}
+
+// The name of a type after its first word `sm`: `Page`, or `web.Page`, which `modules.rama` resolves
+fn p_dotted(p: S1Parser, sm: i64) -> i64 {
+    if p_kind(p) != TK_DOT || p_kind2(p) != TK_IDENT { return sm }
+    p_adv(p)
+    p.ast.mods.prefixed = 1
+    return s1_intern(p.ast.pool, f"{s1_sym_str(p.ast.pool, sm)}.{s1_sym_str(p.ast.pool, p_ident(p))}")
+}
+
+// A type, or several of them as in `str | IoError`. Where a `|` after the type means something else, use `p_one_type`.
+fn p_type(p: S1Parser) -> i64 {
+    mut ty = p_one_type(p)
+    while p.pending_gt == 0 && p_match(p, TK_PIPE) {
+        ty = s1_intern(p.ast.pool, f"{s1_sym_str(p.ast.pool, ty)} | {s1_sym_str(p.ast.pool, p_one_type(p))}")
+    }
+    return ty
+}
+
+fn p_one_type(p: S1Parser) -> i64 {
+    if p_match(p, TK_LPAREN) {
+        if p_match(p, TK_RPAREN) { return s1_intern(p.ast.pool, "unit") }
+        let tb = Vec<u8>.with_cap(64)
+        tb.append("Tuple<")
+        mut cnt = 0
+        while p_kind(p) != TK_RPAREN && p_kind(p) != TK_EOF {
+            let arg = p_type(p)
+            if cnt > 0 { tb.push(',') }
+            tb.append(s1_sym_str(p.ast.pool, arg))
+            cnt += 1
+            if !p_match(p, TK_COMMA) { break }
+        }
+        p_expect(p, TK_RPAREN, ")")
+        tb.push('>')
+        return s1_intern(p.ast.pool, tb.to_str())
+    }
+    if p_match(p, TK_LBRACKET) {
+        let inner = p_type(p)
+        p_match(p, TK_RBRACKET)
+        return inner
+    }
+    mut sm = 0
+    if p_kind(p) == TK_IDENT { sm = p_sym(p); p_adv(p) }
+    else if p_kind(p) == TK_EQ_KW { sm = s1_intern(p.ast.pool, "Eq"); p_adv(p) }
+    else if p_kind(p) == TK_AND_KW { sm = s1_intern(p.ast.pool, "And"); p_adv(p) }
+    else if p_kind(p) == TK_OR_KW { sm = s1_intern(p.ast.pool, "Or"); p_adv(p) }
+    else if p_kind(p) == TK_NOT_KW { sm = s1_intern(p.ast.pool, "Not"); p_adv(p) }
+    else { sm = s1_intern(p.ast.pool, "i64"); p_adv(p) }
+    sm = p_dotted(p, sm)
+    if p_match(p, TK_LT) {
+        let tb = Vec<u8>.with_cap(64)
+        tb.append(s1_sym_str(p.ast.pool, sm)).push('<')
+        mut cnt = 0
+        while p.pending_gt == 0 && p_kind(p) != TK_GT && p_kind(p) != TK_SHR && p_kind(p) != TK_EOF {
+            let arg = p_type(p)
+            if cnt > 0 { tb.push(',') }
+            tb.append(s1_sym_str(p.ast.pool, arg))
+            cnt += 1
+            if p.pending_gt != 0 || !p_match(p, TK_COMMA) { break }
+        }
+        if p.pending_gt != 0 {
+            p.pending_gt -= 1
+        } else if p_kind(p) == TK_SHR {
+            p_adv(p)
+            p.pending_gt += 1
+        } else {
+            p_match(p, TK_GT)
+        }
+        tb.push('>')
+        sm = s1_intern(p.ast.pool, tb.to_str())
+    }
+    return sm
+}
+
+fn s1_prec(k: i64) -> i64 {
+    if k == TK_PIPE_GT { return 1 }
+    if k == TK_OROR { return 2 }
+    if k == TK_ANDAND { return 3 }
+    if k == TK_PIPE { return 4 }
+    if k == TK_CARET { return 5 }
+    if k == TK_AMP { return 6 }
+    if k == TK_EQEQ || k == TK_NEQ || k == TK_IS_A || k == TK_IS_NOT_A { return 7 }
+    if k == TK_LT || k == TK_LE || k == TK_GT || k == TK_GE { return 8 }
+    if k == TK_SHL || k == TK_SHR { return 9 }
+    if k == TK_PLUS || k == TK_MINUS || k == TK_DOT_PLUS || k == TK_DOT_MINUS { return 10 }
+    if k == TK_STAR || k == TK_SLASH || k == TK_PERCENT || k == TK_DOT_STAR || k == TK_DOT_SLASH { return 11 }
+    return 0 - 1
+}
+
+fn p_prop_atom(p: S1Parser) -> i64 {
+    let ln = p_line(p)
+    if p_match(p, TK_EQ_KW) {
+        p_expect(p, TK_LPAREN, "(")
+        let a = p_expr(p, 0)
+        p_expect(p, TK_COMMA, ",")
+        let b = p_expr(p, 0)
+        p_expect(p, TK_RPAREN, ")")
+        let nd = s1_nd_new(p.ast, ND1_P_EQ, ln)
+        nd_set_a(p.ast, nd, a)
+        nd_set_b(p.ast, nd, b)
+        return nd
+    }
+    if p_match(p, TK_AND_KW) {
+        p_expect(p, TK_LPAREN, "(")
+        let a = p_prop(p)
+        p_expect(p, TK_COMMA, ",")
+        let b = p_prop(p)
+        p_expect(p, TK_RPAREN, ")")
+        let nd = s1_nd_new(p.ast, ND1_P_AND, ln)
+        nd_set_a(p.ast, nd, a)
+        nd_set_b(p.ast, nd, b)
+        return nd
+    }
+    if p_match(p, TK_OR_KW) {
+        p_expect(p, TK_LPAREN, "(")
+        let a = p_prop(p)
+        p_expect(p, TK_COMMA, ",")
+        let b = p_prop(p)
+        p_expect(p, TK_RPAREN, ")")
+        let nd = s1_nd_new(p.ast, ND1_P_OR, ln)
+        nd_set_a(p.ast, nd, a)
+        nd_set_b(p.ast, nd, b)
+        return nd
+    }
+    if p_match(p, TK_NOT_KW) {
+        p_expect(p, TK_LPAREN, "(")
+        let a = p_prop(p)
+        p_expect(p, TK_RPAREN, ")")
+        let nd = s1_nd_new(p.ast, ND1_P_NOT, ln)
+        nd_set_a(p.ast, nd, a)
+        return nd
+    }
+    if p_kind(p) == TK_IDENT && s1_sym_str(p.ast.pool, p_sym(p)) == "Exists" && p_kind2(p) == TK_LPAREN {
+        p_adv(p)
+        p_adv(p)
+        let var = p_ident(p)
+        p_expect(p, TK_COLON, ":")
+        let ty = p_type(p)
+        p_expect(p, TK_COMMA, ",")
+        let body = p_prop(p)
+        p_expect(p, TK_RPAREN, ")")
+        let nd = s1_nd_new(p.ast, ND1_P_FORALL, ln)
+        nd_set_op(p.ast, nd, 1)
+        nd_set_sym(p.ast, nd, var)
+        nd_set_sym2(p.ast, nd, ty)
+        nd_set_a(p.ast, nd, body)
+        return nd
+    }
+    if p_kind(p) == TK_LPAREN {
+        if p_kind2(p) == TK_IDENT && p_kind3(p) == TK_COLON {
+            p_adv(p)
+            let var = p_ident(p)
+            p_expect(p, TK_COLON, ":")
+            let ty = p_type(p)
+            p_expect(p, TK_RPAREN, ")")
+            p_expect(p, TK_ARROW, "->")
+            let body = p_prop(p)
+            let nd = s1_nd_new(p.ast, ND1_P_FORALL, ln)
+            nd_set_sym(p.ast, nd, var)
+            nd_set_sym2(p.ast, nd, ty)
+            nd_set_a(p.ast, nd, body)
+            return nd
+        }
+        mut scan = p.cur + 1
+        mut depth = 1
+        while scan < p.toks.count && depth > 0 {
+            let sk = vec_get(p.toks.kind, scan)
+            if sk == TK_LPAREN { depth += 1 }
+            else if sk == TK_RPAREN { depth -= 1 }
+            scan += 1
+        }
+        mut is_expr_lhs = false
+        if depth == 0 && scan < p.toks.count {
+            let ak = vec_get(p.toks.kind, scan)
+            if ak == TK_PLUS || ak == TK_MINUS || ak == TK_STAR || ak == TK_SLASH || ak == TK_PERCENT ||
+            ak == TK_AMP || ak == TK_PIPE || ak == TK_CARET || ak == TK_SHL || ak == TK_SHR ||
+            ak == TK_LT || ak == TK_LE || ak == TK_GT || ak == TK_GE || ak == TK_EQEQ {
+                is_expr_lhs = true
+            }
+        }
+        if !is_expr_lhs {
+            p_adv(p)
+            let inner = p_prop(p)
+            p_expect(p, TK_RPAREN, ")")
+            return inner
+        }
+    }
+    let e = p_expr(p, 0)
+    if nd_kind(p.ast, e) == ND1_BINOP {
+        let op = nd_op(p.ast, e)
+        if op == TK_EQEQ {
+            let nd = s1_nd_new(p.ast, ND1_P_EQ, ln)
+            nd_set_a(p.ast, nd, nd_a(p.ast, e))
+            nd_set_b(p.ast, nd, nd_b(p.ast, e))
+            return nd
+        }
+        if op == TK_LE || op == TK_GE {
+            let nd = s1_nd_new(p.ast, ND1_P_LE, ln)
+            if op == TK_LE { nd_set_a(p.ast, nd, nd_a(p.ast, e)); nd_set_b(p.ast, nd, nd_b(p.ast, e)) }
+            else { nd_set_a(p.ast, nd, nd_b(p.ast, e)); nd_set_b(p.ast, nd, nd_a(p.ast, e)) }
+            return nd
+        }
+        if op == TK_LT || op == TK_GT {
+            let nd = s1_nd_new(p.ast, ND1_P_LT, ln)
+            if op == TK_LT { nd_set_a(p.ast, nd, nd_a(p.ast, e)); nd_set_b(p.ast, nd, nd_b(p.ast, e)) }
+            else { nd_set_a(p.ast, nd, nd_b(p.ast, e)); nd_set_b(p.ast, nd, nd_a(p.ast, e)) }
+            return nd
+        }
+    }
+    return e
+}
+
+fn p_prop(p: S1Parser) -> i64 {
+    let ln = p_line(p)
+    let lhs = p_prop_atom(p)
+    if p_match(p, TK_ARROW) {
+        let rhs = p_prop(p)
+        let nd = s1_nd_new(p.ast, ND1_P_IMP, ln)
+        nd_set_a(p.ast, nd, lhs)
+        nd_set_b(p.ast, nd, rhs)
+        return nd
+    }
+    return lhs
+}
+
+// Does a pattern such as `str as line`, `Vec<u8>`, or `()` start here?
+fn p_at_type_pat(p: S1Parser) -> bool {
+    if p_kind(p) == TK_LPAREN { return true }
+    if p_kind(p) != TK_IDENT { return false }
+    mut j = p.cur + 1
+    while vec_get(p.toks.kind, j) == TK_DOT && vec_get(p.toks.kind, j + 1) == TK_IDENT { j += 2 }
+    return vec_get(p.toks.kind, j) == TK_LT || vec_get(p.toks.kind, j) == TK_AS
+}
+
+fn p_match_pat(p: S1Parser, arm: i64, binds: ptr) -> i64 {
+    if p_at_type_pat(p) {
+        nd_set_op(p.ast, arm, ARM1_TYPE)
+        nd_set_sym(p.ast, arm, p_one_type(p))
+        if p_match(p, TK_AS) {
+            let bnd = s1_nd_new(p.ast, ND1_IDENT, p_line(p))
+            nd_set_sym(p.ast, bnd, p_ident(p))
+            vec_push(binds, bnd)
+        }
+        return 0
+    }
+    if p_kind(p) == TK_INT || p_kind(p) == TK_MINUS {
+        mut sg = 1
+        if p_match(p, TK_MINUS) { sg = 0 - 1 }
+        nd_set_op(p.ast, arm, 1)
+        nd_set_ival(p.ast, arm, sg * p_ival(p))
+        p_expect(p, TK_INT, "int")
+    } else if p_kind(p) == TK_TRUE || p_kind(p) == TK_FALSE {
+        nd_set_op(p.ast, arm, 1)
+        nd_set_flags(p.ast, arm, nd_flags(p.ast, arm) | ARM1_FLAG_BOOL)
+        nd_set_ival(p.ast, arm, if p_kind(p) == TK_TRUE { 1 } else { 0 })
+        p_adv(p)
+    } else if p_kind(p) == TK_STR {
+        nd_set_op(p.ast, arm, 2)
+        nd_set_sym(p.ast, arm, p_sym(p))
+        p_adv(p)
+    } else {
+        mut ps = p_ident(p)
+        if p_match(p, TK_DOT) {
+            nd_set_sym2(p.ast, arm, ps)
+            ps = p_ident(p)
+            if p_match(p, TK_DOT) { // `web.Color.Red`
+                nd_set_sym2(p.ast, arm, s1_intern(p.ast.pool, f"{s1_sym_str(p.ast.pool, nd_sym2(p.ast, arm))}.{s1_sym_str(p.ast.pool, ps)}"))
+                p.ast.mods.prefixed = 1
+                ps = p_ident(p)
+            }
+        }
+        nd_set_sym(p.ast, arm, ps)
+        if p_match(p, TK_LPAREN) {
+            while p_kind(p) != TK_RPAREN && p_kind(p) != TK_EOF {
+                let bnd = s1_nd_new(p.ast, ND1_IDENT, p_line(p))
+                nd_set_sym(p.ast, bnd, p_ident(p))
+                vec_push(binds, bnd)
+                if !p_match(p, TK_COMMA) { break }
+            }
+            p_expect(p, TK_RPAREN, ")")
+        }
+    }
+    return 0
+}
+
+fn p_wrap_stmt(p: S1Parser, stmt: i64, ln: i64) -> i64 {
+    let blk = s1_nd_new(p.ast, ND1_BLOCK, ln)
+    let stmts = vec_new()
+    vec_push(stmts, stmt)
+    nd_set_kids(p.ast, blk, stmts)
+    return blk
+}
+
+fn p_match_arm_body(p: S1Parser) -> i64 {
+    let ln = p_line(p)
+    let k = p_kind(p)
+    if k == TK_LBRACE { return p_block(p) }
+    if k == TK_BREAK { p_adv(p); return p_wrap_stmt(p, s1_nd_new(p.ast, ND1_BREAK, ln), ln) }
+    if k == TK_CONTINUE { p_adv(p); return p_wrap_stmt(p, s1_nd_new(p.ast, ND1_CONTINUE, ln), ln) }
+    if k == TK_RETURN {
+        p_adv(p)
+        let nd = s1_nd_new(p.ast, ND1_RETURN, ln)
+        if p_line(p) == ln && p_kind(p) != TK_RBRACE && p_kind(p) != TK_SEMI && p_kind(p) != TK_COMMA && p_kind(p) != TK_EOF {
+            let rv = p_expr(p, 0)
+            nd_set_a(p.ast, nd, rv)
+        }
+        return p_wrap_stmt(p, nd, ln)
+    }
+    let e = p_expr(p, 0)
+    if p_kind(p) == TK_ASSIGN || p_kind(p) == TK_PLUS_EQ || p_kind(p) == TK_MINUS_EQ {
+        let aop = p_kind(p)
+        p_adv(p)
+        let rhs = p_expr(p, 0)
+        let nd = s1_nd_new(p.ast, ND1_ASSIGN, ln)
+        nd_set_op(p.ast, nd, aop)
+        nd_set_a(p.ast, nd, e)
+        nd_set_b(p.ast, nd, rhs)
+        return p_wrap_stmt(p, nd, ln)
+    }
+    return e
+}
+
+trusted fn p_is_type_name(p: S1Parser, sm: i64) -> bool {
+    let c = load8(s1_sym_str(p.ast.pool, sm), 0)
+    return c >= 'A' && c <= 'Z'
+}
+
+// Is the parameter type at the parser just `T` or `m.T`?
+fn p_at_plain_type(p: S1Parser) -> bool {
+    let at = if p_kind2(p) == TK_DOT && p_kind3(p) == TK_IDENT { p.cur + 3 } else { p.cur + 1 }
+    let k = if at < p.toks.count { vec_get(p.toks.kind, at) } else { TK_EOF }
+    return k == TK_COMMA || k == TK_RPAREN
+}
+
+// Is the parser at the fields of `Name { field: value, short }`?
+fn p_at_struct_lit(p: S1Parser, sm: i64) -> bool {
+    return p_is_type_name(p, sm) && p_kind(p) == TK_LBRACE && (p.no_struct_lit == 0 || p_in_brackets(p)) &&
+    (p_kind2(p) == TK_RBRACE || (p_kind2(p) == TK_IDENT && (p_kind3(p) == TK_COLON || p_kind3(p) == TK_COMMA || p_kind3(p) == TK_RBRACE)))
+}
+
+fn p_struct_lit(p: S1Parser, sm: i64, ln: i64) -> i64 {
+    p_adv(p)
+    let flds = vec_new()
+    while p_kind(p) != TK_RBRACE && p_kind(p) != TK_EOF {
+        let fln = p_line(p)
+        let fs = p_ident(p)
+        mut fv = 0
+        if p_kind(p) == TK_COMMA || p_kind(p) == TK_RBRACE { // `x` is short for `x: x`
+            fv = s1_nd_new(p.ast, ND1_IDENT, fln)
+            nd_set_sym(p.ast, fv, fs)
+        } else {
+            p_expect(p, TK_COLON, ":")
+            fv = p_expr(p, 0)
+        }
+        let fn_nd = s1_nd_new(p.ast, ND1_FIELD, fln)
+        nd_set_sym(p.ast, fn_nd, fs)
+        nd_set_a(p.ast, fn_nd, fv)
+        vec_push(flds, fn_nd)
+        if !p_match(p, TK_COMMA) { break }
+    }
+    p_expect(p, TK_RBRACE, "}")
+    let nd = s1_nd_new(p.ast, ND1_STRUCT_LIT, ln)
+    nd_set_sym(p.ast, nd, sm)
+    nd_set_kids(p.ast, nd, flds)
+    return nd
+}
+
+// `name! { body }`; `prefix` is the `m` of `m.name! { body }`, or 0.
+fn p_dsl_block(p: S1Parser, prefix: i64, ln: i64) -> i64 {
+    let dsym = p_sym(p)
+    p_adv(p)
+    mut bsym = 0
+    if p_kind(p) == TK_STR {
+        bsym = p_sym(p)
+        p_adv(p)
+    }
+    let nd = s1_nd_new(p.ast, ND1_DSL_BLOCK, ln)
+    nd_set_sym(p.ast, nd, dsym)
+    nd_set_sym2(p.ast, nd, bsym)
+    nd_set_op(p.ast, nd, 1)
+    nd_set_ival(p.ast, nd, prefix)
+    return nd
+}
+
+trusted fn p_primary(p: S1Parser) -> i64 {
+    let ln = p_line(p)
+    let k = p_kind(p)
+    if k == TK_INT {
+        let nd = s1_nd_new(p.ast, ND1_INT, ln)
+        nd_set_ival(p.ast, nd, p_ival(p))
+        p_adv(p)
+        return nd
+    }
+    if k == TK_FLOAT {
+        let nd = s1_nd_new(p.ast, ND1_FLOAT, ln)
+        nd_set_ival(p.ast, nd, p_ival(p))
+        p_adv(p)
+        return nd
+    }
+    if k == TK_TRUE || k == TK_FALSE {
+        let nd = s1_nd_new(p.ast, ND1_BOOL, ln)
+        nd_set_ival(p.ast, nd, if k == TK_TRUE { 1 } else { 0 })
+        p_adv(p)
+        return nd
+    }
+    if k == TK_STR {
+        let nd = s1_nd_new(p.ast, ND1_STR, ln)
+        nd_set_sym(p.ast, nd, p_sym(p))
+        nd_set_ival(p.ast, nd, p_ival(p))
+        p_adv(p)
+        return nd
+    }
+    if k == TK_FSTR {
+        let raw = s1_sym_str(p.ast.pool, p_sym(p))
+        let rlen = str_len(raw)
+        p_adv(p)
+        let parts = vec_new()
+        let lit = bytes_new(64)
+        mut i = 0
+        while i < rlen {
+            let ch = load8(raw, i)
+            if ch == 123 && i + 1 < rlen && load8(raw, i + 1) == 123 {
+                bytes_push(lit, 123)
+                i += 2
+                continue
+            }
+            if ch == 125 && i + 1 < rlen && load8(raw, i + 1) == 125 {
+                bytes_push(lit, 125)
+                i += 2
+                continue
+            }
+            if ch == 123 {
+                if bytes_len(lit) > 0 {
+                    let ls = s1_nd_new(p.ast, ND1_STR, ln)
+                    nd_set_sym(p.ast, ls, s1_intern_raw(p.ast.pool, bytes_ptr(lit), bytes_len(lit)))
+                    nd_set_ival(p.ast, ls, bytes_len(lit))
+                    vec_push(parts, ls)
+                    store64(lit, 8, 0)
+                }
+                let end = hole_end(raw, rlen, i, false)
+                if end < 0 {
+                    s1_err(p.ast, ln, "format", "`{` in a text has no `}`; write `{{` for a brace")
+                    break
+                }
+                let esrc = str_slice(raw, i + 1, end - i - 2)
+                i = end
+                let etoks = s1_lex(esrc, str_len(esrc), p.ast.pool)
+                for t in 0..vec_len(etoks.line) { vec_set(etoks.line, t, vec_get(etoks.line, t) + ln - 1) }
+                let ep = S1Parser { ast: p.ast, toks: etoks, cur: 0, no_struct_lit: 0, pending_gt: 0, type_consts: [] }
+                mut en = p_expr(ep, 0)
+                if p_match(ep, TK_COLON) { // `:.2`, the digits after the point
+                    mut colon = esrc.len() - 1
+                    while esrc[colon] != ':' { colon -= 1 }
+                    let spec = esrc[colon + 1..]
+                    let places = if spec.starts_with(".") { spec[1..] } else { "" }
+                    if places.is_uint() && places.len() < 4 {
+                        let count = s1_nd_new(p.ast, ND1_INT, ln)
+                        nd_set_ival(p.ast, count, places.to_int())
+                        let fixed = s1_nd_new(p.ast, ND1_CALL, ln)
+                        nd_set_sym(p.ast, fixed, s1_intern(p.ast.pool, "f64_fixed"))
+                        nd_set_kids(p.ast, fixed, [en, count])
+                        p.ast.pool.has_floats = true
+                        en = fixed
+                    } else { s1_err(p.ast, ln, "format", f"`:{spec}` is not a format; write `:.2` for two digits after the point") }
+                } else if p_kind(ep) != TK_EOF {
+                    s1_err(p.ast, ln, "format", f"`{{{esrc}}}` in a text holds more than one value")
+                }
+                vec_push(parts, en)
+                continue
+            }
+            bytes_push(lit, ch)
+            i += 1
+        }
+        if bytes_len(lit) > 0 || vec_len(parts) == 0 {
+            let ls = s1_nd_new(p.ast, ND1_STR, ln)
+            nd_set_sym(p.ast, ls, s1_intern_raw(p.ast.pool, bytes_ptr(lit), bytes_len(lit)))
+            nd_set_ival(p.ast, ls, bytes_len(lit))
+            vec_push(parts, ls)
+        }
+        let nd = s1_nd_new(p.ast, ND1_FSTR, ln)
+        nd_set_kids(p.ast, nd, parts)
+        return nd
+    }
+    if k == TK_DSL_BLOCK { return p_dsl_block(p, 0, ln) }
+    if k == TK_AT || k == TK_HASH {
+        p_adv(p)
+        let word = p_ident(p)
+        // `same` is a name that programs use, so this primitive keeps its `#`
+        let nm = if word == s1_intern(p.ast.pool, "same") { s1_intern(p.ast.pool, "#same") } else { word }
+        if k == TK_AT { s1_err(p.ast, ln, "at_primitive", f"raw primitives are written '#{s1_sym_str(p.ast.pool, word)}(..)'; '@' only labels declarations") }
+        p_expect(p, TK_LPAREN, "(")
+        let args = vec_new()
+        while p_kind(p) != TK_RPAREN && p_kind(p) != TK_EOF {
+            vec_push(args, p_expr(p, 0))
+            if !p_match(p, TK_COMMA) { break }
+        }
+        p_expect(p, TK_RPAREN, ")")
+        // Only programs that are watched hold these two: `#traced(call)` and `#probe(what, a, b)`
+        let name = s1_sym_str(p.ast.pool, word)
+        if name == "traced" && p.ast.marks.cupti != "" && vec_len(args) == 1 { return vec_get(args, 0) }
+        if name == "traced" || name == "probe" && !p.ast.marks.on { return s1_nd_new(p.ast, ND1_INT, ln) }
+        let nd = s1_nd_new(p.ast, ND1_CALL, ln)
+        nd_set_sym(p.ast, nd, nm)
+        nd_set_op(p.ast, nd, 0)
+        nd_set_flags(p.ast, nd, CALL1_FLAG_INTRINSIC)
+        nd_set_kids(p.ast, nd, args)
+        return nd
+    }
+    if k == TK_REFL { p_adv(p); return s1_nd_new(p.ast, ND1_P_REFL, ln) }
+    if k == TK_OMEGA { p_adv(p); return s1_nd_new(p.ast, ND1_P_OMEGA, ln) }
+    if k == TK_DECIDE { p_adv(p); return s1_nd_new(p.ast, ND1_P_DECIDE, ln) }
+    if k == TK_SORRY { p_adv(p); return s1_nd_new(p.ast, ND1_P_SORRY, ln) }
+    if k == TK_SYM || k == TK_ABSURD {
+        let nk = if k == TK_SYM { ND1_P_SYM } else { ND1_P_ABSURD }
+        p_adv(p)
+        p_expect(p, TK_LPAREN, "(")
+        let a = p_expr(p, 0)
+        p_expect(p, TK_RPAREN, ")")
+        let nd = s1_nd_new(p.ast, nk, ln)
+        nd_set_a(p.ast, nd, a)
+        return nd
+    }
+    if k == TK_TRANS || k == TK_CONG || k == TK_RW || k == TK_RW_REV {
+        mut nk = ND1_P_TRANS
+        if k == TK_CONG { nk = ND1_P_CONG }
+        else if k == TK_RW { nk = ND1_P_RW }
+        else if k == TK_RW_REV { nk = ND1_P_RW_REV }
+        p_adv(p)
+        p_expect(p, TK_LPAREN, "(")
+        let a = p_expr(p, 0)
+        p_expect(p, TK_COMMA, ",")
+        let b = p_expr(p, 0)
+        p_expect(p, TK_RPAREN, ")")
+        let nd = s1_nd_new(p.ast, nk, ln)
+        nd_set_a(p.ast, nd, a)
+        nd_set_b(p.ast, nd, b)
+        return nd
+    }
+    if k == TK_QUOTE {
+        p_adv(p)
+        mut inner = 0
+        if p_match(p, TK_LPAREN) {
+            inner = p_expr(p, 0)
+            p_expect(p, TK_RPAREN, ")")
+        } else {
+            inner = p_primary(p)
+        }
+        let nd = s1_nd_new(p.ast, ND1_QUOTE, ln)
+        nd_set_a(p.ast, nd, inner)
+        return nd
+    }
+    if k == TK_TILDE {
+        p_adv(p)
+        let nd = s1_nd_new(p.ast, ND1_SPLICE, ln)
+        nd_set_a(p.ast, nd, p_primary(p))
+        return nd
+    }
+    if k == TK_MOVE {
+        p_adv(p)
+        let nd = s1_nd_new(p.ast, ND1_MOVE, ln)
+        nd_set_a(p.ast, nd, p_primary(p))
+        return nd
+    }
+    if k == TK_MUT {
+        p_adv(p)
+        let inner = p_primary(p)
+        nd_set_flags(p.ast, inner, nd_flags(p.ast, inner) | EXPR1_FLAG_MUT_ARG)
+        return inner
+    }
+    if k == TK_MINUS || k == TK_BANG {
+        p_adv(p)
+        let nd = s1_nd_new(p.ast, ND1_UNOP, ln)
+        nd_set_op(p.ast, nd, k)
+        nd_set_a(p.ast, nd, p_expr(p, 12))
+        return nd
+    }
+    if k == TK_LPAREN {
+        p_adv(p)
+        if p_match(p, TK_RPAREN) { return s1_nd_new(p.ast, ND1_INT, ln) }
+        let e = p_expr(p, 0)
+        if p_match(p, TK_COMMA) {
+            let els = Vec.with_cap(4)
+            els.push(e)
+            while p_kind(p) != TK_RPAREN && p_kind(p) != TK_EOF {
+                els.push(p_expr(p, 0))
+                if !p_match(p, TK_COMMA) { break }
+            }
+            p_expect(p, TK_RPAREN, ")")
+            let nd = s1_nd_new(p.ast, ND1_TUPLE_LIT, ln)
+            nd_set_kids(p.ast, nd, els)
+            return nd
+        }
+        if p_match(p, TK_DOTDOT) {
+            let hi = p_expr(p, 0)
+            let nd = s1_nd_new(p.ast, ND1_RANGE, ln)
+            nd_set_a(p.ast, nd, e)
+            nd_set_b(p.ast, nd, hi)
+            p_expect(p, TK_RPAREN, ")")
+            return nd
+        }
+        p_expect(p, TK_RPAREN, ")")
+        return e
+    }
+    if k == TK_PIPE || k == TK_OROR {
+        let params = Vec.with_cap(4)
+        if k == TK_OROR {
+            p_adv(p)
+        } else {
+            p_adv(p)
+            while p_kind(p) != TK_PIPE && p_kind(p) != TK_EOF {
+                let pln = p_line(p)
+                let pn = p_ident(p)
+                let pnd = s1_nd_new(p.ast, ND1_PARAM, pln)
+                nd_set_sym(p.ast, pnd, pn)
+                if p_match(p, TK_COLON) { nd_set_sym2(p.ast, pnd, p_one_type(p)) }
+                params.push(pnd)
+                if !p_match(p, TK_COMMA) { break }
+            }
+            p_expect(p, TK_PIPE, "|")
+        }
+        let body = if p_kind(p) == TK_LBRACE { p_block(p) } else { p_expr(p, 0) }
+        let nd = s1_nd_new(p.ast, ND1_LAMBDA, ln)
+        nd_set_a(p.ast, nd, body)
+        nd_set_kids(p.ast, nd, params)
+        return nd
+    }
+    if k == TK_LBRACKET {
+        p_adv(p)
+        let elems = Vec.with_cap(8)
+        while p_kind(p) != TK_RBRACKET && p_kind(p) != TK_EOF {
+            elems.push(p_expr(p, 0))
+            if !p_match(p, TK_COMMA) { break }
+        }
+        p_expect(p, TK_RBRACKET, "]")
+        let nd = s1_nd_new(p.ast, ND1_VEC_LIT, ln)
+        nd_set_kids(p.ast, nd, elems)
+        return nd
+    }
+    if k == TK_LBRACE {
+        if p_kind2(p) == TK_STR && p.cur + 2 < vec_len(p.toks.kind) && vec_get(p.toks.kind, p.cur + 2) == TK_COLON {
+            p_adv(p)
+            let kv = Vec.with_cap(8)
+            while p_kind(p) != TK_RBRACE && p_kind(p) != TK_EOF {
+                let ke = p_expr(p, 0)
+                p_expect(p, TK_COLON, ":")
+                let ve = p_expr(p, 0)
+                kv.push(ke); kv.push(ve)
+                if !p_match(p, TK_COMMA) { break }
+            }
+            p_expect(p, TK_RBRACE, "}")
+            let nd = s1_nd_new(p.ast, ND1_MAP_LIT, ln)
+            nd_set_kids(p.ast, nd, kv)
+            return nd
+        }
+        return p_block(p)
+    }
+    if k == TK_IF {
+        p_adv(p)
+        let prev_nsl = p.no_struct_lit
+        p.no_struct_lit = p.cur + 1
+        let cond = p_expr(p, 0)
+        p.no_struct_lit = prev_nsl
+        let tb = p_block(p)
+        mut eb = 0
+        if p_match(p, TK_ELSE) {
+            if p_kind(p) == TK_IF { eb = p_primary(p) }
+            else { eb = p_block(p) }
+        }
+        let nd = s1_nd_new(p.ast, ND1_IF, ln)
+        nd_set_a(p.ast, nd, cond)
+        nd_set_b(p.ast, nd, tb)
+        nd_set_c(p.ast, nd, eb)
+        return nd
+    }
+    if k == TK_MATCH {
+        p_adv(p)
+        let sc = p_expr(p, 0)
+        p_expect(p, TK_LBRACE, "{")
+        let arms = vec_new()
+        while p_kind(p) != TK_RBRACE && p_kind(p) != TK_EOF {
+            let aln = p_line(p)
+            let arm = s1_nd_new(p.ast, ND1_ARM, aln)
+            let binds = vec_new()
+            p_match_pat(p, arm, binds)
+            mut tail = arm
+            mut alt_count = 1
+            while p_match(p, TK_PIPE) {
+                let alt_line = p_line(p)
+                let alt = s1_nd_new(p.ast, ND1_ARM, alt_line)
+                let alt_binds = vec_new()
+                p_match_pat(p, alt, alt_binds)
+                if vec_len(binds) > 0 || vec_len(alt_binds) > 0 {
+                    s1_err(p.ast, alt_line, "invalid_pattern", "or-pattern cannot bind variables")
+                }
+                if alt_count == 64 {
+                    s1_err(p.ast, alt_line, "invalid_pattern", "too many alternatives in match or-pattern (max 64)")
+                }
+                if alt_count < 64 {
+                    nd_set_c(p.ast, tail, alt)
+                    tail = alt
+                }
+                alt_count += 1
+            }
+            if p_match(p, TK_IF) {
+                nd_set_b(p.ast, arm, p_expr(p, 0))
+            }
+            p_expect(p, TK_FATARROW, "=>")
+            let body = p_match_arm_body(p)
+            nd_set_a(p.ast, arm, body)
+            nd_set_kids(p.ast, arm, binds)
+            vec_push(arms, arm)
+            p_match(p, TK_COMMA)
+            p_skip_semi(p)
+        }
+        p_expect(p, TK_RBRACE, "}")
+        let nd = s1_nd_new(p.ast, ND1_MATCH, ln)
+        nd_set_a(p.ast, nd, sc)
+        nd_set_kids(p.ast, nd, arms)
+        return nd
+    }
+    if k == TK_QUERY {
+        p_adv(p)
+        let rel = p_ident(p)
+        p_expect(p, TK_LPAREN, "(")
+        let a = p_expr(p, 0)
+        mut b = 0
+        if p_match(p, TK_COMMA) {
+            if p_match(p, TK_QUESTION) {
+                if p_kind(p) == TK_IDENT { p_adv(p) }
+            } else {
+                b = p_expr(p, 0)
+            }
+        }
+        p_expect(p, TK_RPAREN, ")")
+        let nd = s1_nd_new(p.ast, ND1_QUERY, ln)
+        nd_set_sym(p.ast, nd, rel)
+        nd_set_a(p.ast, nd, a)
+        nd_set_b(p.ast, nd, b)
+        return nd
+    }
+    if k == TK_IDENT {
+        let sm = p_sym(p)
+        p_adv(p)
+        if p_at_struct_lit(p, sm) { return p_struct_lit(p, sm, ln) }
+        let nd = s1_nd_new(p.ast, ND1_IDENT, ln)
+        nd_set_sym(p.ast, nd, sm)
+        return nd
+    }
+    s1_err(p.ast, ln, "parse_expr", "expected expression")
+    if p_kind(p) != TK_EOF { p_adv(p) }
+    return s1_nd_new(p.ast, ND1_INT, ln)
+}
+
+// Is this `x.name` before a type, as in `x.read<Hut>(y)`? Otherwise, `<` compares.
+fn p_at_method_type(p: S1Parser, nd: i64) -> bool {
+    if nd_kind(p.ast, nd) != ND1_FIELD_GET || p_kind2(p) != TK_IDENT { return false }
+    let sm = vec_get(p.toks.sym_id, p.cur + 1)
+    let name = s1_sym_str(p.ast.pool, sm)
+    return p_is_type_name(p, sm) || name == "str" || name == "i64" || name == "f64" || name == "bool"
+}
+
+// Is this the name of a module, as after `use .. as`? Generated code calls the extension behind it `__ext`.
+fn p_is_prefix(p: S1Parser, sm: i64) -> bool = nm_contains(p.ast.mods.prefixes, sm) || (sm != 0 && s1_sym_str(p.ast.pool, sm) == "__ext")
+
+// The `m` of `m.name` when this file has `use ... as m`, or 0
+fn p_prefix_of(p: S1Parser, nd: i64) -> i64 {
+    if nd_kind(p.ast, nd) != ND1_FIELD_GET || nd_kind(p.ast, nd_a(p.ast, nd)) != ND1_IDENT { return 0 }
+    return if p_is_prefix(p, nd_sym(p.ast, nd_a(p.ast, nd))) { nd_a(p.ast, nd) } else { 0 }
+}
+
+fn p_postfix(p: S1Parser) -> i64 {
+    mut lhs = p_primary(p)
+    loop {
+        let ln = p_line(p)
+        let same_line = p.cur == 0 || vec_get(p.toks.line, p.cur) == vec_get(p.toks.line, p.cur - 1)
+        if same_line && p_kind(p) == TK_LT && (nd_kind(p.ast, lhs) == ND1_IDENT || p_prefix_of(p, lhs) != 0 || p_at_method_type(p, lhs)) {
+            mut j = p.cur + 1
+            mut gd = 1
+            mut ok_gen = true
+            let is_method = nd_kind(p.ast, lhs) == ND1_FIELD_GET && p_prefix_of(p, lhs) == 0 // `x.read<T>(y)`
+            let tn = vec_len(p.toks.kind)
+            while j < tn && gd > 0 {
+                let tk = vec_get(p.toks.kind, j)
+                if tk == TK_LT { gd += 1 }
+                else if tk == TK_GT { gd -= 1 }
+                else if tk == TK_SHR { gd -= 2 } // closes two lists, as in `Vec<Vec<i64>>.with_cap(8)`
+                else if tk == TK_IDENT || (tk == TK_COMMA && !is_method) || tk == TK_PIPE { }
+                else if tk == TK_DOT && j + 1 < tn && vec_get(p.toks.kind, j + 1) == TK_IDENT &&
+                p_is_prefix(p, vec_get(p.toks.sym_id, j - 1)) && p_is_type_name(p, vec_get(p.toks.sym_id, j + 1)) { } // `Vec<web.Page>`
+                else { ok_gen = false; break }
+                j += 1
+            }
+            if ok_gen && gd == 0 && j < tn && (vec_get(p.toks.kind, j) == TK_DOT || vec_get(p.toks.kind, j) == TK_LPAREN) {
+                p_adv(p)
+                let tb = Vec<u8>.with_cap(64)
+                mut tcnt = 0
+                while p.pending_gt == 0 && p_kind(p) != TK_GT && p_kind(p) != TK_EOF {
+                    let ta = p_type(p)
+                    if tcnt > 0 { tb.push(',') }
+                    tb.append(s1_sym_str(p.ast.pool, ta))
+                    tcnt += 1
+                    if !p_match(p, TK_COMMA) { break }
+                }
+                if p.pending_gt != 0 { p.pending_gt = 0 } else { p_expect(p, TK_GT, ">") }
+                let targs = tb.to_str()
+                if p_kind(p) == TK_DOT {
+                    let full = str_concat3(s1_sym_str(p.ast.pool, nd_sym(p.ast, lhs)), "<", str_concat(targs, ">"))
+                    nd_set_sym(p.ast, lhs, s1_intern(p.ast.pool, full))
+                    continue
+                } else {
+                    p_adv(p)
+                    let args = vec_new()
+                    if is_method { vec_push(args, nd_a(p.ast, lhs)) }
+                    while p_kind(p) != TK_RPAREN && p_kind(p) != TK_EOF {
+                        vec_push(args, p_expr(p, 0))
+                        if !p_match(p, TK_COMMA) { break }
+                    }
+                    p_expect(p, TK_RPAREN, ")")
+                    let nd = s1_nd_new(p.ast, ND1_CALL, ln)
+                    nd_set_sym(p.ast, nd, nd_sym(p.ast, lhs))
+                    nd_set_sym2(p.ast, nd, s1_intern(p.ast.pool, targs))
+                    if is_method { nd_set_op(p.ast, nd, 1); nd_set_a(p.ast, nd, nd_a(p.ast, lhs)) }
+                    else if nd_kind(p.ast, lhs) == ND1_FIELD_GET { nd_set_a(p.ast, nd, lhs) } // `m.name<T>(x)`
+                    nd_set_kids(p.ast, nd, args)
+                    lhs = nd
+                    continue
+                }
+            }
+        }
+        if same_line && p_match(p, TK_LPAREN) {
+            let args = vec_new()
+            while p_kind(p) != TK_RPAREN && p_kind(p) != TK_EOF {
+                vec_push(args, p_expr(p, 0))
+                if !p_match(p, TK_COMMA) { break }
+            }
+            p_expect(p, TK_RPAREN, ")")
+            let nd = s1_nd_new(p.ast, ND1_CALL, ln)
+            nd_set_a(p.ast, nd, lhs)
+            if nd_kind(p.ast, lhs) == ND1_IDENT {
+                nd_set_sym(p.ast, nd, nd_sym(p.ast, lhs))
+            }
+            nd_set_kids(p.ast, nd, args)
+            lhs = nd
+        } else if same_line && p_match(p, TK_LBRACKET) {
+            if p_match(p, TK_DOTDOT) {
+                mut hi = 0
+                mut has_hi = 0
+                if p_kind(p) != TK_RBRACKET { hi = p_expr(p, 0); has_hi = 1 }
+                p_expect(p, TK_RBRACKET, "]")
+                let nd = s1_nd_new(p.ast, ND1_SLICE, ln)
+                nd_set_a(p.ast, nd, lhs)
+                nd_set_b(p.ast, nd, 0)
+                nd_set_c(p.ast, nd, hi)
+                nd_set_op(p.ast, nd, has_hi)
+                lhs = nd
+            } else {
+                let idx = p_expr(p, 0)
+                if p_match(p, TK_DOTDOT) {
+                    mut hi = 0
+                    mut has_hi = 0
+                    if p_kind(p) != TK_RBRACKET { hi = p_expr(p, 0); has_hi = 1 }
+                    p_expect(p, TK_RBRACKET, "]")
+                    let nd = s1_nd_new(p.ast, ND1_SLICE, ln)
+                    nd_set_a(p.ast, nd, lhs)
+                    nd_set_b(p.ast, nd, idx)
+                    nd_set_c(p.ast, nd, hi)
+                    nd_set_op(p.ast, nd, has_hi)
+                    lhs = nd
+                } else {
+                    p_expect(p, TK_RBRACKET, "]")
+                    let nd = s1_nd_new(p.ast, ND1_INDEX, ln)
+                    nd_set_a(p.ast, nd, lhs)
+                    nd_set_b(p.ast, nd, idx)
+                    lhs = nd
+                }
+            }
+        } else if same_line && p_match(p, TK_QUESTION) {
+            let tsym = s1_intern(p.ast.pool, f"__try_{lhs}")
+            let lsym = s1_intern(p.ast.pool, "load64")
+            let lt = s1_nd_new(p.ast, ND1_LET, ln)
+            nd_set_sym(p.ast, lt, tsym)
+            nd_set_a(p.ast, lt, lhs)
+            let id1 = s1_nd_new(p.ast, ND1_IDENT, ln)
+            nd_set_sym(p.ast, id1, tsym)
+            let z0 = s1_nd_new(p.ast, ND1_INT, ln)
+            nd_set_ival(p.ast, z0, 0)
+            let ld0 = s1_nd_new(p.ast, ND1_CALL, ln)
+            nd_set_sym(p.ast, ld0, lsym)
+            let a0 = Vec.with_cap(2); a0.push(id1); a0.push(z0)
+            nd_set_kids(p.ast, ld0, a0)
+            nd_set_flags(p.ast, ld0, CALL1_FLAG_TRY)
+            let z1 = s1_nd_new(p.ast, ND1_INT, ln)
+            nd_set_ival(p.ast, z1, 0)
+            let cmp = s1_nd_new(p.ast, ND1_BINOP, ln)
+            nd_set_op(p.ast, cmp, TK_NEQ)
+            nd_set_a(p.ast, cmp, ld0)
+            nd_set_b(p.ast, cmp, z1)
+            let id2 = s1_nd_new(p.ast, ND1_IDENT, ln)
+            nd_set_sym(p.ast, id2, tsym)
+            let ret = s1_nd_new(p.ast, ND1_RETURN, ln)
+            nd_set_a(p.ast, ret, id2)
+            nd_set_flags(p.ast, ret, CALL1_FLAG_TRY)
+            let rblk = s1_nd_new(p.ast, ND1_BLOCK, ln)
+            let rk = Vec.with_cap(1); rk.push(ret)
+            nd_set_kids(p.ast, rblk, rk)
+            let ifn = s1_nd_new(p.ast, ND1_IF, ln)
+            nd_set_a(p.ast, ifn, cmp)
+            nd_set_b(p.ast, ifn, rblk)
+            let id3 = s1_nd_new(p.ast, ND1_IDENT, ln)
+            nd_set_sym(p.ast, id3, tsym)
+            let c8 = s1_nd_new(p.ast, ND1_INT, ln)
+            nd_set_ival(p.ast, c8, 8)
+            let ld8 = s1_nd_new(p.ast, ND1_CALL, ln)
+            nd_set_sym(p.ast, ld8, lsym)
+            let a8 = Vec.with_cap(2); a8.push(id3); a8.push(c8)
+            nd_set_kids(p.ast, ld8, a8)
+            nd_set_flags(p.ast, ld8, CALL1_FLAG_TRY)
+            let ex = s1_nd_new(p.ast, ND1_EXPR_STMT, ln)
+            nd_set_a(p.ast, ex, ld8)
+            let blk = s1_nd_new(p.ast, ND1_BLOCK, ln)
+            let kids = Vec.with_cap(3); kids.push(lt); kids.push(ifn); kids.push(ex)
+            nd_set_kids(p.ast, blk, kids)
+            nd_set_flags(p.ast, blk, CALL1_FLAG_TRY) // sema checks the types, see `s1_check_try`
+            lhs = blk
+        } else if p_kind(p) == TK_DOT && p_kind2(p) == TK_DSL_BLOCK && nd_kind(p.ast, lhs) == ND1_IDENT {
+            p_adv(p)
+            lhs = p_dsl_block(p, nd_sym(p.ast, lhs), ln)
+        } else if p_match(p, TK_DOT) {
+            let fld = p_ident(p)
+            if nd_kind(p.ast, lhs) == ND1_IDENT && p_at_struct_lit(p, fld) { // `web.Page { ... }`
+                let full = f"{s1_sym_str(p.ast.pool, nd_sym(p.ast, lhs))}.{s1_sym_str(p.ast.pool, fld)}"
+                p.ast.mods.prefixed = 1
+                lhs = p_struct_lit(p, s1_intern(p.ast.pool, full), ln)
+            } else if p_match(p, TK_LPAREN) {
+                let args = vec_new()
+                vec_push(args, lhs)
+                while p_kind(p) != TK_RPAREN && p_kind(p) != TK_EOF {
+                    vec_push(args, p_expr(p, 0))
+                    if !p_match(p, TK_COMMA) { break }
+                }
+                p_expect(p, TK_RPAREN, ")")
+                let nd = s1_nd_new(p.ast, ND1_CALL, ln)
+                nd_set_sym(p.ast, nd, fld)
+                nd_set_op(p.ast, nd, 1)
+                nd_set_a(p.ast, nd, lhs)
+                nd_set_kids(p.ast, nd, args)
+                lhs = nd
+            } else {
+                let nd = s1_nd_new(p.ast, ND1_FIELD_GET, ln)
+                nd_set_a(p.ast, nd, lhs)
+                nd_set_sym(p.ast, nd, fld)
+                lhs = nd
+            }
+        } else {
+            break
+        }
+    }
+    return lhs
+}
+
+// `value else { .. }`: the block runs when the value is an error. Sema fills in the condition, see `s1_try_alts`.
+fn p_expr(p: S1Parser, min_p: i64) -> i64 {
+    let value = p_binary(p, min_p)
+    if min_p > 0 || p_kind(p) != TK_ELSE || p_kind2(p) != TK_LBRACE { return value }
+    let ln = p_line(p)
+    p_adv(p)
+    let sm = s1_intern(p.ast.pool, f"__try_{value}")
+    let keep = s1_nd_new(p.ast, ND1_LET, ln)
+    nd_set_sym(p.ast, keep, sm)
+    nd_set_a(p.ast, keep, value)
+    let step = s1_nd_new(p.ast, ND1_IF, ln)
+    nd_set_a(p.ast, step, s1_nd_new(p.ast, ND1_BOOL, ln))
+    nd_set_b(p.ast, step, p_block(p))
+    nd_set_c(p.ast, step, s1_nd_new(p.ast, ND1_INT, ln))
+    let last = s1_nd_new(p.ast, ND1_EXPR_STMT, ln)
+    nd_set_a(p.ast, last, step)
+    let out = s1_nd_new(p.ast, ND1_BLOCK, ln)
+    let stmts: Vec<i64> = []
+    stmts.push(keep)
+    stmts.push(last)
+    nd_set_kids(p.ast, out, stmts)
+    nd_set_flags(p.ast, out, CALL1_FLAG_TRY)
+    return out
+}
+
+fn p_binary(p: S1Parser, min_p: i64) -> i64 {
+    mut lhs = p_postfix(p)
+    loop {
+        let op = p_kind(p)
+        let pr = s1_prec(op)
+        if pr < min_p { break }
+        let ln = p_line(p)
+        p_adv(p)
+        if op == TK_IS_A || op == TK_IS_NOT_A {
+            let of = nd_kind(p.ast, lhs)
+            if of != ND1_IDENT && of != ND1_FIELD_GET { s1_err(p.ast, ln, "is_a_value", "`is_a` asks for the type of a variable or a field: give the value a name first") }
+            let nd = s1_nd_new(p.ast, ND1_IS_A, ln)
+            nd_set_a(p.ast, nd, lhs)
+            nd_set_sym2(p.ast, nd, p_one_type(p))
+            nd_set_flags(p.ast, nd, if op == TK_IS_NOT_A { 1 } else { 0 })
+            lhs = nd
+            continue
+        }
+        let rhs = p_expr(p, pr + 1)
+        if op == TK_PIPE_GT {
+            if nd_kind(p.ast, rhs) == ND1_IDENT {
+                let c = s1_nd_new(p.ast, ND1_CALL, ln)
+                nd_set_a(p.ast, c, rhs)
+                nd_set_sym(p.ast, c, nd_sym(p.ast, rhs))
+                let av = vec_new()
+                vec_push(av, lhs)
+                nd_set_kids(p.ast, c, av)
+                lhs = c
+            } else if nd_kind(p.ast, rhs) == ND1_CALL {
+                let av = vec_new()
+                vec_push(av, lhs)
+                let old_n = nd_klen(p.ast, rhs)
+                mut i = 0
+                while i < old_n {
+                    vec_push(av, nd_kid(p.ast, rhs, i))
+                    i += 1
+                }
+                nd_set_kids(p.ast, rhs, av)
+                lhs = rhs
+            } else if nd_kind(p.ast, rhs) == ND1_LAMBDA && nd_klen(p.ast, rhs) == 1 {
+                let pnd = nd_kid(p.ast, rhs, 0)
+                let letnd = s1_nd_new(p.ast, ND1_LET, ln)
+                nd_set_sym(p.ast, letnd, nd_sym(p.ast, pnd))
+                nd_set_a(p.ast, letnd, lhs)
+                let blk = s1_nd_new(p.ast, ND1_BLOCK, ln)
+                let stmts = vec_new()
+                vec_push(stmts, letnd)
+                vec_push(stmts, nd_a(p.ast, rhs))
+                nd_set_kids(p.ast, blk, stmts)
+                lhs = blk
+            } else {
+                let c = s1_nd_new(p.ast, ND1_CALL, ln)
+                nd_set_a(p.ast, c, rhs)
+                let av = vec_new()
+                vec_push(av, lhs)
+                nd_set_kids(p.ast, c, av)
+                lhs = c
+            }
+            continue
+        }
+        let nd = s1_nd_new(p.ast, ND1_BINOP, ln)
+        nd_set_op(p.ast, nd, op)
+        nd_set_a(p.ast, nd, lhs)
+        nd_set_b(p.ast, nd, rhs)
+        lhs = nd
+    }
+    return lhs
+}
+
+// Is the parser inside of brackets that were opened after `if`, `match`, or `with`?
+fn p_in_brackets(p: S1Parser) -> bool {
+    mut depth = 0
+    for i in p.no_struct_lit - 1..p.cur {
+        let k = vec_get(p.toks.kind, i)
+        if k == TK_LPAREN || k == TK_LBRACKET || k == TK_LBRACE { depth += 1 }
+        if k == TK_RPAREN || k == TK_RBRACKET || k == TK_RBRACE { depth -= 1 }
+    }
+    return depth > 0
+}
+
+fn p_is_with(p: S1Parser) -> bool {
+    if p_kind(p) != TK_IDENT { return false }
+    if s1_sym_str(p.ast.pool, p_sym(p)) != "with" { return false }
+    let ln = p_line(p)
+    if p.cur + 1 >= p.toks.count || vec_get(p.toks.line, p.cur + 1) != ln { return false }
+    let k2 = p_kind2(p)
+    if k2 == TK_LBRACE { return true }
+    let at = if p_kind3(p) == TK_DOT { p.cur + 4 } else { p.cur + 2 } // `with Clock = ...` or `with m.Clock = ...`
+    return k2 == TK_IDENT && at < p.toks.count && vec_get(p.toks.line, at) == ln && vec_get(p.toks.kind, at) == TK_ASSIGN
+}
+
+fn p_is_with_resource(p: S1Parser) -> bool {
+    if p_kind(p) != TK_IDENT { return false }
+    if s1_sym_str(p.ast.pool, p_sym(p)) != "with" { return false }
+    let ln = p_line(p)
+    if p_kind2(p) == TK_IDENT && vec_get(p.toks.line, p.cur + 1) == ln { return true } // no other statement has a name after a name
+    mut depth = 0
+    mut j = p.cur + 1
+    while j < p.toks.count && vec_get(p.toks.line, j) == ln {
+        let tk = vec_get(p.toks.kind, j)
+        if tk == TK_LPAREN || tk == TK_LBRACKET { depth += 1; j += 1; continue }
+        if tk == TK_RPAREN || tk == TK_RBRACKET { if depth > 0 { depth -= 1 }; j += 1; continue }
+        if depth == 0 && tk == TK_LBRACE { return false }
+        if depth == 0 && tk == TK_AS &&
+        j + 1 < p.toks.count && vec_get(p.toks.line, j + 1) == ln &&
+        vec_get(p.toks.kind, j + 1) == TK_IDENT {
+            return true
+        }
+        j += 1
+    }
+    return false
+}
+
+fn p_single_provide_bind(p: S1Parser, binds: ptr) -> i64 {
+    let srv = p_dotted(p, p_ident(p))
+    mut imp = srv
+    if p_match(p, TK_ASSIGN) { imp = p_dotted(p, p_ident(p)) }
+    let bnd = s1_nd_new(p.ast, ND1_FIELD, p_line(p))
+    nd_set_sym(p.ast, bnd, srv)
+    nd_set_sym2(p.ast, bnd, imp)
+    vec_push(binds, bnd)
+    return 0
+}
+
+fn p_provide_binds(p: S1Parser, binds: ptr) -> i64 {
+    if p_match(p, TK_LBRACE) {
+        while p_kind(p) != TK_RBRACE && p_kind(p) != TK_EOF {
+            p_single_provide_bind(p, binds)
+            p_match(p, TK_COMMA)
+        }
+        p_expect(p, TK_RBRACE, "}")
+        return 0
+    }
+    loop {
+        p_single_provide_bind(p, binds)
+        if !p_match(p, TK_COMMA) { break }
+    }
+    return 0
+}
+
+fn p_match_provide_or_with(p: S1Parser) -> bool {
+    if p_match(p, TK_PROVIDE) { return true }
+    if p_is_with(p) { p_adv(p); return true }
+    return false
+}
+
+fn p_is_lvalue(a: S1Ast, nd: i64) -> bool {
+    if nd == 0 { return false }
+    let k = nd_kind(a, nd)
+    if k == ND1_IDENT { return true }
+    if k == ND1_FIELD_GET || k == ND1_INDEX { return p_is_lvalue(a, nd_a(a, nd)) }
+    return false
+}
+
+fn p_clone_lvalue(a: S1Ast, nd: i64, ln: i64) -> i64 {
+    let k = nd_kind(a, nd)
+    let cp = s1_nd_new(a, k, ln)
+    nd_set_sym(a, cp, nd_sym(a, nd))
+    nd_set_sym2(a, cp, nd_sym2(a, nd))
+    nd_set_ival(a, cp, nd_ival(a, nd))
+    nd_set_op(a, cp, nd_op(a, nd))
+    if k == ND1_FIELD_GET {
+        nd_set_a(a, cp, p_clone_lvalue(a, nd_a(a, nd), ln))
+    } else if k == ND1_INDEX {
+        nd_set_a(a, cp, p_clone_lvalue(a, nd_a(a, nd), ln))
+        nd_set_b(a, cp, p_clone_lvalue(a, nd_b(a, nd), ln))
+    }
+    return cp
+}
+
+fn p_stmt(p: S1Parser) -> i64 {
+    let ln = p_line(p)
+    let k = p_kind(p)
+    if k == TK_FN { return p_fn_decl(p, 0) }
+    if k == TK_LET || k == TK_MUT {
+        mut fl = if k == TK_MUT { 1 } else { 0 }
+        p_adv(p)
+        if k == TK_LET && p_match(p, TK_MUT) {
+            s1_err(p.ast, ln, "let_mut", "write 'mut x = ...' instead of 'let mut x = ...'")
+            fl = 1
+        }
+        if p_match(p, TK_LPAREN) {
+            let bnds = Vec.with_cap(4)
+            while p_kind(p) != TK_RPAREN && p_kind(p) != TK_EOF {
+                mut bf = fl
+                if p_match(p, TK_MUT) { bf = bf | 1 }
+                let bn = p_ident(p)
+                let bp = s1_nd_new(p.ast, ND1_PARAM, ln)
+                nd_set_sym(p.ast, bp, bn)
+                nd_set_flags(p.ast, bp, bf)
+                bnds.push(bp)
+                if !p_match(p, TK_COMMA) { break }
+            }
+            p_expect(p, TK_RPAREN, ")")
+            p_expect(p, TK_ASSIGN, "=")
+            let rhs = p_expr(p, 0)
+            let nd = s1_nd_new(p.ast, ND1_LET_TUPLE, ln)
+            nd_set_a(p.ast, nd, rhs)
+            nd_set_kids(p.ast, nd, bnds)
+            return nd
+        }
+        if p_match(p, TK_OWN) { fl = fl | 2 }
+        if p_match(p, TK_GHOST) { fl = fl | 4 }
+        let nm = p_ident(p)
+        mut ty = 0
+        if p_match(p, TK_COLON) { ty = p_type(p) }
+        p_expect(p, TK_ASSIGN, "=")
+        let init = p_expr(p, 0)
+        let nd = s1_nd_new(p.ast, ND1_LET, ln)
+        nd_set_sym(p.ast, nd, nm)
+        nd_set_sym2(p.ast, nd, ty)
+        nd_set_flags(p.ast, nd, fl)
+        nd_set_a(p.ast, nd, init)
+        return nd
+    }
+    if k == TK_WHILE {
+        p_adv(p)
+        let prev_nsl = p.no_struct_lit
+        p.no_struct_lit = p.cur + 1
+        let c = p_expr(p, 0)
+        p.no_struct_lit = prev_nsl
+        let b = p_block(p)
+        let nd = s1_nd_new(p.ast, ND1_WHILE, ln)
+        nd_set_a(p.ast, nd, c)
+        nd_set_b(p.ast, nd, b)
+        return nd
+    }
+    if k == TK_FOR || (k == TK_IDENT && s1_sym_str(p.ast.pool, p_sym(p)) == "simd" && p_kind2(p) == TK_FOR) {
+        mut ffl = 0
+        if k == TK_IDENT { ffl = 1; p_adv(p) }
+        p_adv(p)
+        let v = p_ident(p)
+        p_expect(p, TK_IN, "in")
+        mut st = p_expr(p, 0)
+        mut en = 0
+        mut fop = 1
+        if p_match(p, TK_DOTDOT) {
+            en = p_expr(p, 0)
+            fop = 0
+        } else if nd_kind(p.ast, st) == ND1_RANGE { // `for i in (lo..hi)`
+            en = nd_b(p.ast, st)
+            st = nd_a(p.ast, st)
+            fop = 0
+        }
+        let b = p_block(p)
+        let nd = s1_nd_new(p.ast, ND1_FOR, ln)
+        nd_set_sym(p.ast, nd, v)
+        nd_set_op(p.ast, nd, fop)
+        nd_set_flags(p.ast, nd, ffl)
+        nd_set_a(p.ast, nd, st)
+        nd_set_b(p.ast, nd, en)
+        nd_set_c(p.ast, nd, b)
+        return nd
+    }
+    if k == TK_LOOP {
+        p_adv(p)
+        let nd = s1_nd_new(p.ast, ND1_LOOP, ln)
+        nd_set_a(p.ast, nd, p_block(p))
+        return nd
+    }
+    if k == TK_BREAK { p_adv(p); return s1_nd_new(p.ast, ND1_BREAK, ln) }
+    if k == TK_CONTINUE { p_adv(p); return s1_nd_new(p.ast, ND1_CONTINUE, ln) }
+    if k == TK_RETURN {
+        p_adv(p)
+        let nd = s1_nd_new(p.ast, ND1_RETURN, ln)
+        if p_kind(p) != TK_RBRACE && p_kind(p) != TK_SEMI && p_kind(p) != TK_EOF {
+            nd_set_a(p.ast, nd, p_expr(p, 0))
+        }
+        return nd
+    }
+    if k == TK_DEFER {
+        p_adv(p)
+        s1_err(p.ast, ln, "no_defer", "`defer` does not exist: a type with `fn close(self)` closes itself in `with open(path) as f { .. }`")
+        return if p_kind(p) == TK_LBRACE { p_block(p) } else { p_expr(p, 0) }
+    }
+    if k == TK_REGION {
+        p_adv(p)
+        let rn = if p_kind(p) == TK_IDENT { p_ident(p) } else { 0 }
+        let nd = s1_nd_new(p.ast, ND1_REGION, ln)
+        nd_set_sym(p.ast, nd, rn)
+        nd_set_a(p.ast, nd, p_block(p))
+        return nd
+    }
+    if k == TK_PROVIDE || p_is_with(p) {
+        p_adv(p)
+        let binds = vec_new()
+        p_provide_binds(p, binds)
+        let nd = s1_nd_new(p.ast, ND1_PROVIDE, ln)
+        nd_set_a(p.ast, nd, p_block(p))
+        nd_set_kids(p.ast, nd, binds)
+        return nd
+    }
+    if p_is_with_resource(p) {
+        p_adv(p)
+        let stmts = vec_new()
+        let close_sym = s1_intern(p.ast.pool, "close")
+        loop {
+            // The value to close has a name of its own, so that an inner `with .. as f` does not hide it
+            let let_nd = s1_nd_new(p.ast, ND1_LET, ln)
+            let vname = s1_intern(p.ast.pool, f"__with_{let_nd}")
+            let prev_nsl = p.no_struct_lit
+            p.no_struct_lit = p.cur + 1
+            let init = p_expr(p, 0)
+            p.no_struct_lit = prev_nsl
+            nd_set_sym(p.ast, let_nd, vname)
+            nd_set_a(p.ast, let_nd, init)
+            let recv_nd = s1_nd_new(p.ast, ND1_IDENT, ln)
+            nd_set_sym(p.ast, recv_nd, vname)
+            let call_nd = s1_nd_new(p.ast, ND1_CALL, ln)
+            nd_set_op(p.ast, call_nd, 1)
+            nd_set_sym(p.ast, call_nd, close_sym)
+            nd_set_a(p.ast, call_nd, recv_nd)
+            let cargs = vec_new()
+            vec_push(cargs, recv_nd)
+            nd_set_kids(p.ast, call_nd, cargs)
+            let def_nd = s1_nd_new(p.ast, ND1_DEFER, ln)
+            nd_set_op(p.ast, def_nd, 1)
+            nd_set_a(p.ast, def_nd, call_nd)
+            vec_push(stmts, let_nd)
+            vec_push(stmts, def_nd)
+            if p_match(p, TK_AS) {
+                let as_nd = s1_nd_new(p.ast, ND1_LET, ln)
+                nd_set_sym(p.ast, as_nd, p_ident(p))
+                let value = s1_nd_new(p.ast, ND1_IDENT, ln)
+                nd_set_sym(p.ast, value, vname)
+                nd_set_a(p.ast, as_nd, value)
+                vec_push(stmts, as_nd)
+            }
+            if !p_match(p, TK_COMMA) { break }
+        }
+        vec_push(stmts, p_block(p))
+        let blk = s1_nd_new(p.ast, ND1_BLOCK, ln)
+        nd_set_kids(p.ast, blk, stmts)
+        return blk
+    }
+    let e = p_expr(p, 0)
+    if p_kind(p) == TK_COMMA || p_kind(p) == TK_SWAP {
+        let lhs = Vec.with_cap(4)
+        let rhs = Vec.with_cap(4)
+        lhs.push(e)
+        while p_match(p, TK_COMMA) {
+            let nx = p_expr(p, 0)
+            if lhs.len() < 16 { lhs.push(nx) }
+        }
+        let is_swap = p_match(p, TK_SWAP)
+        if !is_swap { p_expect(p, TK_ASSIGN, "'=' in parallel assignment") }
+        rhs.push(p_expr(p, 0))
+        while p_match(p, TK_COMMA) {
+            let nx = p_expr(p, 0)
+            if rhs.len() < 16 { rhs.push(nx) }
+        }
+        if lhs.len() != rhs.len() {
+            if is_swap {
+                s1_err(p.ast, ln, "swap_arity", "swap '<->' requires the same number of left and right operands")
+            } else {
+                s1_err(p.ast, ln, "multi_assign_arity", "parallel assignment requires the same number of left and right operands")
+            }
+            return s1_nd_new(p.ast, ND1_NONE, ln)
+        }
+        for i in 0..lhs.len() {
+            if !p_is_lvalue(p.ast, lhs[i]) || (is_swap && !p_is_lvalue(p.ast, rhs[i])) {
+                if is_swap {
+                    s1_err(p.ast, ln, "invalid_swap", "swap '<->' operands must be assignable lvalues (variable, field, or index)")
+                } else {
+                    s1_err(p.ast, ln, "invalid_multi_assign", "parallel assignment targets must be assignable lvalues (variable, field, or index)")
+                }
+                return s1_nd_new(p.ast, ND1_NONE, ln)
+            }
+        }
+        let stmts = Vec.with_cap(lhs.len() * 4)
+        if is_swap {
+            let lsyms = Vec.with_cap(lhs.len())
+            let rsyms = Vec.with_cap(lhs.len())
+            for i in 0..lhs.len() {
+                if nd_kind(p.ast, lhs[i]) == ND1_INDEX {
+                    let ik = nd_kind(p.ast, nd_b(p.ast, lhs[i]))
+                    if ik != ND1_IDENT && ik != ND1_INT {
+                        let isym = s1_intern(p.ast.pool, f"__swp_li{i}")
+                        let li = s1_nd_new(p.ast, ND1_LET, ln)
+                        nd_set_sym(p.ast, li, isym)
+                        nd_set_a(p.ast, li, nd_b(p.ast, lhs[i]))
+                        stmts.push(li)
+                        let id = s1_nd_new(p.ast, ND1_IDENT, ln)
+                        nd_set_sym(p.ast, id, isym)
+                        nd_set_b(p.ast, lhs[i], id)
+                    }
+                }
+                if nd_kind(p.ast, rhs[i]) == ND1_INDEX {
+                    let ik = nd_kind(p.ast, nd_b(p.ast, rhs[i]))
+                    if ik != ND1_IDENT && ik != ND1_INT {
+                        let isym = s1_intern(p.ast.pool, f"__swp_ri{i}")
+                        let li = s1_nd_new(p.ast, ND1_LET, ln)
+                        nd_set_sym(p.ast, li, isym)
+                        nd_set_a(p.ast, li, nd_b(p.ast, rhs[i]))
+                        stmts.push(li)
+                        let id = s1_nd_new(p.ast, ND1_IDENT, ln)
+                        nd_set_sym(p.ast, id, isym)
+                        nd_set_b(p.ast, rhs[i], id)
+                    }
+                }
+            }
+            for i in 0..lhs.len() {
+                let ls = s1_intern(p.ast.pool, f"__swp_l{i}")
+                let rs = s1_intern(p.ast.pool, f"__swp_r{i}")
+                lsyms.push(ls)
+                rsyms.push(rs)
+                let ll = s1_nd_new(p.ast, ND1_LET, ln)
+                nd_set_sym(p.ast, ll, ls)
+                nd_set_a(p.ast, ll, p_clone_lvalue(p.ast, lhs[i], ln))
+                stmts.push(ll)
+                let lr = s1_nd_new(p.ast, ND1_LET, ln)
+                nd_set_sym(p.ast, lr, rs)
+                nd_set_a(p.ast, lr, p_clone_lvalue(p.ast, rhs[i], ln))
+                stmts.push(lr)
+            }
+            for i in 0..lhs.len() {
+                let rid = s1_nd_new(p.ast, ND1_IDENT, ln)
+                nd_set_sym(p.ast, rid, rsyms[i])
+                let as1 = s1_nd_new(p.ast, ND1_ASSIGN, ln)
+                nd_set_op(p.ast, as1, TK_ASSIGN)
+                nd_set_a(p.ast, as1, p_clone_lvalue(p.ast, lhs[i], ln))
+                nd_set_b(p.ast, as1, rid)
+                stmts.push(as1)
+                let lid = s1_nd_new(p.ast, ND1_IDENT, ln)
+                nd_set_sym(p.ast, lid, lsyms[i])
+                let as2 = s1_nd_new(p.ast, ND1_ASSIGN, ln)
+                nd_set_op(p.ast, as2, TK_ASSIGN)
+                nd_set_a(p.ast, as2, p_clone_lvalue(p.ast, rhs[i], ln))
+                nd_set_b(p.ast, as2, lid)
+                stmts.push(as2)
+            }
+        } else {
+            let tsyms = Vec.with_cap(lhs.len())
+            for i in 0..lhs.len() {
+                let ts = s1_intern(p.ast.pool, f"__ma_t{i}")
+                tsyms.push(ts)
+                let lt = s1_nd_new(p.ast, ND1_LET, ln)
+                nd_set_sym(p.ast, lt, ts)
+                nd_set_a(p.ast, lt, rhs[i])
+                stmts.push(lt)
+            }
+            for i in 0..lhs.len() {
+                let tid = s1_nd_new(p.ast, ND1_IDENT, ln)
+                nd_set_sym(p.ast, tid, tsyms[i])
+                let as_nd = s1_nd_new(p.ast, ND1_ASSIGN, ln)
+                nd_set_op(p.ast, as_nd, TK_ASSIGN)
+                nd_set_a(p.ast, as_nd, lhs[i])
+                nd_set_b(p.ast, as_nd, tid)
+                stmts.push(as_nd)
+            }
+        }
+        let blk = s1_nd_new(p.ast, ND1_BLOCK, ln)
+        nd_set_kids(p.ast, blk, stmts)
+        return blk
+    }
+    if p_kind(p) == TK_ASSIGN || p_kind(p) == TK_PLUS_EQ || p_kind(p) == TK_MINUS_EQ {
+        let aop = p_kind(p)
+        p_adv(p)
+        let rhs = p_expr(p, 0)
+        let nd = s1_nd_new(p.ast, ND1_ASSIGN, ln)
+        nd_set_op(p.ast, nd, aop)
+        nd_set_a(p.ast, nd, e)
+        nd_set_b(p.ast, nd, rhs)
+        return nd
+    }
+    let nd = s1_nd_new(p.ast, ND1_EXPR_STMT, ln)
+    nd_set_a(p.ast, nd, e)
+    return nd
+}
+
+fn p_block(p: S1Parser) -> i64 {
+    let ln = p_line(p)
+    p_expect(p, TK_LBRACE, "{")
+    let stmts = vec_new()
+    while p_kind(p) != TK_RBRACE && p_kind(p) != TK_EOF {
+        p_skip_semi(p)
+        if p_kind(p) == TK_RBRACE || p_kind(p) == TK_EOF { break }
+        vec_push(stmts, p_stmt(p))
+        p_skip_semi(p)
+    }
+    p_expect(p, TK_RBRACE, "}")
+    let nd = s1_nd_new(p.ast, ND1_BLOCK, ln)
+    nd_set_kids(p.ast, nd, stmts)
+    return nd
+}
+
+// Parses `<T: Show, U>`, if it is there, and returns the names, such as `T,U`, or 0. `bounds` gets pairs of a type
+// parameter and its proto.
+fn p_type_params(p: S1Parser, bounds: Vec<i64>) -> i64 {
+    if !p_match(p, TK_LT) { return 0 }
+    let names = Vec<u8>.with_cap(64)
+    while p_kind(p) != TK_GT && p_kind(p) != TK_EOF {
+        let tp = p_ident(p)
+        if names.len() > 0 { names.push(',') }
+        names.append(s1_sym_str(p.ast.pool, tp))
+        if p_match(p, TK_COLON) {
+            bounds.push(tp)
+            bounds.push(p_type(p))
+            while p_match(p, TK_PLUS) { bounds.push(tp); bounds.push(p_type(p)) } // `T: Show + Size`
+        }
+        if !p_match(p, TK_COMMA) { break }
+    }
+    p_expect(p, TK_GT, ">")
+    return if names.len() > 0 { s1_intern(p.ast.pool, names.to_str()) } else { 0 }
+}
+
+fn s1_set_type_params(a: S1Ast, nd: i64, names: i64, bounds: Vec<i64>) {
+    if names == 0 { return }
+    for i in 0..bounds.len() / 2 { a.mods.bounds.push(S1Bound { fnd: nd, param: bounds[2 * i], proto_sym: bounds[2 * i + 1] }) }
+    a.mods.type_params.push(nd)
+    a.mods.type_params.push(names)
+}
+
+fn p_fn_decl(p: S1Parser, flags: i64) -> i64 {
+    let ln = p_line(p)
+    p_expect(p, TK_FN, "fn")
+    mut nm = p_ident(p)
+    mut recv = 0
+    mut fl_out = flags
+    if p_match(p, TK_DOT) {
+        recv = nm
+        nm = p_ident(p)
+        fl_out = fl_out | 16
+    }
+    let bounds: Vec<i64> = []
+    let tparams_sym = p_type_params(p, bounds)
+    if tparams_sym != 0 { fl_out = fl_out | FN1_FLAG_GENERIC }
+    p_expect(p, TK_LPAREN, "(")
+    let params = vec_new()
+    while p_kind(p) != TK_RPAREN && p_kind(p) != TK_EOF {
+        let pln = p_line(p)
+        mut pf = 0
+        if p_match(p, TK_MUT) { pf = pf | 1 }
+        if p_match(p, TK_OWN) { pf = pf | 2 }
+        if p_match(p, TK_GHOST) { pf = pf | 4 }
+        let pnm = p_ident(p)
+        mut pty = 0
+        if p_match(p, TK_COLON) { pty = p_type(p) }
+        let pn = s1_nd_new(p.ast, ND1_PARAM, pln)
+        nd_set_sym(p.ast, pn, pnm)
+        nd_set_sym2(p.ast, pn, pty)
+        nd_set_flags(p.ast, pn, pf)
+        vec_push(params, pn)
+        if !p_match(p, TK_COMMA) { break }
+    }
+    p_expect(p, TK_RPAREN, ")")
+    mut rty = 0
+    if p_match(p, TK_ARROW) { rty = p_type(p) }
+    let needs_list = vec_new()
+    mut saw_needs = 0
+    mut req_e = 0
+    mut ens_e = 0
+    loop {
+        if p_match(p, TK_NEEDS) {
+            saw_needs = 1
+            p_expect(p, TK_LBRACE, "{")
+            while p_kind(p) == TK_IDENT {
+                let sln = p_line(p)
+                let ssm = p_dotted(p, p_ident(p))
+                let sn = s1_nd_new(p.ast, ND1_IDENT, sln)
+                nd_set_sym(p.ast, sn, ssm)
+                vec_push(needs_list, sn)
+                if !p_match(p, TK_COMMA) { break }
+            }
+            p_expect(p, TK_RBRACE, "}")
+        } else if p_match(p, TK_REQUIRES) {
+            req_e = p_expr(p, 0)
+        } else if p_match(p, TK_ENSURES) {
+            ens_e = p_expr(p, 0)
+        } else {
+            break
+        }
+    }
+    mut needs_nd = 0
+    if vec_len(needs_list) > 0 {
+        if (fl_out & 512) != 0 {
+            s1_err(p.ast, ln, "pure_with_needs", "@pure function cannot declare non-empty needs")
+        }
+        if vec_len(needs_list) > 32 {
+            s1_err(p.ast, ln, "too_many_needs", "function exceeds 32 declared service needs")
+        }
+        needs_nd = s1_nd_new(p.ast, ND1_NEEDS, ln)
+        nd_set_sym(p.ast, needs_nd, nd_sym(p.ast, vec_get(needs_list, 0)))
+        nd_set_kids(p.ast, needs_nd, needs_list)
+    } else if saw_needs != 0 {
+        fl_out = fl_out | 512
+    }
+    mut contract_nd = 0
+    if req_e != 0 || ens_e != 0 {
+        contract_nd = s1_nd_new(p.ast, ND1_CONTRACT, ln)
+        nd_set_a(p.ast, contract_nd, req_e)
+        nd_set_b(p.ast, contract_nd, ens_e)
+    }
+    mut body = 0
+    if p_kind(p) == TK_LBRACE { body = p_block(p) }
+    else if p_match(p, TK_ASSIGN) {
+        let expr = p_expr(p, 0)
+        let ret = s1_nd_new(p.ast, ND1_RETURN, ln)
+        nd_set_a(p.ast, ret, expr)
+        let rk = Vec.with_cap(1)
+        rk.push(ret)
+        body = s1_nd_new(p.ast, ND1_BLOCK, ln)
+        nd_set_kids(p.ast, body, rk)
+    } else { p_match(p, TK_SEMI) }
+    let nd = s1_nd_new(p.ast, ND1_FN, ln)
+    nd_set_sym(p.ast, nd, nm)
+    nd_set_sym2(p.ast, nd, if rty != 0 { rty } else { recv })
+    nd_set_flags(p.ast, nd, fl_out)
+    nd_set_ival(p.ast, nd, needs_nd)
+    nd_set_a(p.ast, nd, body)
+    nd_set_b(p.ast, nd, contract_nd)
+    nd_set_c(p.ast, nd, if tparams_sym != 0 { tparams_sym } else { recv })
+    s1_set_type_params(p.ast, nd, tparams_sym, bounds)
+    nd_set_kids(p.ast, nd, params)
+    return nd
+}
+
+fn p_is_const(p: S1Parser) -> bool = p_kind(p) == TK_IDENT && s1_sym_str(p.ast.pool, p_sym(p)) == "const"
+
+// `const name: type = value`
+fn p_const(p: S1Parser, fl: i64) -> i64 {
+    let ln = p_line(p)
+    p_adv(p)
+    let nm = p_ident(p)
+    let ty = if p_match(p, TK_COLON) { p_type(p) } else { 0 }
+    p_expect(p, TK_ASSIGN, "=")
+    let ex = p_expr(p, 0)
+    let nd = s1_nd_new(p.ast, ND1_CONST, ln)
+    nd_set_sym(p.ast, nd, nm)
+    nd_set_sym2(p.ast, nd, ty)
+    nd_set_a(p.ast, nd, ex)
+    nd_set_flags(p.ast, nd, fl)
+    return nd
+}
+
+fn p_fn_modifiers(p: S1Parser) -> i64 {
+    mut fl = 0
+    loop {
+        if p_match(p, TK_PUB) {
+            fl = fl | 4
+        } else if p_match(p, TK_AT) {
+            if p_match(p, TK_CHECKFREE) {
+                fl = fl | 2
+            } else {
+                let an = s1_sym_str(p.ast.pool, p_ident(p))
+                if an == "checkfree" { fl = fl | 2 }
+                else if an == "gpu" { fl = fl | FN1_FLAG_GPU }
+                else if an == "abortfree" { fl = fl | 256 }
+                else if an == "pure" { fl = fl | 512 }
+                else if an == "safe" { fl = fl | 4096 }
+                else if an == "opaque" { fl = fl | FN1_FLAG_OPAQUE }
+                else if an == "simd" { fl = fl | FN1_FLAG_SIMD }
+                else { s1_err(p.ast, p_line(p), "unknown_attr", f"unknown attribute '@{an}'") }
+            }
+        } else if p_match(p, TK_COMPTIME) {
+            fl = fl | 128
+        } else if p_match(p, TK_TOTAL) {
+            fl = fl | 1
+        } else if p_match(p, TK_CHECKFREE) {
+            fl = fl | 2
+        } else if p_kind(p) == TK_IDENT && s1_sym_str(p.ast.pool, p_sym(p)) == "trusted" &&
+        (p_kind2(p) == TK_FN || p_kind2(p) == TK_TOTAL ||
+        p_kind2(p) == TK_CHECKFREE || p_kind2(p) == TK_COMPTIME ||
+        p_kind2(p) == TK_AT || p_kind2(p) == TK_PUB) {
+            p_adv(p)
+            fl = fl | 2048
+        } else {
+            break
+        }
+    }
+    return fl
+}
+
+fn p_wrap_provide(p: S1Parser, body: i64, binds: ptr, ln: i64) -> i64 {
+    if vec_len(binds) == 0 { return body }
+    let pnd = s1_nd_new(p.ast, ND1_PROVIDE, ln)
+    nd_set_a(p.ast, pnd, body)
+    nd_set_kids(p.ast, pnd, binds)
+    let blk = s1_nd_new(p.ast, ND1_BLOCK, ln)
+    let st = vec_new()
+    vec_push(st, pnd)
+    nd_set_kids(p.ast, blk, st)
+    return blk
+}
+
+fn p_param_list_nd(p: S1Parser, ln: i64) -> i64 {
+    p_expect(p, TK_LPAREN, "(")
+    let params = vec_new()
+    while p_kind(p) != TK_RPAREN && p_kind(p) != TK_EOF {
+        let pln = p_line(p)
+        let pnm = p_ident(p)
+        mut pty = 0
+        if p_match(p, TK_COLON) { pty = p_type(p) }
+        let pnd = s1_nd_new(p.ast, ND1_PARAM, pln)
+        nd_set_sym(p.ast, pnd, pnm)
+        nd_set_sym2(p.ast, pnd, pty)
+        vec_push(params, pnd)
+        if !p_match(p, TK_COMMA) { break }
+    }
+    p_expect(p, TK_RPAREN, ")")
+    let pl = s1_nd_new(p.ast, ND1_BLOCK, ln)
+    nd_set_kids(p.ast, pl, params)
+    return pl
+}
+
+fn p_test_decl(p: S1Parser, ln: i64) -> i64 {
+    p_adv(p)
+    let tname = p_sym(p)
+    p_adv(p)
+    let binds = vec_new()
+    if p_match_provide_or_with(p) { p_provide_binds(p, binds) }
+    mut plist = 0
+    let rows = vec_new()
+    if p_match(p, TK_FOR) {
+        plist = p_param_list_nd(p, ln)
+        let pcnt = nd_klen(p.ast, plist)
+        p_expect(p, TK_IN, "in")
+        p_expect(p, TK_LBRACKET, "[")
+        while p_kind(p) != TK_RBRACKET && p_kind(p) != TK_EOF {
+            let rln = p_line(p)
+            let rargs = vec_new()
+            if pcnt != 1 && p_match(p, TK_LPAREN) {
+                while p_kind(p) != TK_RPAREN && p_kind(p) != TK_EOF {
+                    vec_push(rargs, p_expr(p, 0))
+                    if !p_match(p, TK_COMMA) { break }
+                }
+                p_expect(p, TK_RPAREN, ")")
+            } else {
+                vec_push(rargs, p_expr(p, 0))
+            }
+            let rnd = s1_nd_new(p.ast, ND1_BLOCK, rln)
+            nd_set_kids(p.ast, rnd, rargs)
+            vec_push(rows, rnd)
+            if !p_match(p, TK_COMMA) { break }
+        }
+        p_expect(p, TK_RBRACKET, "]")
+    }
+    if p_match_provide_or_with(p) { p_provide_binds(p, binds) }
+    let body = p_wrap_provide(p, p_block(p), binds, ln)
+    let nd = s1_nd_new(p.ast, ND1_TEST, ln)
+    nd_set_sym(p.ast, nd, tname)
+    nd_set_a(p.ast, nd, body)
+    nd_set_b(p.ast, nd, plist)
+    if vec_len(rows) > 0 { nd_set_kids(p.ast, nd, rows) }
+    return nd
+}
+
+fn p_fuzz_decl(p: S1Parser, ln: i64) -> i64 {
+    p_adv(p)
+    let fname = p_sym(p)
+    p_adv(p)
+    let binds = vec_new()
+    if p_match_provide_or_with(p) { p_provide_binds(p, binds) }
+    let plist = p_param_list_nd(p, ln)
+    if p_match_provide_or_with(p) { p_provide_binds(p, binds) }
+    let body = p_wrap_provide(p, p_block(p), binds, ln)
+    let nd = s1_nd_new(p.ast, ND1_FUZZ, ln)
+    nd_set_sym(p.ast, nd, fname)
+    nd_set_a(p.ast, nd, body)
+    nd_set_b(p.ast, nd, plist)
+    return nd
+}
+
+fn p_top(p: S1Parser) -> i64 {
+    let ln = p_line(p)
+    let fl = p_fn_modifiers(p)
+
+    let k = p_kind(p)
+    if k == TK_FN { return p_fn_decl(p, fl) }
+    if k == TK_IDENT && p_kind2(p) == TK_STR {
+        let kw = s1_sym_str(p.ast.pool, p_sym(p))
+        if kw == "test" { return p_test_decl(p, ln) }
+        if kw == "fuzz" { return p_fuzz_decl(p, ln) }
+    }
+    if k == TK_USE {
+        p_adv(p)
+        let nd = s1_nd_new(p.ast, ND1_USE, ln)
+        if p_kind(p) == TK_STR { nd_set_sym(p.ast, nd, p_sym(p)); p_adv(p) }
+        else { nd_set_sym(p.ast, nd, p_ident(p)) }
+        if p_match(p, TK_AS) {
+            nd_set_sym2(p.ast, nd, p_ident(p))
+            p.ast.mods.prefixed = 1
+            p.ast.mods.prefixes.push(nd_sym2(p.ast, nd))
+        }
+        return nd
+    }
+    if k == TK_DSL_BLOCK || (k == TK_IDENT && p_kind2(p) == TK_DOT && p_kind3(p) == TK_DSL_BLOCK) {
+        mut prefix = 0
+        if k == TK_IDENT { prefix = p_sym(p); p_adv(p); p_adv(p) }
+        let nd = p_dsl_block(p, prefix, ln)
+        nd_set_op(p.ast, nd, 0)
+        return nd
+    }
+    if k == TK_MOD { p_adv(p); p_ident(p); return s1_nd_new(p.ast, ND1_NONE, ln) }
+    if k == TK_STRUCT {
+        p_adv(p)
+        let nm = p_ident(p)
+        let flds = vec_new()
+        if p_kind(p) != TK_LBRACE { // `struct NotFound` has no fields
+            let nd = s1_nd_new(p.ast, ND1_STRUCT, ln)
+            nd_set_sym(p.ast, nd, nm)
+            nd_set_kids(p.ast, nd, flds)
+            return nd
+        }
+        p_expect(p, TK_LBRACE, "{")
+        if p_kind(p) == TK_RBRACE { s1_err(p.ast, ln, "empty_braces", f"a struct without fields has no braces: write `struct {s1_sym_str(p.ast.pool, nm)}`") }
+        while p_kind(p) != TK_RBRACE && p_kind(p) != TK_EOF {
+            p_match(p, TK_PUB)
+            let fln = p_line(p)
+            let fnm = p_ident(p)
+            p_expect(p, TK_COLON, ":")
+            let fty = p_type(p)
+            let fn_nd = s1_nd_new(p.ast, ND1_FIELD, fln)
+            nd_set_sym(p.ast, fn_nd, fnm)
+            nd_set_sym2(p.ast, fn_nd, fty)
+            if p_match(p, TK_ASSIGN) { nd_set_a(p.ast, fn_nd, p_expr(p, 0)) } // the value when a struct literal leaves the field out
+            vec_push(flds, fn_nd)
+            p_match(p, TK_COMMA)
+            p_skip_semi(p)
+        }
+        p_expect(p, TK_RBRACE, "}")
+        let nd = s1_nd_new(p.ast, ND1_STRUCT, ln)
+        nd_set_sym(p.ast, nd, nm)
+        nd_set_kids(p.ast, nd, flds)
+        return nd
+    }
+    if k == TK_IDENT && s1_sym_str(p.ast.pool, p_sym(p)) == "extern" {
+        p_adv(p)
+        mut lib_sym = 0
+        if p_kind(p) == TK_STR { lib_sym = p_sym(p); p_adv(p) }
+        else { s1_err(p.ast, ln, "parse_error", "expected shared library string after extern") }
+        p_expect(p, TK_LBRACE, "{")
+        let fns = vec_new()
+        while p_kind(p) != TK_RBRACE && p_kind(p) != TK_EOF {
+            mut efl = FN1_FLAG_EXTERN
+            if p_match(p, TK_PUB) { efl = efl | FN1_FLAG_PUB }
+            p_expect(p, TK_FN, "fn")
+            let fln = p_line(p)
+            let fnm = p_ident(p)
+            p_expect(p, TK_LPAREN, "(")
+            let ps = vec_new()
+            while p_kind(p) != TK_RPAREN && p_kind(p) != TK_EOF {
+                let pln = p_line(p)
+                let pnm = p_ident(p)
+                p_expect(p, TK_COLON, ":")
+                let pty = p_type(p)
+                let pn = s1_nd_new(p.ast, ND1_PARAM, pln)
+                nd_set_sym(p.ast, pn, pnm)
+                nd_set_sym2(p.ast, pn, pty)
+                vec_push(ps, pn)
+                if !p_match(p, TK_COMMA) { break }
+            }
+            p_expect(p, TK_RPAREN, ")")
+            mut rty = 0
+            if p_match(p, TK_ARROW) { rty = p_type(p) }
+            p_match(p, TK_SEMI)
+            let fnd = s1_nd_new(p.ast, ND1_FN, fln)
+            nd_set_sym(p.ast, fnd, fnm)
+            nd_set_sym2(p.ast, fnd, rty)
+            nd_set_flags(p.ast, fnd, efl)
+            nd_set_kids(p.ast, fnd, ps)
+            vec_push(fns, fnd)
+        }
+        p_expect(p, TK_RBRACE, "}")
+        let nd = s1_nd_new(p.ast, ND1_EXTERN, ln)
+        nd_set_sym(p.ast, nd, lib_sym)
+        nd_set_flags(p.ast, nd, fl)
+        nd_set_kids(p.ast, nd, fns)
+        return nd
+    }
+    if p_is_const(p) {
+        return p_const(p, fl)
+    }
+    if k == TK_ENUM || k == TK_INDUCTIVE {
+        let nk = if k == TK_INDUCTIVE { ND1_INDUCTIVE } else { ND1_ENUM }
+        p_adv(p)
+        let nm = p_ident(p)
+        mut idx_nd = 0
+        mut sort_sym = 0
+        if nk == ND1_INDUCTIVE && p_match(p, TK_LPAREN) {
+            let ips = vec_new()
+            while p_kind(p) != TK_RPAREN && p_kind(p) != TK_EOF {
+                let pn = s1_nd_new(p.ast, ND1_PARAM, p_line(p))
+                let pnm = p_ident(p)
+                p_expect(p, TK_COLON, ":")
+                let pty = p_type(p)
+                nd_set_sym(p.ast, pn, pnm)
+                nd_set_sym2(p.ast, pn, pty)
+                vec_push(ips, pn)
+                if !p_match(p, TK_COMMA) { break }
+            }
+            p_expect(p, TK_RPAREN, ")")
+            idx_nd = s1_nd_new(p.ast, ND1_BLOCK, ln)
+            nd_set_kids(p.ast, idx_nd, ips)
+        }
+        if nk == ND1_INDUCTIVE && p_match(p, TK_COLON) {
+            sort_sym = p_type(p)
+        }
+        p_expect(p, TK_LBRACE, "{")
+        let vars = vec_new()
+        while p_kind(p) != TK_RBRACE && p_kind(p) != TK_EOF {
+            let vln = p_line(p)
+            let vnm = p_ident(p)
+            let vps = vec_new()
+            if p_match(p, TK_LPAREN) {
+                while p_kind(p) != TK_RPAREN && p_kind(p) != TK_EOF {
+                    let pn = s1_nd_new(p.ast, ND1_PARAM, p_line(p))
+                    if p_kind(p) == TK_IDENT && p_kind2(p) == TK_COLON {
+                        nd_set_sym(p.ast, pn, p_ident(p))
+                        p_adv(p)
+                        let pk = p_kind(p)
+                        let is_fn_ty = pk == TK_IDENT && s1_sym_str(p.ast.pool, p_sym(p)) == "Fn" && p_kind2(p) == TK_LT
+                        if nk == ND1_INDUCTIVE && !is_fn_ty &&
+                        (pk == TK_EQ_KW || pk == TK_AND_KW || pk == TK_OR_KW || pk == TK_NOT_KW ||
+                        pk == TK_LPAREN || pk == TK_INT || pk == TK_MINUS ||
+                        (pk == TK_IDENT && !p_at_plain_type(p))) {
+                            nd_set_a(p.ast, pn, p_prop(p))
+                        } else {
+                            nd_set_sym2(p.ast, pn, p_type(p))
+                        }
+                    } else {
+                        nd_set_sym2(p.ast, pn, p_type(p))
+                    }
+                    vec_push(vps, pn)
+                    if !p_match(p, TK_COMMA) { break }
+                }
+                p_expect(p, TK_RPAREN, ")")
+            }
+            mut ret_idx = 0
+            if nk == ND1_INDUCTIVE && p_match(p, TK_COLON) {
+                ret_idx = p_prop(p)
+            }
+            let vn = s1_nd_new(p.ast, ND1_VARIANT, vln)
+            nd_set_sym(p.ast, vn, vnm)
+            nd_set_ival(p.ast, vn, vec_len(vars))
+            nd_set_a(p.ast, vn, ret_idx)
+            nd_set_kids(p.ast, vn, vps)
+            vec_push(vars, vn)
+            p_match(p, TK_COMMA)
+            p_skip_semi(p)
+        }
+        p_expect(p, TK_RBRACE, "}")
+        let nd = s1_nd_new(p.ast, nk, ln)
+        nd_set_sym(p.ast, nd, nm)
+        nd_set_sym2(p.ast, nd, sort_sym)
+        nd_set_a(p.ast, nd, idx_nd)
+        nd_set_kids(p.ast, nd, vars)
+        return nd
+    }
+    if k == TK_PROOF || k == TK_AXIOM {
+        let is_ax = if k == TK_AXIOM { 64 } else { 0 }
+        p_adv(p)
+        let nm = p_ident(p)
+        p_expect(p, TK_LPAREN, "(")
+        let params = vec_new()
+        while p_kind(p) != TK_RPAREN && p_kind(p) != TK_EOF {
+            let pln = p_line(p)
+            let pnm = p_ident(p)
+            p_expect(p, TK_COLON, ":")
+            mut pty = 0
+            mut pprop = 0
+            let pk = p_kind(p)
+            let is_fn_ty = pk == TK_IDENT && s1_sym_str(p.ast.pool, p_sym(p)) == "Fn" && p_kind2(p) == TK_LT
+            if !is_fn_ty && (pk == TK_EQ_KW || pk == TK_AND_KW || pk == TK_OR_KW || pk == TK_NOT_KW ||
+            pk == TK_LPAREN || pk == TK_INT || pk == TK_MINUS ||
+            (pk == TK_IDENT && !p_at_plain_type(p))) {
+                pprop = p_prop(p)
+            } else {
+                pty = p_type(p)
+            }
+            let pn = s1_nd_new(p.ast, ND1_PARAM, pln)
+            nd_set_sym(p.ast, pn, pnm)
+            nd_set_sym2(p.ast, pn, pty)
+            nd_set_a(p.ast, pn, pprop)
+            vec_push(params, pn)
+            if !p_match(p, TK_COMMA) { break }
+        }
+        p_expect(p, TK_RPAREN, ")")
+        p_expect(p, TK_COLON, ":")
+        let goal = p_prop(p)
+        mut body = 0
+        if is_ax == 0 {
+            if p_match(p, TK_ASSIGN) { body = p_expr(p, 0) }
+            else { body = p_block(p) }
+        }
+        let nd = s1_nd_new(p.ast, ND1_PROOF, ln)
+        nd_set_sym(p.ast, nd, nm)
+        nd_set_flags(p.ast, nd, is_ax)
+        nd_set_a(p.ast, nd, goal)
+        nd_set_b(p.ast, nd, body)
+        nd_set_kids(p.ast, nd, params)
+        return nd
+    }
+    if k == TK_IMPL {
+        p_adv(p)
+        let bounds: Vec<i64> = []
+        let tparams = p_type_params(p, bounds)
+        let first_ty = p_type(p)
+        mut tr = 0
+        mut ty = first_ty
+        if p_match(p, TK_FOR) {
+            tr = first_ty
+            ty = p_type(p)
+        }
+        if tr != 0 && tparams == 0 && p_kind(p) != TK_LBRACE {
+            let nd = s1_nd_new(p.ast, ND1_IMPL, ln)
+            nd_set_sym(p.ast, nd, tr)
+            nd_set_sym2(p.ast, nd, ty)
+            nd_set_op(p.ast, nd, IMPL1_NO_BODY)
+            return nd
+        }
+        p_expect(p, TK_LBRACE, "{")
+        let ms = vec_new()
+        while p_kind(p) != TK_RBRACE && p_kind(p) != TK_EOF {
+            let mfl = p_fn_modifiers(p) | FN1_FLAG_METHOD | (if tr != 0 { FN1_FLAG_PUB } else { 0 }) // whoever sees the type can use its `proto`s
+            if p_is_const(p) { // `const size = 3` in `impl Hut` is the constant `Hut__size`
+                if tparams != 0 { s1_err(p.ast, p_line(p), "generic_impl", "a generic `impl` cannot have constants") }
+                let c = p_const(p, mfl)
+                nd_set_sym(p.ast, c, s1_intern(p.ast.pool, f"{s1_sym_str(p.ast.pool, ty)}__{s1_sym_str(p.ast.pool, nd_sym(p.ast, c))}"))
+                p.type_consts.push(c)
+                p_skip_semi(p)
+                continue
+            }
+            let m = p_fn_decl(p, mfl)
+            if tparams != 0 {
+                nd_set_flags(p.ast, m, nd_flags(p.ast, m) | FN1_FLAG_GENERIC)
+                s1_set_type_params(p.ast, m, tparams, bounds)
+            }
+            if tparams != 0 { nd_set_c(p.ast, m, tparams) }
+            else if (nd_flags(p.ast, m) & FN1_FLAG_GENERIC) == 0 { nd_set_c(p.ast, m, ty) }
+            vec_push(ms, m)
+            p_skip_semi(p)
+        }
+        p_expect(p, TK_RBRACE, "}")
+        let nd = s1_nd_new(p.ast, ND1_IMPL, ln)
+        nd_set_sym(p.ast, nd, tr)
+        nd_set_sym2(p.ast, nd, ty)
+        if tparams != 0 {
+            let name = s1_sym_str(p.ast.pool, tparams)
+            if s1_sym_str(p.ast.pool, ty) != f"Vec<{name}>" { s1_err(p.ast, ln, "generic_impl", f"`impl<{name}>` can only be for `Vec<{name}>`") }
+            nd_set_flags(p.ast, nd, FN1_FLAG_GENERIC)
+            s1_set_type_params(p.ast, nd, tparams, bounds)
+        }
+        nd_set_kids(p.ast, nd, ms)
+        return nd
+    }
+    if k == TK_PROTO {
+        p_adv(p)
+        let nm = p_ident(p)
+        p_expect(p, TK_LBRACE, "{")
+        let ms = vec_new()
+        while p_kind(p) != TK_RBRACE && p_kind(p) != TK_EOF {
+            vec_push(ms, p_fn_decl(p, 0))
+            p_skip_semi(p)
+        }
+        p_expect(p, TK_RBRACE, "}")
+        let nd = s1_nd_new(p.ast, ND1_PROTO, ln)
+        nd_set_sym(p.ast, nd, nm)
+        nd_set_kids(p.ast, nd, ms)
+        return nd
+    }
+    if k == TK_FACT {
+        p_adv(p)
+        let rel = p_ident(p)
+        p_expect(p, TK_LPAREN, "(")
+        let a = p_expr(p, 0)
+        p_expect(p, TK_COMMA, ",")
+        let b = p_expr(p, 0)
+        p_expect(p, TK_RPAREN, ")")
+        let nd = s1_nd_new(p.ast, ND1_FACT, ln)
+        nd_set_sym(p.ast, nd, rel)
+        nd_set_a(p.ast, nd, a)
+        nd_set_b(p.ast, nd, b)
+        return nd
+    }
+    if k == TK_RULE {
+        p_adv(p)
+        let hrel = p_ident(p)
+        p_expect(p, TK_LPAREN, "(")
+        let hx = p_ident(p)
+        p_expect(p, TK_COMMA, ",")
+        let hy = p_ident(p)
+        p_expect(p, TK_RPAREN, ")")
+        p_expect(p, TK_HORN, ":-")
+        let ats = vec_new()
+        loop {
+            let arel = p_ident(p)
+            p_expect(p, TK_LPAREN, "(")
+            let ax = p_ident(p)
+            p_expect(p, TK_COMMA, ",")
+            let ay = p_ident(p)
+            p_expect(p, TK_RPAREN, ")")
+            let at = s1_nd_new(p.ast, ND1_FIELD, ln)
+            nd_set_sym(p.ast, at, arel)
+            nd_set_a(p.ast, at, ax)
+            nd_set_b(p.ast, at, ay)
+            vec_push(ats, at)
+            if !p_match(p, TK_COMMA) { break }
+        }
+        let nd = s1_nd_new(p.ast, ND1_RULE, ln)
+        nd_set_sym(p.ast, nd, hrel)
+        nd_set_a(p.ast, nd, hx)
+        nd_set_b(p.ast, nd, hy)
+        nd_set_kids(p.ast, nd, ats)
+        return nd
+    }
+    return p_stmt(p)
+}
+
+fn s1_is_top_decl(k: i64) -> bool {
+    return k == ND1_FN || k == ND1_STRUCT || k == ND1_ENUM || k == ND1_INDUCTIVE ||
+    k == ND1_PROOF || k == ND1_IMPL || k == ND1_PROTO ||
+    k == ND1_FACT || k == ND1_RULE || k == ND1_USE || k == ND1_DSL_BLOCK ||
+    k == ND1_TEST || k == ND1_FUZZ || k == ND1_CONST || k == ND1_EXTERN
+}
+
+/// Does the name `sym` stand anywhere in `nd`?
+fn s1_names(ast: S1Ast, nd: i64, sym: i64) -> bool {
+    if nd == 0 { return false }
+    if nd_kind(ast, nd) == ND1_IDENT && nd_sym(ast, nd) == sym { return true }
+    for i in 0..nd_klen(ast, nd) { if s1_names(ast, nd_kid(ast, nd, i), sym) { return true } }
+    return s1_names(ast, nd_a(ast, nd), sym) || s1_names(ast, nd_b(ast, nd), sym) || s1_names(ast, nd_c(ast, nd), sym)
+}
+
+/// `fn main(args: Vec<str>) { .. }` becomes `fn main() { let args: Vec<str> = __rama_args(); .. }`
+fn s1_take_main_args(ast: S1Ast, main: i64) {
+    if nd_klen(ast, main) == 0 || nd_a(ast, main) == 0 { return }
+    let arg = nd_kid(ast, main, 0)
+    let list = s1_intern(ast.pool, "Vec<str>")
+    if nd_klen(ast, main) > 1 || nd_sym2(ast, arg) != list || nd_flags(ast, arg) != 0 {
+        s1_err(ast, nd_line(ast, arg), "main_args", "`main` takes nothing, or the words of the command line: `fn main(args: Vec<str>)`")
+        return
+    }
+    let call = s1_nd_new(ast, ND1_CALL, nd_line(ast, arg))
+    nd_set_sym(ast, call, s1_intern(ast.pool, "__rama_args"))
+    let first = s1_nd_new(ast, ND1_LET, nd_line(ast, arg))
+    nd_set_sym(ast, first, nd_sym(ast, arg))
+    nd_set_sym2(ast, first, list)
+    nd_set_a(ast, first, call)
+    let body = nd_a(ast, main)
+    let all = vec_new()
+    vec_push(all, first)
+    for i in 0..nd_klen(ast, body) { vec_push(all, nd_kid(ast, body, i)) }
+    nd_set_kids(ast, body, all)
+    nd_set_kids(ast, main, vec_new())
+}
+
+pub fn s1_parse_items(ast: S1Ast, toks: S1Toks, out_items: ptr) -> i64 {
+    if toks.had_err != 0 { ast.had_err = 1 }
+    let p = S1Parser { ast, toks, cur: 0, no_struct_lit: 0, pending_gt: 0, type_consts: [] }
+    let script_stmts = vec_new()
+    mut has_main = 0
+    let main_sym = s1_intern(ast.pool, "main")
+    while p_kind(p) != TK_EOF {
+        p_skip_semi(p)
+        if p_kind(p) == TK_EOF { break }
+        let before = p.cur
+        let it = p_top(p)
+        if p.cur == before && p_kind(p) != TK_EOF { p_adv(p) }
+        let ik = nd_kind(ast, it)
+        if ik != ND1_NONE {
+            if s1_is_top_decl(ik) {
+                if ik == ND1_FN && nd_sym(ast, it) == main_sym { has_main = 1; s1_take_main_args(ast, it) }
+                vec_push(out_items, it)
+                for c in p.type_consts { vec_push(out_items, c) }
+                p.type_consts.clear()
+            } else {
+                vec_push(script_stmts, it)
+            }
+        }
+        p_skip_semi(p)
+    }
+    if vec_len(script_stmts) > 0 && has_main == 0 {
+        let ret0 = s1_nd_new(ast, ND1_RETURN, 1)
+        let z = s1_nd_new(ast, ND1_INT, 1)
+        nd_set_ival(ast, z, 0)
+        nd_set_a(ast, ret0, z)
+        vec_push(script_stmts, ret0)
+        let blk = s1_nd_new(ast, ND1_BLOCK, 1)
+        nd_set_kids(ast, blk, script_stmts)
+        let mfn = s1_nd_new(ast, ND1_FN, 1)
+        nd_set_sym(ast, mfn, main_sym)
+        nd_set_sym2(ast, mfn, s1_intern(ast.pool, "i64"))
+        nd_set_a(ast, mfn, blk)
+        if s1_names(ast, blk, s1_intern(ast.pool, "args")) { // the words of the command line
+            let arg = s1_nd_new(ast, ND1_PARAM, 1)
+            nd_set_sym(ast, arg, s1_intern(ast.pool, "args"))
+            nd_set_sym2(ast, arg, s1_intern(ast.pool, "Vec<str>"))
+            let list = vec_new()
+            vec_push(list, arg)
+            nd_set_kids(ast, mfn, list)
+            s1_take_main_args(ast, mfn)
+        }
+        vec_push(out_items, mfn)
+    }
+    return 0
+}

@@ -1,0 +1,613 @@
+//! # Exact A*PA2 Heuristic Sequence Alignment (`examples/verified/astar_align/main.rama`)
+//!
+//! Pure-Rama (zero C glue, zero axioms) exact global edit-distance DNA aligner combining:
+//! 1. **Admissible non-overlapping 10-mer bitset seed heuristic** (`128 KB` bitset, `O(n + m)`).
+//! 2. **Gap-cost lower bound** `|rem_a - rem_b|` and combined admissible heuristic `max(h_seed, h_gap)`.
+//! 3. **O(1) bucketed priority queue A\*** (`astar_bucket_pq_align`) with diagonal dominance.
+//! 4. **Exponential-slack IDA\*-WFA (`A*PA2`)** with 64-bit word-wise XOR + `ctz64` match extension
+//!    and `ParPool` multi-core execution (`K reads/s`), verified against exact WFA and bucketed PQ A\*.
+
+use std/sync
+use examples/verified/bench_util
+
+const ASTAR_BS_WORDS = 16384
+const ASTAR_MAX_S = 1536
+const ASTAR_D_OFF = 1538
+const ASTAR_WF_LEN = 3080
+const ASTAR_SEED_K = 10
+const ASTAR_KMER_MASK = 1048575
+
+// =============================================================================
+// 1. Live Verified Predicates & Zero-Axiom Proofs
+// =============================================================================
+
+/// Gap-cost admissible heuristic `|rem_a - rem_b|`.
+@pure
+pub total fn astar_gap_h(rem_a: i64, rem_b: i64) -> i64 {
+    return if rem_a >= rem_b { rem_a - rem_b } else { rem_b - rem_a }
+}
+
+/// Combined admissible heuristic `max(h_seed, h_gap)`.
+@pure
+pub total fn astar_combine_h(h_seed: i64, h_gap: i64) -> i64 {
+    return if h_seed >= h_gap { h_seed } else { h_gap }
+}
+
+/// A* priority score `f = g + h`.
+@pure
+pub total fn astar_f_score(g: i64, h: i64) -> i64 {
+    return g + h
+}
+
+/// Sound A* pruning condition: prune when `g + h >= best_d`.
+@pure
+pub total fn astar_prune_ok(g: i64, h: i64, best_d: i64) -> bool {
+    return g + h >= best_d
+}
+
+/// Shifted wavefront diagonal index `d + d_off` stays inside `[0, wf_len)`.
+@pure
+pub total fn astar_diag_valid(d: i64, d_off: i64, wf_len: i64) -> bool {
+    return d + d_off >= 0 && d + d_off < wf_len
+}
+
+/// Bucketed priority-queue index `f` stays inside `[0, n_buckets)`.
+@pure
+pub total fn astar_bucket_valid(f: i64, n_buckets: i64) -> bool {
+    return f >= 0 && f < n_buckets
+}
+
+/// Seed-heuristic transition when stepping past one 10-mer seed (decreases by at most 1).
+@pure
+pub total fn astar_seed_next_h(cur_h: i64, matched: i64) -> i64 {
+    return if matched == 0 { if cur_h > 0 { cur_h - 1 } else { 0 } } else { cur_h }
+}
+
+proof astar_gap_h_pos() : astar_gap_h(100, 93) == 7 { refl }
+proof astar_gap_h_neg() : astar_gap_h(93, 100) == 7 { refl }
+proof astar_gap_h_zero() : astar_gap_h(100, 100) == 0 { refl }
+
+proof astar_combine_picks_seed() : astar_combine_h(12, 7) == 12 { refl }
+proof astar_combine_picks_gap() : astar_combine_h(7, 12) == 12 { refl }
+proof astar_f_score_witness() : astar_f_score(5, 12) == 17 { refl }
+
+proof astar_prune_accepts_eq() : astar_prune_ok(10, 15, 25) == true { refl }
+proof astar_prune_rejects_lt() : astar_prune_ok(10, 14, 25) == false { refl }
+
+proof astar_diag_accepts_lo() : astar_diag_valid(-1538, 1538, 3080) == true { refl }
+proof astar_diag_rejects_lo() : astar_diag_valid(-1539, 1538, 3080) == false { refl }
+proof astar_diag_rejects_hi() : astar_diag_valid(1542, 1538, 3080) == false { refl }
+
+proof astar_bucket_accepts_zero() : astar_bucket_valid(0, 2048) == true { refl }
+proof astar_bucket_rejects_neg() : astar_bucket_valid(-1, 2048) == false { refl }
+proof astar_bucket_rejects_oob() : astar_bucket_valid(2048, 2048) == false { refl }
+
+proof astar_seed_step_unmatched() : astar_seed_next_h(5, 0) == 4 { refl }
+proof astar_seed_step_matched() : astar_seed_next_h(5, 1) == 5 { refl }
+proof astar_seed_step_floor() : astar_seed_next_h(0, 0) == 0 { refl }
+
+/// Heuristic admissibility transitivity: `0 <= h <= lb <= true_cost` implies `h <= true_cost`.
+proof astar_heuristic_admissible(h: i64, lb: i64, true_cost: i64, h1: 0 <= h, h2: h <= lb, h3: lb <= true_cost) :
+h <= true_cost {
+    omega
+}
+
+/// Admissible `f`-score never overestimates true path cost `g + rem_true`.
+proof astar_f_admissible(g: Int, h: Int, rem_true: Int, h1: 0 <= g, h2: h <= rem_true) :
+g + h <= g + rem_true {
+    omega
+}
+
+/// Sound IDA* pruning: an optimal path (`f <= opt`) is never pruned when `opt <= f_lim`.
+proof astar_prune_sound(f: i64, opt: i64, f_lim: i64, h1: f <= opt, h2: opt <= f_lim) :
+f <= f_lim {
+    omega
+}
+
+/// Active diagonal `d in [-1536, 1536]` has non-negative shifted index `d + 1538 >= 0`.
+proof astar_diag_idx_nonneg(d: i64, h1: -1536 <= d, h2: d <= 1536) : 0 <= d + 1538 { omega }
+
+/// Active diagonal `d in [-1536, 1536]` has shifted index strictly below `3080`.
+proof astar_diag_idx_upper(d: i64, h1: -1536 <= d, h2: d <= 1536) : d + 1538 < 3080 { omega }
+
+/// Left and right neighbor stencils `d - 1` and `d + 1` remain in `[0, 3080)` for `d in [-1536, 1536]`.
+proof astar_diag_neighbor_lo(d: i64, h1: -1536 <= d, h2: d <= 1536) : 0 <= d + 1537 { omega }
+proof astar_diag_neighbor_hi(d: i64, h1: -1536 <= d, h2: d <= 1536) : d + 1539 < 3080 { omega }
+
+/// Bucket index `f` bounded by `f_lim < n_buckets` stays strictly within `[0, n_buckets)`.
+proof astar_bucket_in_range(f: i64, f_lim: i64, n_buckets: i64, h1: 0 <= f, h2: f <= f_lim, h3: f_lim < n_buckets) :
+f < n_buckets {
+    omega
+}
+
+/// Seed-heuristic consistency: stepping past an unmatched seed decreases `h` by at most 1.
+proof astar_seed_consistent(cur_h: i64, next_h: i64, h1: 1 <= cur_h, h2: next_h == cur_h - 1) :
+cur_h <= next_h + 1 {
+    omega
+}
+
+/// Diagonal coordinate identity: `(i - d) + d == i`.
+proof astar_diag_coord_roundtrip(i: i64, d: i64) : Eq((i - d) + d, i) { ring }
+
+// =============================================================================
+// 2. Fast 64-Bit Word-Wise Match Extension & 10-mer Seed Heuristic
+// =============================================================================
+
+fn vec32_filled(n: i64, val: i64) -> Vec<i32> {
+    let v = Vec<i32>.with_cap(n)
+    for _ in 0..n { v.push(val) }
+    return v
+}
+
+/// 64-bit word-at-a-time greedy exact match extension (`8` bases per XOR + `ctz64`).
+/// Callers ensure `a_ptr` and `b_ptr` each have 8 zero-padded guard bytes past `n` and `m`.
+trusted fn extend_match(a_ptr: ptr, b_ptr: ptr, i0: i64, j0: i64, n: i64, m: i64) -> i64 {
+    mut i = i0
+    mut j = j0
+    let rem_a = n - i
+    let rem_b = m - j
+    mut rem = if rem_a < rem_b { rem_a } else { rem_b }
+    while rem >= 8 {
+        let diff = load64(a_ptr, i) ^ load64(b_ptr, j)
+        if diff != 0 {
+            return i + (ctz64(diff) >> 3)
+        }
+        i += 8
+        j += 8
+        rem -= 8
+    }
+    if rem > 0 {
+        let diff = load64(a_ptr, i) ^ load64(b_ptr, j)
+        if diff == 0 { return i + rem }
+        let adv = ctz64(diff) >> 3
+        return i + (if adv < rem { adv } else { rem })
+    }
+    return i
+}
+
+/// Per-worker A*PA2 scratch workspace (`ws` layout, 8-byte slots):
+///   [0]=bs_ptr (16384*8 B)  [8]=h_seed (Vec<i32>)  [16]=buf_a (Vec<i32>)  [24]=buf_b (Vec<i32>)
+///   [32]=step_out (16 B: out_lo, out_hi)  [40]=exp_cnt (i64)  [48]=step_cfg (64 B)
+trusted fn astar_worker_state_new(seq_len: i64) -> ptr {
+    let ws = alloc(56)
+    let bs_ptr = alloc(ASTAR_BS_WORDS * 8)
+    let h_sz = (seq_len / ASTAR_SEED_K) + 4
+    store64(ws, 0, bs_ptr)
+    store64(ws, 8, vec32_filled(h_sz, 0))
+    store64(ws, 16, vec32_filled(ASTAR_WF_LEN, -1))
+    store64(ws, 24, vec32_filled(ASTAR_WF_LEN, -1))
+    store64(ws, 32, alloc(16))
+    store64(ws, 40, 0)
+    store64(ws, 48, alloc(64))
+    return ws
+}
+
+/// O(n + m) 10-mer bitset indexer and admissible suffix seed heuristic (`<=6` args for `-O2` IR).
+trusted fn build_seed_heuristic(a_ptr: ptr, b_ptr: ptr, n: i64, m: i64, ws: ptr) -> i64 {
+    let bs_ptr = load64(ws, 0)
+    let h_seed: Vec<i32> = load64(ws, 8)
+    let n_seeds = n / ASTAR_SEED_K
+    for w in 0..ASTAR_BS_WORDS {
+        store64(bs_ptr, w * 8, 0)
+    }
+    if m >= ASTAR_SEED_K {
+        mut code = 0
+        for pos in 0..m {
+            let base = load64(b_ptr, pos) & 3
+            code = ((code << 2) | base) & ASTAR_KMER_MASK
+            if pos >= ASTAR_SEED_K - 1 {
+                let wi = code >> 6
+                let bit = 1 << (code & 63)
+                store64(bs_ptr, wi * 8, load64(bs_ptr, wi * 8) | bit)
+            }
+        }
+    }
+    h_seed[n_seeds] = 0
+    mut acc_unmatched = 0
+    for r in 0..n_seeds {
+        let sb = n_seeds - 1 - r
+        let base = sb * ASTAR_SEED_K
+        mut code = 0
+        for t in 0..ASTAR_SEED_K {
+            code = (code << 2) | (load64(a_ptr, base + t) & 3)
+        }
+        let wi = code >> 6
+        if ((load64(bs_ptr, wi * 8) >> (code & 63)) & 1) == 0 {
+            acc_unmatched += 1
+        }
+        h_seed[sb] = acc_unmatched
+    }
+    return n_seeds
+}
+
+// =============================================================================
+// 3. A*PA2 Exponential-Slack IDA*-WFA Engine
+// =============================================================================
+
+/// Diagonal transition `nxt[idx] = max(cur[idx] + 1, cur[idx - 1] + 1, cur[idx + 1])`.
+fn wfa_next_diags(cur: Vec<i32>, nxt: Vec<i32>, i_lo: i64, cnt: i64) {
+    for k in 0..cnt {
+        let idx = i_lo + k
+        let p_sub = cur[idx]
+        let p_del = cur[idx - 1]
+        let p_ins = cur[idx + 1]
+        let c_sub = if p_sub >= 0 { p_sub + 1 } else { -1 }
+        let c_del = if p_del >= 0 { p_del + 1 } else { -1 }
+        let m1 = if c_sub > c_del { c_sub } else { c_del }
+        nxt[idx] = if p_ins > m1 { p_ins } else { m1 }
+    }
+}
+
+/// One A*PA2 wavefront step with admissible seed-heuristic pruning (`<=6` args for `-O2` IR).
+/// `cfg` layout: [0]=cur [8]=nxt [16]=h_seed [24]=n_seeds [32]=nlo [40]=nhi [48]=s [56]=f_lim
+trusted fn wfa_astar_step(a_ptr: ptr, b_ptr: ptr, n: i64, m: i64, cfg: ptr, out_box: ptr) -> bool {
+    let cur: Vec<i32> = load64(cfg, 0)
+    let nxt: Vec<i32> = load64(cfg, 8)
+    let h_seed: Vec<i32> = load64(cfg, 16)
+    let n_seeds = load64(cfg, 24)
+    let nlo = load64(cfg, 32)
+    let nhi = load64(cfg, 40)
+    let s = load64(cfg, 48)
+    let f_lim = load64(cfg, 56)
+
+    let i_lo = nlo + ASTAR_D_OFF
+    let cnt = nhi - nlo + 1
+    wfa_next_diags(cur, nxt, i_lo, cnt)
+
+    mut next_lo = nhi + 1
+    mut next_hi = nlo - 1
+    for k in 0..cnt {
+        let idx = i_lo + k
+        let d = nlo + k
+        let best = nxt[idx]
+        if best >= 0 && best <= n {
+            let j = best - d
+            if j >= 0 && j <= m {
+                let ei = extend_match(a_ptr, b_ptr, best, j, n, m)
+                if ei == n && ei - d == m {
+                    store64(out_box, 0, next_lo)
+                    store64(out_box, 8, next_hi)
+                    return true
+                }
+                let sb_raw = ((ei + 9) * 52429) >> 19
+                let sb_i = if sb_raw > n_seeds { n_seeds } else { sb_raw }
+                if s + h_seed[sb_i] <= f_lim {
+                    nxt[idx] = ei
+                    if d < next_lo { next_lo = d }
+                    if d > next_hi { next_hi = d }
+                } else {
+                    nxt[idx] = -1
+                }
+            } else {
+                nxt[idx] = -1
+            }
+        } else {
+            nxt[idx] = -1
+        }
+    }
+    store64(out_box, 0, next_lo)
+    store64(out_box, 8, next_hi)
+    return false
+}
+
+/// Exact A*PA2 global edit distance aligner for one read pair `(a[0..n), b[0..m))`.
+trusted fn align_pair_astar(a_ptr: ptr, b_ptr: ptr, n: i64, m: i64, ws: ptr) -> i64 {
+    let i0 = extend_match(a_ptr, b_ptr, 0, 0, n, m)
+    if i0 == n && i0 == m {
+        store64(ws, 40, load64(ws, 40) + 1)
+        return 0
+    }
+    let n_seeds = build_seed_heuristic(a_ptr, b_ptr, n, m, ws)
+    let h_seed: Vec<i32> = load64(ws, 8)
+    let buf_a: Vec<i32> = load64(ws, 16)
+    let buf_b: Vec<i32> = load64(ws, 24)
+    let out_box = load64(ws, 32)
+    let cfg = load64(ws, 48)
+
+    let d_goal = n - m
+    let sb0_raw = ((i0 + 9) * 52429) >> 19
+    let sb0 = if sb0_raw > n_seeds { n_seeds } else { sb0_raw }
+    let hs0 = h_seed[sb0]
+    let hg0 = astar_gap_h(n - i0, m - i0)
+    let h0 = astar_combine_h(hs0, hg0)
+
+    mut local_exp = 0
+    mut slack = 36
+    loop {
+        let f_limit = if h0 + slack < ASTAR_MAX_S { h0 + slack } else { ASTAR_MAX_S }
+        mut lo = 0
+        mut hi = 0
+        buf_a[ASTAR_D_OFF] = i0
+        buf_a[ASTAR_D_OFF - 1] = -1
+        buf_a[ASTAR_D_OFF + 1] = -1
+        mut in_a = true
+
+        mut s = 1
+        while s <= f_limit && lo <= hi {
+            let rem_b = f_limit - s
+            let nlo = if lo - 1 > d_goal - rem_b { lo - 1 } else { d_goal - rem_b }
+            let nhi = if hi + 1 < d_goal + rem_b { hi + 1 } else { d_goal + rem_b }
+            if nlo > nhi { break }
+            local_exp += nhi - nlo + 1
+
+            let cur = if in_a { buf_a } else { buf_b }
+            let nxt = if in_a { buf_b } else { buf_a }
+            cur[ASTAR_D_OFF + lo - 2] = -1
+            cur[ASTAR_D_OFF + lo - 1] = -1
+            cur[ASTAR_D_OFF + hi + 1] = -1
+            cur[ASTAR_D_OFF + hi + 2] = -1
+
+            store64(cfg, 0, cur)
+            store64(cfg, 8, nxt)
+            store64(cfg, 16, h_seed)
+            store64(cfg, 24, n_seeds)
+            store64(cfg, 32, nlo)
+            store64(cfg, 40, nhi)
+            store64(cfg, 48, s)
+            store64(cfg, 56, f_limit)
+            if wfa_astar_step(a_ptr, b_ptr, n, m, cfg, out_box) {
+                store64(ws, 40, load64(ws, 40) + local_exp)
+                return s
+            }
+            in_a = !in_a
+            lo = load64(out_box, 0)
+            hi = load64(out_box, 8)
+            s += 1
+        }
+        if f_limit >= ASTAR_MAX_S { break }
+        slack = slack * 2 + 20
+    }
+    store64(ws, 40, load64(ws, 40) + local_exp)
+    return ASTAR_MAX_S
+}
+
+// =============================================================================
+// 4. O(1) Bucketed Priority Queue A* & Exact WFA Reference Verifiers
+// =============================================================================
+
+/// Exact O(1) bucketed priority queue A* aligner with combined seed + gap heuristic
+/// and exact `(g, d)` diagonal furthest-reach dominance table (cross-checks A*PA2 in smoke validation).
+trusted fn astar_bucket_pq_align(a_ptr: ptr, b_ptr: ptr, n: i64, m: i64, ws: ptr) -> i64 {
+    let i0 = extend_match(a_ptr, b_ptr, 0, 0, n, m)
+    if i0 == n && i0 == m { return 0 }
+    let n_seeds = build_seed_heuristic(a_ptr, b_ptr, n, m, ws)
+    let h_seed: Vec<i32> = load64(ws, 8)
+
+    let n_buckets = 2048
+    let pq_max_g = 256
+    let pq_band = 256
+    let pq_half = 128
+    let b_head = vec32_filled(n_buckets, -1)
+    let dg_far = vec32_filled(pq_max_g * pq_band, -1)
+    let q_d = Vec<i32>.with_cap(4096)
+    let q_i = Vec<i32>.with_cap(4096)
+    let q_g = Vec<i32>.with_cap(4096)
+    let q_next = Vec<i32>.with_cap(4096)
+
+    let sb0_raw = ((i0 + 9) * 52429) >> 19
+    let sb0 = if sb0_raw > n_seeds { n_seeds } else { sb0_raw }
+    let f0 = astar_combine_h(h_seed[sb0], astar_gap_h(n - i0, m - i0))
+    q_d.push(0)
+    q_i.push(i0)
+    q_g.push(0)
+    q_next.push(-1)
+    b_head[f0] = 0
+
+    mut cur_f = f0
+    while cur_f < n_buckets {
+        mut node = b_head[cur_f]
+        while node >= 0 {
+            b_head[cur_f] = q_next[node]
+            let d = q_d[node]
+            let ci = q_i[node]
+            let g = q_g[node]
+            let j = ci - d
+            if ci == n && j == m { return g }
+            let d_ok = g < pq_max_g && d + pq_half >= 0 && d + pq_half < pq_band
+            let didx = g * pq_band + d + pq_half
+            if !d_ok || ci > dg_far[didx] {
+                if d_ok { dg_far[didx] = ci }
+                let g1 = g + 1
+                // 3 unit-edit transitions: sub (d, ci+1), del (d+1, ci+1), ins (d-1, ci).
+                for tr in 0..3 {
+                    let nd = if tr == 0 { d } else if tr == 1 { d + 1 } else { d - 1 }
+                    let ni = if tr == 2 { ci } else { ci + 1 }
+                    let nj = ni - nd
+                    if ni <= n && nj >= 0 && nj <= m && astar_diag_valid(nd, ASTAR_D_OFF, ASTAR_WF_LEN) {
+                        let ei = extend_match(a_ptr, b_ptr, ni, nj, n, m)
+                        let nd_ok = g1 < pq_max_g && nd + pq_half >= 0 && nd + pq_half < pq_band
+                        if !nd_ok || ei > dg_far[g1 * pq_band + nd + pq_half] {
+                            let sbr = ((ei + 9) * 52429) >> 19
+                            let sbi = if sbr > n_seeds { n_seeds } else { sbr }
+                            let h = astar_combine_h(h_seed[sbi], astar_gap_h(n - ei, m - (ei - nd)))
+                            let nf_raw = astar_f_score(g1, h)
+                            let nf = if nf_raw < cur_f { cur_f } else { nf_raw }
+                            if astar_bucket_valid(nf, n_buckets) {
+                                let id = q_d.len()
+                                q_d.push(nd)
+                                q_i.push(ei)
+                                q_g.push(g1)
+                                q_next.push(b_head[nf])
+                                b_head[nf] = id
+                            }
+                        }
+                    }
+                }
+            }
+            node = b_head[cur_f]
+        }
+        cur_f += 1
+    }
+    return ASTAR_MAX_S
+}
+
+/// Exact unpruned WFA / diagonal-transition verifier for 100% edit-distance parity checks.
+trusted fn verify_wfa_exact(a_ptr: ptr, b_ptr: ptr, n: i64, m: i64) -> i64 {
+    let max_s = 1024
+    let d_off = max_s + 2
+    let d_len = 2 * max_s + 5
+    let cur = vec32_filled(d_len, -1)
+    let nxt = vec32_filled(d_len, -1)
+    let i0 = extend_match(a_ptr, b_ptr, 0, 0, n, m)
+    if i0 == n && i0 == m { return 0 }
+    cur[d_off] = i0
+    for s in 1..max_s {
+        for d in -s..s + 1 {
+            let idx = d + d_off
+            mut best = -1
+            let p_sub = cur[idx]
+            if p_sub >= 0 && p_sub + 1 > best { best = p_sub + 1 }
+            let p_del = cur[idx - 1]
+            if p_del >= 0 && p_del + 1 > best { best = p_del + 1 }
+            let p_ins = cur[idx + 1]
+            if p_ins >= 0 && p_ins > best { best = p_ins }
+            if best >= 0 && best <= n {
+                let j = best - d
+                if j >= 0 && j <= m {
+                    let ext = extend_match(a_ptr, b_ptr, best, j, n, m)
+                    nxt[idx] = ext
+                    if ext == n && ext - d == m { return s }
+                } else {
+                    nxt[idx] = -1
+                }
+            } else {
+                nxt[idx] = -1
+            }
+        }
+        for d in -s..s + 1 { cur[d + d_off] = nxt[d + d_off] }
+    }
+    return max_s
+}
+
+// =============================================================================
+// 5. ParPool Worker & Workload Builder
+// =============================================================================
+
+// ParPool context layout (8-byte slots):
+//   [0]=seqs_a_ptr  [8]=seqs_b_ptr  [16]=lens_b (Vec<i32>)  [24]=seq_len
+//   [32]=seq_stride [40]=w_ws_ptrs  [48]=dists (Vec<i32>)
+trusted fn astar_par_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let tid = r.tid
+    let a_base = load64(ctx, 0)
+    let b_base = load64(ctx, 8)
+    let lens_b: Vec<i32> = load64(ctx, 16)
+    let seq_len = load64(ctx, 24)
+    let seq_stride = load64(ctx, 32)
+    let ws = load64(load64(ctx, 40), tid * 8)
+    let dists: Vec<i32> = load64(ctx, 48)
+
+    for p in r.start..r.end {
+        let off = p * seq_stride
+        let m = lens_b[p]
+        dists[p] = align_pair_astar(a_base + off, b_base + off, seq_len, m, ws)
+    }
+    return 0
+}
+
+fn verify_kernels() {
+    assert_eq(astar_gap_h(100, 100), 0)
+    assert_eq(astar_gap_h(100, 93), 7)
+    assert_eq(astar_combine_h(12, 7), 12)
+    assert_eq(astar_f_score(5, 12), 17)
+    assert(astar_prune_ok(10, 15, 25))
+    assert(astar_diag_valid(0, ASTAR_D_OFF, ASTAR_WF_LEN))
+    assert(astar_bucket_valid(17, 2048))
+    assert_eq(astar_seed_next_h(5, 0), 4)
+}
+
+trusted fn build_hifi_reads(n_pairs: i64, seq_len: i64, seq_stride: i64, seqs_a: Vec<u8>, seqs_b: Vec<u8>, lens_b: Vec<i32>) {
+    let rng_box = alloc(8)
+    store64(rng_box, 0, 0x9E3779B97F4A7C15)
+    for p in 0..n_pairs {
+        let base = p * seq_stride
+        for i in 0..seq_len {
+            let s = bench_lcg_next(rng_box)
+            bytes_set(seqs_a, base + i, (s >> 62) & 3)
+        }
+        mut i = 0
+        mut j = 0
+        while i < seq_len && j < seq_len {
+            let s = bench_lcg_next(rng_box)
+            let r = (s >> 32) % 1000
+            if r < 7 {
+                // 0.7% substitution
+                let ba = bytes_get(seqs_a, base + i)
+                bytes_set(seqs_b, base + j, (ba + 1 + (r % 3)) & 3)
+                i += 1
+                j += 1
+            } else if r < 9 {
+                // 0.2% deletion from A
+                i += 1
+            } else if r < 10 {
+                // 0.1% insertion into B
+                bytes_set(seqs_b, base + j, (r >> 1) & 3)
+                j += 1
+            } else {
+                bytes_set(seqs_b, base + j, bytes_get(seqs_a, base + i))
+                i += 1
+                j += 1
+            }
+        }
+        lens_b[p] = j
+    }
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+    let bench = bench_is_bench_mode(args)
+    let n_threads = if bench { bench_detect_threads(args, 16, 64) } else { 2 }
+    let n_pairs = if bench { 512 } else { 64 }
+    let seq_len = if bench { 32768 } else { 4096 }
+    let seq_stride = seq_len + 8
+
+    let seqs_a = bytes_zeros(n_pairs * seq_stride + 8)
+    let seqs_b = bytes_zeros(n_pairs * seq_stride + 8)
+    let lens_b = vec32_filled(n_pairs, seq_len)
+    build_hifi_reads(n_pairs, seq_len, seq_stride, seqs_a, seqs_b, lens_b)
+
+    let dists = vec32_filled(n_pairs, 0)
+    let w_ws_ptrs = alloc(n_threads * 8)
+    for t in 0..n_threads {
+        store64(w_ws_ptrs, t * 8, astar_worker_state_new(seq_len))
+    }
+
+    let ctx = alloc(56)
+    store64(ctx, 0, bytes_ptr(seqs_a))
+    store64(ctx, 8, bytes_ptr(seqs_b))
+    store64(ctx, 16, lens_b)
+    store64(ctx, 24, seq_len)
+    store64(ctx, 32, seq_stride)
+    store64(ctx, 40, w_ws_ptrs)
+    store64(ctx, 48, dists)
+
+    let pool = ParPool.new(n_threads)
+    let t0 = clock_ns()
+    pool.run(n_pairs, astar_par_worker, ctx)
+    let t1 = clock_ns()
+    pool.close()
+
+    mut ed_sum = 0
+    for p in 0..n_pairs { ed_sum += dists[p] }
+
+    if bench {
+        let dt_ns = t1 - t0
+        let kreads_s = (to_f64(n_pairs) * 1000000.0) / to_f64(dt_ns)
+        bench_emit("astar_align", n_threads, kreads_s, "K reads/s", dt_ns, f"sum={ed_sum}")
+    } else {
+        // Cross-check 100% exact edit-distance parity against unpruned WFA AND bucketed PQ A*.
+        let chk_ws = astar_worker_state_new(seq_len)
+        for p in 0..8 {
+            let off = p * seq_stride
+            let m = lens_b[p]
+            let exact = verify_wfa_exact(bytes_ptr(seqs_a) + off, bytes_ptr(seqs_b) + off, seq_len, m)
+            assert_eq(dists[p], exact)
+            if p < 4 {
+                let pq_ed = astar_bucket_pq_align(bytes_ptr(seqs_a) + off, bytes_ptr(seqs_b) + off, seq_len, m, chk_ws)
+                assert_eq(pq_ed, exact)
+            }
+        }
+        println("PASS astar_align")
+    }
+    return 0
+}

@@ -1,0 +1,75 @@
+use benchmarks/goose_suite/rama/rng
+
+const V = 1000000
+const DEG = 8
+const SOURCES = 4
+
+fn bfs(src: i64, dist: Vec<i32>, start: Vec<i32>, out: Vec<i32>, q: Vec<i32>) -> i64 {
+    q.clear()
+    dist[src] = 0
+    q.push(src)
+    mut acc = 0
+    mut qh = 0
+    while qh < q.len() {
+        let u = q[qh]
+        qh += 1
+        let d = dist[u]
+        acc += d
+        mut k = start[u]
+        let ke = start[u + 1]
+        while k < ke {
+            let w = out[k]
+            if dist[w] < 0 {
+                dist[w] = d + 1
+                q.push(w)
+            }
+            k += 1
+        }
+    }
+    return acc
+}
+
+trusted fn main() -> i64 {
+    let ne = V * DEG
+    let start = Vec<i32>.with_cap(V + 1)
+    #store64(start, 8, V + 1)
+    mut r = 12345
+    for _ in 0..ne {
+        r = xs_next(r)
+        let u = xs_mod(r, V)
+        start[u + 1] = start[u + 1] + 1
+    }
+    mut sum = 0
+    for v in 0..V {
+        let c = start[v + 1]
+        sum += c
+        start[v + 1] = sum
+    }
+    let fill = Vec<i32>.with_cap(V + 1)
+    for v in 0..V + 1 { fill.push(start[v]) }
+    let out = Vec<i32>.with_cap(ne)
+    #store64(out, 8, ne)
+    r = 12345
+    for _ in 0..ne {
+        r = xs_next(r)
+        let u = xs_mod(r, V)
+        let w = xs_mod(r >> 24, V)
+        let pos = fill[u]
+        fill[u] = pos + 1
+        out[pos] = w
+    }
+    let dist = Vec<i32>.with_cap(V)
+    #store64(dist, 8, V)
+    let q = Vec<i32>.with_cap(V)
+    mut acc = 0
+    mut seed = 999
+    for _ in 0..SOURCES {
+        seed = xs_next(seed)
+        let src = xs_mod(seed, V)
+        for v in 0..V { dist[v] = -1 }
+        acc += bfs(src, dist, start, out, q)
+    }
+    println(f"{V + ne}")
+    println(f"{acc}")
+    return 0
+}

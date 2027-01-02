@@ -1,0 +1,647 @@
+//! `rama profile`: where a program spends its time, and where it waits.
+
+use stage1/lex
+use stage1/marks
+use stage1/parse
+use stage1/perf
+use stage1/perf_gpu
+
+const TALLY_VALUES = PERF_EVENTS + 1 // of each key: the samples by event, then the time with everything it calls
+
+pub const KINDS = 6 // of costs in the tree
+const COST_CPU = 0
+const COST_WAIT = 1 // ns
+const COST_MEMORY = 2 // bytes that were used for the first time
+const COST_ALLOCATED = 3 // bytes, also where older ones are used again
+const COST_GPU = 4 // bytes of GPU memory when it is fullest
+const COST_HOST = 5 // bytes of host memory that the GPU can reach
+
+/// Sums by key
+struct Tally {
+    keys: Vec<i64>,
+    sums: Vec<i64>, // TALLY_VALUES of each key
+    table: Vec<i64>
+}
+
+fn tally_new() -> Tally { return Tally { keys: [], sums: [], table: vec_fill(1 << 16, 0) } }
+
+impl Tally {
+    fn index(self, key: i64) -> i64 {
+        let mask = self.table.len() - 1
+        mut h = (key * 2654435761 >> 9) & mask
+        while self.table[h] != 0 {
+            if self.keys[self.table[h] - 1] == key { return self.table[h] - 1 }
+            h = (h + 1) & mask
+        }
+        self.keys.push(key)
+        for _ in 0..TALLY_VALUES { self.sums.push(0) }
+        self.table[h] = self.keys.len()
+        if self.keys.len() * 2 > mask {
+            self.table = vec_fill(self.table.len() * 2, 0)
+            for i in 0..self.keys.len() {
+                h = (self.keys[i] * 2654435761 >> 9) & (self.table.len() - 1)
+                while self.table[h] != 0 { h = (h + 1) & (self.table.len() - 1) }
+                self.table[h] = i + 1
+            }
+        }
+        return self.keys.len() - 1
+    }
+
+    fn add(self, key: i64, value: i64, amount: i64) {
+        let at = self.index(key) * TALLY_VALUES + value
+        self.sums[at] = self.sums[at] + amount
+    }
+
+    pub fn get(self, i: i64, value: i64) -> i64 = self.sums[i * TALLY_VALUES + value]
+
+    /// The entries with the largest sums first
+    pub fn order(self, value: i64) -> Vec<i64> {
+        let out: Vec<i64> = []
+        for i in 0..self.keys.len() { out.push(i) }
+        profile_sort(out, self, value, 0, out.len())
+        return out
+    }
+}
+
+fn profile_sort(out: Vec<i64>, t: Tally, value: i64, low: i64, high: i64) {
+    if high - low < 2 { return }
+    let pivot = t.get(out[(low + high) / 2], value)
+    mut i = low
+    mut j = high - 1
+    while i <= j {
+        while t.get(out[i], value) > pivot { i += 1 }
+        while t.get(out[j], value) < pivot { j -= 1 }
+        if i <= j { out[i] <-> out[j]; i += 1; j -= 1 }
+    }
+    profile_sort(out, t, value, low, j + 1)
+    profile_sort(out, t, value, i, high)
+}
+
+/// Functions by the way they were called
+struct Tree {
+    ups: Vec<i64>,
+    fns: Vec<i64>,
+    table: Vec<i64>,
+    own: Vec<i64>, // KINDS of each
+    all: Vec<i64>
+}
+
+fn tree_new() -> Tree { return Tree { ups: [0], fns: [-1], table: vec_fill(1 << 18, 0), own: vec_fill(KINDS, 0), all: vec_fill(KINDS, 0) } }
+
+impl Tree {
+    fn child(self, up: i64, f: i64) -> i64 {
+        mut above = up
+        while above != 0 {
+            if self.fns[above] == f { return above }
+            above = self.ups[above]
+        }
+        let mask = self.table.len() - 1
+        mut h = ((f * 2654435761 + up * 40503) >> 5) & mask
+        while self.table[h] != 0 {
+            let at = self.table[h]
+            if self.fns[at] == f && self.ups[at] == up { return at }
+            h = (h + 1) & mask
+        }
+        self.ups.push(up)
+        self.fns.push(f)
+        for _ in 0..KINDS { self.own.push(0); self.all.push(0) }
+        let out = self.ups.len() - 1
+        if out * 2 < mask { self.table[h] = out }
+        return out
+    }
+
+    fn add(self, at: i64, kind: i64, cost: i64) {
+        self.own[at * KINDS + kind] = self.own[at * KINDS + kind] + cost
+        mut i = at
+        loop {
+            self.all[i * KINDS + kind] = self.all[i * KINDS + kind] + cost
+            if i == 0 { break }
+            i = self.ups[i]
+        }
+    }
+
+    /// The calls inside of `up`, the most expensive first
+    fn inside(self, up: i64, kind: i64) -> Vec<i64> {
+        let t = tally_new()
+        for i in 1..self.ups.len() { if self.ups[i] == up && self.all[i * KINDS + kind] > 0 { t.add(i, 0, self.all[i * KINDS + kind]) } }
+        let out: Vec<i64> = []
+        for i in t.order(0) { out.push(t.keys[i]) }
+        return out
+    }
+}
+
+/// What a trace says about the source
+struct Profile {
+    ast: S1Ast,
+    trace: Trace,
+    names: Vec<str>,
+    heads: Vec<i64>, // the first line of each function
+    fn_ids: Vec<i64>, // of each function in `marks`
+    call_ids: Vec<i64>, // of each inlined call in `marks`
+    known: ptr, // numbers of names
+    functions: Tally,
+    lines: Tally,
+    tree: Tree,
+    shared: Vec<i64>, // the place in `tree` of each stack of the trace, or 0
+    all: Vec<i64>, // sums of the events
+    texts: Vec<Vec<i64>>, // where the lines of each file begin
+    sources: Vec<str>
+}
+
+pub fn profile_new(ast: S1Ast, trace: Trace) -> Profile {
+    let p = Profile {
+        ast, trace, names: [], heads: [], fn_ids: [], call_ids: [], known: map_new(),
+        functions: tally_new(), lines: tally_new(), tree: tree_new(), shared: [], all: vec_fill(TALLY_VALUES, 0), texts: [], sources: []
+    }
+    let m = trace.marks
+    for i in 0..m.names.len() { p.fn_ids.push(p.name(m.names[i], m.heads[i])) }
+    for i in 0..m.fns.len() {
+        p.call_ids.push(if i == 0 { 0 } else { p.name(s1_sym_str(ast.pool, m.fns[i]), m.fn_heads[i]) })
+    }
+    p.shared = vec_fill(trace.ips.len(), 0)
+    profile_order_switches(trace)
+    p.count()
+    return p
+}
+
+/// Each processor has its own buffer, so the records of a thread that moved are not in order
+fn profile_order_switches(t: Trace) {
+    let old = t.switches
+    let times = tally_new()
+    for i in 0..old.len() / 3 { times.add(i, 0, -old[i * 3]) }
+    let sorted: Vec<i64> = []
+    for i in times.order(0) { for k in 0..3 { sorted.push(old[i * 3 + k]) } }
+    t.switches = sorted
+}
+
+impl Profile {
+    fn name(self, text: str, line: i64) -> i64 {
+        if map_has(self.known, text) { return str_to_int(map_get(self.known, text)) }
+        self.names.push(text)
+        self.heads.push(line)
+        map_set(self.known, text, int_to_str(self.names.len() - 1))
+        return self.names.len() - 1
+    }
+
+    /// The functions and lines around the code at `ip`, the innermost first: pairs of a function and a line
+    fn frames(self, ip: i64) -> Vec<i64> {
+        let out: Vec<i64> = []
+        let m = self.trace.marks
+        let at = self.trace.offset(ip)
+        if at < 0 {
+            out.push(self.name(self.outside(ip), 0))
+            out.push(0)
+            return out
+        }
+        let f = m.function_at(at)
+        if f < 0 || m.heads[f] == 0 {
+            out.push(if f < 0 { self.name("(start)", 0) } else { self.fn_ids[f] })
+            out.push(0)
+            return out
+        }
+        mut place = m.place(at)
+        while m.scopes[place] != 0 {
+            out.push(self.call_ids[m.scopes[place]])
+            out.push(m.lines[place])
+            place = m.callers[m.scopes[place]]
+        }
+        out.push(self.fn_ids[f])
+        out.push(m.lines[place])
+        return out
+    }
+
+    /// The library that holds foreign code
+    fn outside(self, ip: i64) -> str {
+        if ip <= OTHER_PROGRAM && OTHER_PROGRAM - ip < self.trace.programs.len() { return f"(program {self.trace.programs[OTHER_PROGRAM - ip]})" }
+        let maps = self.trace.maps
+        for i in 0..self.trace.files.len() {
+            if ip >= maps[i * 3] && ip < maps[i * 3] + maps[i * 3 + 1] {
+                let path = self.trace.files[i]
+                mut from = 0
+                for c in 0..str_len(path) { if str_byte(path, c) == '/' { from = c + 1 } }
+                return str_slice(path, from, str_len(path) - from)
+            }
+        }
+        return if ip == 0 { "(system)" } else { "(unknown)" }
+    }
+
+    fn count(self) {
+        let t = self.trace
+        let own = vec_fill(t.ips.len() * PERF_EVENTS, 0)
+        for i in 0..t.samples.len() / 5 {
+            let at = t.samples[i * 5 + 4] * PERF_EVENTS + t.samples[i * 5 + 2]
+            own[at] = own[at] + t.samples[i * 5 + 3]
+        }
+        let seen: Vec<i64> = []
+        for node in 1..t.ips.len() {
+            mut any = false
+            for e in 0..PERF_EVENTS { if own[node * PERF_EVENTS + e] != 0 { any = true } }
+            if !any { continue }
+            let inner = self.frames(t.ips[node])
+            for e in 0..PERF_EVENTS {
+                let x = own[node * PERF_EVENTS + e]
+                if x == 0 { continue }
+                self.all[e] = self.all[e] + x
+                self.functions.add(inner[0], e, x)
+                if inner[1] != 0 { self.lines.add(inner[1], e, x) }
+            }
+            let cost = own[node * PERF_EVENTS]
+            if cost == 0 { continue }
+            self.tree.add(self.branch(node), 0, cost)
+            mut at = node
+            while at != 0 {
+                let f = if at == node { inner } else { self.frames(t.ips[at]) }
+                for i in 0..f.len() / 2 {
+                    while seen.len() < self.names.len() { seen.push(0) }
+                    if seen[f[i * 2]] == node { continue }
+                    seen[f[i * 2]] = node
+                    self.functions.add(f[i * 2], PERF_EVENTS, cost)
+                }
+                at = t.ups[at]
+            }
+        }
+        for i in 0..t.waits.len() / 4 {
+            if !self.is_own(t.waits[i * 4 + 3]) { continue }
+            let leaf = self.tree.child(self.branch(t.waits[i * 4 + 3]), self.name(profile_call(t.waits[i * 4 + 2]), 0))
+            self.tree.add(leaf, COST_WAIT, (t.end - t.begin) / t.looks)
+        }
+        self.count_gpu_memory()
+        let touched = tally_new()
+        for i in 0..t.memory.len() / 6 {
+            let m = i * 6
+            let at = self.caller(t.memory[m + 5], "")
+            let marks = t.memory[m + 4]
+            self.tree.add(at, COST_ALLOCATED, marks * MARK_STEP)
+            mut fresh = 0
+            let last = t.memory[m + 2] / MARK_STEP
+            for k in last - marks + 1..last + 1 {
+                let n = touched.keys.len()
+                touched.index(k)
+                if touched.keys.len() > n { fresh += 1 }
+            }
+            self.tree.add(at, COST_MEMORY, fresh * MARK_STEP)
+        }
+    }
+
+    /// Running time, and the time in which a thread could run but had no processor: two values of each thread
+    pub fn threads(self) -> Vec<i64> {
+        let t = self.trace
+        let out = vec_fill(t.tids.len() * 2, 0)
+        let since = vec_fill(t.tids.len(), 0)
+        let state = vec_fill(t.tids.len(), WAITS)
+        for i in 0..t.switches.len() / 3 {
+            let at = t.thread(t.switches[i * 3 + 1])
+            if at < 0 { continue }
+            let now = t.switches[i * 3]
+            let how = state[at]
+            if how != WAITS && since[at] != 0 {
+                let k = if how == RUNS { 0 } else { 1 }
+                out[at * 2 + k] = out[at * 2 + k] + now - since[at]
+            }
+            since[at] = now
+            state[at] = t.switches[i * 3 + 2]
+        }
+        return out
+    }
+
+    /// Who called the allocator at the end of a stack. `own` is a function that only passes the call on.
+    fn caller(self, stack: i64, own: str) -> i64 {
+        let t = self.trace
+        mut node = stack
+        while node != 0 && t.is_runtime(t.ips[node]) { node = t.ups[node] }
+        mut at = self.branch(node)
+        while at != 0 && own != "" && str_starts_with(self.names[self.tree.fns[at]], own) { at = self.tree.ups[at] }
+        return at
+    }
+
+    /// Whether a stack holds code of the program. Libraries have threads of their own, which mostly wait.
+    fn is_own(self, stack: i64) -> bool {
+        mut node = stack
+        while node != 0 {
+            if self.trace.offset(self.trace.ips[node]) >= 0 { return true }
+            node = self.trace.ups[node]
+        }
+        return false
+    }
+
+    /// GPU memory by who reserved it, at the moment when most was in use
+    fn count_gpu_memory(self) {
+        let t = self.trace
+        let m = t.gpu_memory
+        mut live = 0
+        mut peak = 0
+        mut peak_at = 0
+        let ends = vec_fill(m.len() / 5, 1 << 62)
+        for i in 0..m.len() / 5 {
+            if m[i * 5 + 1] == 1 { live += m[i * 5 + 3] }
+            if m[i * 5 + 1] == 2 {
+                mut j = i - 1
+                while j >= 0 {
+                    if m[j * 5 + 1] == 1 && m[j * 5 + 2] == m[i * 5 + 2] && ends[j] == 1 << 62 { ends[j] = i; live -= m[j * 5 + 3]; break }
+                    j -= 1
+                }
+            }
+            if live > peak { peak = live; peak_at = i }
+        }
+        for i in 0..m.len() / 5 {
+            let at = self.caller(m[i * 5 + 4], "Gpu__alloc")
+            if m[i * 5 + 1] == 1 && i <= peak_at && ends[i] > peak_at { self.tree.add(at, COST_GPU, m[i * 5 + 3]) }
+            if m[i * 5 + 1] == 3 { self.tree.add(at, COST_HOST, m[i * 5 + 3]) }
+        }
+    }
+
+    /// Where a stack of the trace is in the tree of functions. A function that calls itself is there only once.
+    fn branch(self, node: i64) -> i64 {
+        if node == 0 || self.shared[node] != 0 { return self.shared[node] }
+        mut at = self.branch(self.trace.ups[node])
+        let f = self.frames(self.trace.ips[node])
+        mut i = f.len() - 2
+        while i >= 0 {
+            at = self.tree.child(at, f[i])
+            i -= 2
+        }
+        self.shared[node] = at
+        return at
+    }
+
+    pub fn kernel_line(self, name: str) -> i64 {
+        let m = self.trace.marks
+        for i in 0..m.kernels.len() { if m.kernels[i] == name { return m.kernel_lines[i] } }
+        return 0
+    }
+
+    /// `file:line` as the editor wants it
+    fn spot(self, line: i64) -> str {
+        if line == 0 { return "" }
+        return f"{self.file(line)}:{line & ((1 << LINE_BITS) - 1)}"
+    }
+
+    /// The path of the file of a line, from the folder where the command runs
+    pub fn file(self, line: i64) -> str {
+        let path = s1_line_file(self.ast, line)
+        let cwd = env_get("PWD")
+        let n = str_len(cwd)
+        return if n > 0 && str_starts_with(path, cwd) && str_byte(path, n) == '/' { str_slice(path, n + 1, str_len(path) - n - 1) } else { path }
+    }
+
+    pub fn source(self, line: i64) -> str {
+        let file = line >> LINE_BITS
+        while self.texts.len() <= file {
+            self.texts.push([])
+            self.sources.push("")
+        }
+        let starts = self.texts[file]
+        if starts.len() == 0 {
+            let path = s1_line_file(self.ast, line)
+            starts.push(0)
+            if !file_exists(path) { return "" }
+            let text = bytes_to_str(read_file(path))
+            self.sources[file] = text
+            let n = str_len(text)
+            for i in 0..n { if str_byte(text, i) == '\n' { starts.push(i + 1) } }
+            starts.push(n + 1)
+        }
+        let at = line & ((1 << LINE_BITS) - 1)
+        if at < 1 || at >= starts.len() { return "" }
+        return str_trim(str_slice(self.sources[file], starts[at - 1], starts[at] - starts[at - 1] - 1))
+    }
+}
+
+/// `part` of `all` as `12.3%`
+pub fn profile_share(part: i64, all: i64) -> str {
+    let x = if all == 0 { 0 } else { (part * 1000 + all / 2) / all }
+    return profile_right(f"{x / 10}.{x % 10}%", 6)
+}
+
+pub fn profile_right(s: str, n: i64) -> str = if str_len(s) < n { let gap = " " * (n - str_len(s)); f"{gap}{s}" } else { s }
+
+fn profile_count(x: i64, n: i64) -> str = profile_right(int_to_str(x), n)
+
+pub fn profile_left(s: str, n: i64) -> str = if str_len(s) < n { let gap = " " * (n - str_len(s)); f"{s}{gap}" } else { s }
+
+pub fn profile_time(ns: i64) -> str {
+    if ns >= 10000000000 { return f"{ns / 1000000000}.{ns / 100000000 % 10} s" }
+    if ns >= 1000000000 { let x = ns / 10000000; return f"{x / 100}.{x / 10 % 10}{x % 10} s" }
+    return f"{ns / 1000000}.{ns / 100000 % 10} ms"
+}
+
+/// `part / all` with one digit
+fn profile_ratio(part: i64, all: i64) -> str {
+    if all == 0 { return "" }
+    let x = part * 10 / all
+    return f"{x / 10}.{x % 10}"
+}
+
+pub fn profile_name(s: str) -> str {
+    let at = str_find(s, 0, "__")
+    return if at > 0 { f"{str_slice(s, 0, at)}.{str_slice(s, at + 2, str_len(s) - at - 2)}" } else { s }
+}
+
+fn profile_call(number: i64) -> str {
+    return match number {
+        0 => "read"
+        1 => "write"
+        7 => "poll"
+        35 => "sleep"
+        43 => "accept"
+        45 => "receive"
+        61 => "wait for a process"
+        202 => "wait for a thread"
+        230 => "sleep"
+        232 => "wait for events"
+        271 => "poll"
+        288 => "accept"
+        426 => "io_uring"
+        _ => f"system call {number}"
+    }
+}
+
+/// The report for the terminal
+pub fn profile_print(p: Profile, title: str) {
+    let t = p.trace
+    let wall = t.end - t.begin
+    let busy = (t.user_us + t.system_us) * 1000
+    eprintln(f"=== rama profile: {title} ===")
+    if t.status != 0 { eprintln(f"  exit code {t.status}") }
+    eprintln(f"  {profile_time(wall)}, {profile_ratio(busy, wall)} processors busy, {profile_share(t.system_us, t.user_us + t.system_us) |> str_trim} of it in the system")
+    let mib = t.peak_kib * 10 / 1024
+    let started = if t.others.len() == 0 { "" } else { f" and {t.others.len()} other programs" }
+    let count = t.tids.len() - t.others.len()
+    let most = if mib == 0 { "" } else { f", {mib / 10}.{mib % 10} MiB at most" } // unknown for very short programs
+    let threads_name = if count == 1 { "thread" } else { "threads" }
+    eprintln(f"  {count} {threads_name}{started}{most}")
+    if !t.clock {
+        eprintln(f"  {profile_ratio(p.all[SAMPLE_INSTRUCTIONS], p.all[SAMPLE_CPU])} instructions per cycle, {profile_ratio(p.all[SAMPLE_CACHE] * 1000, p.all[SAMPLE_INSTRUCTIONS])} cache misses and {profile_ratio(p.all[SAMPLE_BRANCH] * 1000, p.all[SAMPLE_INSTRUCTIONS])} wrong branches per 1,000 instructions")
+    }
+    let threads = p.threads()
+    mut pushed = 0
+    for i in 0..threads.len() / 2 { pushed += threads[i * 2 + 1] }
+    if pushed * 200 > wall { eprintln(f"  {profile_time(pushed)} without a processor: threads that could run waited for other ones and for other programs") }
+    if t.lost > 0 { eprintln(f"  {t.lost} samples lost") }
+    eprintln("")
+    eprintln("     own  with calls  ins/cycle  misses  branches  function")
+    let f = p.functions
+    for i in f.order(SAMPLE_CPU)[..min(f.keys.len(), 20)] {
+        let own = f.get(i, SAMPLE_CPU)
+        if own * 500 < p.all[SAMPLE_CPU] { break }
+        let ins = f.get(i, SAMPLE_INSTRUCTIONS)
+        eprintln(f"  {profile_share(own, p.all[SAMPLE_CPU])}      {profile_share(f.get(i, PERF_EVENTS), p.all[SAMPLE_CPU])}  {profile_right(profile_ratio(ins, own), 9)}  {profile_right(profile_ratio(f.get(i, SAMPLE_CACHE) * 1000, ins), 6)}  {profile_right(profile_ratio(f.get(i, SAMPLE_BRANCH) * 1000, ins), 8)}  {profile_left(profile_name(p.names[f.keys[i]]), 28)} {p.spot(p.heads[f.keys[i]])}")
+    }
+    eprintln("")
+    eprintln("     all     own  calls")
+    profile_tree(p, 0, COST_CPU, 0)
+    if t.waits.len() > 0 {
+        eprintln("")
+        eprintln("        all        own  where threads wait")
+        profile_tree(p, 0, COST_WAIT, 0)
+    }
+    if t.memory.len() > 0 {
+        eprintln("")
+        let fresh = p.tree.all[COST_MEMORY]
+        let again = p.tree.all[COST_ALLOCATED] - fresh
+        let more = if again > 0 { f", and {profile_bytes(again)} of it once more" } else { "" }
+        eprintln(f"        all        own  who uses memory: {profile_bytes(fresh)}{more}")
+        if fresh > 1 << 20 { profile_tree(p, 0, COST_MEMORY, 0) }
+    }
+    profile_gpu(p)
+    eprintln("")
+    eprintln("     own  line")
+    let l = p.lines
+    for i in l.order(SAMPLE_CPU)[..min(l.keys.len(), 15)] {
+        let own = l.get(i, SAMPLE_CPU)
+        if own * 200 < p.all[SAMPLE_CPU] { break }
+        eprintln(f"  {profile_share(own, p.all[SAMPLE_CPU])}  {profile_left(p.spot(l.keys[i]), 28)} {p.source(l.keys[i])}")
+    }
+}
+
+fn profile_cost(x: i64, kind: i64, all: i64) -> str {
+    return match kind {
+        COST_CPU => profile_share(x, all)
+        COST_WAIT => profile_right(profile_time(x), 9)
+        _ => profile_right(profile_bytes(x), 9)
+    }
+}
+
+pub fn profile_bytes(n: i64) -> str {
+    if n >= 10 << 30 { return f"{n >> 30} GiB" }
+    if n >= 1 << 30 { let x = (n * 10) >> 30; return f"{x / 10}.{x % 10} GiB" }
+    if n >= 10 << 20 { return f"{n >> 20} MiB" }
+    if n < 1 << 20 { return f"{(n + 512) / 1024} KiB" }
+    let x = (n * 10) >> 20
+    return f"{x / 10}.{x % 10} MiB"
+}
+
+fn profile_tree(p: Profile, at: i64, kind: i64, depth: i64) {
+    let t = p.tree
+    let all = t.all[kind]
+    for first in t.inside(at, kind) {
+        if t.all[first * KINDS + kind] * 50 < all { break }
+        mut i = first
+        mut path = profile_name(p.names[t.fns[i]])
+        mut inner = t.inside(i, kind)
+        // Functions that only call one other function share its line
+        while inner.len() > 0 && t.own[i * KINDS + kind] * 200 < all && (t.all[i * KINDS + kind] - t.all[inner[0] * KINDS + kind]) * 200 < all {
+            i = inner[0]
+            path = f"{path} > {profile_name(p.names[t.fns[i]])}"
+            inner = t.inside(i, kind)
+        }
+        let own = t.own[i * KINDS + kind]
+        let total = profile_cost(t.all[i * KINDS + kind], kind, all)
+        let mine = profile_cost(own, kind, all)
+        let shown = if own * 200 < all { profile_right("", str_len(mine)) } else { mine }
+        let space = profile_right("", depth * 2)
+        eprintln(f"  {total}  {shown}  {space}{path}")
+        profile_tree(p, i, kind, depth + 1)
+    }
+}
+
+fn profile_way(id: i64) -> str = match id { 1 => "host to GPU", 2 => "GPU to host", 8 => "GPU to GPU", _ => "" }
+
+pub fn work_name(g: GpuTrace, kind: i64, id: i64) -> str = match kind { GPU_KERNEL => g.names[id], GPU_COPY => f"copy {profile_way(id)}", _ => "fill" }
+
+/// Sums of each kind of work: time, runs, groups or bytes, and threads of a group. The keys hold the name and the kind.
+pub fn profile_work(w: Vec<i64>) -> Tally {
+    let sums = tally_new()
+    for i in 0..w.len() / GPU_WORK {
+        let r = i * GPU_WORK
+        let key = w[r + 4] * 16 + w[r]
+        sums.add(key, 0, w[r + 2] - w[r + 1])
+        sums.add(key, 1, 1)
+        sums.add(key, 2, w[r + 5])
+        sums.add(key, 3, w[r + 6])
+    }
+    return sums
+}
+
+fn profile_gpu(p: Profile) {
+    let g = p.trace.gpu
+    let w = g.work
+    let n = w.len() / GPU_WORK
+    if n > 0 {
+        let sums = profile_work(w)
+        mut all = 0
+        for i in 0..sums.keys.len() { all += sums.get(i, 0) }
+        let busy = profile_busy(w)
+        eprintln("")
+        eprintln(f"  GPU busy for {profile_time(busy)} ({profile_share(busy, p.trace.end - p.trace.begin) |> str_trim} of the time), {profile_time(all)} of work in {n} pieces")
+        eprintln("    time     total     runs   average    groups  threads  work")
+        for i in sums.order(0)[..min(sums.keys.len(), 24)] {
+            let time = sums.get(i, 0)
+            if time * 500 < all { break }
+            let runs = sums.get(i, 1)
+            let kind = sums.keys[i] & 15
+            let id = sums.keys[i] >> 4
+            let size = sums.get(i, 2)
+            let head = f"  {profile_share(time, all)} {profile_right(profile_time(time), 9)} {profile_count(runs, 8)} {profile_right(profile_micros(time / runs), 9)}"
+            if kind == GPU_KERNEL {
+                eprintln(f"{head} {profile_count(size / runs, 9)} {profile_count(sums.get(i, 3) / runs, 8)}  {profile_left(g.names[id], 28)} {p.spot(p.kernel_line(g.names[id]))}")
+            } else {
+                eprintln(f"{head}                     {work_name(g, kind, id)}, {profile_bytes(size)}, {profile_ratio(size, time)} GB/s")
+            }
+        }
+    }
+    if g.unread > 0 { eprintln(f"  {g.unread} bytes of records are not known to this version") }
+    if p.tree.all[COST_GPU] > 0 {
+        eprintln("")
+        eprintln(f"        all        own  who uses GPU memory: {profile_bytes(p.tree.all[COST_GPU])}")
+        profile_tree(p, 0, COST_GPU, 0)
+    }
+    if p.tree.all[COST_HOST] > 0 {
+        eprintln("")
+        eprintln(f"        all        own  host memory for the GPU: {profile_bytes(p.tree.all[COST_HOST])}")
+        profile_tree(p, 0, COST_HOST, 0)
+    }
+    let s = g.sensors
+    if s.len() > 0 {
+        let high = [0, 0, 0, 0, 0]
+        let sum = [0, 0, 0, 0, 0]
+        for i in 0..s.len() / GPU_SENSORS {
+            for k in 1..GPU_SENSORS {
+                high[k] = max(high[k], s[i * GPU_SENSORS + k])
+                sum[k] = sum[k] + s[i * GPU_SENSORS + k]
+            }
+        }
+        let m = s.len() / GPU_SENSORS
+        eprintln("")
+        eprintln(f"  GPU: {sum[1] / m} W on average, {high[1]} W at most; up to {high[2]} degrees; clock {sum[3] / m} MHz; {high[4]} MiB used by all programs")
+    }
+}
+
+/// How long at least one queue was busy. Pieces of work may overlap.
+pub fn profile_busy(w: Vec<i64>) -> i64 {
+    let starts = tally_new()
+    for i in 0..w.len() / GPU_WORK { starts.add(i, 0, -w[i * GPU_WORK + 1]) }
+    mut busy = 0
+    mut until = 0
+    for i in starts.order(0) {
+        let from = max(w[i * GPU_WORK + 1], until)
+        let to = w[i * GPU_WORK + 2]
+        if to > from { busy += to - from; until = to }
+    }
+    return busy
+}
+
+fn profile_micros(ns: i64) -> str {
+    if ns >= 1000000 { return profile_time(ns) }
+    return f"{ns / 1000}.{ns / 100 % 10} us"
+}

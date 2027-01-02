@@ -1,0 +1,91 @@
+//! # Standard Clock & Deterministic MockClock (`std/clock.rama`)
+//!
+//! Provides a capability-tracked `Clock` with:
+//! - `SystemClock`: monotonic wall clock (`clock_ns`) and real Linux `nanosleep`.
+//! - `MockClock`: deterministic virtual clock backed by BSS slot 63 (`MockClock.set`,
+//!   `MockClock.advance`, `MockClock.now`, `MockClock.reset`). Under `MockClock`,
+//!   `Clock.sleep_ns(d)` advances virtual time immediately with zero real wait.
+
+proto Clock {
+    fn now_ns() -> i64
+    fn sleep_ns(ns: i64) -> i64
+}
+
+struct SystemClock {
+    _tag: i64
+}
+
+impl Clock for SystemClock {
+    fn now_ns() -> i64 {
+        return clock_ns()
+    }
+
+    trusted fn sleep_ns(ns: i64) -> i64 {
+        if ns <= 0 { return 0 }
+        if #ds_mark() == 0 { #ds_alloc(0) }
+        let m = #ds_mark()
+        let ts = #ds_alloc(32)
+        #store64(ts, 0, ns / 1000000000)
+        #store64(ts, 8, ns % 1000000000)
+        #store64(ts, 16, 0)
+        #store64(ts, 24, 0)
+        loop {
+            let r = #syscall2(35, ts, ts + 16) // SYS_nanosleep(req, rem)
+            if r == 0 - 4 {
+                #store64(ts, 0, #load64(ts, 16))
+                #store64(ts, 8, #load64(ts, 24))
+                continue
+            }
+            break
+        }
+        #ds_reset(m)
+        return ns
+    }
+}
+
+struct MockClock {
+    _tag: i64
+}
+
+fn mock_clock_sat_add(cur: i64, delta: i64) -> i64 {
+    let max_i64 = 9223372036854775807
+    let min_i64 = (0 - max_i64) - 1
+    if delta > 0 && cur > max_i64 - delta { return max_i64 }
+    if delta < 0 && cur < min_i64 - delta { return min_i64 }
+    return cur + delta
+}
+
+impl Clock for MockClock {
+    trusted fn now_ns() -> i64 {
+        return #bss_get(63)
+    }
+
+    trusted fn sleep_ns(ns: i64) -> i64 {
+        if ns > 0 {
+            #bss_set(63, mock_clock_sat_add(#bss_get(63), ns))
+        }
+        return if ns > 0 { ns } else { 0 }
+    }
+}
+
+impl MockClock {
+    pub trusted fn set(ns: i64) -> i64 {
+        #bss_set(63, ns)
+        return ns
+    }
+
+    pub trusted fn advance(delta_ns: i64) -> i64 {
+        let t = mock_clock_sat_add(#bss_get(63), delta_ns)
+        #bss_set(63, t)
+        return t
+    }
+
+    pub trusted fn now() -> i64 {
+        return #bss_get(63)
+    }
+
+    pub trusted fn reset() -> i64 {
+        #bss_set(63, 0)
+        return 0
+    }
+}

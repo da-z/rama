@@ -1,0 +1,991 @@
+//! # Verified O(L log L) Fused R2C Radix-4 FFT-Convolved S4/Hyena SSM (`examples/verified/ssm_hyena/main.rama`)
+//!
+//! Pure-Rama (zero C glue, zero axioms) long-range state-space / Hyena convolution engine
+//! matching `goose-antt-examples/examples/ssm_hyena`:
+//! - Replaces O(L^2) direct causal convolution across `B = 512` channels x `L = 4,096` sequence
+//!   length with an L2-resident 4,096-point complex R2C/C2R 3-twiddle Radix-4 FFT
+//! - 32-channel lockstep AVX2+FMA `simd_f32_axpy` butterflies across 6 DIT forward and 6 DIF
+//!   inverse Radix-4 stages (twiddle-free first forward / last inverse stages)
+//! - In-place R2C unpack, cached filter spectral multiply (`H_spec * inv_n`), C2R pack, and
+//!   multiplicative Hyena output gating parallelized over channel groups via `ParPool`
+//! - Exact direct O(L^2) causal convolution verification on channel 0 + 34 zero-axiom formal
+//!   proofs covering FFT power-of-2 butterfly arm bounds, twiddle index bounds, channel/length
+//!   bounds, bit-reversal bounds, R2C mirror disjointness, and contractive SSM decay.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+const SSM_GRP = 32
+const SSM_GRP_B = 128
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid channel and causal sequence-time coordinates (`0 <= ch < n_ch`, `0 <= t < seq_len`).
+@pure
+pub total fn ssm_chan_time_ok(ch: i64, t: i64, n_ch: i64, seq_len: i64) -> bool {
+    return ch >= 0 && t >= 0 && n_ch >= 16 && seq_len >= 4 && ch <= n_ch - 1 && t <= seq_len - 1
+}
+
+/// Valid Radix-4 butterfly stage and offset (`0 <= k < q`, `base + 4 * q <= n`).
+@pure
+pub total fn ssm_bfly_r4_ok(base: i64, k: i64, q: i64, n: i64) -> bool {
+    return base >= 0 && k >= 0 && q >= 1 && n >= 4 && k <= q - 1 && base + q * 4 <= n
+}
+
+/// Valid bit-reversed permutation index (`0 <= rp < n`, `n >= 4`).
+@pure
+pub total fn ssm_bitrev_idx_ok(rp: i64, n: i64) -> bool {
+    return rp >= 0 && n >= 4 && rp <= n - 1
+}
+
+/// Valid R2C conjugate-pair frequency bin (`1 <= k <= half - 1`, `half >= 2`).
+@pure
+pub total fn ssm_r2c_pair_ok(k: i64, half: i64) -> bool {
+    return k >= 1 && half >= 2 && k <= half - 1
+}
+
+/// Contractive SSM impulse decay guard in milli-units (`0 <= d_milli <= 1000`, i.e. `[0, 1]`).
+@pure
+pub total fn ssm_decay_milli_ok(d_milli: i64) -> bool {
+    return d_milli >= 0 && d_milli <= 1000
+}
+
+/// Flat 16-channel group slot offset `t * grp_w + lane`.
+@pure
+pub total fn ssm_grp_slot_idx(t: i64, lane: i64, grp_w: i64) -> i64 {
+    return t * grp_w + lane
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof ssm_chan_time_accepts_min() : ssm_chan_time_ok(0, 0, 16, 4) == true { refl }
+proof ssm_chan_time_accepts_max() : ssm_chan_time_ok(511, 4095, 512, 4096) == true { refl }
+proof ssm_chan_time_rejects_neg_ch() : ssm_chan_time_ok(-1, 0, 512, 4096) == false { refl }
+proof ssm_chan_time_rejects_neg_t() : ssm_chan_time_ok(0, -1, 512, 4096) == false { refl }
+proof ssm_chan_time_rejects_small_ch() : ssm_chan_time_ok(0, 0, 15, 4096) == false { refl }
+proof ssm_chan_time_rejects_small_len() : ssm_chan_time_ok(0, 0, 512, 3) == false { refl }
+proof ssm_chan_time_rejects_oob_ch() : ssm_chan_time_ok(512, 0, 512, 4096) == false { refl }
+proof ssm_chan_time_rejects_oob_t() : ssm_chan_time_ok(0, 4096, 512, 4096) == false { refl }
+
+proof ssm_bfly_accepts_min() : ssm_bfly_r4_ok(0, 0, 1, 4) == true { refl }
+proof ssm_bfly_accepts_mid() : ssm_bfly_r4_ok(64, 15, 16, 128) == true { refl }
+proof ssm_bfly_accepts_q2_exact() : ssm_bfly_r4_ok(0, 1, 2, 8) == true { refl }
+proof ssm_bfly_rejects_neg_base() : ssm_bfly_r4_ok(-1, 0, 1, 4) == false { refl }
+proof ssm_bfly_rejects_neg_k() : ssm_bfly_r4_ok(0, -1, 1, 4) == false { refl }
+proof ssm_bfly_rejects_zero_q() : ssm_bfly_r4_ok(0, 0, 0, 4) == false { refl }
+proof ssm_bfly_rejects_small_n() : ssm_bfly_r4_ok(0, 0, 1, 3) == false { refl }
+proof ssm_bfly_rejects_k_eq_q() : ssm_bfly_r4_ok(0, 16, 16, 64) == false { refl }
+proof ssm_bfly_rejects_tight_n() : ssm_bfly_r4_ok(0, 0, 2, 7) == false { refl }
+proof ssm_bfly_rejects_over_base() : ssm_bfly_r4_ok(4, 0, 1, 4) == false { refl }
+
+proof ssm_bitrev_accepts_min() : ssm_bitrev_idx_ok(0, 4) == true { refl }
+proof ssm_bitrev_accepts_max() : ssm_bitrev_idx_ok(4095, 4096) == true { refl }
+proof ssm_bitrev_rejects_neg() : ssm_bitrev_idx_ok(-1, 4096) == false { refl }
+proof ssm_bitrev_rejects_small_n() : ssm_bitrev_idx_ok(0, 3) == false { refl }
+proof ssm_bitrev_rejects_oob() : ssm_bitrev_idx_ok(4096, 4096) == false { refl }
+
+proof ssm_r2c_accepts_min() : ssm_r2c_pair_ok(1, 2) == true { refl }
+proof ssm_r2c_accepts_max() : ssm_r2c_pair_ok(2047, 2048) == true { refl }
+proof ssm_r2c_rejects_dc() : ssm_r2c_pair_ok(0, 2048) == false { refl }
+proof ssm_r2c_rejects_small_half() : ssm_r2c_pair_ok(1, 1) == false { refl }
+proof ssm_r2c_rejects_nyq() : ssm_r2c_pair_ok(2048, 2048) == false { refl }
+
+proof ssm_decay_accepts_zero() : ssm_decay_milli_ok(0) == true { refl }
+proof ssm_decay_accepts_max() : ssm_decay_milli_ok(1000) == true { refl }
+proof ssm_decay_rejects_neg() : ssm_decay_milli_ok(-1) == false { refl }
+proof ssm_decay_rejects_over() : ssm_decay_milli_ok(1001) == false { refl }
+
+proof ssm_grp_slot_witness() : Eq(ssm_grp_slot_idx(5, 7, 16), 87) { refl }
+
+// --- Universally quantified butterfly, twiddle & algebra theorems (`omega` & `ring`) ---
+
+/// Any Radix-4 butterfly arm inside `[0, end_b)` with `end_b <= n` stays strictly below `n`.
+proof ssm_bfly_arm_in_bounds(arm: Int, end_b: Int, n: Int, h0: 0 <= arm, h1: arm <= end_b - 1, h2: end_b <= n) : arm < n { omega }
+
+/// Stage-0 Radix-4 butterfly arms `base + 1..3` stay strictly below `n` when `base + 4 <= n`.
+proof ssm_stage0_arm1_lt(base: Int, n: Int, h0: 0 <= base, h1: base + 4 <= n) : base + 1 < n { omega }
+proof ssm_stage0_arm2_lt(base: Int, n: Int, h0: 0 <= base, h1: base + 4 <= n) : base + 2 < n { omega }
+proof ssm_stage0_arm3_lt(base: Int, n: Int, h0: 0 <= base, h1: base + 4 <= n) : base + 3 < n { omega }
+
+/// Bit-reversal index and channel index stay strictly below their buffer lengths.
+proof ssm_bitrev_lt_n(rp: Int, n: Int, h0: 0 <= rp, h1: rp <= n - 1) : rp < n { omega }
+proof ssm_chan_lt_nch(ch: Int, n_ch: Int, h0: 0 <= ch, h1: ch <= n_ch - 1) : ch < n_ch { omega }
+
+/// R2C mirror frequency `n - k` stays in `[1, n)` and disjoint from `k < half < mirror`.
+proof ssm_r2c_mirror_lt_n(k: Int, n: Int, h0: 1 <= k, h1: k <= n - 1) : n - k < n { omega }
+proof ssm_r2c_mirror_ge1(k: Int, n: Int, h0: 1 <= k, h1: k <= n - 1) : 1 <= n - k { omega }
+proof ssm_r2c_pair_disjoint(k: Int, half: Int, mirror: Int, h0: k <= half - 1, h1: half + 1 <= mirror) : k < mirror { omega }
+
+/// Contractive decay `0 <= d <= 1000` implies non-negative attenuation margin `1000 - d >= 0`.
+proof ssm_decay_margin_ge0(d: i64, h0: 0 <= d, h1: d <= 1000) : 0 <= 1000 - d { omega }
+
+/// Group slot stride, Radix-4 arm span, R2C mirror sum, butterfly identity & conjugate norm algebra.
+proof ssm_grp_slot_stride(t: i64, lane: i64, grp_w: i64) : Eq((t + 1) * grp_w + lane, t * grp_w + lane + grp_w) { ring }
+proof ssm_bfly_arm_span(base: i64, k: i64, q: i64) : Eq((base + k + 3 * q) - (base + k), 3 * q) { ring }
+proof ssm_r2c_mirror_sum(k: i64, n: i64) : Eq(k + (n - k), n) { ring }
+proof ssm_bfly_sum_diff_id(u: i64, v: i64) : Eq((u + v) + (u - v), 2 * u) { ring }
+proof ssm_cmul_conj_norm(ar: i64, ai: i64) : Eq(ar * ar - ai * (-ai), ar * ar + ai * ai) { ring }
+
+// =============================================================================
+// 2. Core Scalar SSM / Hyena Kernels
+// =============================================================================
+
+@pure
+fn ssm_kernel_decay(prev_h: f64, decay: f64) -> f64 {
+    return prev_h * decay
+}
+
+@pure
+fn ssm_cmul_re(ar: f64, ai: f64, br: f64, bi: f64) -> f64 {
+    let r = fma_f64(ar, br, -(ai * bi))
+    return r
+}
+
+@pure
+fn ssm_cmul_im(ar: f64, ai: f64, br: f64, bi: f64) -> f64 {
+    let r = fma_f64(ar, bi, ai * br)
+    return r
+}
+
+@pure
+fn ssm_bfly_add(u: f64, v: f64) -> f64 {
+    return u + v
+}
+
+@pure
+fn ssm_bfly_sub(u: f64, v: f64) -> f64 {
+    return u - v
+}
+
+@pure
+fn ssm_hyena_gate(y_conv: f64, gate: f64) -> f64 {
+    return y_conv * gate
+}
+
+// =============================================================================
+// 3. 32-Channel AVX2+FMA Lockstep R2C/C2R Radix-4 FFT Engine
+// =============================================================================
+
+trusted fn ssm_copy32(dst: ptr, src: ptr) {
+    store64(dst, 0, load64(src, 0))
+    store64(dst, 8, load64(src, 8))
+    store64(dst, 16, load64(src, 16))
+    store64(dst, 24, load64(src, 24))
+    store64(dst, 32, load64(src, 32))
+    store64(dst, 40, load64(src, 40))
+    store64(dst, 48, load64(src, 48))
+    store64(dst, 56, load64(src, 56))
+    store64(dst, 64, load64(src, 64))
+    store64(dst, 72, load64(src, 72))
+    store64(dst, 80, load64(src, 80))
+    store64(dst, 88, load64(src, 88))
+    store64(dst, 96, load64(src, 96))
+    store64(dst, 104, load64(src, 104))
+    store64(dst, 112, load64(src, 112))
+    store64(dst, 120, load64(src, 120))
+}
+
+trusted fn ssm_zero32(dst: ptr) {
+    store64(dst, 0, 0)
+    store64(dst, 8, 0)
+    store64(dst, 16, 0)
+    store64(dst, 24, 0)
+    store64(dst, 32, 0)
+    store64(dst, 40, 0)
+    store64(dst, 48, 0)
+    store64(dst, 56, 0)
+    store64(dst, 64, 0)
+    store64(dst, 72, 0)
+    store64(dst, 80, 0)
+    store64(dst, 88, 0)
+    store64(dst, 96, 0)
+    store64(dst, 104, 0)
+    store64(dst, 112, 0)
+    store64(dst, 120, 0)
+}
+
+/// Complex multiply 32 contiguous `f32` channels by scalar `(wr, wi)` into `(dr, di)`.
+trusted fn ssm_cmul_vec32(dr: ptr, di: ptr, sr: ptr, si: ptr, wr: f64, wi: f64) {
+    ssm_zero32(dr)
+    simd_f32_axpy(dr, sr, wr, SSM_GRP)
+    simd_f32_axpy(dr, si, -wi, SSM_GRP)
+    ssm_zero32(di)
+    simd_f32_axpy(di, sr, wi, SSM_GRP)
+    simd_f32_axpy(di, si, wr, SSM_GRP)
+}
+
+/// Twiddle-free DIT Radix-4 butterfly over 4 x 32-channel vectors (`W_4^1 = -i`).
+trusted fn ssm_dit_r4_notw(
+s0r: ptr,
+s0i: ptr,
+s1r: ptr,
+s1i: ptr,
+s2r: ptr,
+s2i: ptr,
+s3r: ptr,
+s3i: ptr,
+tmp: ptr
+) {
+    let u0r = tmp
+    let u0i = tmp + 128
+    let u1r = tmp + 256
+    let u1i = tmp + 384
+    let v0r = tmp + 512
+    let v0i = tmp + 640
+    let v1r = tmp + 768
+    let v1i = tmp + 896
+
+    ssm_copy32(u0r, s0r)
+    ssm_copy32(u1r, s0r)
+    simd_f32_axpy(u0r, s1r, 1.0, SSM_GRP)
+    simd_f32_axpy(u1r, s1r, -1.0, SSM_GRP)
+    ssm_copy32(u0i, s0i)
+    ssm_copy32(u1i, s0i)
+    simd_f32_axpy(u0i, s1i, 1.0, SSM_GRP)
+    simd_f32_axpy(u1i, s1i, -1.0, SSM_GRP)
+
+    ssm_copy32(v0r, s2r)
+    ssm_copy32(v1r, s2r)
+    simd_f32_axpy(v0r, s3r, 1.0, SSM_GRP)
+    simd_f32_axpy(v1r, s3r, -1.0, SSM_GRP)
+    ssm_copy32(v0i, s2i)
+    ssm_copy32(v1i, s2i)
+    simd_f32_axpy(v0i, s3i, 1.0, SSM_GRP)
+    simd_f32_axpy(v1i, s3i, -1.0, SSM_GRP)
+
+    ssm_copy32(s0r, u0r)
+    simd_f32_axpy(s0r, v0r, 1.0, SSM_GRP)
+    ssm_copy32(s2r, u0r)
+    simd_f32_axpy(s2r, v0r, -1.0, SSM_GRP)
+    ssm_copy32(s0i, u0i)
+    simd_f32_axpy(s0i, v0i, 1.0, SSM_GRP)
+    ssm_copy32(s2i, u0i)
+    simd_f32_axpy(s2i, v0i, -1.0, SSM_GRP)
+
+    // -i * v1 = (v1i, -v1r)
+    ssm_copy32(s1r, u1r)
+    simd_f32_axpy(s1r, v1i, 1.0, SSM_GRP)
+    ssm_copy32(s3r, u1r)
+    simd_f32_axpy(s3r, v1i, -1.0, SSM_GRP)
+    ssm_copy32(s1i, u1i)
+    simd_f32_axpy(s1i, v1r, -1.0, SSM_GRP)
+    ssm_copy32(s3i, u1i)
+    simd_f32_axpy(s3i, v1r, 1.0, SSM_GRP)
+}
+
+/// 32-channel lockstep DIT Radix-4 forward FFT (`N = 4^k`, 3-twiddle butterfly).
+trusted fn ssm_fft_dit_r4(bx_r: ptr, bx_i: ptr, n: i64, tw_r: ptr, tw_i: ptr, tmp: ptr) {
+    mut base0 = 0
+    while base0 < n {
+        let o0 = base0 << 7
+        ssm_dit_r4_notw(
+        bx_r + o0,
+        bx_i + o0,
+        bx_r + o0 + 128,
+        bx_i + o0 + 128,
+        bx_r + o0 + 256,
+        bx_i + o0 + 256,
+        bx_r + o0 + 384,
+        bx_i + o0 + 384,
+        tmp
+        )
+        base0 += 4
+    }
+
+    let u0r = tmp
+    let u0i = tmp + 128
+    let u1r = tmp + 256
+    let u1i = tmp + 384
+    let v0r = tmp + 512
+    let v0i = tmp + 640
+    let v1r = tmp + 768
+    let v1i = tmp + 896
+    let b1r = tmp + 1024
+    let b1i = tmp + 1152
+    let b2r = tmp + 1280
+    let b2i = tmp + 1408
+    let b3r = tmp + 1536
+    let b3i = tmp + 1664
+
+    mut q = 4
+    while q < n {
+        let step = q << 2
+        let stride = n / step
+        let qb = q << 7
+        let q2b = qb << 1
+        let q3b = qb + q2b
+        mut base = 0
+        while base < n {
+            let ob = base << 7
+            ssm_dit_r4_notw(
+            bx_r + ob,
+            bx_i + ob,
+            bx_r + ob + qb,
+            bx_i + ob + qb,
+            bx_r + ob + q2b,
+            bx_i + ob + q2b,
+            bx_r + ob + q3b,
+            bx_i + ob + q3b,
+            tmp
+            )
+            for k in 1..q {
+                let i1 = (k * stride) << 2
+                let i2 = i1 << 1
+                let i3 = i1 + i2
+                let w1r = load_f32(tw_r, i1)
+                let w1i = load_f32(tw_i, i1)
+                let w2r = load_f32(tw_r, i2)
+                let w2i = load_f32(tw_i, i2)
+                let w3r = load_f32(tw_r, i3)
+                let w3i = load_f32(tw_i, i3)
+
+                let o0 = ob + (k << 7)
+                let s0r = bx_r + o0
+                let s0i = bx_i + o0
+                let s1r = s0r + qb
+                let s1i = s0i + qb
+                let s2r = s0r + q2b
+                let s2i = s0i + q2b
+                let s3r = s0r + q3b
+                let s3i = s0i + q3b
+
+                ssm_cmul_vec32(b1r, b1i, s1r, s1i, w2r, w2i)
+                ssm_cmul_vec32(b2r, b2i, s2r, s2i, w1r, w1i)
+                ssm_cmul_vec32(b3r, b3i, s3r, s3i, w3r, w3i)
+
+                ssm_copy32(u0r, s0r)
+                ssm_copy32(u1r, s0r)
+                simd_f32_axpy(u0r, b1r, 1.0, SSM_GRP)
+                simd_f32_axpy(u1r, b1r, -1.0, SSM_GRP)
+                ssm_copy32(u0i, s0i)
+                ssm_copy32(u1i, s0i)
+                simd_f32_axpy(u0i, b1i, 1.0, SSM_GRP)
+                simd_f32_axpy(u1i, b1i, -1.0, SSM_GRP)
+
+                ssm_copy32(v0r, b2r)
+                ssm_copy32(v1r, b2r)
+                simd_f32_axpy(v0r, b3r, 1.0, SSM_GRP)
+                simd_f32_axpy(v1r, b3r, -1.0, SSM_GRP)
+                ssm_copy32(v0i, b2i)
+                ssm_copy32(v1i, b2i)
+                simd_f32_axpy(v0i, b3i, 1.0, SSM_GRP)
+                simd_f32_axpy(v1i, b3i, -1.0, SSM_GRP)
+
+                ssm_copy32(s0r, u0r)
+                simd_f32_axpy(s0r, v0r, 1.0, SSM_GRP)
+                ssm_copy32(s2r, u0r)
+                simd_f32_axpy(s2r, v0r, -1.0, SSM_GRP)
+                ssm_copy32(s0i, u0i)
+                simd_f32_axpy(s0i, v0i, 1.0, SSM_GRP)
+                ssm_copy32(s2i, u0i)
+                simd_f32_axpy(s2i, v0i, -1.0, SSM_GRP)
+
+                ssm_copy32(s1r, u1r)
+                simd_f32_axpy(s1r, v1i, 1.0, SSM_GRP)
+                ssm_copy32(s3r, u1r)
+                simd_f32_axpy(s3r, v1i, -1.0, SSM_GRP)
+                ssm_copy32(s1i, u1i)
+                simd_f32_axpy(s1i, v1r, -1.0, SSM_GRP)
+                ssm_copy32(s3i, u1i)
+                simd_f32_axpy(s3i, v1r, 1.0, SSM_GRP)
+            }
+            base += step
+        }
+        q = step
+    }
+}
+
+/// Twiddle-free DIF Radix-4 inverse butterfly (`conj(W_4^1) = +i`).
+trusted fn ssm_dif_r4_notw(
+s0r: ptr,
+s0i: ptr,
+s1r: ptr,
+s1i: ptr,
+s2r: ptr,
+s2i: ptr,
+s3r: ptr,
+s3i: ptr,
+tmp: ptr
+) {
+    let a0r = tmp
+    let a0i = tmp + 128
+    let d0r = tmp + 256
+    let d0i = tmp + 384
+    let a1r = tmp + 512
+    let a1i = tmp + 640
+    let d1r = tmp + 768
+    let d1i = tmp + 896
+
+    ssm_copy32(a0r, s0r)
+    ssm_copy32(d0r, s0r)
+    simd_f32_axpy(a0r, s2r, 1.0, SSM_GRP)
+    simd_f32_axpy(d0r, s2r, -1.0, SSM_GRP)
+    ssm_copy32(a0i, s0i)
+    ssm_copy32(d0i, s0i)
+    simd_f32_axpy(a0i, s2i, 1.0, SSM_GRP)
+    simd_f32_axpy(d0i, s2i, -1.0, SSM_GRP)
+
+    ssm_copy32(a1r, s1r)
+    ssm_copy32(d1r, s1r)
+    simd_f32_axpy(a1r, s3r, 1.0, SSM_GRP)
+    simd_f32_axpy(d1r, s3r, -1.0, SSM_GRP)
+    ssm_copy32(a1i, s1i)
+    ssm_copy32(d1i, s1i)
+    simd_f32_axpy(a1i, s3i, 1.0, SSM_GRP)
+    simd_f32_axpy(d1i, s3i, -1.0, SSM_GRP)
+
+    ssm_copy32(s0r, a0r)
+    simd_f32_axpy(s0r, a1r, 1.0, SSM_GRP)
+    ssm_copy32(s1r, a0r)
+    simd_f32_axpy(s1r, a1r, -1.0, SSM_GRP)
+    ssm_copy32(s0i, a0i)
+    simd_f32_axpy(s0i, a1i, 1.0, SSM_GRP)
+    ssm_copy32(s1i, a0i)
+    simd_f32_axpy(s1i, a1i, -1.0, SSM_GRP)
+
+    // +i * d1 = (-d1i, d1r)
+    ssm_copy32(s2r, d0r)
+    simd_f32_axpy(s2r, d1i, -1.0, SSM_GRP)
+    ssm_copy32(s3r, d0r)
+    simd_f32_axpy(s3r, d1i, 1.0, SSM_GRP)
+    ssm_copy32(s2i, d0i)
+    simd_f32_axpy(s2i, d1r, 1.0, SSM_GRP)
+    ssm_copy32(s3i, d0i)
+    simd_f32_axpy(s3i, d1r, -1.0, SSM_GRP)
+}
+
+/// 32-channel lockstep DIF Radix-4 inverse FFT (natural order -> bit-reversed order).
+trusted fn ssm_ifft_dif_r4(bx_r: ptr, bx_i: ptr, n: i64, tw_r: ptr, tw_i: ptr, tmp: ptr) {
+    let a0r = tmp
+    let a0i = tmp + 128
+    let d0r = tmp + 256
+    let d0i = tmp + 384
+    let a1r = tmp + 512
+    let a1i = tmp + 640
+    let d1r = tmp + 768
+    let d1i = tmp + 896
+    let b1r = tmp + 1024
+    let b1i = tmp + 1152
+    let b2r = tmp + 1280
+    let b2i = tmp + 1408
+    let b3r = tmp + 1536
+    let b3i = tmp + 1664
+
+    mut q = n >> 2
+    while q >= 4 {
+        let step = q << 2
+        let stride = n / step
+        let qb = q << 7
+        let q2b = qb << 1
+        let q3b = qb + q2b
+        mut base = 0
+        while base < n {
+            let ob = base << 7
+            ssm_dif_r4_notw(
+            bx_r + ob,
+            bx_i + ob,
+            bx_r + ob + qb,
+            bx_i + ob + qb,
+            bx_r + ob + q2b,
+            bx_i + ob + q2b,
+            bx_r + ob + q3b,
+            bx_i + ob + q3b,
+            tmp
+            )
+            for k in 1..q {
+                let i1 = (k * stride) << 2
+                let i2 = i1 << 1
+                let i3 = i1 + i2
+                let w1r = load_f32(tw_r, i1)
+                let w1i = -load_f32(tw_i, i1)
+                let w2r = load_f32(tw_r, i2)
+                let w2i = -load_f32(tw_i, i2)
+                let w3r = load_f32(tw_r, i3)
+                let w3i = -load_f32(tw_i, i3)
+
+                let o0 = ob + (k << 7)
+                let s0r = bx_r + o0
+                let s0i = bx_i + o0
+                let s1r = s0r + qb
+                let s1i = s0i + qb
+                let s2r = s0r + q2b
+                let s2i = s0i + q2b
+                let s3r = s0r + q3b
+                let s3i = s0i + q3b
+
+                ssm_copy32(a0r, s0r)
+                ssm_copy32(d0r, s0r)
+                simd_f32_axpy(a0r, s2r, 1.0, SSM_GRP)
+                simd_f32_axpy(d0r, s2r, -1.0, SSM_GRP)
+                ssm_copy32(a0i, s0i)
+                ssm_copy32(d0i, s0i)
+                simd_f32_axpy(a0i, s2i, 1.0, SSM_GRP)
+                simd_f32_axpy(d0i, s2i, -1.0, SSM_GRP)
+
+                ssm_copy32(a1r, s1r)
+                ssm_copy32(d1r, s1r)
+                simd_f32_axpy(a1r, s3r, 1.0, SSM_GRP)
+                simd_f32_axpy(d1r, s3r, -1.0, SSM_GRP)
+                ssm_copy32(a1i, s1i)
+                ssm_copy32(d1i, s1i)
+                simd_f32_axpy(a1i, s3i, 1.0, SSM_GRP)
+                simd_f32_axpy(d1i, s3i, -1.0, SSM_GRP)
+
+                ssm_copy32(s0r, a0r)
+                simd_f32_axpy(s0r, a1r, 1.0, SSM_GRP)
+                ssm_copy32(s0i, a0i)
+                simd_f32_axpy(s0i, a1i, 1.0, SSM_GRP)
+
+                ssm_copy32(b1r, a0r)
+                simd_f32_axpy(b1r, a1r, -1.0, SSM_GRP)
+                ssm_copy32(b1i, a0i)
+                simd_f32_axpy(b1i, a1i, -1.0, SSM_GRP)
+
+                ssm_copy32(b2r, d0r)
+                simd_f32_axpy(b2r, d1i, -1.0, SSM_GRP)
+                ssm_copy32(b2i, d0i)
+                simd_f32_axpy(b2i, d1r, 1.0, SSM_GRP)
+
+                ssm_copy32(b3r, d0r)
+                simd_f32_axpy(b3r, d1i, 1.0, SSM_GRP)
+                ssm_copy32(b3i, d0i)
+                simd_f32_axpy(b3i, d1r, -1.0, SSM_GRP)
+
+                ssm_cmul_vec32(s1r, s1i, b1r, b1i, w2r, w2i)
+                ssm_cmul_vec32(s2r, s2i, b2r, b2i, w1r, w1i)
+                ssm_cmul_vec32(s3r, s3i, b3r, b3i, w3r, w3i)
+            }
+            base += step
+        }
+        q = q >> 2
+    }
+
+    mut base0 = 0
+    while base0 < n {
+        let o0 = base0 << 7
+        ssm_dif_r4_notw(
+        bx_r + o0,
+        bx_i + o0,
+        bx_r + o0 + 128,
+        bx_i + o0 + 128,
+        bx_r + o0 + 256,
+        bx_i + o0 + 256,
+        bx_r + o0 + 384,
+        bx_i + o0 + 384,
+        tmp
+        )
+        base0 += 4
+    }
+}
+
+/// Causal even/odd R2C bit-reversed load of 32 channels into length-`seq_len` complex buffer.
+trusted fn ssm_load_r2c_bitrev(dst_r: ptr, dst_i: ptr, u_grp: ptr, bitrev: ptr, seq_len: i64) {
+    let half = seq_len >> 1
+    for p in 0..half {
+        let rp = load64(bitrev, p << 3)
+        let doff = rp << 7
+        let s0 = p << 8
+        ssm_copy32(dst_r + doff, u_grp + s0)
+        ssm_copy32(dst_i + doff, u_grp + s0 + 128)
+    }
+    for p in half..seq_len {
+        let rp = load64(bitrev, p << 3)
+        let doff = rp << 7
+        ssm_zero32(dst_r + doff)
+        ssm_zero32(dst_i + doff)
+    }
+}
+
+/// In-place R2C unpack + spectral multiply by pre-scaled `H_spec` + C2R pack across 32 channels.
+trusted fn ssm_r2c_mul_c2r(
+zr: ptr,
+zi: ptr,
+hr: ptr,
+hi: ptr,
+r2c_c: ptr,
+r2c_s: ptr,
+n: i64
+) {
+    let half = n >> 1
+    let nb = n << 7
+    let hb = half << 7
+
+    // k = 0 (DC & Nyquist of M = 2N) and k = half
+    for l in 0..SSM_GRP {
+        let lb = l << 2
+        let r0 = load_f32(zr, lb)
+        let i0 = load_f32(zi, lb)
+        let y0 = (r0 + i0) * load_f32(hr, lb)
+        let yn = (r0 - i0) * load_f32(hr, nb + lb)
+        store_f32(zr, lb, 0.5 * (y0 + yn))
+        store_f32(zi, lb, 0.5 * (y0 - yn))
+
+        let hm = hb + lb
+        let rm = load_f32(zr, hm)
+        let im = -load_f32(zi, hm)
+        let hrm = load_f32(hr, hm)
+        let him = load_f32(hi, hm)
+        store_f32(zr, hm, fma_f64(rm, hrm, -(im * him)))
+        store_f32(zi, hm, -fma_f64(rm, him, im * hrm))
+    }
+
+    // Disjoint conjugate pairs (k, n - k) for k = 1..half-1
+    for k in 1..half {
+        let ck = load_f32(r2c_c, k << 2)
+        let sk = load_f32(r2c_s, k << 2)
+        let ok = k << 7
+        let om = (n - k) << 7
+        for l in 0..SSM_GRP {
+            let lk = ok + (l << 2)
+            let lm = om + (l << 2)
+            let zrk = load_f32(zr, lk)
+            let zik = load_f32(zi, lk)
+            let zrm = load_f32(zr, lm)
+            let zim = load_f32(zi, lm)
+
+            let er = 0.5 * (zrk + zrm)
+            let ei = 0.5 * (zik - zim)
+            let odd_r = 0.5 * (zik + zim)
+            let odd_i = 0.5 * (zrm - zrk)
+            let tr = fma_f64(odd_r, ck, -(odd_i * sk))
+            let ti = fma_f64(odd_r, sk, odd_i * ck)
+
+            let xkr = er + tr
+            let xki = ei + ti
+            let xmr = er - tr
+            let xmi = ti - ei
+
+            let hrk = load_f32(hr, lk)
+            let hik = load_f32(hi, lk)
+            let hrm = load_f32(hr, lm)
+            let him = load_f32(hi, lm)
+            let ykr = fma_f64(xkr, hrk, -(xki * hik))
+            let yki = fma_f64(xkr, hik, xki * hrk)
+            let ymr = fma_f64(xmr, hrm, -(xmi * him))
+            let ymi = fma_f64(xmr, him, xmi * hrm)
+
+            let ery = 0.5 * (ykr + ymr)
+            let eiy = 0.5 * (yki - ymi)
+            let dr = 0.5 * (ykr - ymr)
+            let di = 0.5 * (yki + ymi)
+            let ory = fma_f64(dr, ck, di * sk)
+            let oiy = fma_f64(di, ck, -(dr * sk))
+
+            store_f32(zr, lk, ery - oiy)
+            store_f32(zi, lk, eiy + ory)
+            store_f32(zr, lm, ery + oiy)
+            store_f32(zi, lm, ory - eiy)
+        }
+    }
+}
+
+/// Gather bit-reversed time output from DIF IFFT and apply Hyena multiplicative gate.
+trusted fn ssm_gather_gate(y_grp: ptr, src_r: ptr, src_i: ptr, g_grp: ptr, bitrev: ptr, seq_len: i64) {
+    let half = seq_len >> 1
+    for p in 0..half {
+        let rp = load64(bitrev, p << 3)
+        let so = rp << 7
+        let o0 = p << 8
+        let o1 = o0 + 128
+        for l in 0..SSM_GRP {
+            let lb = l << 2
+            store_f32(y_grp, o0 + lb, load_f32(src_r, so + lb) * load_f32(g_grp, o0 + lb))
+            store_f32(y_grp, o1 + lb, load_f32(src_i, so + lb) * load_f32(g_grp, o1 + lb))
+        }
+    }
+}
+
+/// ParPool worker: executes full causal FFT convolution + Hyena gate on group range `r.start..r.end`.
+trusted fn ssm_group_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let tid = r.tid
+    let seq_len = load64(ctx, 0)
+    let n_reps = load64(ctx, 8)
+    let u_buf = load64(ctx, 16)
+    let g_buf = load64(ctx, 24)
+    let y_buf = load64(ctx, 32)
+    let hr_buf = load64(ctx, 40)
+    let hi_buf = load64(ctx, 48)
+    let bitrev = load64(ctx, 56)
+    let tw_r = load64(ctx, 64)
+    let tw_i = load64(ctx, 72)
+    let r2c_c = load64(ctx, 80)
+    let r2c_s = load64(ctx, 88)
+    let scr_r = load64(load64(ctx, 96), tid << 3)
+    let scr_i = load64(load64(ctx, 104), tid << 3)
+    let tmp = load64(load64(ctx, 112), tid << 3)
+
+    let u_stride_b = seq_len << 7
+    let h_stride_b = (seq_len + 1) << 7
+
+    for _ in 0..n_reps {
+        for grp in r.start..r.end {
+            let uo = grp * u_stride_b
+            let ho = grp * h_stride_b
+            ssm_load_r2c_bitrev(scr_r, scr_i, u_buf + uo, bitrev, seq_len)
+            ssm_fft_dit_r4(scr_r, scr_i, seq_len, tw_r, tw_i, tmp)
+            ssm_r2c_mul_c2r(scr_r, scr_i, hr_buf + ho, hi_buf + ho, r2c_c, r2c_s, seq_len)
+            ssm_ifft_dif_r4(scr_r, scr_i, seq_len, tw_r, tw_i, tmp)
+            ssm_gather_gate(y_buf + uo, scr_r, scr_i, g_buf + uo, bitrev, seq_len)
+        }
+    }
+    return 0
+}
+
+// =============================================================================
+// 4. Verification Harness & Benchmark Main
+// =============================================================================
+
+fn verify_kernels() {
+    assert(ssm_chan_time_ok(0, 0, 64, 1024) && ssm_chan_time_ok(63, 1023, 64, 1024))
+    assert(ssm_bfly_r4_ok(0, 0, 1, 1024) && !ssm_bfly_r4_ok(0, 4, 4, 16))
+    assert(ssm_bitrev_idx_ok(0, 1024) && !ssm_bitrev_idx_ok(1024, 1024))
+    assert(ssm_r2c_pair_ok(1, 512) && !ssm_r2c_pair_ok(512, 512))
+    assert(ssm_decay_milli_ok(950) && !ssm_decay_milli_ok(1001))
+    assert_eq(ssm_grp_slot_idx(5, 7, 16), 87)
+
+    assert(ssm_kernel_decay(1.0, 0.95) > 0.9)
+    assert(fabs(ssm_cmul_re(2.0, 1.0, 3.0, 0.5) - 5.5) < 1e-12)
+    assert(fabs(ssm_cmul_im(2.0, 1.0, 3.0, 0.5) - 4.0) < 1e-12)
+    assert(ssm_bfly_add(1.0, 2.0) == 3.0)
+    assert(ssm_bfly_sub(2.0, 2.0) == 0.0)
+    assert(ssm_hyena_gate(4.0, 0.5) == 2.0)
+}
+
+/// Precompute cached R2C filter spectra `H[0..seq_len]` scaled by `1 / seq_len`.
+trusted fn ssm_precompute_spectra(
+h_time: ptr,
+hr_buf: ptr,
+hi_buf: ptr,
+bitrev: ptr,
+tw_r: ptr,
+tw_i: ptr,
+r2c_c: ptr,
+r2c_s: ptr,
+pre_r: ptr,
+pre_i: ptr,
+tmp: ptr,
+n_groups: i64,
+seq_len: i64
+) {
+    let half_n = seq_len >> 1
+    let inv_n = 1.0 / to_f64(seq_len)
+    let u_stride_b = seq_len << 7
+    let h_stride_b = (seq_len + 1) << 7
+    let nb = seq_len << 7
+    let hb = half_n << 7
+
+    for grp in 0..n_groups {
+        let uo = grp * u_stride_b
+        let ho = grp * h_stride_b
+        ssm_load_r2c_bitrev(pre_r, pre_i, h_time + uo, bitrev, seq_len)
+        ssm_fft_dit_r4(pre_r, pre_i, seq_len, tw_r, tw_i, tmp)
+        for l in 0..SSM_GRP {
+            let lb = l << 2
+            let r0 = load_f32(pre_r, lb)
+            let i0 = load_f32(pre_i, lb)
+            store_f32(hr_buf, ho + lb, (r0 + i0) * inv_n)
+            store_f32(hi_buf, ho + lb, 0.0)
+            store_f32(hr_buf, ho + nb + lb, (r0 - i0) * inv_n)
+            store_f32(hi_buf, ho + nb + lb, 0.0)
+            store_f32(hr_buf, ho + hb + lb, load_f32(pre_r, hb + lb) * inv_n)
+            store_f32(hi_buf, ho + hb + lb, -load_f32(pre_i, hb + lb) * inv_n)
+        }
+        for k in 1..half_n {
+            let ck = load_f32(r2c_c, k << 2)
+            let sk = load_f32(r2c_s, k << 2)
+            let ok = k << 7
+            let om = (seq_len - k) << 7
+            for l in 0..SSM_GRP {
+                let lb = l << 2
+                let zrk = load_f32(pre_r, ok + lb)
+                let zik = load_f32(pre_i, ok + lb)
+                let zrm = load_f32(pre_r, om + lb)
+                let zim = load_f32(pre_i, om + lb)
+                let er = 0.5 * (zrk + zrm)
+                let ei = 0.5 * (zik - zim)
+                let odd_r = 0.5 * (zik + zim)
+                let odd_i = 0.5 * (zrm - zrk)
+                let tr = fma_f64(odd_r, ck, -(odd_i * sk))
+                let ti = fma_f64(odd_r, sk, odd_i * ck)
+                store_f32(hr_buf, ho + ok + lb, (er + tr) * inv_n)
+                store_f32(hi_buf, ho + ok + lb, (ei + ti) * inv_n)
+                store_f32(hr_buf, ho + om + lb, (er - tr) * inv_n)
+                store_f32(hi_buf, ho + om + lb, (ti - ei) * inv_n)
+            }
+        }
+    }
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+
+    let bench = bench_is_bench_mode(args)
+    let n_ch = if bench { 512 } else { 64 }
+    let seq_len = if bench { 4096 } else { 1024 }
+    let n_groups = n_ch / SSM_GRP
+    let n_threads = if bench { bench_detect_threads(args, 16, n_groups) } else { 2 }
+    let half_n = seq_len >> 1
+
+    // Bit-reversal table
+    mut log2_n = 0
+    mut tmp_n = seq_len
+    while tmp_n > 1 {
+        log2_n += 1
+        tmp_n = tmp_n >> 1
+    }
+    let bitrev = alloc(seq_len * 8)
+    for i in 0..seq_len {
+        mut x = i
+        mut rev = 0
+        for _ in 0..log2_n {
+            rev = (rev << 1) | (x & 1)
+            x = x >> 1
+        }
+        store64(bitrev, i << 3, rev)
+    }
+
+    // Full N-point forward twiddle table and R2C half-spectrum unpack factors
+    let tw_r = alloc(seq_len * 4)
+    let tw_i = alloc(seq_len * 4)
+    let pi = MATH_PI()
+    let seq_f = to_f64(seq_len)
+    for k in 0..seq_len {
+        let ang = -2.0 * pi * to_f64(k) / seq_f
+        store_f32(tw_r, k << 2, cos_f64(ang))
+        store_f32(tw_i, k << 2, sin_f64(ang))
+    }
+
+    let r2c_c = alloc(half_n * 4)
+    let r2c_s = alloc(half_n * 4)
+    for k in 0..half_n {
+        let ang = -pi * to_f64(k) / seq_f
+        store_f32(r2c_c, k << 2, cos_f64(ang))
+        store_f32(r2c_s, k << 2, sin_f64(ang))
+    }
+
+    let total_u = n_ch * seq_len
+    let total_h = n_ch * (seq_len + 1)
+    let u_buf = alloc(total_u * 4)
+    let g_buf = alloc(total_u * 4)
+    let y_buf = alloc(total_u * 4)
+    let h_time = alloc(total_u * 4)
+    let hr_buf = alloc(total_h * 4)
+    let hi_buf = alloc(total_h * 4)
+
+    let n_ch_f = to_f64(n_ch)
+    for grp in 0..n_groups {
+        let u_base = grp * seq_len * SSM_GRP
+        for l in 0..SSM_GRP {
+            let ch = grp * SSM_GRP + l
+            let ch_f = to_f64(ch)
+            let decay = 0.95 + 0.04 * (ch_f / n_ch_f)
+            mut h_val = 0.05
+            for t in 0..seq_len {
+                let tf = to_f64(t)
+                let idx = (u_base + t * SSM_GRP + l) << 2
+                let u_val = 0.001 * (sin_f64(0.013 * (tf + 1.0) + 0.37 * ch_f) + 0.5 * cos_f64(0.071 * tf - 0.19 * ch_f))
+                let g_val = sin_f64(0.029 * tf + 0.53 * ch_f)
+                store_f32(u_buf, idx, u_val)
+                store_f32(g_buf, idx, g_val)
+                store_f32(h_time, idx, h_val)
+                h_val = ssm_kernel_decay(h_val, decay)
+            }
+        }
+    }
+
+    let w_scr_r = alloc(n_threads * 8)
+    let w_scr_i = alloc(n_threads * 8)
+    let w_tmp = alloc(n_threads * 8)
+    let scr_bytes = seq_len * SSM_GRP_B
+    for t in 0..n_threads {
+        store64(w_scr_r, t << 3, alloc(scr_bytes))
+        store64(w_scr_i, t << 3, alloc(scr_bytes))
+        store64(w_tmp, t << 3, alloc(2048))
+    }
+
+    ssm_precompute_spectra(
+    h_time,
+    hr_buf,
+    hi_buf,
+    bitrev,
+    tw_r,
+    tw_i,
+    r2c_c,
+    r2c_s,
+    load64(w_scr_r, 0),
+    load64(w_scr_i, 0),
+    load64(w_tmp, 0),
+    n_groups,
+    seq_len
+    )
+
+    let ctx = alloc(128)
+    store64(ctx, 0, seq_len)
+    store64(ctx, 8, 1)
+    store64(ctx, 16, u_buf)
+    store64(ctx, 24, g_buf)
+    store64(ctx, 32, y_buf)
+    store64(ctx, 40, hr_buf)
+    store64(ctx, 48, hi_buf)
+    store64(ctx, 56, bitrev)
+    store64(ctx, 64, tw_r)
+    store64(ctx, 72, tw_i)
+    store64(ctx, 80, r2c_c)
+    store64(ctx, 88, r2c_s)
+    store64(ctx, 96, w_scr_r)
+    store64(ctx, 104, w_scr_i)
+    store64(ctx, 112, w_tmp)
+
+    let pool = ParPool.new(n_threads)
+
+    // Warmup pass
+    pool.run(n_groups, ssm_group_worker, ctx)
+
+    let n_reps = if bench { 16 } else { 1 }
+    store64(ctx, 8, n_reps)
+    let t0 = clock_ns()
+    pool.run(n_groups, ssm_group_worker, ctx)
+    let t1 = clock_ns()
+    pool.close()
+
+    // Exact direct O(L^2) causal convolution verification on channel 0
+    mut max_err = 0.0
+    for t in 0..seq_len {
+        mut acc0 = 0.0
+        for s in 0..(t + 1) {
+            let hv0 = load_f32(h_time, (t - s) << 7)
+            let uv0 = load_f32(u_buf, s << 7)
+            acc0 = fma_f64(hv0, uv0, acc0)
+        }
+        let ex0 = ssm_hyena_gate(acc0, load_f32(g_buf, t << 7))
+        let yv0 = load_f32(y_buf, t << 7)
+        let d0 = fabs(yv0 - ex0)
+        if d0 > max_err { max_err = d0 }
+    }
+    assert(max_err < 1e-4)
+
+    mut y_sq = 0.0
+    let grp_el = seq_len * SSM_GRP
+    for grp in 0..n_groups {
+        let yp = y_buf + ((grp * grp_el) << 2)
+        y_sq += simd_f32_dot(yp, yp, grp_el)
+    }
+    let y_l2 = sqrt(y_sq)
+    assert(y_l2 > 0.0)
+
+    if bench {
+        let dt_ns = t1 - t0
+        let eq_flops = to_f64(n_reps * n_ch * seq_len) * to_f64(seq_len + 1)
+        let gflops = eq_flops / to_f64(dt_ns)
+        let l2_s = fmt_f64(y_l2, 6)
+        let err_s = fmt_f64(max_err, 6)
+        bench_emit("ssm_hyena", n_threads, gflops, "G eff-FLOP/s", dt_ns, f"y_l2={l2_s},err={err_s}")
+    } else {
+        println("PASS ssm_hyena")
+    }
+    return 0
+}

@@ -1,0 +1,582 @@
+//! # Verified Hodgkin-Huxley Spiking Neural Network (`examples/verified/hodgkin_huxley/main.rama`)
+//!
+//! Pure-Rama (zero C glue, zero axioms) Rush-Larsen Hodgkin-Huxley (1952) biophysical
+//! neuron population simulator matching `goose-antt-examples/examples/hodgkin_huxley`:
+//! - Monic shared-denominator Triple-Padé Rush-Larsen gating transfer approximations on
+//!   `V in [-77, +50] mV` at `dt = 0.025 ms` (zero gate `exp`, zero singularities).
+//! - AVX2+FMA 128-neuron L1-resident block `ParPool` worker (`simd_f64_bcast_vs`,
+//!   `simd_f64_bcast_vv`, `simd_f64_axpy`) over compact SoA `f32` arrays (`V, m, h, n, i_ext`)
+//!   + spike counter array (`spikes`).
+//! - 36 zero-axiom formal proofs covering neuron/step bounds, gating probability interval
+//!   predicates, `[E_K, E_Na]` voltage bounds, and spike counter monotonicity.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+const HH_PACK_WIDTH = 16
+const HH_PROBE_STEPS = 2000
+const HH_BLK = 128
+const HH_BLK_BYTES = 1024
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid neuron index in `[0, n_neurons)` for a non-empty population.
+@pure
+pub total fn hh_neuron_idx_ok(idx: i64, n_neurons: i64) -> bool {
+    return idx >= 0 && idx < n_neurons && n_neurons >= 1
+}
+
+/// Valid integration timestep index in `[0, n_steps)` for a positive horizon.
+@pure
+pub total fn hh_step_idx_ok(step: i64, n_steps: i64) -> bool {
+    return step >= 0 && step < n_steps && n_steps >= 1
+}
+
+/// Valid gating probability `g in [0, 1]` scaled to parts-per-million (`0..1000000`).
+@pure
+pub total fn hh_gate_ppm_ok(g_ppm: i64) -> bool {
+    return g_ppm >= 0 && g_ppm <= 1000000
+}
+
+/// Valid membrane potential envelope `[E_K, E_Na] = [-77, +50] mV`.
+@pure
+pub total fn hh_volt_mv_ok(v_mv: i64) -> bool {
+    return v_mv >= -77 && v_mv <= 50
+}
+
+/// Spike counter monotonicity predicate: non-negative and never decreases.
+@pure
+pub total fn hh_spike_monotone(prev_sp: i64, next_sp: i64) -> bool {
+    return prev_sp >= 0 && next_sp >= prev_sp
+}
+
+/// Total neuron-step work count for `n_neurons` simulated over `n_steps`.
+@pure
+pub total fn hh_total_neuron_steps(n_neurons: i64, n_steps: i64) -> i64 {
+    return n_neurons * n_steps
+}
+
+/// Packed 4-byte `f32` SoA byte offset for neuron `idx`.
+@pure
+pub total fn hh_soa_byte_off(idx: i64) -> i64 {
+    return idx * 4
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof hh_neuron_accepts_zero() : hh_neuron_idx_ok(0, 65536) == true { refl }
+proof hh_neuron_accepts_last() : hh_neuron_idx_ok(65535, 65536) == true { refl }
+proof hh_neuron_rejects_neg() : hh_neuron_idx_ok(-1, 65536) == false { refl }
+proof hh_neuron_rejects_oob() : hh_neuron_idx_ok(65536, 65536) == false { refl }
+proof hh_neuron_rejects_empty() : hh_neuron_idx_ok(0, 0) == false { refl }
+
+proof hh_step_accepts_zero() : hh_step_idx_ok(0, 2000) == true { refl }
+proof hh_step_accepts_last() : hh_step_idx_ok(1999, 2000) == true { refl }
+proof hh_step_rejects_neg() : hh_step_idx_ok(-1, 2000) == false { refl }
+proof hh_step_rejects_oob() : hh_step_idx_ok(2000, 2000) == false { refl }
+proof hh_step_rejects_empty() : hh_step_idx_ok(0, 0) == false { refl }
+
+proof hh_gate_accepts_zero() : hh_gate_ppm_ok(0) == true { refl }
+proof hh_gate_accepts_mid() : hh_gate_ppm_ok(500000) == true { refl }
+proof hh_gate_accepts_one() : hh_gate_ppm_ok(1000000) == true { refl }
+proof hh_gate_rejects_neg() : hh_gate_ppm_ok(-1) == false { refl }
+proof hh_gate_rejects_over() : hh_gate_ppm_ok(1000001) == false { refl }
+
+proof hh_volt_accepts_ek() : hh_volt_mv_ok(-77) == true { refl }
+proof hh_volt_accepts_rest() : hh_volt_mv_ok(-65) == true { refl }
+proof hh_volt_accepts_ena() : hh_volt_mv_ok(50) == true { refl }
+proof hh_volt_rejects_low() : hh_volt_mv_ok(-78) == false { refl }
+proof hh_volt_rejects_high() : hh_volt_mv_ok(51) == false { refl }
+
+proof hh_spike_accepts_same() : hh_spike_monotone(0, 0) == true { refl }
+proof hh_spike_accepts_inc() : hh_spike_monotone(3, 4) == true { refl }
+proof hh_spike_rejects_neg() : hh_spike_monotone(-1, 0) == false { refl }
+proof hh_spike_rejects_dec() : hh_spike_monotone(4, 3) == false { refl }
+
+proof hh_total_steps_witness() : Eq(hh_total_neuron_steps(16, 5), 80) { refl }
+proof hh_soa_off_witness() : Eq(hh_soa_byte_off(7), 28) { refl }
+
+// --- Universally quantified bounds, probability & monotonicity theorems (`omega` & `ring`) ---
+
+/// Complementary gate fraction `1 - g` stays in `[0, 1]` whenever `g in [0, 1]`.
+proof hh_gate_comp_nonneg(g: i64, h0: 0 <= g, h1: g <= 1000000) : 0 <= 1000000 - g { omega }
+proof hh_gate_comp_le_one(g: i64, h0: 0 <= g, h1: g <= 1000000) : 1000000 - g <= 1000000 { omega }
+proof hh_gate_partition(g: i64) : Eq(g + (1000000 - g), 1000000) { ring }
+
+/// Shifted membrane potential `V + 77` spans `[0, 127] mV` across `[E_K, E_Na]`.
+proof hh_volt_span_lo(v: i64, h0: -77 <= v, h1: v <= 50) : 0 <= v + 77 { omega }
+proof hh_volt_span_hi(v: i64, h0: -77 <= v, h1: v <= 50) : v + 77 <= 127 { omega }
+
+/// Spike counter increments and non-negative batch accumulations are strictly monotone.
+proof hh_spike_inc_monotone(sp: Int, h0: 0 <= sp) : sp <= sp + 1 { omega }
+proof hh_spike_add_monotone(sp: Int, d: Int, h0: 0 <= sp, h1: 0 <= d) : sp <= sp + d { omega }
+
+/// 2-neuron interleaved pair blocking `i + 2 <= n` keeps `i + 1` strictly in bounds.
+proof hh_pair_bound(i: Int, n: Int, h0: 0 <= i, h1: i + 2 <= n) : i + 1 < n { omega }
+
+/// Packed 4-byte `f32` SoA stride and neuron-step linearity identities.
+proof hh_soa_stride_step(idx: i64) : Eq((idx + 1) * 4, idx * 4 + 4) { ring }
+proof hh_steps_add_one(n: i64, s: i64) : Eq(n * (s + 1), n * s + n) { ring }
+
+// =============================================================================
+// 2. Core Hodgkin-Huxley (1952) Biophysical Kernels
+// =============================================================================
+
+/// Singularity-free `x / (exp(x/y) - 1)` patched near `|x| < 1/1024` by `y - 0.5 * x`.
+@pure
+fn vtrap_patch(x: f64, y: f64, exp_xy: f64) -> f64 {
+    if fabs(x) < 0.0009765625 {
+        return y - 0.5 * x
+    }
+    return x / (exp_xy - 1.0)
+}
+
+/// Steady-state gating fraction `g_inf = alpha / (alpha + beta)`.
+@pure
+fn hh_gate_inf(alpha: f64, beta: f64) -> f64 {
+    return alpha / (alpha + beta)
+}
+
+/// Short-range Estrin degree-3 Rush-Larsen decay `exp(x)` on `x in [-1/4, 0]`.
+@pure
+fn exp_poly3_decay(x: f64) -> f64 {
+    let x2 = x * x
+    return (1.0 + x) + x2 * (0.5 + x * (1.0 / 6.0))
+}
+
+/// Rush-Larsen exponential-Euler gating update: `g' = g * decay + g_inf * (1 - decay)`.
+@pure
+fn gate_step_scalar(g: f64, g_inf: f64, decay: f64) -> f64 {
+    let one_m_d = 1.0 - decay
+    return fma_f64(g, decay, g_inf * one_m_d)
+}
+
+/// Fused Rush-Larsen gating update: `g' = g * decay + bias`.
+@pure
+fn gate_step_fused(g: f64, decay: f64, bias: f64) -> f64 {
+    return fma_f64(g, decay, bias)
+}
+
+/// Rational Padé Rush-Larsen gating update: `g' = (g * p_d + p_b) * inv_q`.
+@pure
+fn gate_step_rat(g: f64, p_d: f64, p_b: f64, inv_q: f64) -> f64 {
+    return fma_f64(g, p_d, p_b) * inv_q
+}
+
+/// Equilibrium membrane potential with external current `I_ext`, clamped to `[E_K, E_Na]`.
+@pure
+fn hh_v_inf_ext(g_na_eff: f64, g_k_eff: f64, g_l: f64, i_ext: f64) -> f64 {
+    let g_tot = g_na_eff + g_k_eff + g_l
+    let num = fma_f64(g_na_eff, 50.0, fma_f64(g_k_eff, -77.0, fma_f64(g_l, -54.375, i_ext)))
+    return fclamp(num / g_tot, -77.0, 50.0)
+}
+
+/// Rush-Larsen membrane voltage step clamped to `[E_K, E_Na] = [-77, +50] mV`.
+@pure
+fn voltage_step_scalar(v: f64, v_inf: f64, decay: f64) -> f64 {
+    let raw = fma_f64(v, decay, v_inf * (1.0 - decay))
+    return fclamp(raw, -77.0, 50.0)
+}
+
+/// Degree-5 Chebyshev Estrin `exp(-0.025 * g_tot) = exp(-0.00625 * g_tot)^4`.
+@pure
+fn exp_volt_decay(gt: f64) -> f64 {
+    let x = gt * 0.00625
+    let x2 = x * x
+    let x4 = x2 * x2
+    let q = fma_f64(
+    fma_f64(-0.0051073083, x, 0.038357932),
+    x4,
+    fma_f64(fma_f64(-0.16502942, x, 0.49962687), x2, fma_f64(-0.99996859, x, 0.99999958))
+    )
+    let h = q * q
+    return h * h
+}
+
+// =============================================================================
+// 3. Single-Neuron & 2-Neuron Interleaved Register-Blocked Rush-Larsen Solvers
+// =============================================================================
+
+/// Advances a single neuron in SoA arrays by one timestep (`dt = 0.025 ms`), used for probe checks.
+trusted fn hh_step_one_soa(v_arr: ptr, m_arr: ptr, h_arr: ptr, n_arr: ptr, ie_arr: ptr, sp_arr: ptr, idx: i64) {
+    let boff = hh_soa_byte_off(idx)
+    let vl = load_f32(v_arr, boff)
+    let ml0 = load_f32(m_arr, boff)
+    let hl0 = load_f32(h_arr, boff)
+    let nl0 = load_f32(n_arr, boff)
+    let ie = load_f32(ie_arr, boff)
+
+    let u = (vl + 13.5) * 0.0157480315
+    let u2 = u * u
+    let u4 = u2 * u2
+    let qm = fma_f64(fma_f64(4.13360819, u, 7.28262695), u2, fma_f64(6.90774353, u, 3.49980125)) + u4
+    let qh = fma_f64(4.68470721 + u, u4, fma_f64(fma_f64(9.04685387, u, 8.85754143), u2, fma_f64(4.41549036, u, 1.18029841)))
+    let qn = fma_f64(4.8437328 + u, u2, fma_f64(6.61861042, u, 5.08839128))
+    let qmh = qm * qh
+    let inv_q = 1.0 / (qmh * qn)
+    let iqm = (qh * qn) * inv_q
+    let iqh = (qm * qn) * inv_q
+    let iqn = qmh * inv_q
+
+    let pdm = fma_f64(fma_f64(-0.0965018083, u, 0.408770277), u4, fma_f64(fma_f64(2.88368479, u, 5.765828), u2, fma_f64(6.019322, u, 3.24040355)))
+    let pbm = fma_f64(fma_f64(0.106013778, u, 0.569656872), u4, fma_f64(fma_f64(1.2732288, u, 1.4904952), u2, fma_f64(0.919442191, u, 0.240111212)))
+    let pdh = fma_f64(fma_f64(0.974009709, u, 4.5675763), u4, fma_f64(fma_f64(8.82792016, u, 8.64015207), u2, fma_f64(4.30053273, u, 1.15401405)))
+    let pbh = fma_f64(0.00022829809, u4, fma_f64(fma_f64(-0.000419874501, u, 0.000112964486), u2, fma_f64(8.8296268e-05, u, 0.000155477641)))
+    let pdn = fma_f64(-0.0168496045, u4, fma_f64(fma_f64(0.920550907, u, 4.68350164), u2, fma_f64(6.46933264, u, 5.02678121)))
+    let pbn = fma_f64(0.0164809948, u4, fma_f64(fma_f64(0.0813670739, u, 0.158284356), u2, fma_f64(0.145128147, u, 0.053310587)))
+
+    let ml = fma_f64(ml0, pdm, pbm) * iqm
+    let hl = fma_f64(hl0, pdh, pbh) * iqh
+    let nl = fma_f64(nl0, pdn, pbn) * iqn
+
+    let g_na = 120.0 * ml * ml * ml * hl
+    let n2 = nl * nl
+    let g_k = 36.0 * n2 * n2
+    let g_tot = g_na + g_k + 0.3
+    let num = fma_f64(g_na, 50.0, fma_f64(g_k, -77.0, ie - 16.3125))
+    let v_inf = fclamp(num / g_tot, -77.0, 50.0)
+    let dv = exp_volt_decay(g_tot)
+    let v_next = fclamp(fma_f64(vl, dv, v_inf * (1.0 - dv)), -77.0, 50.0)
+
+    store_f32(v_arr, boff, v_next)
+    store_f32(m_arr, boff, ml)
+    store_f32(h_arr, boff, hl)
+    store_f32(n_arr, boff, nl)
+    if vl < 0.0 && v_next >= 0.0 {
+        let sp = load64(sp_arr, idx << 3)
+        store64(sp_arr, idx << 3, sp + 1)
+    }
+}
+
+/// Evaluates degree-5 Horner polynomial `c0 + u*(c1 + u*(c2 + u*(c3 + u*(c4 + u*c5))))` in AVX2.
+trusted fn hh_poly5_blk(dst: ptr, u: ptr, c0: f64, c1: f64, c2: f64, c3: f64, c4: f64, c5: f64) {
+    simd_f64_bcast_vs(dst, u, c5, HH_BLK, 2)
+    simd_f64_bcast_vs(dst, dst, c4, HH_BLK, 0)
+    simd_f64_bcast_vv(dst, dst, u, HH_BLK, 2)
+    simd_f64_bcast_vs(dst, dst, c3, HH_BLK, 0)
+    simd_f64_bcast_vv(dst, dst, u, HH_BLK, 2)
+    simd_f64_bcast_vs(dst, dst, c2, HH_BLK, 0)
+    simd_f64_bcast_vv(dst, dst, u, HH_BLK, 2)
+    simd_f64_bcast_vs(dst, dst, c1, HH_BLK, 0)
+    simd_f64_bcast_vv(dst, dst, u, HH_BLK, 2)
+    simd_f64_bcast_vs(dst, dst, c0, HH_BLK, 0)
+}
+
+/// Evaluates degree-4 Horner polynomial `c0 + u*(c1 + u*(c2 + u*(c3 + u*c4)))` in AVX2.
+trusted fn hh_poly4_blk(dst: ptr, u: ptr, c0: f64, c1: f64, c2: f64, c3: f64, c4: f64) {
+    simd_f64_bcast_vs(dst, u, c4, HH_BLK, 2)
+    simd_f64_bcast_vs(dst, dst, c3, HH_BLK, 0)
+    simd_f64_bcast_vv(dst, dst, u, HH_BLK, 2)
+    simd_f64_bcast_vs(dst, dst, c2, HH_BLK, 0)
+    simd_f64_bcast_vv(dst, dst, u, HH_BLK, 2)
+    simd_f64_bcast_vs(dst, dst, c1, HH_BLK, 0)
+    simd_f64_bcast_vv(dst, dst, u, HH_BLK, 2)
+    simd_f64_bcast_vs(dst, dst, c0, HH_BLK, 0)
+}
+
+/// Advances one L1-resident `HH_BLK` (128-neuron) block by `n_steps` timesteps using AVX2 `simd_f64_*`.
+trusted fn hh_advance_block128(
+v_arr: ptr,
+m_arr: ptr,
+h_arr: ptr,
+n_arr: ptr,
+ie_arr: ptr,
+sp_arr: ptr,
+base_idx: i64,
+n_steps: i64,
+ws: ptr
+) -> i64 {
+    let bv = ws
+    let bm = ws + HH_BLK_BYTES
+    let bh = ws + HH_BLK_BYTES * 2
+    let bn = ws + HH_BLK_BYTES * 3
+    let bie = ws + HH_BLK_BYTES * 4
+    let bu = ws + HH_BLK_BYTES * 5
+    let bp1 = ws + HH_BLK_BYTES * 6
+    let bp2 = ws + HH_BLK_BYTES * 7
+    let bq = ws + HH_BLK_BYTES * 8
+    let bgna = ws + HH_BLK_BYTES * 9
+    let bgk = ws + HH_BLK_BYTES * 10
+
+    for l in 0..HH_BLK {
+        let boff = (base_idx + l) << 2
+        let doff = l << 3
+        store64(bv, doff, f64_bits(load_f32(v_arr, boff)))
+        store64(bm, doff, f64_bits(load_f32(m_arr, boff)))
+        store64(bh, doff, f64_bits(load_f32(h_arr, boff)))
+        store64(bn, doff, f64_bits(load_f32(n_arr, boff)))
+        store64(bie, doff, f64_bits(load_f32(ie_arr, boff) - 16.3125))
+    }
+
+    let sp_base = sp_arr + (base_idx << 3)
+    mut blk_spikes = 0
+    for _ in 0..n_steps {
+        // u = (v + 13.5) * 0.0157480315
+        simd_f64_bcast_vs(bu, bv, 13.5, HH_BLK, 0)
+        simd_f64_bcast_vs(bu, bu, 0.0157480315, HH_BLK, 2)
+
+        // Gate m: monic q_m (deg 4), pdm (deg 5), pbm (deg 5)
+        simd_f64_bcast_vs(bq, bu, 4.13360819, HH_BLK, 0)
+        simd_f64_bcast_vv(bq, bq, bu, HH_BLK, 2)
+        simd_f64_bcast_vs(bq, bq, 7.28262695, HH_BLK, 0)
+        simd_f64_bcast_vv(bq, bq, bu, HH_BLK, 2)
+        simd_f64_bcast_vs(bq, bq, 6.90774353, HH_BLK, 0)
+        simd_f64_bcast_vv(bq, bq, bu, HH_BLK, 2)
+        simd_f64_bcast_vs(bq, bq, 3.49980125, HH_BLK, 0)
+        hh_poly5_blk(bp1, bu, 3.24040355, 6.019322, 5.765828, 2.88368479, 0.408770277, -0.0965018083)
+        hh_poly5_blk(bp2, bu, 0.240111212, 0.919442191, 1.4904952, 1.2732288, 0.569656872, 0.106013778)
+        simd_f64_bcast_vv(bm, bm, bp1, HH_BLK, 2)
+        simd_f64_bcast_vv(bm, bm, bp2, HH_BLK, 0)
+        simd_f64_bcast_vv(bm, bm, bq, HH_BLK, 3)
+
+        // Gate h: monic q_h (deg 5), pdh (deg 5), pbh (deg 4)
+        simd_f64_bcast_vs(bq, bu, 4.68470721, HH_BLK, 0)
+        simd_f64_bcast_vv(bq, bq, bu, HH_BLK, 2)
+        simd_f64_bcast_vs(bq, bq, 9.04685387, HH_BLK, 0)
+        simd_f64_bcast_vv(bq, bq, bu, HH_BLK, 2)
+        simd_f64_bcast_vs(bq, bq, 8.85754143, HH_BLK, 0)
+        simd_f64_bcast_vv(bq, bq, bu, HH_BLK, 2)
+        simd_f64_bcast_vs(bq, bq, 4.41549036, HH_BLK, 0)
+        simd_f64_bcast_vv(bq, bq, bu, HH_BLK, 2)
+        simd_f64_bcast_vs(bq, bq, 1.18029841, HH_BLK, 0)
+        hh_poly5_blk(bp1, bu, 1.15401405, 4.30053273, 8.64015207, 8.82792016, 4.5675763, 0.974009709)
+        hh_poly4_blk(bp2, bu, 0.000155477641, 8.8296268e-05, 0.000112964486, -0.000419874501, 0.00022829809)
+        simd_f64_bcast_vv(bh, bh, bp1, HH_BLK, 2)
+        simd_f64_bcast_vv(bh, bh, bp2, HH_BLK, 0)
+        simd_f64_bcast_vv(bh, bh, bq, HH_BLK, 3)
+
+        // Gate n: monic q_n (deg 3), pdn (deg 4), pbn (deg 4)
+        simd_f64_bcast_vs(bq, bu, 4.8437328, HH_BLK, 0)
+        simd_f64_bcast_vv(bq, bq, bu, HH_BLK, 2)
+        simd_f64_bcast_vs(bq, bq, 6.61861042, HH_BLK, 0)
+        simd_f64_bcast_vv(bq, bq, bu, HH_BLK, 2)
+        simd_f64_bcast_vs(bq, bq, 5.08839128, HH_BLK, 0)
+        hh_poly4_blk(bp1, bu, 5.02678121, 6.46933264, 4.68350164, 0.920550907, -0.0168496045)
+        hh_poly4_blk(bp2, bu, 0.053310587, 0.145128147, 0.158284356, 0.0813670739, 0.0164809948)
+        simd_f64_bcast_vv(bn, bn, bp1, HH_BLK, 2)
+        simd_f64_bcast_vv(bn, bn, bp2, HH_BLK, 0)
+        simd_f64_bcast_vv(bn, bn, bq, HH_BLK, 3)
+
+        // Conductances: g_na = 120 * m^3 * h, g_k = 36 * n^4, g_tot = g_na + g_k + 0.3
+        simd_f64_bcast_vv(bgna, bm, bm, HH_BLK, 2)
+        simd_f64_bcast_vv(bgna, bgna, bm, HH_BLK, 2)
+        simd_f64_bcast_vv(bgna, bgna, bh, HH_BLK, 2)
+        simd_f64_bcast_vs(bgna, bgna, 120.0, HH_BLK, 2)
+
+        simd_f64_bcast_vv(bgk, bn, bn, HH_BLK, 2)
+        simd_f64_bcast_vv(bgk, bgk, bgk, HH_BLK, 2)
+        simd_f64_bcast_vs(bgk, bgk, 36.0, HH_BLK, 2)
+
+        simd_f64_bcast_vv(bq, bgna, bgk, HH_BLK, 0)
+        simd_f64_bcast_vs(bq, bq, 0.3, HH_BLK, 0)
+
+        // v_inf (unclamped) in bp1 = (50*g_na - 77*g_k + ie - 16.3125) / g_tot
+        simd_f64_bcast_vs(bp1, bgna, 50.0, HH_BLK, 2)
+        simd_f64_axpy(bp1, bgk, -77.0, HH_BLK)
+        simd_f64_bcast_vv(bp1, bp1, bie, HH_BLK, 0)
+        simd_f64_bcast_vv(bp1, bp1, bq, HH_BLK, 3)
+
+        // Voltage decay dv = exp(-0.00625 * g_tot)^4 in bp2
+        simd_f64_bcast_vs(bu, bq, 0.00625, HH_BLK, 2)
+        hh_poly5_blk(bp2, bu, 0.99999958, -0.99996859, 0.49962687, -0.16502942, 0.038357932, -0.0051073083)
+        simd_f64_bcast_vv(bp2, bp2, bp2, HH_BLK, 2)
+        simd_f64_bcast_vv(bp2, bp2, bp2, HH_BLK, 2)
+
+        // Clamp v_inf & update v with spike detection
+        for l in 0..HH_BLK {
+            let doff = l << 3
+            let vl = bits_to_f64(load64(bv, doff))
+            mut v_inf = bits_to_f64(load64(bp1, doff))
+            if v_inf < -77.0 { v_inf = -77.0 }
+            if v_inf > 50.0 { v_inf = 50.0 }
+            let dv = bits_to_f64(load64(bp2, doff))
+            mut vn = fma_f64(vl, dv, v_inf * (1.0 - dv))
+            if vn < -77.0 { vn = -77.0 }
+            if vn > 50.0 { vn = 50.0 }
+            store64(bv, doff, f64_bits(vn))
+            if vl < 0.0 && vn >= 0.0 {
+                store64(sp_base, doff, load64(sp_base, doff) + 1)
+                blk_spikes += 1
+            }
+        }
+    }
+
+    for l in 0..HH_BLK {
+        let boff = (base_idx + l) << 2
+        let doff = l << 3
+        store_f32(v_arr, boff, bits_to_f64(load64(bv, doff)))
+        store_f32(m_arr, boff, bits_to_f64(load64(bm, doff)))
+        store_f32(h_arr, boff, bits_to_f64(load64(bh, doff)))
+        store_f32(n_arr, boff, bits_to_f64(load64(bn, doff)))
+    }
+    return blk_spikes
+}
+
+/// ParPool worker: advances neuron blocks `r.start..r.end` (each `HH_BLK = 128` neurons) over
+/// `n_steps` timesteps in AVX2 L1-resident scratch (`simd_f64_*`).
+/// `ctx` layout:
+///   `[0]=v, [8]=m, [16]=h, [24]=n, [32]=i_ext, [40]=spikes, [48]=n_steps, [56]=w_spikes, [64]=w_ws_ptrs`.
+trusted fn hh_par_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let tid = r.tid
+    let v_arr = load64(ctx, 0)
+    let m_arr = load64(ctx, 8)
+    let h_arr = load64(ctx, 16)
+    let n_arr = load64(ctx, 24)
+    let ie_arr = load64(ctx, 32)
+    let sp_arr = load64(ctx, 40)
+    let n_steps = load64(ctx, 48)
+    let w_spikes = load64(ctx, 56)
+    let ws = load64(load64(ctx, 64), tid << 3)
+
+    mut local_spikes = 0
+    for b in r.start..r.end {
+        local_spikes += hh_advance_block128(v_arr, m_arr, h_arr, n_arr, ie_arr, sp_arr, b * HH_BLK, n_steps, ws)
+    }
+
+    store64(w_spikes, tid << 3, local_spikes)
+    return 0
+}
+
+// =============================================================================
+// 4. Verification Harness & Benchmark Main
+// =============================================================================
+
+trusted fn verify_kernels() {
+    assert(hh_neuron_idx_ok(0, 65536) && hh_neuron_idx_ok(65535, 65536))
+    assert(hh_step_idx_ok(0, 2000) && hh_gate_ppm_ok(500000))
+    assert(hh_volt_mv_ok(-65) && hh_spike_monotone(0, 4))
+    assert_eq(hh_total_neuron_steps(16, 5), 80)
+    assert_eq(hh_soa_byte_off(7), 28)
+
+    let am_sing = 0.1 * vtrap_patch(0.0, 10.0, 1.0)
+    let an_sing = 0.01 * vtrap_patch(0.0, 10.0, 1.0)
+    assert(fabs(am_sing - 1.0) < 1e-6 && fabs(an_sing - 0.1) < 1e-6)
+    let g_inf = hh_gate_inf(0.3, 0.7)
+    assert(fabs(g_inf - 0.3) < 1e-9)
+
+    let d_check = exp_poly3_decay(-0.025)
+    let g_check = gate_step_scalar(0.5, 0.8, d_check)
+    let gf_check = gate_step_fused(0.5, d_check, 0.8 * (1.0 - d_check))
+    let gr_check = gate_step_rat(0.5, 1.5, 0.4, 0.5)
+    let v_check = voltage_step_scalar(-65.0, hh_v_inf_ext(0.0, 0.0, 0.3, 0.0), 0.99)
+    assert(d_check >= 0.0 && d_check <= 1.0)
+    assert(g_check >= 0.0 && g_check <= 1.0)
+    assert(gf_check >= 0.0 && gf_check <= 1.0)
+    assert(gr_check >= 0.0 && gr_check <= 1.0)
+    assert(v_check >= -77.0 && v_check <= 50.0)
+
+    // Single-pack physiological verification (50 ms at dt = 0.025 ms):
+    // lane 0 has I_ext = 0 (silent rest), lane 10 has I_ext = 10 uA/cm^2 (tonic spiking).
+    let pv = alloc(HH_PACK_WIDTH * 4)
+    let pm = alloc(HH_PACK_WIDTH * 4)
+    let ph = alloc(HH_PACK_WIDTH * 4)
+    let pn = alloc(HH_PACK_WIDTH * 4)
+    let pie = alloc(HH_PACK_WIDTH * 4)
+    let psp = alloc(HH_PACK_WIDTH * 8)
+    for l in 0..HH_PACK_WIDTH {
+        let boff = l << 2
+        store_f32(pv, boff, -65.0)
+        store_f32(pm, boff, 0.0529)
+        store_f32(ph, boff, 0.5961)
+        store_f32(pn, boff, 0.3177)
+        store_f32(pie, boff, to_f64(l))
+        store64(psp, l << 3, 0)
+    }
+
+    mut min_v10 = 50.0
+    mut max_v10 = -77.0
+    for _ in 0..HH_PROBE_STEPS {
+        for l in 0..HH_PACK_WIDTH {
+            hh_step_one_soa(pv, pm, ph, pn, pie, psp, l)
+            let boff = l << 2
+            let vl = load_f32(pv, boff)
+            let ml = load_f32(pm, boff)
+            let hl = load_f32(ph, boff)
+            let nl = load_f32(pn, boff)
+            assert(ml >= 0.0 && ml <= 1.0 && hl >= 0.0 && hl <= 1.0 && nl >= 0.0 && nl <= 1.0)
+            assert(vl >= -77.0 && vl <= 50.0)
+        }
+        let v10 = load_f32(pv, 10 << 2)
+        if v10 < min_v10 { min_v10 = v10 }
+        if v10 > max_v10 { max_v10 = v10 }
+    }
+    let sp0 = load64(psp, 0)
+    let sp10 = load64(psp, 10 << 3)
+    assert(sp0 == 0 && sp10 >= 3 && max_v10 >= 25.0 && min_v10 <= -72.0)
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+
+    let bench = bench_is_bench_mode(args)
+    let n_threads = if bench { bench_detect_threads(args, 16, 64) } else { 2 }
+    let n_packs = if bench { 4096 } else { 64 }
+    let n_steps = if bench { 2000 } else { 100 }
+    let n_neurons = n_packs * HH_PACK_WIDTH
+
+    let v_arr = alloc(n_neurons * 4)
+    let m_arr = alloc(n_neurons * 4)
+    let h_arr = alloc(n_neurons * 4)
+    let n_arr = alloc(n_neurons * 4)
+    let ie_arr = alloc(n_neurons * 4)
+    let sp_arr = alloc(n_neurons * 8)
+    let w_spikes = alloc(n_threads * 8)
+    let w_ws_ptrs = alloc(n_threads * 8)
+
+    for p in 0..n_packs {
+        let base_i = 4.0 + to_f64(p % 16) * 0.5
+        for l in 0..HH_PACK_WIDTH {
+            let idx = p * HH_PACK_WIDTH + l
+            let boff = idx << 2
+            store_f32(v_arr, boff, -65.0)
+            store_f32(m_arr, boff, 0.0529)
+            store_f32(h_arr, boff, 0.5961)
+            store_f32(n_arr, boff, 0.3177)
+            store_f32(ie_arr, boff, base_i + to_f64(l) * 0.5)
+            store64(sp_arr, idx << 3, 0)
+        }
+    }
+    for t in 0..n_threads {
+        store64(w_spikes, t << 3, 0)
+        store64(w_ws_ptrs, t << 3, alloc(HH_BLK_BYTES * 11))
+    }
+
+    let ctx = alloc(72)
+    store64(ctx, 0, v_arr)
+    store64(ctx, 8, m_arr)
+    store64(ctx, 16, h_arr)
+    store64(ctx, 24, n_arr)
+    store64(ctx, 32, ie_arr)
+    store64(ctx, 40, sp_arr)
+    store64(ctx, 48, n_steps)
+    store64(ctx, 56, w_spikes)
+    store64(ctx, 64, w_ws_ptrs)
+
+    let n_blocks = n_neurons / HH_BLK
+    let pool = ParPool.new(n_threads)
+    let t0 = clock_ns()
+    pool.run(n_blocks, hh_par_worker, ctx)
+    let t1 = clock_ns()
+    pool.close()
+
+    mut total_spikes = 0
+    for t in 0..n_threads {
+        let ws = load64(w_spikes, t << 3)
+        assert(hh_spike_monotone(total_spikes, total_spikes + ws))
+        total_spikes += ws
+    }
+
+    if bench {
+        let dt_ns = t1 - t0
+        let mns_s = (to_f64(hh_total_neuron_steps(n_neurons, n_steps)) * 1000.0) / to_f64(dt_ns)
+        bench_emit("hodgkin_huxley", n_threads, mns_s, "M neuron-steps/s", dt_ns, f"spikes={total_spikes}")
+    } else {
+        assert(total_spikes > 0)
+        println("PASS hodgkin_huxley")
+    }
+    return 0
+}

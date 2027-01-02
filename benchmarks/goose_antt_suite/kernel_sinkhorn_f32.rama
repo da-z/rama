@@ -1,0 +1,61 @@
+//! # Blackwell `f32` Log-Stabilized Sinkhorn Optimal Transport GPU Kernel (`kernel_sinkhorn_f32.rama`)
+//!
+//! 8-step log-domain Sinkhorn exponential dual scaling update (`fmax`, `exp_approx`, `fma_f64`)
+//! on 16,777,216 entropic optimal-transport couplings. Uses `m = fmax(s0, s1)` stabilization
+//! with rational `log(1 + z)` via `y = z / (2 + z)` so exponents remain non-positive.
+
+@gpu
+fn kernel(a: f64, b: f64) -> f64 {
+    let c00 = a * a
+    let c01 = fma_f64(a, b, 0.25)
+    let d = a - b
+    let c10 = d * d
+    let c11 = b * b
+    let inv_eps = 10.0
+    let eps = 0.1
+
+    mut u0 = 0.0
+    mut u1 = 0.0
+    mut v0 = 0.0
+    mut v1 = 0.0
+
+    for _ in 0..8 {
+        let s00 = (v0 - c00) * inv_eps
+        let s01 = (v1 - c01) * inv_eps
+        let m0 = fmax(s00, s01)
+        let z0 = exp_approx(s00 - m0) + exp_approx(s01 - m0) - 1.0
+        let y0 = z0 / (2.0 + z0)
+        let y02 = y0 * y0
+        u0 = -eps * fma_f64(2.0 * y0, fma_f64(y02, fma_f64(0.2, y02, 0.33333334), 1.0), m0)
+
+        let s10 = (v0 - c10) * inv_eps
+        let s11 = (v1 - c11) * inv_eps
+        let m1 = fmax(s10, s11)
+        let z1 = exp_approx(s10 - m1) + exp_approx(s11 - m1) - 1.0
+        let y1 = z1 / (2.0 + z1)
+        let y12 = y1 * y1
+        u1 = -eps * fma_f64(2.0 * y1, fma_f64(y12, fma_f64(0.2, y12, 0.33333334), 1.0), m1)
+
+        let t00 = (u0 - c00) * inv_eps
+        let t10 = (u1 - c10) * inv_eps
+        let m2 = fmax(t00, t10)
+        let z2 = exp_approx(t00 - m2) + exp_approx(t10 - m2) - 1.0
+        let y2 = z2 / (2.0 + z2)
+        let y22 = y2 * y2
+        v0 = -eps * fma_f64(2.0 * y2, fma_f64(y22, fma_f64(0.2, y22, 0.33333334), 1.0), m2)
+
+        let t01 = (u0 - c01) * inv_eps
+        let t11 = (u1 - c11) * inv_eps
+        let m3 = fmax(t01, t11)
+        let z3 = exp_approx(t01 - m3) + exp_approx(t11 - m3) - 1.0
+        let y3 = z3 / (2.0 + z3)
+        let y32 = y3 * y3
+        v1 = -eps * fma_f64(2.0 * y3, fma_f64(y32, fma_f64(0.2, y32, 0.33333334), 1.0), m3)
+    }
+
+    let p00 = exp_approx((u0 + v0 - c00) * inv_eps)
+    let p01 = exp_approx((u0 + v1 - c01) * inv_eps)
+    let p10 = exp_approx((u1 + v0 - c10) * inv_eps)
+    let p11 = exp_approx((u1 + v1 - c11) * inv_eps)
+    return fma_f64(p00, c00, fma_f64(p01, c01, fma_f64(p10, c10, p11 * c11)))
+}

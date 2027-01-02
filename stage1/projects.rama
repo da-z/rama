@@ -1,0 +1,178 @@
+//! # Projects
+//!
+//! A project is a folder with a file `project.rama`, which holds a few constants:
+//!
+//!     const NAME = "huts"
+//!     const VERSION = "0.1.0"
+//!     const RAMA = "0.1.0" // the version of Rama it was written for
+//!     const MAIN = "main.rama" // may be left out
+//!
+//! `rama new` creates one. `rama build`, `run`, `check`, `test`, and `fmt` without a file name work on the project around
+//! the current folder.
+
+use spec/version
+use stage1/lex
+use stage1/parse
+use stage1/ext
+
+pub struct Project { root: str, name: str, version: str, main: str }
+
+// There is no project here, or it has a mistake, which has been reported already
+pub struct NoProject
+
+impl Error for NoProject { fn message(self) -> str = "there is no project here" }
+
+fn no_project(why: str) -> NoProject {
+    eprintln(f"error: {why}")
+    return NoProject
+}
+
+fn file_name(path: str) -> str {
+    mut i = path.len()
+    while i > 0 && path[i - 1] != '/' { i -= 1 }
+    return path.slice(i, path.len() - i)
+}
+
+fn is_name_char(c: i64) -> bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_' || c == '-'
+
+// The name becomes the name of a folder and of a program
+fn is_good_name(name: str) -> bool {
+    if name == "" || name[0] == '-' { return false }
+    for i in 0..name.len() { if !is_name_char(name[i]) { return false } }
+    return true
+}
+
+fn is_newer(a: str, b: str) -> bool {
+    for part in 0..3 {
+        let (x, y) = (s1_parse_semver_part(a, part), s1_parse_semver_part(b, part))
+        if x != y { return x > y }
+    }
+    return false
+}
+
+// The project around the current folder
+pub fn find_project() -> Project | NoProject {
+    let root = s1_project_root(".")
+    if root == "" { return no_project("there is no `project.rama` in this folder or above it; `rama new NAME` creates a project") }
+    let path = s1_join_path(root, "project.rama")
+    let text: Vec<u8> = read_file(path)
+    let p = Project { root, name: file_name(s1_absolute_path(root)), version: "0.1.0", main: "main.rama" }
+    let ast = s1_ast_new(s1_pool_new())
+    ast.filename = path
+    let items: Vec<i64> = []
+    s1_parse_items(ast, s1_lex(text.to_str(), text.len(), ast.pool), items)
+    if ast.had_err != 0 { return no_project(f"{path} has mistakes") }
+    for nd in items {
+        if nd_kind(ast, nd) != ND1_CONST { continue }
+        let name = s1_sym_str(ast.pool, nd_sym(ast, nd))
+        let place = f"{path}:{nd_line(ast, nd) & ((1 << 32) - 1)}"
+        if nd_kind(ast, nd_a(ast, nd)) != ND1_STR { return no_project(f"{place}: `{name}` must be a text") }
+        let value = s1_sym_str(ast.pool, nd_sym(ast, nd_a(ast, nd)))
+        match name {
+            "NAME" => {
+                if !is_good_name(value) { return no_project(f"{place}: a name has only letters, digits, `-`, and `_`") }
+                p.name = value
+            },
+            "VERSION" => { p.version = value },
+            "MAIN" => { p.main = value },
+            "RAMA" => {
+                if is_newer(value, RAMA_VERSION) { return no_project(f"{place}: the project needs Rama {value}, and this is {RAMA_VERSION}") }
+            },
+            _ => { return no_project(f"{place}: `{name}` is unknown; a project has `NAME`, `VERSION`, `RAMA`, and `MAIN`") }
+        }
+    }
+    return p
+}
+
+impl Project {
+    // The file with `fn main`
+    pub fn main_file(self) -> str | NoProject {
+        let path = s1_join_path(self.root, self.main)
+        if !s1_is_file(path) { return no_project(f"the project `{self.name}` has no file {path}") }
+        return path
+    }
+
+    // Where `rama build` puts the program
+    pub fn program(self) -> str {
+        let dir = s1_join_path(self.root, "build")
+        if !is_dir(dir) { mkdir_one(dir) }
+        return f"{dir}/{self.name}"
+    }
+}
+
+// The Rama files in the folder `dir` and below, in the order of their names
+pub fn files_in(dir: str) -> Vec<str> {
+    mut out: Vec<str> = []
+    add_files(dir, out)
+    return out
+}
+
+// Adds the Rama files in `dir` and below, without hidden folders, `build`, and projects inside of this one
+fn add_files(dir: str, mut out: Vec<str>) {
+    let names: Vec<str> = list_dir(dir)
+    for i in 1..names.len() {
+        mut j = i
+        while j > 0 && names[j - 1] > names[j] {
+            names[j - 1], names[j] = names[j], names[j - 1]
+            j -= 1
+        }
+    }
+    for name in names {
+        let path = s1_join_path(dir, name)
+        if name.starts_with(".") { continue }
+        if is_dir(path) {
+            if name != "build" && !s1_is_file(f"{path}/project.rama") { add_files(path, out) }
+        } else if name.ends_with(".rama") {
+            out.push(path)
+        }
+    }
+}
+
+const MAIN_TEXT = r#"fn greeting(name: str) -> str = f"Hello, {name}!"
+
+fn main() {
+    println(greeting("world"))
+}
+
+test "greeting" {
+    assert_eq(greeting("Rama"), "Hello, Rama!")
+}
+"#
+
+// Writes a file of a new project. A file that exists already stays as it is.
+fn create_file(dir: str, name: str, text: str) -> bool {
+    let path = s1_join_path(dir, name)
+    if file_exists(path) || write_file(path, Vec<u8>.from_str(text)) >= 0 { return true }
+    eprintln(f"error: cannot write {path}")
+    return false
+}
+
+fn create_files(dir: str, name: str) -> bool {
+    let project = f"const NAME = \"{name}\"\nconst VERSION = \"0.1.0\"\nconst RAMA = \"{RAMA_VERSION}\"\n"
+    return create_file(dir, "project.rama", project) && create_file(dir, "main.rama", MAIN_TEXT) && create_file(dir, ".gitignore", "build/\n")
+}
+
+// `rama new huts`
+pub fn cmd_new(args: Vec<str>) -> i64 {
+    if args.len() != 2 { eprintln("Usage: rama new NAME"); return 2 }
+    let dir = args[1]
+    let name = file_name(dir)
+    if !is_good_name(name) { eprintln(f"error: `{name}` cannot be the name of a project: use only letters, digits, `-`, and `_`"); return 2 }
+    if file_exists(dir) { eprintln(f"error: {dir} exists already; `rama init` makes the current folder a project"); return 1 }
+    mkdir_all(dir)
+    if !is_dir(dir) { eprintln(f"error: cannot create the folder {dir}"); return 1 }
+    if !create_files(dir, name) { return 1 }
+    println(f"Created the project `{name}`. Next: cd {dir} && rama run")
+    return 0
+}
+
+// `rama init`
+pub fn cmd_init(args: Vec<str>) -> i64 {
+    if args.len() != 1 { eprintln("Usage: rama init"); return 2 }
+    let name = file_name(s1_absolute_path("."))
+    if file_exists("project.rama") { eprintln("error: this folder is a project already"); return 1 }
+    if !is_good_name(name) { eprintln(f"error: the folder `{name}` cannot give the project its name: use only letters, digits, `-`, and `_`"); return 1 }
+    if !create_files(".", name) { return 1 }
+    println(f"Created the project `{name}`. Next: rama run")
+    return 0
+}

@@ -1,0 +1,494 @@
+//! # Verified Protein Evoformer & ESM Pairwise Attention Engine (`examples/verified/protein_evo/main.rama`)
+//!
+//! Pure-Rama multi-core AlphaFold2/3 Evoformer Outgoing Triangle Multiplicative Update +
+//! ESM-style 20-amino-acid pairwise multi-head softmax attention & contact scoring (zero C glue):
+//! - Computes `O(L^3 * C)` gated triangle pair contraction (`a[c, i, k] * b[c, j, k]`),
+//!   pole-free LayerNorm, and gated residual update with 4-row-blocked AVX2+FMA `simd_f32_axpy`,
+//!   `simd_f32_dot`, and `ParPool` (`G tri-mac/s`)
+//! - Runs verified ESM-style 20-AA pairwise multi-head softmax attention (`simd_f32_dot` for
+//!   `Q . K`, `std/math.rama` `exp_f64` for numerically stable row softmax, `simd_f32_axpy` for
+//!   `V` aggregation, 3D IPA distance logit, and symmetric contact probability scoring)
+//! - 30 zero-axiom formal proofs covering residue length `L`, amino-acid alphabet `0..19`,
+//!   attention head/dim bounds, attention matrix index bounds, and pair-tensor strides.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid protein sequence residue length `L in 1..4096`.
+@pure
+pub total fn evo_seq_len_ok(seq_len: i64) -> bool {
+    return seq_len >= 1 && seq_len <= 4096
+}
+
+/// Valid standard 20-amino-acid alphabet index (`0..19`, A..Y).
+@pure
+pub total fn evo_aa_ok(aa: i64) -> bool {
+    return aa >= 0 && aa <= 19
+}
+
+/// Valid multi-head attention coordinate `(head, dim)` inside `[0, n_heads) x [0, head_dim)`.
+@pure
+pub total fn evo_head_dim_ok(head: i64, n_heads: i64, dim: i64, head_dim: i64) -> bool {
+    return head >= 0 && n_heads >= 1 && head <= n_heads - 1 && dim >= 0 && head_dim >= 1 && dim <= head_dim - 1
+}
+
+/// Valid pairwise attention / contact matrix index `(i, j)` in `[0, seq_len)^2`.
+@pure
+pub total fn evo_attn_idx_ok(i: i64, j: i64, seq_len: i64) -> bool {
+    return i >= 0 && j >= 0 && seq_len >= 1 && i <= seq_len - 1 && j <= seq_len - 1
+}
+
+/// Flat row-major index into an `seq_len x seq_len` residue-pair matrix for channel `c`.
+@pure
+pub total fn evo_pair_index(c: i64, i: i64, j: i64, seq_len: i64) -> i64 {
+    return (c * seq_len + i) * seq_len + j
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof evo_len_accepts_min() : evo_seq_len_ok(1) == true { refl }
+proof evo_len_accepts_256() : evo_seq_len_ok(256) == true { refl }
+proof evo_len_accepts_max() : evo_seq_len_ok(4096) == true { refl }
+proof evo_len_rejects_zero() : evo_seq_len_ok(0) == false { refl }
+proof evo_len_rejects_over() : evo_seq_len_ok(4097) == false { refl }
+
+proof evo_aa_accepts_ala() : evo_aa_ok(0) == true { refl }
+proof evo_aa_accepts_tyr() : evo_aa_ok(19) == true { refl }
+proof evo_aa_rejects_neg() : evo_aa_ok(-1) == false { refl }
+proof evo_aa_rejects_20() : evo_aa_ok(20) == false { refl }
+
+proof evo_hd_accepts_origin() : evo_head_dim_ok(0, 4, 0, 32) == true { refl }
+proof evo_hd_accepts_corner() : evo_head_dim_ok(3, 4, 31, 32) == true { refl }
+proof evo_hd_rejects_neg_h() : evo_head_dim_ok(-1, 4, 0, 32) == false { refl }
+proof evo_hd_rejects_zero_nh() : evo_head_dim_ok(0, 0, 0, 32) == false { refl }
+proof evo_hd_rejects_oob_h() : evo_head_dim_ok(4, 4, 0, 32) == false { refl }
+proof evo_hd_rejects_neg_d() : evo_head_dim_ok(0, 4, -1, 32) == false { refl }
+proof evo_hd_rejects_zero_hd() : evo_head_dim_ok(0, 4, 0, 0) == false { refl }
+proof evo_hd_rejects_oob_d() : evo_head_dim_ok(0, 4, 32, 32) == false { refl }
+
+proof evo_attn_accepts_origin() : evo_attn_idx_ok(0, 0, 256) == true { refl }
+proof evo_attn_accepts_corner() : evo_attn_idx_ok(255, 255, 256) == true { refl }
+proof evo_attn_rejects_neg_i() : evo_attn_idx_ok(-1, 0, 256) == false { refl }
+proof evo_attn_rejects_neg_j() : evo_attn_idx_ok(0, -1, 256) == false { refl }
+proof evo_attn_rejects_zero_len() : evo_attn_idx_ok(0, 0, 0) == false { refl }
+proof evo_attn_rejects_oob_i() : evo_attn_idx_ok(256, 0, 256) == false { refl }
+proof evo_attn_rejects_oob_j() : evo_attn_idx_ok(0, 256, 256) == false { refl }
+
+proof evo_pair_index_witness() : evo_pair_index(2, 3, 5, 64) == 8389 { refl }
+
+// --- Universally quantified bounds & tensor stride theorems (`omega` & `ring`) ---
+
+/// Every valid amino-acid index `0..19` stays strictly below `20`.
+proof evo_aa_lt_20(aa: i64, h0: 0 <= aa, h1: aa <= 19) : aa < 20 { omega }
+
+/// Valid sequence length `1..4096` is strictly positive.
+proof evo_len_strict_pos(l: i64, h0: 1 <= l, h1: l <= 4096) : 0 < l { omega }
+
+/// Valid head and dim indices stay strictly below `n_heads` and `head_dim`.
+proof evo_head_lt_n(h: Int, nh: Int, h0: 0 <= h, h1: h <= nh - 1) : h < nh { omega }
+proof evo_dim_lt_hd(d: Int, hd: Int, h0: 0 <= d, h1: d <= hd - 1) : d < hd { omega }
+
+/// Valid attention row/col indices stay strictly below `seq_len`.
+proof evo_attn_i_lt_len(i: Int, l: Int, h0: 0 <= i, h1: i <= l - 1) : i < l { omega }
+proof evo_attn_j_lt_len(j: Int, l: Int, h0: 0 <= j, h1: j <= l - 1) : j < l { omega }
+
+/// Pairwise matrix row and channel stride identities.
+proof evo_row_step(i: i64, j: i64, l: i64) : Eq((i + 1) * l + j, (i * l + j) + l) { ring }
+proof evo_chan_step(c: i64, i: i64, j: i64, l: i64) : Eq(((c + 1) * l + i) * l + j, ((c * l + i) * l + j) + l * l) { ring }
+
+// =============================================================================
+// 2. Evoformer Triangle Multiplicative & IPA Core Kernels
+// =============================================================================
+
+const EVO_SEED = 0x9E3779B97F4A7C15
+const EVO_MASK_57 = 0x01FFFFFFFFFFFFFF
+const EVO_N_HEADS = 4
+const EVO_HEAD_DIM = 32
+
+/// SFU-free smooth rational sigmoid `0.5 + 0.5 * x / (1 + |x|)` in `[0, 1]`.
+@pure
+pub fn evo_sigmoid_pade(x: f64) -> f64 {
+    let ax = fabs(x)
+    return 0.5 + (0.5 * x) / (1.0 + ax)
+}
+
+/// Gated projection: `x * evo_sigmoid_pade(g_logit)`.
+@pure
+pub fn evo_gate_proj(x: f64, g_logit: f64) -> f64 {
+    return x * evo_sigmoid_pade(g_logit)
+}
+
+/// Triangle multiplicative pair product: `a * b`.
+@pure
+pub fn evo_tri_term(a: f64, b: f64) -> f64 {
+    return a * b
+}
+
+/// Pole-free LayerNorm variance denominator: `var_sq + eps`.
+@pure
+pub fn evo_ln_denom(var_sq: f64, eps: f64) -> f64 {
+    return var_sq + eps
+}
+
+/// 3D Invariant Point Attention (IPA) squared Euclidean distance.
+@pure
+pub fn evo_dist_sq(dx: f64, dy: f64, dz: f64) -> f64 {
+    return fma_f64(dx, dx, fma_f64(dy, dy, dz * dz))
+}
+
+/// IPA spatial attention logit: `attn_dot - gamma * dist_sq`.
+@pure
+pub fn evo_ipa_logit(attn_dot: f64, dist_sq: f64, gamma: f64) -> f64 {
+    return attn_dot - gamma * dist_sq
+}
+
+/// Gated Evoformer residual update: `z + gate * delta`.
+@pure
+pub fn evo_res_update(z: f64, delta: f64, gate: f64) -> f64 {
+    return fma_f64(gate, delta, z)
+}
+
+/// Apply LayerNorm scale + gated residual update on one row of length `n`.
+trusted fn tri_res_row(z_out: ptr, z_in: ptr, acc: ptr, g_row: ptr, n: i64, inv_scale: f64) {
+    for j in 0..n {
+        let off = j << 2
+        let delta = load_f32(acc, off) * inv_scale
+        let gate = evo_sigmoid_pade(load_f32(g_row, off))
+        let zn = evo_res_update(load_f32(z_in, off), delta, gate)
+        store_f32(z_out, off, zn)
+    }
+}
+
+/// Fused per-channel gated projection + 4-row-blocked `O(L^3)` AVX2+FMA `simd_f32_axpy`
+/// triangle contraction + pole-free LayerNorm + gated residual update.
+trusted fn tri_mul_channel(
+z_out_c: ptr,
+z_in_c: ptr,
+x_a_c: ptr,
+g_a_c: ptr,
+x_bt_c: ptr,
+g_bt_c: ptr,
+g_out_c: ptr,
+a_c: ptr,
+bt_c: ptr,
+acc_buf: ptr,
+n: i64
+) {
+    let n2 = n * n
+    let row_bytes = n << 2
+    let inv_n = 1.0 / to_f64(n)
+    let inv_n3 = inv_n * inv_n * inv_n
+
+    // Gated projections for channel c
+    for idx in 0..n2 {
+        let off = idx << 2
+        store_f32(a_c, off, evo_gate_proj(load_f32(x_a_c, off), load_f32(g_a_c, off)))
+        store_f32(bt_c, off, evo_gate_proj(load_f32(x_bt_c, off), load_f32(g_bt_c, off)))
+    }
+
+    let acc0 = acc_buf
+    let acc1 = acc_buf + row_bytes
+    let acc2 = acc_buf + row_bytes * 2
+    let acc3 = acc_buf + row_bytes * 3
+
+    mut i = 0
+    while i + 4 <= n {
+        let ib0 = i * row_bytes
+        let ib1 = ib0 + row_bytes
+        let ib2 = ib1 + row_bytes
+        let ib3 = ib2 + row_bytes
+        for j in 0..n {
+            let off = j << 2
+            store_f32(acc0, off, 0.0)
+            store_f32(acc1, off, 0.0)
+            store_f32(acc2, off, 0.0)
+            store_f32(acc3, off, 0.0)
+        }
+        // 4-row-blocked AVX2+FMA contraction: reuses L1-hot `bt_row` across 4 output rows
+        mut kb = 0
+        for k in 0..n {
+            let bt_row = bt_c + kb
+            let koff = k << 2
+            simd_f32_axpy(acc0, bt_row, load_f32(a_c, ib0 + koff), n)
+            simd_f32_axpy(acc1, bt_row, load_f32(a_c, ib1 + koff), n)
+            simd_f32_axpy(acc2, bt_row, load_f32(a_c, ib2 + koff), n)
+            simd_f32_axpy(acc3, bt_row, load_f32(a_c, ib3 + koff), n)
+            kb += row_bytes
+        }
+        let s0 = simd_f32_dot(acc0, acc0, n) * inv_n3
+        let s1 = simd_f32_dot(acc1, acc1, n) * inv_n3
+        let s2 = simd_f32_dot(acc2, acc2, n) * inv_n3
+        let s3 = simd_f32_dot(acc3, acc3, n) * inv_n3
+        let r0 = 1.0 / sqrt(evo_ln_denom(fmin(255.0, s0), 0.000244140625))
+        let r1 = 1.0 / sqrt(evo_ln_denom(fmin(255.0, s1), 0.000244140625))
+        let r2 = 1.0 / sqrt(evo_ln_denom(fmin(255.0, s2), 0.000244140625))
+        let r3 = 1.0 / sqrt(evo_ln_denom(fmin(255.0, s3), 0.000244140625))
+        tri_res_row(z_out_c + ib0, z_in_c + ib0, acc0, g_out_c + ib0, n, inv_n * r0)
+        tri_res_row(z_out_c + ib1, z_in_c + ib1, acc1, g_out_c + ib1, n, inv_n * r1)
+        tri_res_row(z_out_c + ib2, z_in_c + ib2, acc2, g_out_c + ib2, n, inv_n * r2)
+        tri_res_row(z_out_c + ib3, z_in_c + ib3, acc3, g_out_c + ib3, n, inv_n * r3)
+        i += 4
+    }
+    while i < n {
+        let ib = i * row_bytes
+        for j in 0..n { store_f32(acc0, j << 2, 0.0) }
+        mut kb = 0
+        for k in 0..n {
+            simd_f32_axpy(acc0, bt_c + kb, load_f32(a_c, ib + (k << 2)), n)
+            kb += row_bytes
+        }
+        let s0 = simd_f32_dot(acc0, acc0, n) * inv_n3
+        let r0 = 1.0 / sqrt(evo_ln_denom(fmin(255.0, s0), 0.000244140625))
+        tri_res_row(z_out_c + ib, z_in_c + ib, acc0, g_out_c + ib, n, inv_n * r0)
+        i += 1
+    }
+}
+
+// =============================================================================
+// 3. ParPool Worker & ESM-Style Pairwise Multi-Head Softmax Attention / Contact
+// =============================================================================
+
+// ParPool context layout (8-byte slots):
+//   [0]=z_out  [8]=z_in  [16]=x_a  [24]=g_a  [32]=x_bt  [40]=g_bt
+//   [48]=g_out [56]=w_ac_ptrs  [64]=w_btc_ptrs  [72]=w_acc_ptrs  [80]=n
+trusted fn evo_par_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let tid = r.tid
+    let z_out = load64(ctx, 0)
+    let z_in = load64(ctx, 8)
+    let x_a = load64(ctx, 16)
+    let g_a = load64(ctx, 24)
+    let x_bt = load64(ctx, 32)
+    let g_bt = load64(ctx, 40)
+    let g_out = load64(ctx, 48)
+    let a_c = load64(load64(ctx, 56), tid << 3)
+    let bt_c = load64(load64(ctx, 64), tid << 3)
+    let acc_buf = load64(load64(ctx, 72), tid << 3)
+    let n = load64(ctx, 80)
+    let c_bytes = n * n * 4
+
+    for c in r.start..r.end {
+        let off = c * c_bytes
+        tri_mul_channel(
+        z_out + off, z_in + off,
+        x_a + off, g_a + off,
+        x_bt + off, g_bt + off,
+        g_out + off,
+        a_c, bt_c, acc_buf, n
+        )
+    }
+    return 0
+}
+
+/// Verified ESM-style 20-AA pairwise multi-head softmax attention (`simd_f32_dot`,
+/// `std/math.rama` `exp_f64`, `simd_f32_axpy`) + 3D IPA & symmetric contact scoring.
+trusted fn run_esm_pairwise_attention(seq_len: i64, z_out: ptr) -> f64 {
+    let l = if seq_len > 64 { 64 } else { seq_len }
+    assert(evo_seq_len_ok(l))
+    let nh = EVO_N_HEADS
+    let hd = EVO_HEAD_DIM
+    let inv_sqrt_d = 1.0 / sqrt(to_f64(hd))
+
+    let seq = alloc(l * 8)
+    let q = alloc(nh * l * hd * 4)
+    let k_mat = alloc(nh * l * hd * 4)
+    let v_mat = alloc(nh * l * hd * 4)
+    let out = alloc(nh * l * hd * 4)
+    let logits = alloc(l * 8)
+    let weights = alloc(l * 8)
+    let attn_avg = alloc(l * l * 4)
+    for i in 0..(l * l) { store_f32(attn_avg, i << 2, 0.0) }
+
+    // Deterministic 20-AA sequence (0..19) and Q/K/V embeddings
+    for i in 0..l {
+        let aa = (i * 7 + 3) % 20
+        assert(evo_aa_ok(aa))
+        store64(seq, i << 3, aa)
+        for h in 0..nh {
+            for d in 0..hd {
+                assert(evo_head_dim_ok(h, nh, d, hd))
+                let idx = ((h * l + i) * hd + d) << 2
+                let ang = to_f64(aa + 1) * 0.17 + to_f64(d + 1) * 0.11 + to_f64(h) * 0.5
+                store_f32(q, idx, sin_f64(ang) * 0.5)
+                store_f32(k_mat, idx, cos_f64(ang * 0.9) * 0.5)
+                store_f32(v_mat, idx, sin_f64(ang * 1.3) * 0.5)
+                store_f32(out, idx, 0.0)
+            }
+        }
+    }
+
+    let c_stride = seq_len * seq_len
+    let inv_nh = 1.0 / to_f64(nh)
+    for h in 0..nh {
+        let h_base = h * l * hd * 4
+        for i in 0..l {
+            let qi = q + h_base + i * hd * 4
+            let oi = out + h_base + i * hd * 4
+            mut max_l = -1e30
+            for j in 0..l {
+                assert(evo_attn_idx_ok(i, j, l))
+                let kj = k_mat + h_base + j * hd * 4
+                let dot = simd_f32_dot(qi, kj, hd) * inv_sqrt_d
+                let pair_bias = load_f32(z_out, (h * c_stride + i * seq_len + j) << 2)
+                let dist_sq = evo_dist_sq(to_f64(i - j) * 0.1, pair_bias * 0.2, 0.0)
+                let lg = evo_ipa_logit(dot + pair_bias, fmin(dist_sq, 64.0), 0.125)
+                store64(logits, j << 3, f64_bits(lg))
+                if lg > max_l { max_l = lg }
+            }
+            // Numerically stable row-wise softmax with std/math exp_f64
+            mut w_sum = 0.0
+            for j in 0..l {
+                let w = exp_f64(bits_to_f64(load64(logits, j << 3)) - max_l)
+                store64(weights, j << 3, f64_bits(w))
+                w_sum = w_sum + w
+            }
+            let inv_w = 1.0 / w_sum
+            mut prob_check = 0.0
+            for j in 0..l {
+                let p = bits_to_f64(load64(weights, j << 3)) * inv_w
+                prob_check = prob_check + p
+                let vj = v_mat + h_base + j * hd * 4
+                simd_f32_axpy(oi, vj, p, hd)
+                let aoff = (i * l + j) << 2
+                store_f32(attn_avg, aoff, load_f32(attn_avg, aoff) + p * inv_nh)
+            }
+            assert(fabs(prob_check - 1.0) < 1e-12)
+        }
+    }
+
+    // Symmetric residue-pair contact score via sigmoid_f64
+    mut contact_sum = 0.0
+    for i in 0..l {
+        for j in 0..l {
+            let aij = load_f32(attn_avg, (i * l + j) << 2)
+            let aji = load_f32(attn_avg, (j * l + i) << 2)
+            let sym_score = 0.5 * (aij + aji) + load_f32(z_out, (i * seq_len + j) << 2)
+            let prob = sigmoid_f64(sym_score)
+            assert(prob > 0.0 && prob < 1.0)
+            contact_sum = contact_sum + prob
+        }
+    }
+    return contact_sum
+}
+
+// =============================================================================
+// 4. Deterministic Data Setup, Verification & Main Entry
+// =============================================================================
+
+trusted fn evo_xs64_next(seed_box: ptr) -> i64 {
+    mut s = load64(seed_box, 0)
+    s = s ^ (s << 13)
+    s = s ^ ((s >> 7) & EVO_MASK_57)
+    s = s ^ (s << 17)
+    store64(seed_box, 0, s)
+    return s
+}
+
+fn verify_kernels() {
+    assert(evo_seq_len_ok(1) && evo_seq_len_ok(256) && !evo_seq_len_ok(0))
+    assert(evo_aa_ok(0) && evo_aa_ok(19) && !evo_aa_ok(20))
+    assert(evo_head_dim_ok(0, 4, 31, 32))
+    assert(evo_attn_idx_ok(0, 255, 256))
+    assert_eq(evo_pair_index(2, 3, 5, 64), 8389)
+
+    let s0 = evo_sigmoid_pade(0.0)
+    let g0 = evo_gate_proj(0.0, 2.0)
+    let t0 = evo_tri_term(0.0, 3.0)
+    let l0 = evo_ln_denom(0.0, 0.000244140625)
+    let d0 = evo_dist_sq(0.0, 0.0, 0.0)
+    let i0 = evo_ipa_logit(1.5, 0.0, 2.0)
+    let r0 = evo_res_update(2.5, 1.0, 0.0)
+    assert(s0 == 0.5 && g0 == 0.0 && t0 == 0.0 && l0 > 0.0 && d0 == 0.0 && i0 == 1.5 && r0 == 2.5)
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+    let bench = bench_is_bench_mode(args)
+    let n_threads = if bench { bench_detect_threads(args, 16, 64) } else { 2 }
+    let n = if bench { 256 } else { 64 }
+    let ch = if bench { 64 } else { 16 }
+    let n_reps = if bench { 4 } else { 1 }
+    let n_elem = ch * n * n
+    let bytes = n_elem * 4
+
+    let z_in = alloc(bytes)
+    let x_a = alloc(bytes)
+    let g_a = alloc(bytes)
+    let x_bt = alloc(bytes)
+    let g_bt = alloc(bytes)
+    let g_out = alloc(bytes)
+    let z_out = alloc(bytes)
+
+    let seed_box = alloc(8)
+    store64(seed_box, 0, EVO_SEED)
+    for i in 0..n_elem {
+        let off = i << 2
+        let s0 = evo_xs64_next(seed_box)
+        store_f32(z_in, off, (to_f64(s0 & 65535) * (1.0 / 32768.0) - 1.0) * 0.5)
+        let s1 = evo_xs64_next(seed_box)
+        store_f32(x_a, off, to_f64(s1 & 65535) * (1.0 / 32768.0) - 1.0)
+        let s2 = evo_xs64_next(seed_box)
+        store_f32(g_a, off, (to_f64(s2 & 65535) * (1.0 / 32768.0) - 1.0) * 2.0)
+        let s3 = evo_xs64_next(seed_box)
+        store_f32(x_bt, off, to_f64(s3 & 65535) * (1.0 / 32768.0) - 1.0)
+        let s4 = evo_xs64_next(seed_box)
+        store_f32(g_bt, off, (to_f64(s4 & 65535) * (1.0 / 32768.0) - 1.0) * 2.0)
+        let s5 = evo_xs64_next(seed_box)
+        store_f32(g_out, off, (to_f64(s5 & 65535) * (1.0 / 32768.0) - 1.0) * 2.0)
+    }
+
+    // Per-worker L2-hot channel scratch (`a_c`, `bt_c`) + L1-hot 4-row accumulator (`acc_buf`)
+    let c_bytes = n * n * 4
+    let w_ac_ptrs = alloc(n_threads * 8)
+    let w_btc_ptrs = alloc(n_threads * 8)
+    let w_acc_ptrs = alloc(n_threads * 8)
+    for t in 0..n_threads {
+        store64(w_ac_ptrs, t << 3, alloc(c_bytes))
+        store64(w_btc_ptrs, t << 3, alloc(c_bytes))
+        store64(w_acc_ptrs, t << 3, alloc(4 * n * 4))
+    }
+
+    let ctx = alloc(88)
+    store64(ctx, 0, z_out)
+    store64(ctx, 8, z_in)
+    store64(ctx, 16, x_a)
+    store64(ctx, 24, g_a)
+    store64(ctx, 32, x_bt)
+    store64(ctx, 40, g_bt)
+    store64(ctx, 48, g_out)
+    store64(ctx, 56, w_ac_ptrs)
+    store64(ctx, 64, w_btc_ptrs)
+    store64(ctx, 72, w_acc_ptrs)
+    store64(ctx, 80, n)
+
+    let pool = ParPool.new(n_threads)
+    let t0 = clock_ns()
+    for _ in 0..n_reps {
+        pool.run(ch, evo_par_worker, ctx)
+    }
+    let t1 = clock_ns()
+    pool.close()
+
+    // Exercise verified ESM-style 20-AA pairwise multi-head softmax attention & contact scoring
+    let contact_sum = run_esm_pairwise_attention(n, z_out)
+    assert(contact_sum > 0.0)
+
+    let z_sum = simd_f32_sum(z_out, n_elem)
+    assert(z_sum == z_sum)
+
+    if bench {
+        let dt_ns = t1 - t0
+        let total_mac = to_f64(n_reps * ch * n * n * n)
+        let gmac_s = total_mac / to_f64(dt_ns)
+        let z_s = fmt_f64(z_sum, 1)
+        bench_emit("protein_evo", n_threads, gmac_s, "G tri-mac/s", dt_ns, f"sum={z_s}")
+    } else {
+        println("PASS protein_evo")
+    }
+    return 0
+}

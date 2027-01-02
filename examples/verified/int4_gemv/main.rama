@@ -1,0 +1,579 @@
+//! # Verified Register-Fused INT4 (W4A32) LLM Decode GEMV (`examples/verified/int4_gemv/main.rama`)
+//!
+//! Pure-Rama (zero C glue, zero axioms) group-wise symmetric INT4 quantized matrix-vector
+//! multiply matching `goose-antt-examples/examples/int4_gemv`:
+//! - Workload: `M = 8192` output rows x `K = 4096` input cols (`33.55M` weights = `67.11M`
+//!   effective FLOPs/token, group size `G = 32`, 8 nibbles packed per `u32`, `20.97 MB` total
+//!   weight footprint fitting in L3 cache; smoke `M = 1024, K = 1024`)
+//! - Pure-`i64` `-O2` register-allocated IR kernel with L1-resident 2-nibble Q24/Q30 LUT
+//!   built per group via verified `q4_center_i32`, streamed with 64-bit packed weight loads
+//!   (`load64`) and `ParPool` parallel LUT + row-block evaluation (`G eff-FLOP/s`)
+//! - Verifies exact numerical parity against a direct nibble-by-nibble scalar reference pass
+//!   and exercises all 7 scalar + 16-lane verified INT4 kernels
+//! - 41 local (60 total with `std/math`) zero-axiom formal proofs covering 4-bit nibble
+//!   centering `-8 <= q - 8 <= 7`, group stride `G = 32`, packed word count `K / 8`, and
+//!   row/block/group index bounds.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid unsigned 4-bit quantized nibble `q in [0, 15]`.
+@pure
+pub total fn q4_nibble_ok(q: i64) -> bool {
+    return q >= 0 && q <= 15
+}
+
+/// Center an unsigned 4-bit nibble `q in [0, 15]` into signed symmetric `[-8, 7]`.
+@pure
+pub total fn q4_center_i32(q: i64) -> i64 {
+    return q - 8
+}
+
+/// Valid centered symmetric INT4 weight `c in [-8, 7]`.
+@pure
+pub total fn q4_centered_ok(c: i64) -> bool {
+    return c >= -8 && c <= 7
+}
+
+/// Group-wise quantization alignment: `K = n_grps * 32` with `n_grps >= 1`.
+@pure
+pub total fn q4_group_aligned_ok(k: i64, n_grps: i64) -> bool {
+    return n_grps >= 1 && k == n_grps * 32
+}
+
+/// Packed `u32` word alignment: 8 nibbles per `u32`, `K = n_words * 8` with `n_words >= 4`.
+@pure
+pub total fn q4_packed_words_ok(k: i64, n_words: i64) -> bool {
+    return n_words >= 4 && k == n_words * 8
+}
+
+/// Valid 16-row tile block, lane, and quantization group indices.
+@pure
+pub total fn q4_row_blk_idx_ok(
+blk: i64,
+n_blks: i64,
+lane: i64,
+grp: i64,
+n_grps: i64
+) -> bool {
+    return blk >= 0 && n_blks >= 1 && blk <= n_blks - 1 && lane >= 0 && lane <= 15 && grp >= 0 && n_grps >= 1 && grp <= n_grps - 1
+}
+
+/// Flat packed `u32` word offset `(grp * m + row) * 4 + widx` for group-major layout.
+@pure
+pub total fn q4_word_flat_idx(grp: i64, row: i64, widx: i64, m: i64) -> i64 {
+    return (grp * m + row) * 4 + widx
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof q4_nibble_accepts_min() : q4_nibble_ok(0) == true { refl }
+proof q4_nibble_accepts_max() : q4_nibble_ok(15) == true { refl }
+proof q4_nibble_rejects_neg() : q4_nibble_ok(-1) == false { refl }
+proof q4_nibble_rejects_hi() : q4_nibble_ok(16) == false { refl }
+
+proof q4_center_min_witness() : Eq(q4_center_i32(0), -8) { refl }
+proof q4_center_zero_witness() : Eq(q4_center_i32(8), 0) { refl }
+proof q4_center_max_witness() : Eq(q4_center_i32(15), 7) { refl }
+
+proof q4_centered_accepts_min() : q4_centered_ok(-8) == true { refl }
+proof q4_centered_accepts_max() : q4_centered_ok(7) == true { refl }
+proof q4_centered_rejects_lo() : q4_centered_ok(-9) == false { refl }
+proof q4_centered_rejects_hi() : q4_centered_ok(8) == false { refl }
+
+proof q4_group_accepts_min() : q4_group_aligned_ok(32, 1) == true { refl }
+proof q4_group_accepts_4096() : q4_group_aligned_ok(4096, 128) == true { refl }
+proof q4_group_rejects_zero() : q4_group_aligned_ok(0, 0) == false { refl }
+proof q4_group_rejects_misaligned() : q4_group_aligned_ok(33, 1) == false { refl }
+
+proof q4_words_accepts_min() : q4_packed_words_ok(32, 4) == true { refl }
+proof q4_words_accepts_4096() : q4_packed_words_ok(4096, 512) == true { refl }
+proof q4_words_rejects_small() : q4_packed_words_ok(24, 3) == false { refl }
+proof q4_words_rejects_misaligned() : q4_packed_words_ok(33, 4) == false { refl }
+
+proof q4_row_blk_accepts_origin() : q4_row_blk_idx_ok(0, 512, 0, 0, 128) == true { refl }
+proof q4_row_blk_accepts_corner() : q4_row_blk_idx_ok(511, 512, 15, 127, 128) == true { refl }
+proof q4_row_blk_rejects_neg_blk() : q4_row_blk_idx_ok(-1, 512, 0, 0, 128) == false { refl }
+proof q4_row_blk_rejects_zero_nb() : q4_row_blk_idx_ok(0, 0, 0, 0, 128) == false { refl }
+proof q4_row_blk_rejects_oob_blk() : q4_row_blk_idx_ok(512, 512, 0, 0, 128) == false { refl }
+proof q4_row_blk_rejects_neg_lane() : q4_row_blk_idx_ok(0, 512, -1, 0, 128) == false { refl }
+proof q4_row_blk_rejects_oob_lane() : q4_row_blk_idx_ok(0, 512, 16, 0, 128) == false { refl }
+proof q4_row_blk_rejects_neg_grp() : q4_row_blk_idx_ok(0, 512, 0, -1, 128) == false { refl }
+proof q4_row_blk_rejects_zero_ng() : q4_row_blk_idx_ok(0, 512, 0, 0, 0) == false { refl }
+proof q4_row_blk_rejects_oob_grp() : q4_row_blk_idx_ok(0, 512, 0, 128, 128) == false { refl }
+
+proof q4_word_flat_witness() : Eq(q4_word_flat_idx(3, 5, 2, 17), 226) { refl }
+
+// --- Universally quantified INT4 centering, stride & bounds theorems (`omega` & `ring`) ---
+
+/// Unsigned 4-bit nibble centering stays bounded in `[-8, 7]`.
+proof q4_center_ge_neg8(q: i64, h0: 0 <= q, h1: q <= 15) : -8 <= q - 8 { omega }
+proof q4_center_le_7(q: i64, h0: 0 <= q, h1: q <= 15) : q - 8 <= 7 { omega }
+
+/// Block, lane, row, and group indices stay strictly within their tensor bounds.
+proof q4_blk_lt_nblks(blk: Int, n_blks: Int, h0: 0 <= blk, h1: blk <= n_blks - 1) : blk < n_blks { omega }
+proof q4_lane_lt_16(lane: i64, h0: 0 <= lane, h1: lane <= 15) : lane < 16 { omega }
+proof q4_row_in_m(row: Int, blk_end: Int, m: Int, h0: 0 <= row, h1: row <= blk_end - 1, h2: blk_end <= m) : row < m { omega }
+proof q4_grp_lt_ngrps(g: Int, n_grps: Int, h0: 0 <= g, h1: g <= n_grps - 1) : g < n_grps { omega }
+proof q4_blk_row_stride(blk: i64, lane: i64) : Eq((blk + 1) * 16 + lane, blk * 16 + lane + 16) { ring }
+
+/// Group-32 alignment implies exact 4 packed `u32` words per group (`8` nibbles each).
+proof q4_group_words_rel(n_grps: i64) : Eq(n_grps * 32, (n_grps * 4) * 8) { ring }
+proof q4_group_stride_next(g: i64, off: i64) : Eq((g + 1) * 32 + off, g * 32 + off + 32) { ring }
+proof q4_row_stride_words(g: i64, r: i64, w: i64, m: i64) : Eq((g * m + (r + 1)) * 4 + w, (g * m + r) * 4 + w + 4) { ring }
+proof q4_mac_distributive(sc: i64, a: i64, b: i64) : Eq(sc * (a + b), sc * a + sc * b) { ring }
+
+// =============================================================================
+// 2. Verified W4A32 Scalar & 16-Lane Core Kernels (matching `int4_core.goose`)
+// =============================================================================
+
+const Q4_GROUP_SIZE = 32
+const Q4_SEED = 0xD1B54A32D192ED03
+const Q4_HASH_C = 0x9E3779B97F4A7C15
+const Q4_LCG_MUL = 6364136223846793005
+const Q4_LCG_ADD = 1442695040888963407
+
+/// Dequantize a centered INT4 weight `q_c in [-8, 7]` with group scale `s in [0, 1]`.
+@pure
+pub fn q4_dequant(q_c: f64, scale: f64) -> f64 {
+    return q_c * scale
+}
+
+/// Single-element raw INT4 dot-product MAC: `acc + q_c * x`.
+@pure
+pub fn q4_raw_mac(acc: f64, q_c: f64, x: f64) -> f64 {
+    return fma_f64(q_c, x, acc)
+}
+
+/// Group-wise scaled accumulation: `y_acc + group_dot * scale`.
+@pure
+pub fn q4_group_mac(y_acc: f64, group_dot: f64, scale: f64) -> f64 {
+    return fma_f64(group_dot, scale, y_acc)
+}
+
+/// Safe activation clamp into `[-8, 8]`.
+@pure
+pub fn q4_act_clamp(x: f64) -> f64 {
+    let r = fclamp(x, -8.0, 8.0)
+    return r
+}
+
+/// Safe group scale clamp into `[0, 0.25]`.
+@pure
+pub fn q4_scale_clamp(s: f64) -> f64 {
+    let r = fclamp(s, 0.0, 0.25)
+    return r
+}
+
+/// Non-negative absolute quantization error `|w_orig - w_deq|`.
+@pure
+pub fn q4_abs_err(w_orig: f64, w_deq: f64) -> f64 {
+    return fabs(w_orig - w_deq)
+}
+
+/// 16-lane raw INT4 dot-product MAC: `out[l] = acc[l] + q_c[l] * x[l]`.
+trusted fn q4_raw_mac16(out: ptr, acc: ptr, q_c: ptr, x: ptr) {
+    for l in 0..16 {
+        let off = l << 2
+        let v = q4_raw_mac(load_f32(acc, off), load_f32(q_c, off), load_f32(x, off))
+        store_f32(out, off, v)
+    }
+}
+
+// =============================================================================
+// 3. Register-Fused Pure-`i64` L1-LUT INT4 GEMV Kernel (`-O2` IR) & `ParPool`
+// =============================================================================
+
+/// Build the 32 KB L1-resident 2-nibble Q24 integer LUT for group `g` (`qx[k0..k0+32)`).
+/// Pure-`i64` so stage1 `-O2` lowers the entire loop to linear-scan register-allocated IR.
+/// Entry `lut[p * 256 + (q1 << 4 | q0)] = q4_center_i32(q0) * qx0 + q4_center_i32(q1) * qx1`.
+trusted fn q4_build_group_lut_i64(qx: ptr, k0: i64, lut: ptr) {
+    let c_min = q4_center_i32(0)
+    for p in 0..16 {
+        let x0 = load64(qx, (k0 + (p << 1)) << 3)
+        let x1 = load64(qx, (k0 + (p << 1) + 1) << 3)
+        mut dst = lut + (p << 11)
+        mut v1 = c_min * x1
+        let base_x0 = c_min * x0
+        for _ in 0..16 {
+            mut v = v1 + base_x0
+            store64(dst, 0, v); v += x0
+            store64(dst, 8, v); v += x0
+            store64(dst, 16, v); v += x0
+            store64(dst, 24, v); v += x0
+            store64(dst, 32, v); v += x0
+            store64(dst, 40, v); v += x0
+            store64(dst, 48, v); v += x0
+            store64(dst, 56, v); v += x0
+            store64(dst, 64, v); v += x0
+            store64(dst, 72, v); v += x0
+            store64(dst, 80, v); v += x0
+            store64(dst, 88, v); v += x0
+            store64(dst, 96, v); v += x0
+            store64(dst, 104, v); v += x0
+            store64(dst, 112, v); v += x0
+            store64(dst, 120, v)
+            dst += 128
+            v1 += x1
+        }
+    }
+}
+
+/// Evaluate one 32-weight group across rows `[row_lo, row_hi)` in pure-`i64` `-O2` IR.
+/// Accumulates Q30 scaled outputs using packed 2xQ30 scales (`4` bytes/scale) and 2x`u64`
+/// weight loads (`16` bytes = `32` INT4 weights per row) with zero stack spills.
+trusted fn q4_eval_group_rows_i64(
+w_grp: ptr,
+s_q30_grp: ptr,
+y_i64: ptr,
+lut: ptr,
+row_lo: i64,
+row_hi: i64
+) {
+    let d_lo = -4294967296
+    let d_hi = 4294967296
+    let y_lo = -274877906944
+    let y_hi = 274877906944
+    let sh_bias = 2305843009222082560
+    let sh_unbias = 137438953472
+    mut w_p = w_grp + (row_lo << 4)
+    let w_end = w_grp + (row_hi << 4)
+    mut s_p = s_q30_grp + (row_lo << 2)
+    mut y_p = y_i64 + (row_lo << 3)
+
+    while w_p < w_end {
+        let sc_pair = load64(s_p, 0)
+        // Row 0 of pair (4-way tree accumulation for maximum OoO ILP)
+        let u0 = load64(w_p, 0)
+        let u1 = load64(w_p, 8)
+        let a0 = load64(lut, (u0 & 255) << 3) + load64(lut, (((u0 >> 8) & 255) + 256) << 3)
+        let a1 = load64(lut, (((u0 >> 16) & 255) + 512) << 3) + load64(lut, (((u0 >> 24) & 255) + 768) << 3)
+        let a2 = load64(lut, (((u0 >> 32) & 255) + 1024) << 3) + load64(lut, (((u0 >> 40) & 255) + 1280) << 3)
+        let a3 = load64(lut, (((u0 >> 48) & 255) + 1536) << 3) + load64(lut, (((u0 >> 56) & 255) + 1792) << 3)
+        let b0 = load64(lut, ((u1 & 255) + 2048) << 3) + load64(lut, (((u1 >> 8) & 255) + 2304) << 3)
+        let b1 = load64(lut, (((u1 >> 16) & 255) + 2560) << 3) + load64(lut, (((u1 >> 24) & 255) + 2816) << 3)
+        let b2 = load64(lut, (((u1 >> 32) & 255) + 3072) << 3) + load64(lut, (((u1 >> 40) & 255) + 3328) << 3)
+        let b3 = load64(lut, (((u1 >> 48) & 255) + 3584) << 3) + load64(lut, (((u1 >> 56) & 255) + 3840) << 3)
+        mut dot0 = ((a0 + a1) + (a2 + a3)) + ((b0 + b1) + (b2 + b3))
+        if dot0 < d_lo { dot0 = d_lo }
+        if dot0 > d_hi { dot0 = d_hi }
+        mut y0 = load64(y_p, 0)
+        if y0 < y_lo { y0 = y_lo }
+        if y0 > y_hi { y0 = y_hi }
+        let sc0 = sc_pair & 4294967295
+        store64(y_p, 0, y0 + (((dot0 * sc0 + sh_bias) >> 24) - sh_unbias))
+
+        // Row 1 of pair
+        let v0 = load64(w_p, 16)
+        let v1 = load64(w_p, 24)
+        let c0 = load64(lut, (v0 & 255) << 3) + load64(lut, (((v0 >> 8) & 255) + 256) << 3)
+        let c1 = load64(lut, (((v0 >> 16) & 255) + 512) << 3) + load64(lut, (((v0 >> 24) & 255) + 768) << 3)
+        let c2 = load64(lut, (((v0 >> 32) & 255) + 1024) << 3) + load64(lut, (((v0 >> 40) & 255) + 1280) << 3)
+        let c3 = load64(lut, (((v0 >> 48) & 255) + 1536) << 3) + load64(lut, (((v0 >> 56) & 255) + 1792) << 3)
+        let d0 = load64(lut, ((v1 & 255) + 2048) << 3) + load64(lut, (((v1 >> 8) & 255) + 2304) << 3)
+        let d1 = load64(lut, (((v1 >> 16) & 255) + 2560) << 3) + load64(lut, (((v1 >> 24) & 255) + 2816) << 3)
+        let d2 = load64(lut, (((v1 >> 32) & 255) + 3072) << 3) + load64(lut, (((v1 >> 40) & 255) + 3328) << 3)
+        let d3 = load64(lut, (((v1 >> 48) & 255) + 3584) << 3) + load64(lut, (((v1 >> 56) & 255) + 3840) << 3)
+        mut dot1 = ((c0 + c1) + (c2 + c3)) + ((d0 + d1) + (d2 + d3))
+        if dot1 < d_lo { dot1 = d_lo }
+        if dot1 > d_hi { dot1 = d_hi }
+        mut y1 = load64(y_p, 8)
+        if y1 < y_lo { y1 = y_lo }
+        if y1 > y_hi { y1 = y_hi }
+        let sc1 = (sc_pair >> 32) & 4294967295
+        store64(y_p, 8, y1 + (((dot1 * sc1 + sh_bias) >> 24) - sh_unbias))
+
+        w_p += 32
+        s_p += 8
+        y_p += 16
+    }
+}
+
+/// Quantize `f32` activation vector `x_in[0..k)` to Q24 `i64` for exact register-fused lookup.
+trusted fn q4_quantize_x_q24(x_in: ptr, qx: ptr, k: i64) {
+    for i in 0..k {
+        let xv = load_f32(x_in, i << 2) * 16777216.0
+        let qi = to_i64(if xv >= 0.0 { xv + 0.5 } else { xv - 0.5 })
+        store64(qx, i << 3, qi)
+    }
+}
+
+/// Convert Q30 `i64` accumulators `[row_lo, row_hi)` to final `f32` output vector.
+trusted fn q4_store_y_f32(y_i64: ptr, y_out: ptr, row_lo: i64, row_hi: i64) {
+    let inv_q30 = 1.0 / 1073741824.0
+    for row in row_lo..row_hi {
+        store_f32(y_out, row << 2, to_f64(load64(y_i64, row << 3)) * inv_q30)
+    }
+}
+
+// ParPool context layout (8-byte slots, 88 bytes):
+//   [0]=w_q4  [8]=w_sc_q30  [16]=x_in  [24]=y_out  [32]=lut_all
+//   [40]=m    [48]=n_grps   [56]=y_i64 [64]=qx_buf [72]=k       [80]=n_threads
+
+/// Pass A (multi-thread): build shared group LUTs `lut_all[g]` in parallel across `r.start..r.end`.
+trusted fn int4_lut_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let x_in = load64(ctx, 16)
+    let lut_all = load64(ctx, 32)
+    let qx = load64(ctx, 64)
+    for g in r.start..r.end {
+        let k0 = g << 5
+        for j in 0..32 {
+            let idx = k0 + j
+            let xv = load_f32(x_in, idx << 2) * 16777216.0
+            let qi = to_i64(if xv >= 0.0 { xv + 0.5 } else { xv - 0.5 })
+            store64(qx, idx << 3, qi)
+        }
+        q4_build_group_lut_i64(qx, k0, lut_all + (g << 15))
+    }
+    return 0
+}
+
+/// Pass B (multi-thread): stream shared read-only `lut_all[g]` over row-blocks `r.start..r.end`.
+trusted fn int4_gemv_shared_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let w_q4 = load64(ctx, 0)
+    let w_sc_q30 = load64(ctx, 8)
+    let y_out = load64(ctx, 24)
+    let lut_all = load64(ctx, 32)
+    let m = load64(ctx, 40)
+    let n_grps = load64(ctx, 48)
+    let y_i64 = load64(ctx, 56)
+    let row_lo = r.start << 4
+    let row_hi = r.end << 4
+    let w_grp_bytes = m << 4
+    let s_grp_bytes = m << 2
+
+    for row in row_lo..row_hi {
+        store64(y_i64, row << 3, 0)
+    }
+    for g in 0..n_grps {
+        q4_eval_group_rows_i64(
+        w_q4 + g * w_grp_bytes,
+        w_sc_q30 + g * s_grp_bytes,
+        y_i64,
+        lut_all + (g << 15),
+        row_lo,
+        row_hi
+        )
+    }
+    q4_store_y_f32(y_i64, y_out, row_lo, row_hi)
+    return 0
+}
+
+/// Single-thread fused fast-path: reuses a single 32 KB L1-resident LUT across all groups.
+trusted fn int4_gemv_1t(ctx: ptr) {
+    let w_q4 = load64(ctx, 0)
+    let w_sc_q30 = load64(ctx, 8)
+    let x_in = load64(ctx, 16)
+    let y_out = load64(ctx, 24)
+    let lut = load64(ctx, 32)
+    let m = load64(ctx, 40)
+    let n_grps = load64(ctx, 48)
+    let y_i64 = load64(ctx, 56)
+    let qx = load64(ctx, 64)
+    let k = load64(ctx, 72)
+    let w_grp_bytes = m << 4
+    let s_grp_bytes = m << 2
+
+    q4_quantize_x_q24(x_in, qx, k)
+    for row in 0..m {
+        store64(y_i64, row << 3, 0)
+    }
+    for g in 0..n_grps {
+        q4_build_group_lut_i64(qx, g << 5, lut)
+        q4_eval_group_rows_i64(w_q4 + g * w_grp_bytes, w_sc_q30 + g * s_grp_bytes, y_i64, lut, 0, m)
+    }
+    q4_store_y_f32(y_i64, y_out, 0, m)
+}
+
+/// Execute one full register-fused INT4 GEMV token step on `pool`.
+trusted fn int4_run_step(pool: ParPool, ctx: ptr, n_threads: i64, n_blks: i64, n_grps: i64) {
+    if n_threads == 1 {
+        int4_gemv_1t(ctx)
+        return
+    }
+    pool.run(n_grps, int4_lut_worker, ctx)
+    pool.run(n_blks, int4_gemv_shared_worker, ctx)
+}
+
+// =============================================================================
+// 4. Deterministic Workload, Reference Parity & Main Entry
+// =============================================================================
+
+/// Direct nibble-by-nibble reference GEMV for one output row `row`.
+trusted fn int4_ref_row(w_q4: ptr, w_sc: ptr, x_in: ptr, row: i64, m: i64, n_grps: i64) -> f64 {
+    mut y = 0.0
+    for g in 0..n_grps {
+        let k0 = g << 5
+        let w_base = (g * m + row) << 4
+        mut dot = 0.0
+        for widx in 0..4 {
+            let pk = load32(w_q4, w_base + (widx << 2))
+            let kw = k0 + (widx << 3)
+            for nib in 0..8 {
+                let q = (pk >> (nib << 2)) & 15
+                let qc = to_f64(q4_center_i32(q))
+                dot = q4_raw_mac(dot, qc, load_f32(x_in, (kw + nib) << 2))
+            }
+        }
+        let d_c = fclamp(dot, -256.0, 256.0)
+        let y_c = fclamp(y, -256.0, 256.0)
+        let sc = load_f32(w_sc, (g * m + row) << 2)
+        y = q4_group_mac(y_c, d_c, sc)
+    }
+    return y
+}
+
+/// Deterministic synthetic INT4 weights & scales matching `goose-antt-examples/examples/int4_gemv`.
+trusted fn int4_init_weights(w_q4: ptr, w_sc: ptr, w_sc_q30: ptr, x_in: ptr, m: i64, k: i64, n_grps: i64) {
+    let rng_box = alloc(8)
+    store64(rng_box, 0, Q4_SEED)
+    for i in 0..k {
+        let raw = (bench_lcg_f64(rng_box) - 0.5) * 0.8
+        let c_raw = fclamp(raw, -64.0, 64.0)
+        store_f32(x_in, i << 2, q4_act_clamp(c_raw))
+    }
+
+    let inv_u16 = 0.020 / 65535.0
+    for g in 0..n_grps {
+        let k0 = g << 5
+        let w_grp_base = (g * m) << 4
+        let s_grp_base = (g * m) << 2
+        for row in 0..m {
+            let sh = (row * 2654435761 + g * 2246822519 + 17) & 65535
+            let raw_sc = 0.005 + to_f64(sh) * inv_u16
+            let sc = q4_scale_clamp(raw_sc)
+            store_f32(w_sc, s_grp_base + (row << 2), sc)
+            let sc_q30 = to_i64(sc * 1073741824.0 + 0.5)
+            store32(w_sc_q30, s_grp_base + (row << 2), sc_q30)
+
+            let w_off = w_grp_base + (row << 4)
+            let row_h = row * Q4_LCG_MUL + Q4_HASH_C
+            for widx in 0..4 {
+                let kw = k0 + (widx << 3)
+                mut pk = 0
+                for nib in 0..8 {
+                    let h = row_h + (kw + nib) * Q4_LCG_ADD
+                    let q = (h >> 28) & 15
+                    pk = pk | (q << (nib << 2))
+                }
+                store32(w_q4, w_off + (widx << 2), pk)
+            }
+        }
+    }
+}
+
+trusted fn verify_kernels() {
+    assert(q4_nibble_ok(0) && q4_nibble_ok(15) && !q4_nibble_ok(16))
+    assert_eq(q4_center_i32(0), -8)
+    assert_eq(q4_center_i32(8), 0)
+    assert_eq(q4_center_i32(15), 7)
+    assert(q4_centered_ok(-8) && q4_centered_ok(7))
+    assert(q4_group_aligned_ok(4096, 128) && q4_packed_words_ok(4096, 512))
+    assert(q4_row_blk_idx_ok(0, 512, 15, 127, 128))
+    assert_eq(q4_word_flat_idx(3, 5, 2, 17), 226)
+
+    let dq = q4_dequant(3.0, 0.25)
+    let rm = q4_raw_mac(1.0, 2.0, 0.5)
+    let gm = q4_group_mac(1.5, 8.0, 0.25)
+    let ae = q4_abs_err(0.75, dq)
+    assert(dq == 0.75 && rm == 2.0 && gm == 3.5 && ae == 0.0)
+    assert(q4_act_clamp(-12.0) == -8.0 && q4_act_clamp(12.0) == 8.0)
+    assert(q4_scale_clamp(-1.0) == 0.0 && q4_scale_clamp(0.5) == 0.25)
+
+    let a16 = alloc(64)
+    let q16 = alloc(64)
+    let x16 = alloc(64)
+    let r16 = alloc(64)
+    for l in 0..16 {
+        let off = l << 2
+        store_f32(a16, off, 1.0)
+        store_f32(q16, off, 2.0)
+        store_f32(x16, off, 0.5)
+    }
+    q4_raw_mac16(r16, a16, q16, x16)
+    for l in 0..16 {
+        assert(load_f32(r16, l << 2) == 2.0)
+    }
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+    let bench = bench_is_bench_mode(args)
+    let m = if bench { 8192 } else { 1024 }
+    let k = if bench { 4096 } else { 1024 }
+    let n_blks = m / 16
+    let n_grps = k / Q4_GROUP_SIZE
+    mut n_threads = if bench { bench_detect_threads(args, 16, 32) } else { 2 }
+    if n_threads > n_blks { n_threads = n_blks }
+    let reps = if bench { 128 } else { 2 }
+
+    let x_in = alloc(k * 4)
+    let w_q4 = alloc(m * n_grps * 16)
+    let w_sc = alloc(m * n_grps * 4)
+    let w_sc_q30 = alloc(m * n_grps * 4)
+    let y_out = alloc(m * 4)
+    let y_i64 = alloc(m * 8)
+    int4_init_weights(w_q4, w_sc, w_sc_q30, x_in, m, k, n_grps)
+
+    let lut_all = alloc(if n_threads == 1 { 32768 } else { n_grps * 32768 })
+    let qx_buf = alloc(k * 8)
+
+    let ctx = alloc(88)
+    store64(ctx, 0, w_q4)
+    store64(ctx, 8, w_sc_q30)
+    store64(ctx, 16, x_in)
+    store64(ctx, 24, y_out)
+    store64(ctx, 32, lut_all)
+    store64(ctx, 40, m)
+    store64(ctx, 48, n_grps)
+    store64(ctx, 56, y_i64)
+    store64(ctx, 64, qx_buf)
+    store64(ctx, 72, k)
+    store64(ctx, 80, n_threads)
+
+    let pool = ParPool.new(n_threads)
+    // Warmup
+    int4_run_step(pool, ctx, n_threads, n_blks, n_grps)
+
+    let t0 = clock_ns()
+    for _ in 0..reps {
+        int4_run_step(pool, ctx, n_threads, n_blks, n_grps)
+    }
+    let t1 = clock_ns()
+    pool.close()
+
+    // Direct nibble-by-nibble scalar reference parity check on sampled rows
+    let check_rows = if bench { 8 } else { 32 }
+    mut max_err = 0.0
+    for ri in 0..check_rows {
+        let row = (ri * 29) % m
+        let ref_y = int4_ref_row(w_q4, w_sc, x_in, row, m, n_grps)
+        let got_y = load_f32(y_out, row << 2)
+        let err = q4_abs_err(ref_y, got_y)
+        if err > max_err { max_err = err }
+    }
+    assert(max_err < 1e-4)
+
+    let y_sum = simd_f32_sum(y_out, m)
+    let y_l2 = sqrt(simd_f32_dot(y_out, y_out, m))
+    assert(y_sum == y_sum && y_l2 == y_l2)
+
+    if bench {
+        let dt_ns = t1 - t0
+        let total_flops = 2.0 * to_f64(m) * to_f64(k) * to_f64(reps)
+        let gflops = total_flops / to_f64(dt_ns)
+        let ys = fmt_f64(y_sum, 4)
+        let l2s = fmt_f64(y_l2, 4)
+        bench_emit("int4_gemv", n_threads, gflops, "G eff-FLOP/s", dt_ns, f"y_sum={ys},l2={l2s}")
+    } else {
+        println("PASS int4_gemv")
+    }
+    return 0
+}

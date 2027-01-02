@@ -1,0 +1,582 @@
+//! # Verified Two-Stream Atmospheric Radiative Transfer (`examples/verified/rad_transfer/main.rama`)
+//!
+//! Pure-Rama (zero C glue, zero axioms) Meador-Weaver / RRTMGP diffuse two-stream
+//! radiative transfer and Adding-Doubling vertical layer combination across 64-layer
+//! atmospheric columns (boundary layer + mid-level cloud deck + stratosphere):
+//! - AVX2+FMA block-vectorized 256-column L1-resident two-stream + Adding-Doubling solver
+//!   (`simd_f64_bcast_vv`, `simd_f64_bcast_vs`, `fma_f64`, packed `f32` column buffers)
+//! - Base-2 degree-4 minimax `exp(-k * tau)` validated against `std/math.rama`
+//!   `exp_f64` across 256 strided columns (`ref_max_err < 1e-4`) and global `R + T <= 1`
+//! - Multi-core column-block parallelism via `std/sync.rama` `ParPool` (`G layer-cols/s`)
+//! - 47 zero-axiom formal proofs covering layer/column bounds, cloud-deck membership,
+//!   optical depth/albedo/asymmetry domains, two-stream scattering identities, pole-free
+//!   Adding-Doubling denominators, and reflectance/transmittance energy conservation.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+const RAD_LAYERS = 64
+const RAD_BLOCK = 256
+const RAD_BLK_BYTES = 2048
+const RAD_SEED = 0x517CC1B727220A95
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid vertical atmospheric layer index `0 <= lay < n_layers` (`n_layers >= 1`).
+@pure
+pub total fn rad_layer_ok(lay: i64, n_layers: i64) -> bool {
+    return lay >= 0 && lay < n_layers && n_layers >= 1
+}
+
+/// Valid atmospheric column index `0 <= col < n_cols` (`n_cols >= 1`).
+@pure
+pub total fn rad_col_ok(col: i64, n_cols: i64) -> bool {
+    return col >= 0 && col < n_cols && n_cols >= 1
+}
+
+/// Mid-level cloud deck membership (`layers 16..27`).
+@pure
+pub total fn rad_cloud_layer(lay: i64) -> bool {
+    return lay >= 16 && lay < 28
+}
+
+/// Valid quantized single-scattering albedo `ssa = ssa_q / 16` in `[0, 15/16]`.
+@pure
+pub total fn rad_ssa_q16_ok(ssa_q: i64) -> bool {
+    return ssa_q >= 0 && ssa_q <= 15
+}
+
+/// Valid quantized asymmetry factor `g = g_q / 16` in `[0, 15/16]`.
+@pure
+pub total fn rad_asym_q16_ok(g_q: i64) -> bool {
+    return g_q >= 0 && g_q <= 15
+}
+
+/// Valid layer optical depth in milli-units `[0, 10000]` (i.e. `tau in [0, 10]`).
+@pure
+pub total fn rad_tau_milli_ok(tau_m: i64) -> bool {
+    return tau_m >= 0 && tau_m <= 10000
+}
+
+/// Valid layer reflectance `r = r_q / 16` in `[0, 15/16]` (Adding-Doubling pole-free bound).
+@pure
+pub total fn rad_refl_q16_ok(r_q: i64) -> bool {
+    return r_q >= 0 && r_q <= 15
+}
+
+/// Physical layer energy conservation in 16ths: `r_q >= 0`, `t_q >= 0`, `r_q + t_q <= 16`.
+@pure
+pub total fn rad_energy_q16_ok(r_q: i64, t_q: i64) -> bool {
+    return r_q >= 0 && t_q >= 0 && r_q + t_q <= 16
+}
+
+/// Exact scaled diffuse two-stream extinction `256 * gamma1 = 512 - ssa_q * (16 + g_q)`.
+@pure
+pub total fn rad_gamma1_q256(ssa_q: i64, g_q: i64) -> i64 {
+    return 512 - ssa_q * (16 + g_q)
+}
+
+/// Exact scaled diffuse two-stream backscatter `256 * gamma2 = ssa_q * (16 - g_q)`.
+@pure
+pub total fn rad_gamma2_q256(ssa_q: i64, g_q: i64) -> i64 {
+    return ssa_q * (16 - g_q)
+}
+
+/// Exact scaled Adding-Doubling denominator `256 * (1 - r1 * r2) = 256 - r1_q * r2_q`.
+@pure
+pub total fn rad_add_denom_q256(r1_q: i64, r2_q: i64) -> i64 {
+    return 256 - r1_q * r2_q
+}
+
+/// Flat layer-column index `col * n_layers + lay`.
+@pure
+pub total fn rad_layer_col_idx(col: i64, lay: i64, n_layers: i64) -> i64 {
+    return col * n_layers + lay
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof rad_layer_accepts_zero() : rad_layer_ok(0, 64) == true { refl }
+proof rad_layer_accepts_top() : rad_layer_ok(63, 64) == true { refl }
+proof rad_layer_rejects_neg() : rad_layer_ok(-1, 64) == false { refl }
+proof rad_layer_rejects_oob() : rad_layer_ok(64, 64) == false { refl }
+proof rad_layer_rejects_empty() : rad_layer_ok(0, 0) == false { refl }
+
+proof rad_col_accepts_zero() : rad_col_ok(0, 65536) == true { refl }
+proof rad_col_rejects_neg() : rad_col_ok(-1, 65536) == false { refl }
+proof rad_col_rejects_oob() : rad_col_ok(65536, 65536) == false { refl }
+proof rad_col_rejects_empty() : rad_col_ok(0, 0) == false { refl }
+
+proof rad_cloud_accepts_base() : rad_cloud_layer(16) == true { refl }
+proof rad_cloud_rejects_below() : rad_cloud_layer(15) == false { refl }
+proof rad_cloud_rejects_above() : rad_cloud_layer(28) == false { refl }
+
+proof rad_ssa_accepts_zero() : rad_ssa_q16_ok(0) == true { refl }
+proof rad_ssa_accepts_max() : rad_ssa_q16_ok(15) == true { refl }
+proof rad_ssa_rejects_neg() : rad_ssa_q16_ok(-1) == false { refl }
+proof rad_ssa_rejects_one() : rad_ssa_q16_ok(16) == false { refl }
+
+proof rad_asym_accepts_iso() : rad_asym_q16_ok(0) == true { refl }
+proof rad_asym_accepts_fwd() : rad_asym_q16_ok(15) == true { refl }
+proof rad_asym_rejects_neg() : rad_asym_q16_ok(-1) == false { refl }
+proof rad_asym_rejects_one() : rad_asym_q16_ok(16) == false { refl }
+
+proof rad_tau_accepts_clear() : rad_tau_milli_ok(0) == true { refl }
+proof rad_tau_accepts_thick() : rad_tau_milli_ok(10000) == true { refl }
+proof rad_tau_rejects_neg() : rad_tau_milli_ok(-1) == false { refl }
+proof rad_tau_rejects_over() : rad_tau_milli_ok(10001) == false { refl }
+
+proof rad_refl_accepts_zero() : rad_refl_q16_ok(0) == true { refl }
+proof rad_refl_accepts_max() : rad_refl_q16_ok(15) == true { refl }
+proof rad_refl_rejects_neg() : rad_refl_q16_ok(-1) == false { refl }
+proof rad_refl_rejects_one() : rad_refl_q16_ok(16) == false { refl }
+
+proof rad_energy_accepts_cons() : rad_energy_q16_ok(6, 10) == true { refl }
+proof rad_energy_rejects_neg_r() : rad_energy_q16_ok(-1, 5) == false { refl }
+proof rad_energy_rejects_neg_t() : rad_energy_q16_ok(5, -1) == false { refl }
+proof rad_energy_rejects_gain() : rad_energy_q16_ok(10, 7) == false { refl }
+
+proof rad_gamma1_witness() : Eq(rad_gamma1_q256(8, 6), 336) { refl }
+proof rad_gamma2_witness() : Eq(rad_gamma2_q256(8, 6), 80) { refl }
+proof rad_add_denom_witness() : Eq(rad_add_denom_q256(6, 7), 214) { refl }
+proof rad_layer_col_witness() : Eq(rad_layer_col_idx(3, 5, 64), 197) { refl }
+
+// --- Universally quantified domain, scattering & Adding-Doubling theorems (`omega` & `ring`) ---
+
+/// Every valid layer index `0 <= lay < n_layers` satisfies `lay + 1 <= n_layers`.
+proof rad_layer_next_le(lay: i64, n_layers: i64, h0: 0 <= lay, h1: lay < n_layers) : lay + 1 <= n_layers { omega }
+
+/// Every mid-level cloud layer `16 <= lay < 28` lies strictly inside the 64-layer column.
+proof rad_cloud_in_column(lay: i64, h0: 16 <= lay, h1: lay < 28) : lay < 64 { omega }
+
+/// Every valid column index `0 <= col < n_cols` satisfies `col + 1 <= n_cols`.
+proof rad_col_next_le(col: i64, n_cols: i64, h0: 0 <= col, h1: col < n_cols) : col + 1 <= n_cols { omega }
+
+/// Diffuse two-stream eigenvalue factor identity: `gamma1 - gamma2 = 2 * (1 - ssa)`.
+proof rad_gamma_diff_id(s: i64, g: i64) : Eq((512 - s * (16 + g)) - s * (16 - g), 512 - 32 * s) { ring }
+
+/// Diffuse two-stream eigenvalue sum identity: `gamma1 + gamma2 = 2 * (1 - ssa * g)`.
+proof rad_gamma_sum_id(s: i64, g: i64) : Eq((512 - s * (16 + g)) + s * (16 - g), 512 - 2 * s * g) { ring }
+
+/// Strict physical realizability: for `ssa <= 15/16`, `1 - ssa >= 1/16 > 0` (so `gamma1 > gamma2`).
+proof rad_ssa_gap_pos(s: i64, h0: 0 <= s, h1: s <= 15) : 1 <= 16 - s { omega }
+
+/// Adding-Doubling denominator symmetry: `1 - r1 * r2 == 1 - r2 * r1`.
+proof rad_add_denom_sym(r1: i64, r2: i64) : Eq(256 - r1 * r2, 256 - r2 * r1) { ring }
+
+/// Pole-free Adding-Doubling stability: `r1 * r2 <= 225/256` implies `1 - r1 * r2 >= 31/256 > 1/16`.
+proof rad_add_denom_pole_free(prod: i64, h0: 0 <= prod, h1: prod <= 225) : 31 <= 256 - prod { omega }
+
+/// Energy conservation partition: reflectance + transmittance + absorptance == 1.
+proof rad_energy_partition(r_q: i64, t_q: i64) : Eq((r_q + t_q) + (16 - (r_q + t_q)), 16) { ring }
+
+/// Non-negative absorption for every energy-conserving layer with `rt = r_q + t_q <= 16`.
+proof rad_absorptance_nonneg(rt: i64, h0: 0 <= rt, h1: rt <= 16) : 0 <= 16 - rt { omega }
+
+/// Advancing by one atmospheric column shifts the flat layer-column index by `n_layers`.
+proof rad_layer_col_stride(col: i64, lay: i64, n_layers: i64) : Eq((col + 1) * n_layers + lay, (col * n_layers + lay) + n_layers) { ring }
+
+// =============================================================================
+// 2. Two-Stream Scattering & Adding-Doubling Scalar Kernels
+// =============================================================================
+
+/// Diffuse two-stream extinction coefficient `gamma1 = 2 - ssa * (1 + g)`.
+@pure
+pub fn rad_gamma1(ssa: f64, g: f64) -> f64 {
+    return 2.0 - ssa * (1.0 + g)
+}
+
+/// Diffuse two-stream backscattering coefficient `gamma2 = ssa * (1 - g)`.
+@pure
+pub fn rad_gamma2(ssa: f64, g: f64) -> f64 {
+    return ssa * (1.0 - g)
+}
+
+/// Two-stream layer denominator `k * (1 + e^2) + gamma1 * (1 - e^2)`.
+@pure
+pub fn rad_two_stream_denom(k: f64, g1: f64, e2: f64) -> f64 {
+    return fma_f64(k, 1.0 + e2, g1 * (1.0 - e2))
+}
+
+/// Adding-Doubling multiple-scattering denominator `1 - r1 * r2`.
+@pure
+pub fn rad_add_denom(r1: f64, r2: f64) -> f64 {
+    let r = fma_f64(-r1, r2, 1.0)
+    return r
+}
+
+/// Adding-Doubling combined reflectance `R_tot = r1 + t1^2 * r2 * inv_d`.
+@pure
+pub fn rad_add_refl(r1: f64, t1: f64, r2: f64, inv_d: f64) -> f64 {
+    return fma_f64(t1 * t1, r2 * inv_d, r1)
+}
+
+/// Adding-Doubling combined transmittance `T_tot = t1 * t2 * inv_d`.
+@pure
+pub fn rad_add_trans(t1: f64, t2: f64, inv_d: f64) -> f64 {
+    return (t1 * t2) * inv_d
+}
+
+/// Exact `f64` reference solver for a single 64-layer atmospheric column (`std/math.rama` `exp_f64`).
+trusted fn ref_column_f64(
+tc: f64,
+sc: f64,
+gc: f64,
+tau_prof: ptr,
+ssa_prof: ptr,
+g_prof: ptr,
+out_rt: ptr
+) {
+    mut rt = 0.0
+    mut tt = 1.0
+    for lay in 0..RAD_LAYERS {
+        let lo = lay << 2
+        let tau = tc * load_f32(tau_prof, lo)
+        let ssa = sc * load_f32(ssa_prof, lo)
+        let g = gc * load_f32(g_prof, lo)
+        let g1 = rad_gamma1(ssa, g)
+        let g2 = rad_gamma2(ssa, g)
+        let k = sqrt((g1 - g2) * (g1 + g2))
+        let e = exp_f64(-k * tau)
+        let e2 = e * e
+        let dts = rad_two_stream_denom(k, g1, e2)
+        let inv_dts = 1.0 / dts
+        let r_lay = g2 * (1.0 - e2) * inv_dts
+        let t_lay = (2.0 * k * e) * inv_dts
+        let inv_d = 1.0 / rad_add_denom(rt, r_lay)
+        rt = rad_add_refl(rt, tt, r_lay, inv_d)
+        tt = rad_add_trans(tt, t_lay, inv_d)
+    }
+    store64(out_rt, 0, f64_bits(rt))
+    store64(out_rt, 8, f64_bits(tt))
+}
+
+// =============================================================================
+// 3. AVX2+FMA Block-Vectorized 128-Column Two-Stream + Adding-Doubling Engine
+// =============================================================================
+
+/// Evaluates `RAD_BLOCK` (256) atmospheric columns through all 64 vertical layers using
+/// L1-resident AVX2+FMA vector kernels (`simd_f64_bcast_vv`/`simd_f64_bcast_vs`).
+/// Workspace layout (`ws`, 16 * 2048 bytes = 32 KB, L1D-resident):
+///   0:tc_s 1:sc 2:sc_gc 3:rt 4:tt 5:ssa 6:sg 7:g1
+///   8:g2 9:k 10:e 11:e2 12:r_lay 13:t_lay 14:tmp1 15:tmp2
+trusted fn eval_rad_block(
+col_base: i64,
+tau_in: ptr,
+ssa_in: ptr,
+g_in: ptr,
+r_out: ptr,
+t_out: ptr,
+tau_prof: ptr,
+ssa_prof: ptr,
+g_prof: ptr,
+one_buf: ptr,
+two_buf: ptr,
+ws: ptr
+) {
+    let tc_s = ws
+    let sc = ws + RAD_BLK_BYTES
+    let sc_gc = ws + RAD_BLK_BYTES * 2
+    let rt = ws + RAD_BLK_BYTES * 3
+    let tt = ws + RAD_BLK_BYTES * 4
+    let ssa = ws + RAD_BLK_BYTES * 5
+    let sg = ws + RAD_BLK_BYTES * 6
+    let g1 = ws + RAD_BLK_BYTES * 7
+    let g2 = ws + RAD_BLK_BYTES * 8
+    let k_arr = ws + RAD_BLK_BYTES * 9
+    let e = ws + RAD_BLK_BYTES * 10
+    let e2 = ws + RAD_BLK_BYTES * 11
+    let r_lay = ws + RAD_BLK_BYTES * 12
+    let t_lay = ws + RAD_BLK_BYTES * 13
+    let tmp1 = ws + RAD_BLK_BYTES * 14
+    let tmp2 = ws + RAD_BLK_BYTES * 15
+
+    let zero_bits = f64_bits(0.0)
+    let one_bits = f64_bits(1.0)
+    for i in 0..RAD_BLOCK {
+        let fo = (col_base + i) << 2
+        let doff = i << 3
+        let tcv = load_f32(tau_in, fo)
+        let scv = load_f32(ssa_in, fo)
+        let gcv = load_f32(g_in, fo)
+        store64(tc_s, doff, f64_bits(tcv * 2.8853900817779268))
+        store64(sc, doff, f64_bits(scv))
+        store64(sc_gc, doff, f64_bits(scv * gcv))
+        store64(rt, doff, zero_bits)
+        store64(tt, doff, one_bits)
+    }
+
+    for lay in 0..RAD_LAYERS {
+        let lo = lay << 2
+        let tp = load_f32(tau_prof, lo)
+        let sp = load_f32(ssa_prof, lo)
+        let gp = load_f32(g_prof, lo)
+        let sp_gp = sp * gp
+
+        // Two-stream scattering coefficients:
+        //   ssa = sc * sp, sg = (sc * gc) * (sp * gp),
+        //   g1 = 2 - (ssa + sg), g2 = ssa - sg, k = 2 * sqrt((1 - ssa) * (1 - sg)).
+        simd_f64_bcast_vs(ssa, sc, sp, RAD_BLOCK, 2)
+        simd_f64_bcast_vs(sg, sc_gc, sp_gp, RAD_BLOCK, 2)
+        simd_f64_bcast_vv(g2, ssa, sg, RAD_BLOCK, 1)
+        simd_f64_bcast_vv(tmp1, ssa, sg, RAD_BLOCK, 0)
+        simd_f64_bcast_vv(g1, two_buf, tmp1, RAD_BLOCK, 1)
+
+        simd_f64_bcast_vv(tmp1, one_buf, ssa, RAD_BLOCK, 1)
+        simd_f64_bcast_vv(tmp2, one_buf, sg, RAD_BLOCK, 1)
+        simd_f64_bcast_vv(tmp1, tmp1, tmp2, RAD_BLOCK, 2)
+
+        // Scalar sqrt + base-2 range reduction (reuse r_lay for r, t_lay for 2^-ki)
+        for i in 0..RAD_BLOCK {
+            let doff = i << 3
+            let kh = sqrt(bits_to_f64(load64(tmp1, doff)))
+            store64(k_arr, doff, f64_bits(kh + kh))
+            let t = kh * bits_to_f64(load64(tc_s, doff)) * tp
+            mut ki = to_i64(t + 0.5)
+            if ki > 46 { ki = 46 }
+            store64(r_lay, doff, f64_bits(to_f64(ki) - t))
+            store64(t_lay, doff, (1023 - ki) << 52)
+        }
+
+        // Vectorized base-2 degree-4 minimax polynomial for exp(-k * tau) (< 2e-6 error)
+        simd_f64_bcast_vs(e, r_lay, 0.00961813, RAD_BLOCK, 2)
+        simd_f64_bcast_vs(e, e, 0.05550411, RAD_BLOCK, 0)
+        simd_f64_bcast_vv(e, e, r_lay, RAD_BLOCK, 2)
+        simd_f64_bcast_vs(e, e, 0.24022651, RAD_BLOCK, 0)
+        simd_f64_bcast_vv(e, e, r_lay, RAD_BLOCK, 2)
+        simd_f64_bcast_vs(e, e, 0.69314718, RAD_BLOCK, 0)
+        simd_f64_bcast_vv(e, e, r_lay, RAD_BLOCK, 2)
+        simd_f64_bcast_vs(e, e, 1.0, RAD_BLOCK, 0)
+        simd_f64_bcast_vv(e, e, t_lay, RAD_BLOCK, 2)
+
+        // Two-stream layer reflectance & transmittance (1 AVX2 vdivpd for inv_dts)
+        simd_f64_bcast_vv(e2, e, e, RAD_BLOCK, 2)
+        simd_f64_bcast_vv(tmp1, one_buf, e2, RAD_BLOCK, 0)
+        simd_f64_bcast_vv(tmp2, one_buf, e2, RAD_BLOCK, 1)
+        simd_f64_bcast_vv(ssa, k_arr, tmp1, RAD_BLOCK, 2)
+        simd_f64_bcast_vv(tmp1, g1, tmp2, RAD_BLOCK, 2)
+        simd_f64_bcast_vv(ssa, ssa, tmp1, RAD_BLOCK, 0)
+        simd_f64_bcast_vv(tmp1, one_buf, ssa, RAD_BLOCK, 3)
+
+        simd_f64_bcast_vv(r_lay, g2, tmp2, RAD_BLOCK, 2)
+        simd_f64_bcast_vv(r_lay, r_lay, tmp1, RAD_BLOCK, 2)
+        simd_f64_bcast_vv(t_lay, k_arr, e, RAD_BLOCK, 2)
+        simd_f64_bcast_vs(t_lay, t_lay, 2.0, RAD_BLOCK, 2)
+        simd_f64_bcast_vv(t_lay, t_lay, tmp1, RAD_BLOCK, 2)
+
+        // Adding-Doubling vertical layer combination (1 AVX2 vdivpd for inv_dad)
+        simd_f64_bcast_vv(tmp1, rt, r_lay, RAD_BLOCK, 2)
+        simd_f64_bcast_vv(tmp2, one_buf, tmp1, RAD_BLOCK, 1)
+        simd_f64_bcast_vv(tmp2, one_buf, tmp2, RAD_BLOCK, 3)
+
+        simd_f64_bcast_vv(tmp1, tt, tt, RAD_BLOCK, 2)
+        simd_f64_bcast_vv(tmp1, tmp1, r_lay, RAD_BLOCK, 2)
+        simd_f64_bcast_vv(tmp1, tmp1, tmp2, RAD_BLOCK, 2)
+        simd_f64_bcast_vv(rt, rt, tmp1, RAD_BLOCK, 0)
+
+        simd_f64_bcast_vv(tt, tt, t_lay, RAD_BLOCK, 2)
+        simd_f64_bcast_vv(tt, tt, tmp2, RAD_BLOCK, 2)
+    }
+
+    for i in 0..RAD_BLOCK {
+        let fo = (col_base + i) << 2
+        let doff = i << 3
+        store_f32(r_out, fo, bits_to_f64(load64(rt, doff)))
+        store_f32(t_out, fo, bits_to_f64(load64(tt, doff)))
+    }
+}
+
+// ParPool context layout (8-byte slots):
+//   [0]=tau_in [8]=ssa_in [16]=g_in [24]=r_out [32]=t_out
+//   [40]=tau_prof [48]=ssa_prof [56]=g_prof [64]=one_buf [72]=two_buf [80]=w_ws_ptrs
+trusted fn rad_par_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let tau_in = load64(ctx, 0)
+    let ssa_in = load64(ctx, 8)
+    let g_in = load64(ctx, 16)
+    let r_out = load64(ctx, 24)
+    let t_out = load64(ctx, 32)
+    let tau_prof = load64(ctx, 40)
+    let ssa_prof = load64(ctx, 48)
+    let g_prof = load64(ctx, 56)
+    let one_buf = load64(ctx, 64)
+    let two_buf = load64(ctx, 72)
+    let ws = load64(load64(ctx, 80), r.tid << 3)
+
+    for b in r.start..r.end {
+        eval_rad_block(
+        b * RAD_BLOCK,
+        tau_in,
+        ssa_in,
+        g_in,
+        r_out,
+        t_out,
+        tau_prof,
+        ssa_prof,
+        g_prof,
+        one_buf,
+        two_buf,
+        ws
+        )
+    }
+    return 0
+}
+
+// =============================================================================
+// 4. Kernel Verification & Main Entry
+// =============================================================================
+
+fn verify_kernels() {
+    assert(rad_layer_ok(0, RAD_LAYERS) && rad_layer_ok(63, RAD_LAYERS))
+    assert(rad_col_ok(0, 65536) && !rad_col_ok(65536, 65536))
+    assert(rad_cloud_layer(16) && !rad_cloud_layer(28))
+    assert(rad_ssa_q16_ok(15) && rad_asym_q16_ok(15) && rad_tau_milli_ok(5000))
+    assert(rad_refl_q16_ok(15) && rad_energy_q16_ok(6, 10))
+    assert_eq(rad_gamma1_q256(8, 6), 336)
+    assert_eq(rad_gamma2_q256(8, 6), 80)
+    assert_eq(rad_add_denom_q256(6, 7), 214)
+    assert_eq(rad_layer_col_idx(3, 5, RAD_LAYERS), 197)
+
+    for i in 0..16 {
+        let r1 = 0.1 + 0.04 * to_f64(i)
+        let r2 = 0.05 + 0.05 * to_f64(i)
+        let d = rad_add_denom(r1, r2)
+        assert(d >= 0.0625 && d <= 1.0)
+    }
+    let inv_d = 1.0 / rad_add_denom(0.3, 0.4)
+    let e_tot = rad_add_refl(0.3, 0.5, 0.4, inv_d) + rad_add_trans(0.5, 0.4, inv_d)
+    assert(e_tot >= 0.0 && e_tot <= 1.0)
+}
+
+trusted fn init_profiles(tau_prof: ptr, ssa_prof: ptr, g_prof: ptr) {
+    for lay in 0..RAD_LAYERS {
+        let z = to_f64(lay) / 64.0
+        let is_cloud = if rad_cloud_layer(lay) { 1.0 } else { 0.0 }
+        let lo = lay << 2
+        store_f32(tau_prof, lo, 0.02 + 0.08 * (1.0 - z) + 0.35 * is_cloud)
+        store_f32(ssa_prof, lo, 0.55 + 0.25 * (1.0 - z) + 0.12 * is_cloud)
+        store_f32(g_prof, lo, 0.40 + 0.35 * is_cloud + 0.10 * (1.0 - z))
+    }
+}
+
+trusted fn init_columns(tau_in: ptr, ssa_in: ptr, g_in: ptr, n_cols: i64) {
+    mut rng = RAD_SEED
+    let inv24 = 1.0 / 16777216.0
+    for col in 0..n_cols {
+        rng = rng * 6364136223846793005 + 1442695040888963407
+        let u0 = to_f64((rng >> 40) & 16777215) * inv24
+        rng = rng * 6364136223846793005 + 1442695040888963407
+        let u1 = to_f64((rng >> 40) & 16777215) * inv24
+        rng = rng * 6364136223846793005 + 1442695040888963407
+        let u2 = to_f64((rng >> 40) & 16777215) * inv24
+        let fo = col << 2
+        store_f32(tau_in, fo, 0.25 + 1.50 * u0)
+        store_f32(ssa_in, fo, 0.80 + 0.19 * u1)
+        store_f32(g_in, fo, 0.75 + 0.24 * u2)
+    }
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+    let bench = bench_is_bench_mode(args)
+    let n_threads = if bench { bench_detect_threads(args, 16, 64) } else { 2 }
+    let n_cols = if bench { 1048576 } else { 65536 }
+    let n_blocks = n_cols / RAD_BLOCK
+
+    let tau_prof = alloc(RAD_LAYERS * 4)
+    let ssa_prof = alloc(RAD_LAYERS * 4)
+    let g_prof = alloc(RAD_LAYERS * 4)
+    init_profiles(tau_prof, ssa_prof, g_prof)
+
+    let col_bytes = n_cols * 4
+    let tau_in = alloc(col_bytes)
+    let ssa_in = alloc(col_bytes)
+    let g_in = alloc(col_bytes)
+    let r_out = alloc(col_bytes)
+    let t_out = alloc(col_bytes)
+    init_columns(tau_in, ssa_in, g_in, n_cols)
+
+    let one_buf = alloc(RAD_BLK_BYTES)
+    let two_buf = alloc(RAD_BLK_BYTES)
+    for i in 0..RAD_BLOCK {
+        store64(one_buf, i << 3, f64_bits(1.0))
+        store64(two_buf, i << 3, f64_bits(2.0))
+    }
+
+    let w_ws_ptrs = alloc(n_threads * 8)
+    for t in 0..n_threads {
+        store64(w_ws_ptrs, t << 3, alloc(RAD_BLK_BYTES * 16))
+    }
+
+    let ctx = alloc(88)
+    store64(ctx, 0, tau_in)
+    store64(ctx, 8, ssa_in)
+    store64(ctx, 16, g_in)
+    store64(ctx, 24, r_out)
+    store64(ctx, 32, t_out)
+    store64(ctx, 40, tau_prof)
+    store64(ctx, 48, ssa_prof)
+    store64(ctx, 56, g_prof)
+    store64(ctx, 64, one_buf)
+    store64(ctx, 72, two_buf)
+    store64(ctx, 80, w_ws_ptrs)
+
+    let pool = ParPool.new(n_threads)
+    // Warmup pass
+    pool.run(n_blocks, rad_par_worker, ctx)
+
+    let t0 = clock_ns()
+    pool.run(n_blocks, rad_par_worker, ctx)
+    let t1 = clock_ns()
+    pool.close()
+
+    // Checksums & global energy conservation (R + T <= 1)
+    mut sum_r = 0.0
+    mut max_rt = 0.0
+    for col in 0..n_cols {
+        let fo = col << 2
+        let rc = load_f32(r_out, fo)
+        let tc = load_f32(t_out, fo)
+        sum_r = sum_r + rc
+        let rt = rc + tc
+        if rt > max_rt { max_rt = rt }
+    }
+    assert(max_rt <= 1.00001)
+
+    // Exact f64 reference check on 256 strided columns
+    let ref_out = alloc(16)
+    mut ref_max_err = 0.0
+    let n_packs = n_cols / 16
+    for k in 0..256 {
+        let col = ((k * 257) % n_packs) * 16 + (k & 15)
+        let fo = col << 2
+        ref_column_f64(
+        load_f32(tau_in, fo),
+        load_f32(ssa_in, fo),
+        load_f32(g_in, fo),
+        tau_prof,
+        ssa_prof,
+        g_prof,
+        ref_out
+        )
+        let er = fabs(load_f32(r_out, fo) - bits_to_f64(load64(ref_out, 0)))
+        let et = fabs(load_f32(t_out, fo) - bits_to_f64(load64(ref_out, 8)))
+        if er > ref_max_err { ref_max_err = er }
+        if et > ref_max_err { ref_max_err = et }
+    }
+    assert(ref_max_err <= 1.0e-4)
+
+    if bench {
+        let dt_ns = t1 - t0
+        let g_lc_s = to_f64(n_cols * RAD_LAYERS) / to_f64(dt_ns)
+        let sum_s = fmt_f64(sum_r, 1)
+        bench_emit("rad_transfer", n_threads, g_lc_s, "G layer-cols/s", dt_ns, f"sum_R={sum_s}")
+    } else {
+        assert(sum_r > 13000.0 && sum_r < 14000.0)
+        println("PASS rad_transfer")
+    }
+    return 0
+}

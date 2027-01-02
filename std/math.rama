@@ -1,0 +1,696 @@
+//! # Rama Native IEEE-754 Scientific Math Library (`std/math.rama`)
+//!
+//! Pure-Rama, zero-libc IEEE-754 `f64` transcendental math library and exact
+//! `binary64 <-> binary32` bit conversion, with zero-axiom exponent and bounds
+//! proofs (`rama prove std/math.rama`, `tools/spec_fuzz.rama --strict-lint`).
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom IEEE-754 Bounds Proofs
+// =============================================================================
+
+/// Finite IEEE-754 binary64 biased exponent (`0` = zero/subnormal, `1..2046` = normal; `2047` = Inf/NaN).
+@pure
+pub total fn ieee_f64_exp_biased(e: i64) -> bool {
+    return e >= 0 && e <= 2046
+}
+
+/// Finite IEEE-754 binary32 biased exponent (`0` = zero/subnormal, `1..254` = normal; `255` = Inf/NaN).
+@pure
+pub total fn ieee_f32_exp_biased(e: i64) -> bool {
+    return e >= 0 && e <= 254
+}
+
+/// Valid clamp interval bounds (`lo <= hi`).
+@pure
+pub total fn math_clamp_bounds_ok(lo: i64, hi: i64) -> bool {
+    return lo <= hi
+}
+
+proof math_f64_exp_accepts_zero() : ieee_f64_exp_biased(0) == true { refl }
+proof math_f64_exp_accepts_bias() : ieee_f64_exp_biased(1023) == true { refl }
+proof math_f64_exp_accepts_max() : ieee_f64_exp_biased(2046) == true { refl }
+proof math_f64_exp_rejects_neg() : ieee_f64_exp_biased(-1) == false { refl }
+proof math_f64_exp_rejects_inf() : ieee_f64_exp_biased(2047) == false { refl }
+
+proof math_f32_exp_accepts_zero() : ieee_f32_exp_biased(0) == true { refl }
+proof math_f32_exp_accepts_bias() : ieee_f32_exp_biased(127) == true { refl }
+proof math_f32_exp_accepts_max() : ieee_f32_exp_biased(254) == true { refl }
+proof math_f32_exp_rejects_neg() : ieee_f32_exp_biased(-1) == false { refl }
+proof math_f32_exp_rejects_inf() : ieee_f32_exp_biased(255) == false { refl }
+
+proof math_clamp_accepts_eq() : math_clamp_bounds_ok(0, 0) == true { refl }
+proof math_clamp_accepts_ordered() : math_clamp_bounds_ok(-10, 10) == true { refl }
+proof math_clamp_rejects_inverted() : math_clamp_bounds_ok(5, 4) == false { refl }
+
+/// Any finite binary64 biased exponent stays strictly below the Inf/NaN sentinel (`2047`).
+proof math_f64_exp_below_inf(e: i64, h1: 0 <= e, h2: e <= 2046) : e < 2047 { omega }
+
+/// Any finite binary32 biased exponent stays strictly below the Inf/NaN sentinel (`255`).
+proof math_f32_exp_below_inf(e: i64, h1: 0 <= e, h2: e <= 254) : e < 255 { omega }
+
+/// Clamped `ldexp_pow2` shift `k in -1022..1023` always yields a normal biased exponent in `1..2046`.
+proof math_ldexp_biased_lo(k: i64, h1: -1022 <= k, h2: k <= 1023) : 1 <= k + 1023 { omega }
+proof math_ldexp_biased_hi(k: i64, h1: -1022 <= k, h2: k <= 1023) : k + 1023 <= 2046 { omega }
+
+/// Normal binary32 biased exponent `1..254` maps into unbiased range `-126..127`.
+proof math_f32_unbiased_hi(e: i64, h1: 1 <= e, h2: e <= 254) : e - 127 <= 127 { omega }
+
+/// Clamp interval transitivity: `lo <= x <= hi` implies `lo <= hi`.
+proof math_clamp_trans(lo: i64, x: i64, hi: i64, h1: lo <= x, h2: x <= hi) : lo <= hi { omega }
+
+// =============================================================================
+// 2. IEEE-754 Mathematical Constants (bit-exact across stage0 & stage1, inlined)
+// =============================================================================
+
+@pure
+pub fn MATH_PI() -> f64 { return bits_to_f64(0x400921FB54442D18) }
+
+@pure
+pub fn MATH_TAU() -> f64 { return bits_to_f64(0x401921FB54442D18) }
+
+@pure
+pub fn MATH_HALF_PI() -> f64 { return bits_to_f64(0x3FF921FB54442D18) }
+
+@pure
+pub fn MATH_LN2() -> f64 { return bits_to_f64(0x3FE62E42FEFA39EF) }
+
+@pure
+pub fn MATH_INV_LN2() -> f64 { return bits_to_f64(0x3FF71547652B82FE) }
+
+@pure
+pub fn MATH_E() -> f64 { return bits_to_f64(0x4005BF0A8B145769) }
+
+@pure
+pub fn MATH_SQRT2() -> f64 { return bits_to_f64(0x3FF6A09E667F3BCD) }
+
+// =============================================================================
+// 3. Basic Operations, Rounding & Power-of-Two Scaling
+// =============================================================================
+
+@pure
+pub fn fabs(x: f64) -> f64 {
+    return bits_to_f64(f64_bits(x) & 9223372036854775807)
+}
+
+@pure
+pub fn fmin(a: f64, b: f64) -> f64 {
+    if a != a { return b }
+    if b != b { return a }
+    return if a < b { a } else { b }
+}
+
+@pure
+pub fn fmax(a: f64, b: f64) -> f64 {
+    if a != a { return b }
+    if b != b { return a }
+    return if a > b { a } else { b }
+}
+
+@pure
+pub fn fclamp(x: f64, lo: f64, hi: f64) -> f64 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+@pure
+pub fn floor_f64(x: f64) -> f64 {
+    if x != x || fabs(x) >= bits_to_f64(0x4330000000000000) { return x }
+    let t = to_f64(to_i64(x))
+    if t > x { return t - 1.0 }
+    return t
+}
+
+@pure
+pub fn ceil_f64(x: f64) -> f64 {
+    if x != x || fabs(x) >= bits_to_f64(0x4330000000000000) { return x }
+    let t = to_f64(to_i64(x))
+    if t < x { return t + 1.0 }
+    return t
+}
+
+@pure
+pub fn round_f64(x: f64) -> f64 {
+    if x != x || fabs(x) >= bits_to_f64(0x4330000000000000) { return x }
+    let t = to_f64(to_i64(x))
+    if x >= 0.0 {
+        return if x - t >= 0.5 { t + 1.0 } else { t }
+    }
+    return if t - x >= 0.5 { t - 1.0 } else { t }
+}
+
+@pure
+pub fn ldexp_pow2(k_in: i64) -> f64 {
+    mut k = k_in
+    if k < -1022 { k = -1022 }
+    if k > 1023 { k = 1023 }
+    return bits_to_f64((k + 1023) << 52)
+}
+
+// =============================================================================
+// 4. Exponentials, Logarithms & Powers
+// =============================================================================
+
+/// Degree-12 Horner polynomial for `exp(r)` on `r in [-ln2/2, ln2/2]` (< 2e-16 error).
+@pure
+fn math_exp_poly(r: f64) -> f64 {
+    mut p = bits_to_f64(0x3E21EED8EFF8D898) // 1/12!
+    p = p * r + bits_to_f64(0x3E5AE64567F544E4) // 1/11!
+    p = p * r + bits_to_f64(0x3E927E4FB7789F5C) // 1/10!
+    p = p * r + bits_to_f64(0x3EC71DE3A556C734) // 1/9!
+    p = p * r + bits_to_f64(0x3EFA01A01A01A01A) // 1/8!
+    p = p * r + bits_to_f64(0x3F2A01A01A01A01A) // 1/7!
+    p = p * r + bits_to_f64(0x3F56C16C16C16C17) // 1/6!
+    p = p * r + bits_to_f64(0x3F81111111111111) // 1/5!
+    p = p * r + bits_to_f64(0x3FA5555555555555) // 1/4!
+    p = p * r + bits_to_f64(0x3FC5555555555555) // 1/3!
+    p = p * r + 0.5
+    p = p * r + 1.0
+    return p * r + 1.0
+}
+
+@pure
+pub fn exp_f64(x: f64) -> f64 {
+    if x != x { return x }
+    if x < -745.1332191019412 { return 0.0 }
+    if x > 709.782712893384 { return bits_to_f64(0x7FF0000000000000) }
+    let k = to_i64(floor_f64(x * MATH_INV_LN2() + 0.5))
+    let kf = to_f64(k)
+    let r = (x - kf * bits_to_f64(0x3FE62E42FEE00000)) - kf * bits_to_f64(0x3DEA39EF35793C76)
+    let p = math_exp_poly(r)
+    if k < -1022 { return p * ldexp_pow2(k + 512) * ldexp_pow2(-512) }
+    if k > 1023 { return p * ldexp_pow2(k - 512) * ldexp_pow2(512) }
+    return p * ldexp_pow2(k)
+}
+
+@pure
+pub fn exp2_f64(x: f64) -> f64 {
+    if x != x { return x }
+    if x < -1075.0 { return 0.0 }
+    if x >= 1024.0 { return bits_to_f64(0x7FF0000000000000) }
+    let k = to_i64(floor_f64(x + 0.5))
+    let f = x - to_f64(k)
+    let p = math_exp_poly(f * MATH_LN2())
+    if k < -1022 { return p * ldexp_pow2(k + 512) * ldexp_pow2(-512) }
+    if k > 1023 { return p * ldexp_pow2(k - 512) * ldexp_pow2(512) }
+    return p * ldexp_pow2(k)
+}
+
+/// Odd series `2*u*(1 + u^2/3 + ... + u^18/19)` for `ln((1 + u)/(1 - u))`.
+@pure
+fn math_log_odd_series(u: f64) -> f64 {
+    let u2 = u * u
+    mut s = bits_to_f64(0x3FAAF286BCA1AF28) // 1/19
+    s = s * u2 + bits_to_f64(0x3FAE1E1E1E1E1E1E) // 1/17
+    s = s * u2 + bits_to_f64(0x3FB1111111111111) // 1/15
+    s = s * u2 + bits_to_f64(0x3FB3B13B13B13B14) // 1/13
+    s = s * u2 + bits_to_f64(0x3FB745D1745D1746) // 1/11
+    s = s * u2 + bits_to_f64(0x3FBC71C71C71C71C) // 1/9
+    s = s * u2 + bits_to_f64(0x3FC2492492492492) // 1/7
+    s = s * u2 + bits_to_f64(0x3FC999999999999A) // 1/5
+    s = s * u2 + bits_to_f64(0x3FD5555555555555) // 1/3
+    return 2.0 * u * (1.0 + u2 * s)
+}
+
+@pure
+pub fn log_f64(x_in: f64) -> f64 {
+    if x_in != x_in || x_in < 0.0 { return bits_to_f64(0x7FF8000000000000) }
+    if x_in == 0.0 { return bits_to_f64(0xFFF0000000000000) }
+    mut x = x_in
+    mut b = f64_bits(x)
+    mut exp_raw = (b >> 52) & 2047
+    if exp_raw == 2047 { return x }
+    mut e = 0
+    if exp_raw == 0 {
+        x = x * bits_to_f64(0x4350000000000000) // 2^54 to normalize subnormal
+        b = f64_bits(x)
+        exp_raw = (b >> 52) & 2047
+        e = -54
+    }
+    e += exp_raw - 1023
+    mut m = bits_to_f64((b & 4503599627370495) | (1023 << 52))
+    if m > MATH_SQRT2() {
+        m = m * 0.5
+        e += 1
+    }
+    let u = (m - 1.0) / (m + 1.0)
+    let ef = to_f64(e)
+    return ef * bits_to_f64(0x3FE62E42FEE00000) + (math_log_odd_series(u) + ef * bits_to_f64(0x3DEA39EF35793C76))
+}
+
+@pure
+pub fn log2_f64(x: f64) -> f64 {
+    return log_f64(x) * MATH_INV_LN2()
+}
+
+@pure
+pub fn log10_f64(x: f64) -> f64 {
+    return log_f64(x) * bits_to_f64(0x3FDBCB7B1526E50E)
+}
+
+@pure
+pub fn log1p_f64(x: f64) -> f64 {
+    if x != x || x < -1.0 { return bits_to_f64(0x7FF8000000000000) }
+    if x == -1.0 { return bits_to_f64(0xFFF0000000000000) }
+    if fabs(x) <= 0.25 {
+        return math_log_odd_series(x / (2.0 + x))
+    }
+    return log_f64(1.0 + x)
+}
+
+@pure
+pub fn pow_f64(a: f64, b: f64) -> f64 {
+    if b == 0.0 || a == 1.0 { return 1.0 }
+    if a != a || b != b { return bits_to_f64(0x7FF8000000000000) }
+    if a == 0.0 {
+        return if b > 0.0 { 0.0 } else { bits_to_f64(0x7FF0000000000000) }
+    }
+    if a < 0.0 {
+        if floor_f64(b) != b { return bits_to_f64(0x7FF8000000000000) }
+        let odd = fabs(b) < bits_to_f64(0x4340000000000000) && (to_i64(b) & 1) != 0
+        let mag = exp_f64(b * log_f64(-a))
+        return if odd { -mag } else { mag }
+    }
+    if b == 0.5 { return sqrt(a) }
+    if b == 2.0 { return a * a }
+    return exp_f64(b * log_f64(a))
+}
+
+// =============================================================================
+// 5. Trigonometric & Inverse Trigonometric Functions
+// =============================================================================
+
+/// Degree-15 Horner polynomial for `sin(r)` on `r in [-pi/4, pi/4]` (< 1e-16 error).
+@pure
+fn math_sin_kern(r: f64) -> f64 {
+    let r2 = r * r
+    mut p = bits_to_f64(0xBD6AE7F3E733B81F) // -1/15!
+    p = p * r2 + bits_to_f64(0x3DE6124613A86D09) // +1/13!
+    p = p * r2 + bits_to_f64(0xBE5AE64567F544E4) // -1/11!
+    p = p * r2 + bits_to_f64(0x3EC71DE3A556C734) // +1/9!
+    p = p * r2 + bits_to_f64(0xBF2A01A01A01A01A) // -1/7!
+    p = p * r2 + bits_to_f64(0x3F81111111111111) // +1/5!
+    p = p * r2 + bits_to_f64(0xBFC5555555555555) // -1/3!
+    return r * (1.0 + r2 * p)
+}
+
+/// Degree-16 Horner polynomial for `cos(r)` on `r in [-pi/4, pi/4]` (< 1e-16 error).
+@pure
+fn math_cos_kern(r: f64) -> f64 {
+    let r2 = r * r
+    mut p = bits_to_f64(0x3D2AE7F3E733B81F) // +1/16!
+    p = p * r2 + bits_to_f64(0xBDA93974A8C07C9D) // -1/14!
+    p = p * r2 + bits_to_f64(0x3E21EED8EFF8D898) // +1/12!
+    p = p * r2 + bits_to_f64(0xBE927E4FB7789F5C) // -1/10!
+    p = p * r2 + bits_to_f64(0x3EFA01A01A01A01A) // +1/8!
+    p = p * r2 + bits_to_f64(0xBF56C16C16C16C17) // -1/6!
+    p = p * r2 + bits_to_f64(0x3FA5555555555555) // +1/4!
+    p = p * r2 + bits_to_f64(0xBFE0000000000000) // -1/2!
+    return 1.0 + r2 * p
+}
+
+/// 3-part Cody-Waite reduction modulo `pi/2` (`HP1 + HP2 + HP3` accurate to 1e-37).
+@pure
+fn math_reduce_half_pi(x: f64, q: i64) -> f64 {
+    let qf = to_f64(q)
+    return ((x - qf * bits_to_f64(0x3FF921FB54400000)) - qf * bits_to_f64(0x3DD0B4611A600000)) - qf * bits_to_f64(0x3BA3198A2E037073)
+}
+
+@pure
+pub fn sin_f64(x: f64) -> f64 {
+    if x != x || fabs(x) >= 1e15 { return bits_to_f64(0x7FF8000000000000) }
+    let q = to_i64(floor_f64(x * bits_to_f64(0x3FE45F306DC9C883) + 0.5))
+    let r = math_reduce_half_pi(x, q)
+    let quad = q & 3
+    if quad == 0 { return math_sin_kern(r) }
+    if quad == 1 { return math_cos_kern(r) }
+    if quad == 2 { return -math_sin_kern(r) }
+    return -math_cos_kern(r)
+}
+
+@pure
+pub fn cos_f64(x: f64) -> f64 {
+    if x != x || fabs(x) >= 1e15 { return bits_to_f64(0x7FF8000000000000) }
+    let q = to_i64(floor_f64(x * bits_to_f64(0x3FE45F306DC9C883) + 0.5))
+    let r = math_reduce_half_pi(x, q)
+    let quad = q & 3
+    if quad == 0 { return math_cos_kern(r) }
+    if quad == 1 { return -math_sin_kern(r) }
+    if quad == 2 { return -math_cos_kern(r) }
+    return math_sin_kern(r)
+}
+
+@pure
+pub fn tan_f64(x: f64) -> f64 {
+    if x != x || fabs(x) >= 1e15 { return bits_to_f64(0x7FF8000000000000) }
+    let q = to_i64(floor_f64(x * bits_to_f64(0x3FE45F306DC9C883) + 0.5))
+    let r = math_reduce_half_pi(x, q)
+    if (q & 1) == 0 {
+        return math_sin_kern(r) / math_cos_kern(r)
+    }
+    return -math_cos_kern(r) / math_sin_kern(r)
+}
+
+@pure
+pub fn atan_f64(x: f64) -> f64 {
+    if x != x { return x }
+    let neg = x < 0.0
+    mut ax = if neg { -x } else { x }
+    mut recip = false
+    if ax > 1.0 {
+        recip = true
+        ax = 1.0 / ax
+    }
+    mut shifted = false
+    if ax > bits_to_f64(0x3FD126145E9ECD58) { // tan(pi/12) = 2 - sqrt(3)
+        let s3 = bits_to_f64(0x3FFBB67AE8584CAA) // sqrt(3)
+        ax = (ax * s3 - 1.0) / (ax + s3)
+        shifted = true
+    }
+    let t2 = ax * ax
+    mut p = bits_to_f64(0x3FA47AE147AE147B) // +1/25
+    p = p * t2 + bits_to_f64(0xBFA642C8590B2164) // -1/23
+    p = p * t2 + bits_to_f64(0x3FA8618618618618) // +1/21
+    p = p * t2 + bits_to_f64(0xBFAAF286BCA1AF28) // -1/19
+    p = p * t2 + bits_to_f64(0x3FAE1E1E1E1E1E1E) // +1/17
+    p = p * t2 + bits_to_f64(0xBFB1111111111111) // -1/15
+    p = p * t2 + bits_to_f64(0x3FB3B13B13B13B14) // +1/13
+    p = p * t2 + bits_to_f64(0xBFB745D1745D1746) // -1/11
+    p = p * t2 + bits_to_f64(0x3FBC71C71C71C71C) // +1/9
+    p = p * t2 + bits_to_f64(0xBFC2492492492492) // -1/7
+    p = p * t2 + bits_to_f64(0x3FC999999999999A) // +1/5
+    p = p * t2 + bits_to_f64(0xBFD5555555555555) // -1/3
+    mut res = ax * (1.0 + t2 * p)
+    if shifted { res = res + bits_to_f64(0x3FE0C152382D7365) } // +pi/6
+    if recip { res = MATH_HALF_PI() - res }
+    return if neg { -res } else { res }
+}
+
+@pure
+pub fn atan2_f64(y: f64, x: f64) -> f64 {
+    if x != x || y != y { return bits_to_f64(0x7FF8000000000000) }
+    if x > 0.0 { return atan_f64(y / x) }
+    if x < 0.0 {
+        return if y >= 0.0 { atan_f64(y / x) + MATH_PI() } else { atan_f64(y / x) - MATH_PI() }
+    }
+    if y > 0.0 { return MATH_HALF_PI() }
+    if y < 0.0 { return -MATH_HALF_PI() }
+    return 0.0
+}
+
+@pure
+pub fn asin_f64(x: f64) -> f64 {
+    if x != x || x < -1.0 || x > 1.0 { return bits_to_f64(0x7FF8000000000000) }
+    return atan2_f64(x, sqrt((1.0 - x) * (1.0 + x)))
+}
+
+@pure
+pub fn acos_f64(x: f64) -> f64 {
+    if x != x || x < -1.0 || x > 1.0 { return bits_to_f64(0x7FF8000000000000) }
+    return atan2_f64(sqrt((1.0 - x) * (1.0 + x)), x)
+}
+
+// =============================================================================
+// 6. Hyperbolic, Activation & Error Functions
+// =============================================================================
+
+@pure
+pub fn tanh_f64(x: f64) -> f64 {
+    if x != x { return x }
+    if x > 20.0 { return 1.0 }
+    if x < -20.0 { return -1.0 }
+    let ax = fabs(x)
+    if ax < 0.02 {
+        let x2 = x * x
+        mut p = bits_to_f64(0x3F9664F4882C10FA) // +62/2835
+        p = p * x2 + bits_to_f64(0xBFABA1BA1BA1BA1C) // -17/315
+        p = p * x2 + bits_to_f64(0x3FC1111111111111) // +2/15
+        p = p * x2 + bits_to_f64(0xBFD5555555555555) // -1/3
+        return x * (1.0 + x2 * p)
+    }
+    let e2 = exp_f64(2.0 * ax)
+    let r = (e2 - 1.0) / (e2 + 1.0)
+    return if x < 0.0 { -r } else { r }
+}
+
+@pure
+pub fn sinh_f64(x: f64) -> f64 {
+    if x != x { return x }
+    let ax = fabs(x)
+    if ax < 0.05 {
+        let x2 = x * x
+        mut p = bits_to_f64(0x3F2A01A01A01A01A) // 1/7!
+        p = p * x2 + bits_to_f64(0x3F81111111111111) // 1/5!
+        p = p * x2 + bits_to_f64(0x3FC5555555555555) // 1/3!
+        return x * (1.0 + x2 * p)
+    }
+    if ax > 709.0 {
+        let r = if ax > 710.0 { 1e308 } else { exp_f64(ax - MATH_LN2()) }
+        return if x < 0.0 { -r } else { r }
+    }
+    let e = exp_f64(ax)
+    let r = 0.5 * (e - 1.0 / e)
+    return if x < 0.0 { -r } else { r }
+}
+
+@pure
+pub fn cosh_f64(x: f64) -> f64 {
+    if x != x { return x }
+    let ax = fabs(x)
+    if ax > 709.0 {
+        return if ax > 710.0 { 1e308 } else { exp_f64(ax - MATH_LN2()) }
+    }
+    let e = exp_f64(ax)
+    return 0.5 * (e + 1.0 / e)
+}
+
+@pure
+pub fn sigmoid_f64(x: f64) -> f64 {
+    if x != x { return x }
+    if x >= 0.0 {
+        return 1.0 / (1.0 + exp_f64(-x))
+    }
+    let ex = exp_f64(x)
+    return ex / (1.0 + ex)
+}
+
+/// Complementary error function via Abramowitz & Stegun 7.1.26 (< 1.5e-7 absolute error).
+@pure
+pub fn erfc_f64(x: f64) -> f64 {
+    if x != x { return x }
+    let ax = fabs(x)
+    let t = 1.0 / (1.0 + bits_to_f64(0x3FD4F740A93D7B8C) * ax)
+    mut p = bits_to_f64(0x3FF0FB844255A12D) // a5
+    p = p * t + bits_to_f64(0xBFF7401C57014C39) // a4
+    p = p * t + bits_to_f64(0x3FF6BE1C55BAE157) // a3
+    p = p * t + bits_to_f64(0xBFD23531CC3C1469) // a2
+    p = p * t + bits_to_f64(0x3FD04F20C6EC5A7E) // a1
+    let res = t * p * exp_f64(-ax * ax)
+    return if x < 0.0 { 2.0 - res } else { res }
+}
+
+@pure
+pub fn erf_f64(x: f64) -> f64 {
+    if x != x { return x }
+    return 1.0 - erfc_f64(x)
+}
+
+// =============================================================================
+// 7. Exact IEEE-754 Binary64 <-> Binary32 Bit Conversion (Round-to-Nearest-Even)
+// =============================================================================
+
+/// Convert `f64` to its exact IEEE-754 binary32 32-bit pattern (in low 32 bits of `i64`).
+/// Handles +/-0, normals, subnormals, round-to-nearest-even ties, overflow to +/-Inf, and NaN.
+@pure
+pub fn f32_to_bits(x: f64) -> i64 {
+    let b = f64_bits(x)
+    let sign = ((b >> 63) & 1) << 31
+    let exp64 = (b >> 52) & 2047
+    let frac64 = b & 4503599627370495
+
+    if exp64 == 2047 {
+        if frac64 == 0 { return sign | 0x7F800000 }
+        let payload = (frac64 >> 29) & 0x007FFFFF
+        return sign | 0x7FC00000 | payload
+    }
+    if exp64 == 0 {
+        return sign
+    }
+
+    mut exp32 = exp64 - 896
+    if exp32 >= 255 {
+        return sign | 0x7F800000
+    }
+    if exp32 > 0 {
+        mut mant = frac64 >> 29
+        let rem = frac64 & 0x1FFFFFFF
+        if rem > 0x10000000 || (rem == 0x10000000 && (mant & 1) != 0) {
+            mant += 1
+            if mant == 0x00800000 {
+                mant = 0
+                exp32 += 1
+            }
+        }
+        return sign | (exp32 << 23) | mant
+    }
+
+    // Subnormal binary32 range: exp32 in [-23, 0]; smaller exponents strictly underflow to +/-0.
+    if exp32 < -23 {
+        return sign
+    }
+    let sig53 = frac64 | (1 << 52)
+    let shift = 30 - exp32
+    mut mant = sig53 >> shift
+    let half = 1 << (shift - 1)
+    let rem = sig53 & ((1 << shift) - 1)
+    if rem > half || (rem == half && (mant & 1) != 0) {
+        mant += 1
+    }
+    return sign | mant
+}
+
+/// Convert an IEEE-754 binary32 32-bit pattern (low 32 bits of `i64`) to its exact `f64` value.
+@pure
+pub fn bits_to_f32(b_in: i64) -> f64 {
+    let b = b_in & 4294967295
+    let sign64 = ((b >> 31) & 1) << 63
+    let exp32 = (b >> 23) & 255
+    let frac32 = b & 8388607
+
+    if exp32 == 255 {
+        if frac32 == 0 { return bits_to_f64(sign64 | (2047 << 52)) }
+        return bits_to_f64(sign64 | (2047 << 52) | (1 << 51) | (frac32 << 29))
+    }
+    if exp32 == 0 {
+        if frac32 == 0 { return bits_to_f64(sign64) }
+        mut m = frac32
+        mut e = -126
+        while (m & 8388608) == 0 {
+            m = m << 1
+            e -= 1
+        }
+        return bits_to_f64(sign64 | ((e + 1023) << 52) | ((m & 8388607) << 29))
+    }
+    return bits_to_f64(sign64 | ((exp32 + 896) << 52) | (frac32 << 29))
+}
+
+// =============================================================================
+// 8. Built-in Accuracy & IEEE-754 Conversion Self-Test
+// =============================================================================
+
+fn math_near(actual: f64, expected: f64, tol: f64) -> bool {
+    return fabs(actual - expected) < tol
+}
+
+fn math_eq_f64(a: f64, b: f64) -> bool {
+    return a == b
+}
+
+fn math_is_nan(x: f64) -> bool {
+    return x != x
+}
+
+test "std/math accuracy and f32 bit conversion" {
+    // Constants & basic operations
+    assert(math_near(MATH_TAU(), 2.0 * MATH_PI(), 1e-15))
+    assert(math_near(MATH_HALF_PI(), 0.5 * MATH_PI(), 1e-15))
+    assert(math_near(MATH_SQRT2() * MATH_SQRT2(), 2.0, 1e-15))
+    assert(math_eq_f64(fabs(-3.5), 3.5))
+    assert(math_eq_f64(fmin(2.0, -5.0), -5.0))
+    assert(math_eq_f64(fmax(2.0, -5.0), 2.0))
+    assert(math_eq_f64(fclamp(5.0, -1.0, 2.0), 2.0))
+    assert(math_eq_f64(fclamp(-3.0, -1.0, 2.0), -1.0))
+    assert(math_eq_f64(floor_f64(2.7), 2.0) && math_eq_f64(floor_f64(-2.1), -3.0) && math_eq_f64(floor_f64(-2.0), -2.0))
+    assert(math_eq_f64(ceil_f64(2.1), 3.0) && math_eq_f64(ceil_f64(-2.7), -2.0) && math_eq_f64(ceil_f64(2.0), 2.0))
+    assert(math_eq_f64(round_f64(2.5), 3.0) && math_eq_f64(round_f64(-2.5), -3.0) && math_eq_f64(round_f64(0.49999999999999994), 0.0))
+    assert(math_eq_f64(ldexp_pow2(0), 1.0) && math_eq_f64(ldexp_pow2(10), 1024.0) && math_eq_f64(ldexp_pow2(-3), 0.125))
+
+    // exp_f64 and log_f64 identities & reference values (< 1e-12 relative error)
+    assert(math_near(exp_f64(0.0), 1.0, 1e-15))
+    assert(math_near(exp_f64(1.0), MATH_E(), 1e-14))
+    assert(math_near(exp_f64(MATH_LN2()), 2.0, 1e-14))
+    assert(math_near(exp_f64(-709.0), 1.2167807506234229e-308, 1e-320))
+    assert(math_eq_f64(exp_f64(-746.0), 0.0))
+    mut k = -50
+    while k <= 50 {
+        let x = to_f64(k) * 0.97 + 0.13
+        let y = exp_f64(x)
+        let back = log_f64(y)
+        assert(math_near(back, x, 1e-12 * (1.0 + fabs(x))))
+        k += 5
+    }
+    assert(math_near(log_f64(1.0), 0.0, 1e-15))
+    assert(math_near(log_f64(MATH_E()), 1.0, 1e-14))
+    assert(math_near(log2_f64(1024.0), 10.0, 1e-14))
+    assert(math_near(log10_f64(1000.0), 3.0, 1e-14))
+    assert(math_near(log1p_f64(1e-12), 1e-12, 1e-23))
+    assert(math_near(exp2_f64(10.0), 1024.0, 1e-14))
+    assert(math_near(pow_f64(2.0, 10.0), 1024.0, 1e-12))
+    assert(math_near(pow_f64(-3.0, 3.0), -27.0, 1e-12))
+    assert(math_eq_f64(pow_f64(-1.0, 4503599627370497.0), -1.0))
+    assert(math_eq_f64(pow_f64(-1.0, 4503599627370496.0), 1.0))
+
+    // sin_f64, cos_f64, tan_f64, atan_f64, atan2_f64, asin_f64, acos_f64
+    assert(math_near(sin_f64(0.0), 0.0, 1e-15) && math_near(cos_f64(0.0), 1.0, 1e-15))
+    assert(math_near(sin_f64(MATH_HALF_PI()), 1.0, 1e-15))
+    assert(math_near(cos_f64(MATH_PI()), -1.0, 1e-15))
+    assert(math_near(sin_f64(MATH_PI() / 6.0), 0.5, 1e-14))
+    assert(math_near(tan_f64(MATH_PI() / 4.0), 1.0, 1e-14))
+    mut ti = -20
+    while ti <= 20 {
+        let a = to_f64(ti) * 1.37
+        let s = sin_f64(a)
+        let c = cos_f64(a)
+        assert(math_near(s * s + c * c, 1.0, 1e-13))
+        ti += 1
+    }
+    assert(math_near(atan2_f64(1.0, 1.0), MATH_PI() / 4.0, 1e-14))
+    assert(math_near(atan2_f64(1.0, -1.0), 3.0 * MATH_PI() / 4.0, 1e-14))
+    assert(math_near(atan2_f64(-1.0, -1.0), -3.0 * MATH_PI() / 4.0, 1e-14))
+    assert(math_near(atan2_f64(-1.0, 0.0), -MATH_HALF_PI(), 1e-14))
+    assert(math_near(asin_f64(0.5), MATH_PI() / 6.0, 1e-14))
+    assert(math_near(acos_f64(0.5), MATH_PI() / 3.0, 1e-14))
+
+    // tanh_f64, sinh_f64, cosh_f64, sigmoid_f64, erfc_f64, erf_f64
+    assert(math_near(tanh_f64(0.0), 0.0, 1e-15))
+    assert(math_near(tanh_f64(1.0), 0.7615941559557649, 1e-13))
+    assert(math_near(tanh_f64(-1.0), -0.7615941559557649, 1e-13))
+    assert(math_near(tanh_f64(1e-6), 1e-6, 1e-17))
+    assert(math_near(cosh_f64(1.5) * cosh_f64(1.5) - sinh_f64(1.5) * sinh_f64(1.5), 1.0, 1e-13))
+    assert(math_near(sigmoid_f64(0.0), 0.5, 1e-15))
+    assert(math_eq_f64(sigmoid_f64(-1000.0), 0.0) && math_eq_f64(sigmoid_f64(1000.0), 1.0))
+    assert(math_near(erfc_f64(0.0), 1.0, 1.5e-7))
+    assert(math_near(erfc_f64(1.0), 0.1572992070502851, 1.5e-7))
+    assert(math_near(erfc_f64(-1.0), 1.8427007929497149, 1.5e-7))
+    assert(math_near(erf_f64(1.0), 0.8427007929497149, 1.5e-7))
+
+    // f32_to_bits & bits_to_f32: +/-0, normals, subnormals, RNE ties, overflow/Inf, NaN
+    assert_eq(f32_to_bits(0.0), 0x00000000)
+    assert_eq(f32_to_bits(-0.0), 0x80000000)
+    assert_eq(f32_to_bits(1.0), 0x3F800000)
+    assert_eq(f32_to_bits(-2.5), 0xC0200000)
+    assert_eq(f32_to_bits(MATH_PI()), 0x40490FDB)
+    assert_eq(f64_bits(bits_to_f32(0x80000000)), f64_bits(-0.0))
+    assert(math_eq_f64(bits_to_f32(0x3F800000), 1.0))
+    assert(math_eq_f64(bits_to_f32(0xC0200000), -2.5))
+    // Round-to-nearest-even ties on normal mantissa LSB (0 stays even, 1 rounds up to even)
+    let tie_even = bits_to_f64((1023 << 52) | (1 << 28))
+    let tie_odd = bits_to_f64((1023 << 52) | (1 << 29) | (1 << 28))
+    assert_eq(f32_to_bits(tie_even), 0x3F800000)
+    assert_eq(f32_to_bits(tie_odd), 0x3F800002)
+    // Subnormal f32: smallest subnormal 2^-149, half-way tie 2^-150 -> 0, largest subnormal
+    let sub_min = ldexp_pow2(-149)
+    assert_eq(f32_to_bits(sub_min), 0x00000001)
+    assert(math_eq_f64(bits_to_f32(0x00000001), sub_min))
+    assert_eq(f32_to_bits(ldexp_pow2(-150)), 0x00000000)
+    assert_eq(f32_to_bits(ldexp_pow2(-150) * 1.0001), 0x00000001)
+    assert_eq(f32_to_bits(bits_to_f32(0x007FFFFF)), 0x007FFFFF)
+    // Overflow to +/-Inf and Inf/NaN round-trip
+    assert_eq(f32_to_bits(1e40), 0x7F800000)
+    assert_eq(f32_to_bits(-1e40), 0xFF800000)
+    let pos_inf = bits_to_f32(0x7F800000)
+    assert_eq(f32_to_bits(pos_inf), 0x7F800000)
+    let qnan = bits_to_f32(0x7FC00001)
+    assert(math_is_nan(qnan))
+    assert_eq(f32_to_bits(qnan) & 0x7FC00000, 0x7FC00000)
+}

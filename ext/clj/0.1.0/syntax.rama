@@ -1,0 +1,77 @@
+//! Words and colors of `clj!` blocks, shared by the extension, the editors, and the website.
+
+use std/syntax
+
+/// Words with rules of their own.
+pub const CLJ_FORMS = "ns def defn defn- fn let if when cond do loop recur doseq"
+
+/// Functions that every block knows.
+pub const CLJ_CORE = "+ - * / = not= < <= > >= and or not inc dec rem quot mod min max abs zero? pos? neg? even? odd? str println count first rest nth empty? range map filter reduce -> ->>"
+
+/// Returns whether `c` ends a word.
+pub fn clj_is_end(c: i64) -> bool = is_ws(c) || "()[]{}\",;".find_byte(c) >= 0
+
+/// Returns the words for editors that color with regular expressions.
+pub fn clj_syntax() -> Syntax {
+    return Syntax.new("clj").comment(";").param("^").operators("+-*/<>=")
+    .keywords("ns def defn fn let if when cond do loop recur doseq true false")
+}
+
+/// Returns the colors of `body`, one `<line> <column> <length> <kind>` per line.
+pub fn clj_highlight(body: str) -> str {
+    let out: Vec<u8> = []
+    let n = body.len()
+    mut line = 0
+    mut line_start = 0
+    mut i = 0
+    mut is_head = false // the word is the first one of a list
+    mut is_name = false // the word is the name after `def` or `defn`
+    while i < n {
+        let c = body[i]
+        if c == '\n' { line += 1; i += 1; line_start = i; continue }
+        if is_ws(c) || c == ',' { i += 1; continue }
+        let from = i
+        i += 1
+        if c == '"' {
+            // A text may go over several lines; each one gets its own token.
+            mut start = from
+            while i < n && body[i] != '"' {
+                if body[i] == '\n' {
+                    out.append(f"{line} {start - line_start} {i - start} {SYN_STRING}\n")
+                    line += 1
+                    line_start = i + 1
+                    start = i + 1
+                }
+                i += if body[i] == '\\' { 2 } else { 1 }
+            }
+            i = min(i + 1, n)
+            out.append(f"{line} {start - line_start} {i - start} {SYN_STRING}\n")
+            is_head = false
+            continue
+        }
+        if c == ';' {
+            while i < n && body[i] != '\n' { i += 1 }
+            out.append(f"{line} {from - line_start} {i - from} {SYN_COMMENT}\n")
+            continue
+        }
+        if c == '#' && i < n && body[i] == '(' { continue }
+        if clj_is_end(c) { is_head = c == '('; continue }
+        while i < n && !clj_is_end(body[i]) { i += 1 }
+        let word = body[from..i]
+        let is_number = is_digit(c) || (c == '-' && word.len() > 1 && is_digit(word[1]))
+        let kind = if c == '^' { SYN_TYPE }
+        else if c == ':' { SYN_PROPERTY }
+        else if c == '%' { SYN_PARAM }
+        else if c == '\\' { SYN_STRING }
+        else if is_number { SYN_NUMBER }
+        else if (is_head && syntax_has_word(CLJ_FORMS, word, false)) || word == "true" || word == "false" { SYN_KEYWORD }
+        else if is_name { SYN_FUNCTION }
+        else if syntax_has_word("+ - * / = not= < <= > >= -> ->>", word, false) { SYN_OPERATOR }
+        else if is_head || syntax_has_word(CLJ_CORE, word, false) { SYN_FUNCTION }
+        else { SYN_NAME }
+        out.append(f"{line} {from - line_start} {i - from} {kind}\n")
+        if c != '^' { is_name = is_head && (word == "ns" || word.starts_with("def")) }
+        is_head = false
+    }
+    return out.to_str()
+}

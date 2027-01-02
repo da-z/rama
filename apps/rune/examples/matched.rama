@@ -1,0 +1,203 @@
+//! # Rama-Rune `matched` Example (`apps/rune/examples/matched.rama`)
+//!
+//! Direct pure-Rama port of `anomalyco/rune/examples/matched` (`520x420`):
+//! 2x2 grid of four landscape tiles (`Dusk`, `Lake`, `Haze`, `Dune`) using upstream `SCENES` RGB palettes.
+//! Clicking any tile flies that keyed element across all four axes `(x, y, w, h)` to the full-stage hero view
+//! via `motion_snappy()`, and clicking again flies it smoothly back to its exact grid cell.
+
+use apps/rune/rune
+
+struct MatchedState {
+    picked: i64,
+    zoomed: bool
+}
+
+fn tile_name(idx: i64) -> str {
+    if idx == 0 { return "Dusk" }
+    if idx == 1 { return "Lake" }
+    if idx == 2 { return "Haze" }
+    return "Dune"
+}
+
+fn tile_sky(idx: i64) -> i64 {
+    if idx == 0 { return rgb(255, 166, 120) }
+    if idx == 1 { return rgb(120, 200, 255) }
+    if idx == 2 { return rgb(196, 150, 255) }
+    return rgb(255, 214, 120)
+}
+
+fn tile_ground(idx: i64) -> i64 {
+    if idx == 0 { return rgb(58, 40, 92) }
+    if idx == 1 { return rgb(30, 90, 70) }
+    if idx == 2 { return rgb(40, 30, 70) }
+    return rgb(120, 60, 30)
+}
+
+fn tile_sun(idx: i64) -> i64 {
+    if idx == 0 { return rgb(255, 236, 170) }
+    if idx == 1 { return rgb(255, 255, 235) }
+    if idx == 2 { return rgb(255, 200, 240) }
+    return rgb(255, 250, 220)
+}
+
+fn build_tile(idx: i64, tw: i64, th: i64, zoomed: bool) -> El {
+    let sky_c = tile_sky(idx)
+    let gnd_c = tile_ground(idx)
+    let sun_c = tile_sun(idx)
+    let sun_d = if zoomed { 56 } else { 32 }
+    let sun_x = (tw * (30 + idx * 12)) / 100 - sun_d / 2
+    let sun_y = (th * 36) / 100 - sun_d / 2
+    let sun = el_absolute(el_fill(el_radius(el_size(el(), sun_d, sun_d), sun_d / 2), sun_c), sun_x, sun_y)
+    let hor_y = (th * 60) / 100
+    let ground = el_absolute(el_fill(el_radius(el_size(el(), tw, th - hor_y), 8), gnd_c), 0, hor_y)
+    let pill = el_child(
+    el_absolute(el_fill(el_radius(el_pad_xy(row(), 10, 4), 10), rgba(16, 18, 24, 190)), 12, th - 32),
+    el_color(el_font(text(tile_name(idx)), if zoomed { 15 } else { 12 }, true), rgb(246, 248, 252))
+    )
+    return el_child(
+    el_child(
+    el_child(
+    el_on_press(
+    el_motion(
+    el_shadow(
+    el_fill(
+    el_radius(
+    el_size(el_focusable(el_label(el_role(el_key(el(), f"tile-{idx}"), "button"), tile_name(idx)), true), tw, th),
+    if zoomed { 16 } else { 12 }
+    ),
+    sky_c
+    ),
+    true
+    ),
+    motion_snappy()
+    ),
+    10 + idx
+    ),
+    sun
+    ),
+    ground
+    ),
+    pill
+    )
+}
+
+fn matched_view(s: MatchedState) -> El {
+    let k = kit_neutral(true)
+    let hdr_txt = if s.zoomed { f"Matched Geometry — {tile_name(s.picked)} (click to zoom back)" } else { "Matched Geometry — click any tile to fly to stage" }
+    let hdr = el_color(el_font(text(hdr_txt), 14, true), k.text_base)
+    let stage = if s.zoomed {
+        build_tile(s.picked, 472, 336, true)
+    } else {
+        let r0 = el_child(el_child(el_gap(row(), 16), build_tile(0, 228, 160, false)), build_tile(1, 228, 160, false))
+        let r1 = el_child(el_child(el_gap(row(), 16), build_tile(2, 228, 160, false)), build_tile(3, 228, 160, false))
+        el_child(el_child(el_gap(col(), 16), r0), r1)
+    }
+    return el_child(
+    el_child(el_fill(el_gap(el_pad(el_h_full(el_w_full(col())), 24), 16), k.page), hdr),
+    stage
+    )
+}
+
+fn matched_apply(s: MatchedState, act: i64) -> bool {
+    if act >= 10 && act <= 13 {
+        let idx = act - 10
+        if s.zoomed && s.picked == idx { s.zoomed = false }
+        else { s.picked = idx; s.zoomed = true }
+        return true
+    }
+    return false
+}
+
+fn run_test() -> i64 {
+    let s = MatchedState { picked: 0, zoomed: false }
+    let rt = rt_new(520, 420, 2)
+    rt_commit(rt, matched_view(s))
+    let x0 = rt_presented_x10(rt, "tile-3")
+    let w0 = rt_presented_w10(rt, "tile-3")
+
+    // Click bottom-right tile ("Dune", tile-3) -> must fly smoothly up-left & expand to 472px wide
+    let tx = rt_find_x(rt, "tile-3"); let ty = rt_find_y(rt, "tile-3")
+    if tx < 0 || !matched_apply(s, rt_hit_action(rt, tx, ty)) { eprintln("FAIL: tile-3 hit"); return 1 }
+    rt_commit(rt, matched_view(s))
+    mut f = 0
+    while f < 6 { rt_frame(rt, 16); f += 1 }
+    let x_mid = rt_presented_x10(rt, "tile-3")
+    let w_mid = rt_presented_w10(rt, "tile-3")
+    rt_settle(rt, 120)
+    let x1 = rt_presented_x10(rt, "tile-3")
+    let w1 = rt_presented_w10(rt, "tile-3")
+    if !(x1 < x_mid && x_mid < x0) || !(w0 < w_mid && w_mid < w1) || w1 != 4720 || !rt_is_idle(rt) {
+        eprintln(f"FAIL: matched flight x:{x0}->{x_mid}->{x1} w:{w0}->{w_mid}->{w1}")
+        return 1
+    }
+    println(f"[matched] PASS 4-axis shared-element flight tile-3: x {x0}->{x_mid}->{x1}, w {w0}->{w_mid}->{w1}, idle=true")
+    return 0
+}
+
+fn run_gpu_ipc() -> i64 {
+    let s = MatchedState { picked: 0, zoomed: false }
+    let rt = rt_new(520, 420, 2)
+    let k = kit_neutral(true)
+    rt_commit(rt, matched_view(s))
+    loop {
+        let line = str_trim(rune_read_stdin_line())
+        if str_len(line) == 0 || line == "QUIT" { break }
+        if str_starts_with(line, "CLICK ") {
+            let p = str_split_byte(line, ' ')
+            if vec_len(p) >= 3 && matched_apply(s, rt_hit_action(rt, str_to_int(vec_get(p, 1)), str_to_int(vec_get(p, 2)))) {
+                rt_commit(rt, matched_view(s))
+            }
+        } else if str_starts_with(line, "FRAME ") {
+            rt_frame(rt, str_to_int(str_slice(line, 6, str_len(line) - 6)))
+        } else if str_starts_with(line, "SCENE ") {
+            let sc = str_trim(str_slice(line, 6, str_len(line) - 6))
+            match sc {
+                "zoomed" => { s.picked = 1; s.zoomed = true }
+                "default" | "grid" => s.zoomed = false
+                _ => { eprintln(f"[matched] unknown scene '{sc}'"); return 2 }
+            }
+            rt_commit(rt, matched_view(s))
+        }
+        if rune_write_bytes_stdout(rt_emit_paint_frame(rt, k.page)) < 0 { break }
+    }
+    return 0
+}
+
+fn main(args: Vec<str>) -> i64 {
+    mut snap = ""; mut tree = ""; mut scene = "grid"
+    mut do_test = false; mut do_gpu = false
+    mut i = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--test" => do_test = true
+            "--gpu-ipc" => do_gpu = true
+            "--snap" => {
+                if i + 1 >= args.len() { eprintln("[matched] missing path after --snap"); return 2 }
+                i += 1; snap = args[i]
+            }
+            "--tree" => {
+                if i + 1 >= args.len() { eprintln("[matched] missing path after --tree"); return 2 }
+                i += 1; tree = args[i]
+            }
+            "--scene" => {
+                if i + 1 >= args.len() { eprintln("[matched] missing value after --scene"); return 2 }
+                i += 1; scene = args[i]
+            }
+            _ => { eprintln(f"[matched] unknown arg: {a}"); return 2 }
+        }
+        i += 1
+    }
+    if do_gpu { return run_gpu_ipc() }
+    if do_test || (str_len(snap) == 0 && str_len(tree) == 0) { return run_test() }
+    if scene != "grid" && scene != "default" && scene != "zoomed" {
+        eprintln(f"[matched] unknown scene '{scene}' (expected 'grid', 'default', or 'zoomed')")
+        return 2
+    }
+    let s = MatchedState { picked: if scene == "zoomed" { 1 } else { 0 }, zoomed: scene == "zoomed" }
+    let rt = rt_new(520, 420, 2)
+    rt_commit(rt, matched_view(s))
+    if str_len(snap) > 0 && !rune_write_checked("matched", snap, str_to_bytes(rt_render_svg(rt))) { return 1 }
+    if str_len(tree) > 0 && !rune_write_checked("matched", tree, str_to_bytes(rt_dump_tree_json(rt))) { return 1 }
+    return 0
+}

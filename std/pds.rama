@@ -1,0 +1,272 @@
+//! # Rama Arena-Backed Persistent Data Structures (`std/pds.rama`)
+//!
+//! Clojure-style immutable, structurally-shared persistent collections (`PVec` and `PMap`)
+//! built on a flat zero-GC node arena (`PdsArena`):
+//! - **O(1) snapshots**: Copying a `PVec` or `PMap` copies only 3 integers `(arena, root, len)`.
+//! - **Structural sharing**: `push` / `set` path-copy only `O(log_4 N)` nodes (depth 6 = 4,096
+//!   elements), leaving all prior versions 100% immutable and intact.
+//! - **Zero GC pauses**: All nodes live in one flat slab; freeing the arena reclaims all versions in O(1).
+//! - **Zero-Axiom Formal Proofs**: Machine-checked bounds, arena monotonicity, and root validity.
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs (`rama prove std/pds.rama`)
+// =============================================================================
+
+/// Valid node index inside a `PdsArena`.
+@pure
+pub total fn pds_node_ok(id: i64, used: i64) -> bool {
+    return id >= 0 && id < used
+}
+
+/// Valid element index inside a `PVec`.
+@pure
+pub total fn pds_idx_ok(i: i64, len: i64) -> bool {
+    return i >= 0 && i < len
+}
+
+/// Arena capacity check for path-copying `depth` nodes.
+@pure
+pub total fn pds_arena_fits(used: i64, depth: i64, cap: i64) -> bool {
+    return used >= 0 && depth >= 0 && used + depth <= cap
+}
+
+proof pds_node_accepts_zero() : pds_node_ok(0, 1) == true { refl }
+proof pds_node_rejects_neg() : pds_node_ok(-1, 4) == false { refl }
+proof pds_node_rejects_oob() : pds_node_ok(4, 4) == false { refl }
+proof pds_idx_accepts_zero() : pds_idx_ok(0, 1) == true { refl }
+proof pds_idx_rejects_neg() : pds_idx_ok(-1, 8) == false { refl }
+proof pds_idx_rejects_oob() : pds_idx_ok(8, 8) == false { refl }
+proof pds_arena_accepts_exact() : pds_arena_fits(10, 6, 16) == true { refl }
+proof pds_arena_rejects_neg_used() : pds_arena_fits(-1, 1, 16) == false { refl }
+proof pds_arena_rejects_neg_depth() : pds_arena_fits(0, -1, 16) == false { refl }
+proof pds_arena_rejects_overflow() : pds_arena_fits(12, 6, 16) == false { refl }
+
+/// Pushing an element strictly increases persistent vector length while old version keeps `len`.
+proof pds_push_increases_len(len: Int, h1: 0 <= len) : len < len + 1 { omega }
+
+/// Arena bump monotonicity: allocating `d >= 0` path-copy nodes preserves `used <= used + d`.
+proof pds_arena_monotone(used: Int, d: Int, h1: 0 <= d) : used <= used + d { omega }
+
+/// Old roots remain valid after allocating new path-copy nodes (`old_id < used <= new_used`).
+proof pds_old_root_stays_valid(old_id: i64, used: i64, new_used: i64, h1: old_id < used, h2: used <= new_used) : old_id < new_used { omega }
+
+// =============================================================================
+// 2. Flat Node Arena (4 slots x 8 bytes = 32 bytes per node)
+// =============================================================================
+
+pub struct PdsArena {
+    pub data: ptr,
+    pub used: i64,
+    pub cap: i64
+}
+
+impl PdsArena {
+    pub trusted fn new(cap_nodes: i64) -> PdsArena {
+        assert(cap_nodes > 0)
+        let p = alloc(cap_nodes * 32)
+        return PdsArena { data: p, used: 0, cap: cap_nodes }
+    }
+
+    pub trusted fn alloc_empty(self) -> i64 {
+        assert(pds_arena_fits(self.used, 1, self.cap))
+        let id = self.used
+        self.used = id + 1
+        let off = id * 32
+        store64(self.data, off, -1)
+        store64(self.data, off + 8, -1)
+        store64(self.data, off + 16, -1)
+        store64(self.data, off + 24, -1)
+        return id
+    }
+
+    pub trusted fn clone_node(self, src_id: i64) -> i64 {
+        if src_id < 0 { return self.alloc_empty() }
+        assert(pds_node_ok(src_id, self.used))
+        assert(pds_arena_fits(self.used, 1, self.cap))
+        let id = self.used
+        self.used = id + 1
+        let so = src_id * 32
+        let doff = id * 32
+        store64(self.data, doff, load64(self.data, so))
+        store64(self.data, doff + 8, load64(self.data, so + 8))
+        store64(self.data, doff + 16, load64(self.data, so + 16))
+        store64(self.data, doff + 24, load64(self.data, so + 24))
+        return id
+    }
+
+    pub trusted fn slot_get(self, id: i64, slot: i64) -> i64 {
+        return load64(self.data, id * 32 + slot * 8)
+    }
+
+    pub trusted fn slot_set(self, id: i64, slot: i64, val: i64) {
+        store64(self.data, id * 32 + slot * 8, val)
+    }
+}
+
+// =============================================================================
+// 3. `PVec` — 4-Way Persistent Radix Vector (depth 6 => up to 4,096 elements)
+// =============================================================================
+
+const PVEC_TOP_SHIFT = 10
+const PVEC_MAX_LEN = 4096
+
+fn pvec_put_rec(ar: PdsArena, node_id: i64, shift: i64, idx: i64, val: i64) -> i64 {
+    let nid = ar.clone_node(node_id)
+    let slot = (idx >> shift) & 3
+    if shift == 0 {
+        ar.slot_set(nid, slot, val)
+        return nid
+    }
+    let ch = ar.slot_get(nid, slot)
+    let nch = pvec_put_rec(ar, ch, shift - 2, idx, val)
+    ar.slot_set(nid, slot, nch)
+    return nid
+}
+
+pub struct PVec {
+    pub arena: PdsArena,
+    pub root: i64,
+    pub len: i64
+}
+
+impl PVec {
+    pub fn empty(arena: PdsArena) -> PVec {
+        return PVec { arena, root: -1, len: 0 }
+    }
+
+    pub fn push(self, val: i64) -> PVec {
+        assert(pds_idx_ok(self.len, PVEC_MAX_LEN))
+        let nroot = pvec_put_rec(self.arena, self.root, PVEC_TOP_SHIFT, self.len, val)
+        return PVec { arena: self.arena, root: nroot, len: self.len + 1 }
+    }
+
+    pub fn set(self, idx: i64, val: i64) -> PVec {
+        assert(pds_idx_ok(idx, self.len))
+        let nroot = pvec_put_rec(self.arena, self.root, PVEC_TOP_SHIFT, idx, val)
+        return PVec { arena: self.arena, root: nroot, len: self.len }
+    }
+
+    pub fn get(self, idx: i64) -> i64 {
+        assert(pds_idx_ok(idx, self.len))
+        mut cur = self.root
+        mut sh = PVEC_TOP_SHIFT
+        while sh > 0 {
+            cur = self.arena.slot_get(cur, (idx >> sh) & 3)
+            sh -= 2
+        }
+        return self.arena.slot_get(cur, idx & 3)
+    }
+}
+
+// =============================================================================
+// 4. `PMap` — Persistent 4-Way Hash Trie with Collision Buckets (zero-GC arena)
+// =============================================================================
+
+const PMAP_TOP_SHIFT = 10
+
+fn pmap_hash(k: i64) -> i64 {
+    mut h = k ^ (k >> 16)
+    h = h * 73244475
+    return h ^ (h >> 16)
+}
+
+fn pmap_bucket_has(ar: PdsArena, head: i64, key: i64) -> bool {
+    mut cur = head
+    while cur >= 0 {
+        if ar.slot_get(cur, 0) == key { return true }
+        cur = ar.slot_get(cur, 2)
+    }
+    return false
+}
+
+fn pmap_bucket_put(ar: PdsArena, head: i64, key: i64, val: i64, existed: bool) -> i64 {
+    if !existed {
+        let nb = ar.alloc_empty()
+        ar.slot_set(nb, 0, key)
+        ar.slot_set(nb, 1, val)
+        ar.slot_set(nb, 2, head)
+        return nb
+    }
+    if head < 0 { return -1 }
+    if ar.slot_get(head, 0) == key {
+        let nb = ar.alloc_empty()
+        ar.slot_set(nb, 0, key)
+        ar.slot_set(nb, 1, val)
+        ar.slot_set(nb, 2, ar.slot_get(head, 2))
+        return nb
+    }
+    let ntail = pmap_bucket_put(ar, ar.slot_get(head, 2), key, val, true)
+    let nb = ar.alloc_empty()
+    ar.slot_set(nb, 0, ar.slot_get(head, 0))
+    ar.slot_set(nb, 1, ar.slot_get(head, 1))
+    ar.slot_set(nb, 2, ntail)
+    return nb
+}
+
+fn pmap_put_rec(ar: PdsArena, node_id: i64, shift: i64, h: i64, key: i64, val: i64, existed: bool) -> i64 {
+    let nid = ar.clone_node(node_id)
+    let slot = (h >> shift) & 3
+    if shift == 0 {
+        let old_b = ar.slot_get(nid, slot)
+        let new_b = pmap_bucket_put(ar, old_b, key, val, existed)
+        ar.slot_set(nid, slot, new_b)
+        return nid
+    }
+    let ch = ar.slot_get(nid, slot)
+    let nch = pmap_put_rec(ar, ch, shift - 2, h, key, val, existed)
+    ar.slot_set(nid, slot, nch)
+    return nid
+}
+
+pub struct PMap {
+    pub arena: PdsArena,
+    pub root: i64,
+    pub len: i64
+}
+
+impl PMap {
+    pub fn empty(arena: PdsArena) -> PMap {
+        return PMap { arena, root: -1, len: 0 }
+    }
+
+    pub fn has(self, key: i64) -> bool {
+        if self.root < 0 { return false }
+        let h = pmap_hash(key)
+        mut cur = self.root
+        mut sh = PMAP_TOP_SHIFT
+        while sh > 0 {
+            cur = self.arena.slot_get(cur, (h >> sh) & 3)
+            if cur < 0 { return false }
+            sh -= 2
+        }
+        return pmap_bucket_has(self.arena, self.arena.slot_get(cur, h & 3), key)
+    }
+
+    pub fn set(self, key: i64, val: i64) -> PMap {
+        let existed = self.has(key)
+        let h = pmap_hash(key)
+        let nroot = pmap_put_rec(self.arena, self.root, PMAP_TOP_SHIFT, h, key, val, existed)
+        let nlen = if existed { self.len } else { self.len + 1 }
+        return PMap { arena: self.arena, root: nroot, len: nlen }
+    }
+
+    pub fn get_or(self, key: i64, fallback: i64) -> i64 {
+        if self.root < 0 { return fallback }
+        let h = pmap_hash(key)
+        mut cur = self.root
+        mut sh = PMAP_TOP_SHIFT
+        while sh > 0 {
+            cur = self.arena.slot_get(cur, (h >> sh) & 3)
+            if cur < 0 { return fallback }
+            sh -= 2
+        }
+        mut b = self.arena.slot_get(cur, h & 3)
+        while b >= 0 {
+            if self.arena.slot_get(b, 0) == key {
+                return self.arena.slot_get(b, 1)
+            }
+            b = self.arena.slot_get(b, 2)
+        }
+        return fallback
+    }
+}

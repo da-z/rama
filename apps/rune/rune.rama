@@ -1,0 +1,2222 @@
+//! # Rama-Rune: Native UI Framework in Pure Idiomatic Rama (`apps/rune/rune.rama`)
+//!
+//! Pure, zero-libc implementation of the core architecture of Rune
+//! (`https://github.com/anomalyco/rune`):
+//!
+//! - `Color` & WCAG 2.x contrast + `Kit` theme derivation (`rune-core`, `rune-kit-core`)
+//! - Damped harmonic spring physics (`rune-motion`: `SNAPPY`, `GENTLE`, `BOUNCY`, `INSTANT`)
+//! - Declarative element tree (`el`, `col`, `row`, `text`) & `rune-kit` components
+//! - SoA flexbox layout engine (`rune-layout`) with absolute child positioning
+//! - Retained keyed runtime (`rt_commit`, `rt_frame`, `rt_find`, `rt_presented`, `rt_hit_action`)
+//! - Headless inspection (`rt_dump_tree_json`), SVG screenshot (`rt_render_svg`),
+//!   and zero-dependency CPU SDF pixel rasterizer (`rt_render_ppm`, inspired by `rune-cpu-boot`).
+
+use ext/html@0.1.0
+
+// =============================================================================
+// 1. Color, Linear Light & WCAG 2.x Contrast (`rune-core`)
+// =============================================================================
+
+/// Pack 8-bit sRGB channels into a 32-bit `0xRRGGBBAA` integer (opaque `a = 255`).
+pub fn rgb(r: i64, g: i64, b: i64) -> i64 {
+    return ((r & 255) << 24) | ((g & 255) << 16) | ((b & 255) << 8) | 255
+}
+
+/// Pack 8-bit sRGB channels with straight alpha `a` (`0..255`).
+pub fn rgba(r: i64, g: i64, b: i64, a: i64) -> i64 {
+    return ((r & 255) << 24) | ((g & 255) << 16) | ((b & 255) << 8) | (a & 255)
+}
+
+/// Transparent sentinel color (`alpha = 0`).
+pub fn color_none() -> i64 { return 0 }
+
+pub fn col_r(c: i64) -> i64 { return (c >> 24) & 255 }
+pub fn col_g(c: i64) -> i64 { return (c >> 16) & 255 }
+pub fn col_b(c: i64) -> i64 { return (c >> 8) & 255 }
+pub fn col_a(c: i64) -> i64 { return c & 255 }
+
+pub fn col_with_alpha(c: i64, a: i64) -> i64 {
+    return (c & -256) | (a & 255)
+}
+
+/// Linear channel interpolation (`t` in `0..1000`, matching `apps/rune/spec.rama`).
+pub fn col_mix(a: i64, b: i64, t: i64) -> i64 {
+    let ct = if t < 0 { 0 } else if t > 1000 { 1000 } else { t }
+    let inv = 1000 - ct
+    let r = (col_r(a) * inv + col_r(b) * ct) / 1000
+    let g = (col_g(a) * inv + col_g(b) * ct) / 1000
+    let bl = (col_b(a) * inv + col_b(b) * ct) / 1000
+    let al = (col_a(a) * inv + col_a(b) * ct) / 1000
+    return rgba(r, g, bl, al)
+}
+
+fn hex_digit_char(v: i64) -> i64 {
+    let d = v & 15
+    return if d < 10 { '0' + d } else { 'a' + (d - 10) }
+}
+
+/// Format an opaque or translucent color as `#rrggbb`.
+pub fn col_hex(c: i64) -> str {
+    let b = bytes_new(8)
+    bytes_push(b, '#')
+    bytes_push(b, hex_digit_char(col_r(c) >> 4))
+    bytes_push(b, hex_digit_char(col_r(c)))
+    bytes_push(b, hex_digit_char(col_g(c) >> 4))
+    bytes_push(b, hex_digit_char(col_g(c)))
+    bytes_push(b, hex_digit_char(col_b(c) >> 4))
+    bytes_push(b, hex_digit_char(col_b(c)))
+    return bytes_to_str(b)
+}
+
+/// Monotonic sRGB -> linear light approximation scaled to `0..10000`.
+pub fn srgb_to_lin_10000(u: i64) -> i64 {
+    let c = if u < 0 { 0 } else if u > 255 { 255 } else { u }
+    // Strictly monotonic gamma ~2.2 curve across all 0..255 sRGB channel values
+    let x = (c * 1000) / 255
+    let x2 = (x * x) / 100
+    let x3 = (x2 * x) / 1000
+    return (72 * x2 + 28 * x3) / 100
+}
+
+/// WCAG 2.x relative luminance scaled to `0..10000`.
+pub fn col_luminance_10000(c: i64) -> i64 {
+    let rl = srgb_to_lin_10000(col_r(c))
+    let gl = srgb_to_lin_10000(col_g(c))
+    let bl = srgb_to_lin_10000(col_b(c))
+    return (2126 * rl + 7152 * gl + 722 * bl) / 10000
+}
+
+/// WCAG 2.x contrast ratio scaled by 10 (`45` = `4.5:1`, `210` = `21.0:1`).
+pub fn col_contrast_10(a: i64, b: i64) -> i64 {
+    let la = col_luminance_10000(a)
+    let lb = col_luminance_10000(b)
+    let hi = if la >= lb { la } else { lb }
+    let lo = if la >= lb { lb } else { la }
+    return ((hi + 500) * 10) / (lo + 500)
+}
+
+// =============================================================================
+// 2. Design Tokens & `Kit` Theme Derivation (`rune-kit-core`)
+// =============================================================================
+
+pub struct Kit {
+    dark: bool,
+    page: i64,
+    layer_01: i64,
+    layer_02: i64,
+    border_base: i64,
+    border_strong: i64,
+    text_base: i64,
+    text_muted: i64,
+    text_faint: i64,
+    accent: i64,
+    accent_fg: i64,
+    knob: i64,
+    control_off: i64,
+    focus: i64,
+    success: i64,
+    warning: i64,
+    danger: i64
+}
+
+/// Ensure a text color meets at least `min_ratio_10` WCAG contrast against `surface`.
+fn nudge_legible(fg: i64, target_fg: i64, surface: i64, min_ratio_10: i64) -> i64 {
+    mut cur = fg
+    mut step = 0
+    while step < 12 && col_contrast_10(cur, surface) < min_ratio_10 {
+        cur = col_mix(cur, target_fg, 180)
+        step += 1
+    }
+    return cur
+}
+
+/// Derive a full accessible `Kit` palette from three seed colors (`bg`, `fg`, `accent`).
+pub fn kit_from_palette(bg: i64, fg: i64, accent: i64) -> Kit {
+    let is_dark = col_luminance_10000(fg) > col_luminance_10000(bg)
+    let l1 = if is_dark { col_mix(bg, fg, 65) } else { col_mix(bg, rgb(255, 255, 255), 720) }
+    let l2 = if is_dark { col_mix(bg, fg, 120) } else { col_mix(bg, fg, 55) }
+    let b_base = col_mix(l1, fg, if is_dark { 150 } else { 185 })
+    let b_str = col_mix(l1, fg, if is_dark { 260 } else { 280 })
+    let t_mut_raw = col_mix(bg, fg, 640)
+    let t_fnt_raw = col_mix(bg, fg, 470)
+    let t_mut = nudge_legible(t_mut_raw, fg, l1, 45)
+    let t_fnt = nudge_legible(t_fnt_raw, fg, l1, 30)
+    let acc_fg = if col_luminance_10000(accent) > 4200 { rgb(17, 19, 24) } else { rgb(250, 250, 252) }
+    let ctrl_off = if is_dark { col_mix(bg, fg, 220) } else { col_mix(bg, fg, 210) }
+    return Kit {
+        dark: is_dark,
+        page: bg,
+        layer_01: l1,
+        layer_02: l2,
+        border_base: b_base,
+        border_strong: b_str,
+        text_base: fg,
+        text_muted: t_mut,
+        text_faint: t_fnt,
+        accent,
+        accent_fg: acc_fg,
+        knob: rgb(252, 252, 254),
+        control_off: ctrl_off,
+        focus: rgb(96, 152, 248),
+        success: if is_dark { rgb(56, 189, 128) } else { rgb(21, 128, 78) },
+        warning: if is_dark { rgb(232, 174, 58) } else { rgb(180, 114, 18) },
+        danger: if is_dark { rgb(235, 92, 86) } else { rgb(196, 52, 42) }
+    }
+}
+
+/// Curated Rune neutral theme for dark or light mode.
+pub fn kit_neutral(dark: bool) -> Kit {
+    if dark {
+        return kit_from_palette(rgb(17, 19, 25), rgb(236, 239, 246), rgb(94, 146, 244))
+    }
+    return kit_from_palette(rgb(245, 242, 235), rgb(24, 24, 28), rgb(29, 82, 134))
+}
+
+// =============================================================================
+// 3. Spring Motion Presets & Integrator (`rune-motion`)
+// =============================================================================
+
+pub struct Motion {
+    stiffness: i64,
+    damping: i64
+}
+
+pub fn motion_instant() -> Motion { return Motion { stiffness: 0, damping: 0 } }
+pub fn motion_snappy() -> Motion { return Motion { stiffness: 320, damping: 28 } }
+pub fn motion_gentle() -> Motion { return Motion { stiffness: 170, damping: 24 } }
+pub fn motion_bouncy() -> Motion { return Motion { stiffness: 260, damping: 16 } }
+
+/// Advance one 1000x fixed-point spring axis in track `ti` by `dt_ms` milliseconds.
+/// Uses <= 4ms substeps for stability; `dt_ms <= 0` is a strict no-op (never teleports active springs).
+fn spring_vec_step(pvec: ptr, vvec: ptr, tvec: ptr, ti: i64, k: i64, c_in: i64, dt_ms: i64) -> bool {
+    mut pos = vec_get(pvec, ti)
+    mut vel = vec_get(vvec, ti)
+    let target = vec_get(tvec, ti)
+    if k <= 0 {
+        vec_set(pvec, ti, target)
+        vec_set(vvec, ti, 0)
+        return false
+    }
+    if dt_ms <= 0 {
+        let dp0 = if pos >= target { pos - target } else { target - pos }
+        let av0 = if vel >= 0 { vel } else { -vel }
+        return !(dp0 <= 80 && av0 <= 250)
+    }
+    let c = if c_in < 0 { 0 } else { c_in }
+    mut rem = if dt_ms > 33 { 33 } else { dt_ms }
+    while rem > 0 {
+        let step = if rem > 4 { 4 } else { rem }
+        let force = -k * (pos - target) - c * vel
+        vel = vel + (force * step) / 1000
+        pos = pos + (vel * step) / 1000
+        rem -= step
+    }
+    let dp = if pos >= target { pos - target } else { target - pos }
+    let av = if vel >= 0 { vel } else { -vel }
+    if dp <= 80 && av <= 250 {
+        vec_set(pvec, ti, target)
+        vec_set(vvec, ti, 0)
+        return false
+    }
+    vec_set(pvec, ti, pos)
+    vec_set(vvec, ti, vel)
+    return true
+}
+
+// =============================================================================
+// 4. Declarative Element Tree (`El`) & Builders (`rune`)
+// =============================================================================
+
+pub const EL_BOX = 0
+pub const EL_COL = 1
+pub const EL_ROW = 2
+pub const EL_TEXT = 3
+
+pub struct El {
+    kind: i64,
+    key: str,
+    role: str,
+    label: str,
+    text_val: str,
+    checked: i64,
+    focusable: bool,
+    w: i64,
+    h: i64,
+    w_full: bool,
+    h_full: bool,
+    pad_x: i64,
+    pad_y: i64,
+    gap: i64,
+    center: bool,
+    align_center: bool,
+    justify_between: bool,
+    is_abs: bool,
+    abs_x: i64,
+    abs_y: i64,
+    radius: i64,
+    fill: i64,
+    stroke: i64,
+    color: i64,
+    font_size: i64,
+    font_bold: bool,
+    shadow: bool,
+    stiffness: i64,
+    damping: i64,
+    action_id: i64,
+    clip: bool,
+    scroll_x: i64,
+    scroll_y: i64,
+    children: ptr
+}
+
+fn el_make(kind: i64, txt: str) -> El {
+    return El {
+        kind,
+        key: "",
+        role: "",
+        label: "",
+        text_val: txt,
+        checked: -1,
+        focusable: false,
+        w: -1,
+        h: -1,
+        w_full: false,
+        h_full: false,
+        pad_x: 0,
+        pad_y: 0,
+        gap: 0,
+        center: false,
+        align_center: false,
+        justify_between: false,
+        is_abs: false,
+        abs_x: 0,
+        abs_y: 0,
+        radius: 0,
+        fill: 0,
+        stroke: 0,
+        color: 0,
+        font_size: 14,
+        font_bold: false,
+        shadow: false,
+        stiffness: 0,
+        damping: 0,
+        action_id: 0,
+        clip: false,
+        scroll_x: 0,
+        scroll_y: 0,
+        children: vec_new()
+    }
+}
+
+pub fn el() -> El { return el_make(EL_BOX, "") }
+pub fn col() -> El { return el_make(EL_COL, "") }
+pub fn row() -> El { return el_make(EL_ROW, "") }
+pub fn text(s: str) -> El {
+    let e = el_make(EL_TEXT, s)
+    e.role = "text"
+    return e
+}
+
+pub fn el_key(e: El, k: str) -> El { e.key = k; return e }
+pub fn el_role(e: El, r: str) -> El { e.role = r; return e }
+pub fn el_label(e: El, l: str) -> El { e.label = l; return e }
+pub fn el_checked(e: El, on: bool) -> El { e.checked = if on { 1 } else { 0 }; return e }
+pub fn el_focusable(e: El, f: bool) -> El { e.focusable = f; return e }
+pub fn el_size(e: El, w: i64, h: i64) -> El { e.w = w; e.h = h; return e }
+pub fn el_w(e: El, w: i64) -> El { e.w = w; return e }
+pub fn el_h(e: El, h: i64) -> El { e.h = h; return e }
+pub fn el_w_full(e: El) -> El { e.w_full = true; return e }
+pub fn el_h_full(e: El) -> El { e.h_full = true; return e }
+pub fn el_pad(e: El, p: i64) -> El { e.pad_x = p; e.pad_y = p; return e }
+pub fn el_pad_xy(e: El, px: i64, py: i64) -> El { e.pad_x = px; e.pad_y = py; return e }
+pub fn el_gap(e: El, g: i64) -> El { e.gap = g; return e }
+pub fn el_center(e: El) -> El { e.center = true; return e }
+pub fn el_align_center(e: El) -> El { e.align_center = true; return e }
+pub fn el_justify_between(e: El) -> El { e.justify_between = true; return e }
+pub fn el_radius(e: El, r: i64) -> El { e.radius = r; return e }
+pub fn el_fill(e: El, c: i64) -> El { e.fill = c; return e }
+pub fn el_stroke(e: El, c: i64) -> El { e.stroke = c; return e }
+pub fn el_color(e: El, c: i64) -> El { e.color = c; return e }
+pub fn el_font(e: El, sz: i64, bold: bool) -> El { e.font_size = sz; e.font_bold = bold; return e }
+pub fn el_shadow(e: El, on: bool) -> El { e.shadow = on; return e }
+pub fn el_absolute(e: El, ax: i64, ay: i64) -> El { e.is_abs = true; e.abs_x = ax; e.abs_y = ay; return e }
+pub fn el_motion(e: El, m: Motion) -> El { e.stiffness = m.stiffness; e.damping = m.damping; return e }
+pub fn el_on_press(e: El, act: i64) -> El { e.action_id = act; return e }
+pub fn el_clip(e: El) -> El { e.clip = true; return e }
+pub fn el_scroll(e: El, sx: i64, sy: i64) -> El { e.clip = true; e.scroll_x = sx; e.scroll_y = sy; return e }
+pub fn el_child(e: El, c: El) -> El { vec_push(e.children, c); return e }
+
+// =============================================================================
+// 5. `rune-kit` Reusable Accessible Components
+// =============================================================================
+
+/// Accessible spring-animated toggle switch (`role="switch"`, `motion_snappy()`).
+pub fn kit_switch(k: Kit, sw_key: str, lbl: str, on: bool, act: i64) -> El {
+    let knob = el_motion(
+    el_absolute(
+    el_fill(el_radius(el_size(el_key(el(), str_concat(sw_key, "_knob")), 18, 18), 9), k.knob),
+    if on { 18 } else { 2 }, 2
+    ),
+    motion_snappy()
+    )
+    let sw = el_child(
+    el_on_press(
+    el_fill(
+    el_radius(
+    el_size(
+    el_focusable(
+    el_checked(
+    el_label(el_role(el_key(el(), sw_key), "switch"), lbl),
+    on
+    ),
+    true
+    ),
+    38, 22
+    ),
+    11
+    ),
+    if on { k.accent } else { k.control_off }
+    ),
+    act
+    ),
+    knob
+    )
+    return sw
+}
+
+/// Accessible button component (`primary = true` uses accent fill; otherwise `layer_02`).
+pub fn kit_button(k: Kit, bkey: str, lbl: str, primary: bool, act: i64) -> El {
+    let bg = if primary { k.accent } else { k.layer_02 }
+    let fg = if primary { k.accent_fg } else { k.text_base }
+    let brd = if primary { 0 } else { k.border_strong }
+    let txt = el_color(el_font(text(lbl), 13, true), fg)
+    let btn = el_child(
+    el_on_press(
+    el_center(
+    el_pad_xy(
+    el_stroke(
+    el_fill(
+    el_radius(
+    el_h(
+    el_focusable(el_label(el_role(el_key(row(), bkey), "button"), lbl), true),
+    32
+    ),
+    8
+    ),
+    bg
+    ),
+    brd
+    ),
+    14, 0
+    )
+    ),
+    act
+    ),
+    txt
+    )
+    return btn
+}
+
+/// Compact rounded status badge.
+pub fn kit_badge(lbl: str, bg: i64, fg: i64) -> El {
+    return el_child(
+    el_center(el_pad_xy(el_fill(el_radius(el_h(row(), 22), 11), bg), 10, 0)),
+    el_color(el_font(text(lbl), 11, true), fg)
+    )
+}
+
+/// Elevated surface card container (`layer_01` + `border_base` + `radius = 12`).
+pub fn kit_card(k: Kit, pad: i64) -> El {
+    return el_shadow(
+    el_stroke(
+    el_fill(el_radius(el_pad(el_role(col(), "region"), pad), 12), k.layer_01),
+    k.border_base
+    ),
+    true
+    )
+}
+
+/// Spring-animated telemetry / progress meter (`motion_gentle()`).
+pub fn kit_meter(k: Kit, mkey: str, lbl: str, pct: i64, bar_col: i64, track_w: i64) -> El {
+    let cp = if pct < 0 { 0 } else if pct > 100 { 100 } else { pct }
+    let fill_w = (track_w * cp) / 100
+    let fill_bar = el_motion(
+    el_absolute(
+    el_fill(el_radius(el_size(el_key(el(), str_concat(mkey, "_bar")), fill_w, 8), 4), bar_col),
+    0, 0
+    ),
+    motion_gentle()
+    )
+    let track = el_child(
+    el_fill(el_radius(el_size(el(), track_w, 8), 4), k.layer_02),
+    fill_bar
+    )
+    let hdr = el_child(
+    el_child(
+    el_justify_between(el_w(row(), track_w)),
+    el_color(el_font(text(lbl), 12, false), k.text_muted)
+    ),
+    el_color(el_font(text(f"{cp}%"), 12, true), k.text_base)
+    )
+    return el_child(el_child(el_gap(col(), 6), hdr), track)
+}
+
+/// 1px hairline horizontal divider.
+pub fn kit_divider(k: Kit) -> El {
+    return el_fill(el_h(el_w_full(el()), 1), k.border_base)
+}
+
+/// Advance `pos` forward by one full UTF-8 codepoint within `[0, str_len(s)]`.
+fn utf8_next_cp(s: str, pos: i64) -> i64 {
+    let n = str_len(s)
+    if pos >= n { return n }
+    mut nxt = pos + 1
+    while nxt < n && (str_byte(s, nxt) & 192) == 128 { nxt += 1 }
+    return nxt
+}
+
+/// Move `pos` backward by one full UTF-8 codepoint within `[0, str_len(s)]`.
+fn utf8_prev_cp(s: str, pos: i64) -> i64 {
+    if pos <= 0 { return 0 }
+    mut prev = pos - 1
+    while prev > 0 && (str_byte(s, prev) & 192) == 128 { prev -= 1 }
+    return prev
+}
+
+/// Damped-spring scroll physics state (1000x fixed-point logical pixels).
+pub struct ScrollState {
+    pos_1000: i64,
+    vel_1000: i64,
+    target_1000: i64,
+    max_scroll: i64
+}
+
+pub fn scroll_clamp(val: i64, max_scroll: i64) -> i64 {
+    let hi = if max_scroll < 0 { 0 } else { max_scroll }
+    if val < 0 { return 0 }
+    if val > hi { return hi }
+    return val
+}
+
+pub fn scroll_new(content_h: i64, viewport_h: i64) -> ScrollState {
+    let ch = clamp_nonneg(content_h)
+    let vh = clamp_nonneg(viewport_h)
+    let ms = if ch > vh { ch - vh } else { 0 }
+    return ScrollState { pos_1000: 0, vel_1000: 0, target_1000: 0, max_scroll: ms }
+}
+
+pub fn scroll_set_bounds(st: ScrollState, content_h: i64, viewport_h: i64) -> i64 {
+    let ch = clamp_nonneg(content_h)
+    let vh = clamp_nonneg(viewport_h)
+    let ms = if ch > vh { ch - vh } else { 0 }
+    let hi = ms * 1000
+    st.max_scroll = ms
+    st.target_1000 = scroll_clamp(st.target_1000, hi)
+    let clamped = scroll_clamp(st.pos_1000, hi)
+    if clamped != st.pos_1000 {
+        st.pos_1000 = clamped
+        st.vel_1000 = 0
+    }
+    return ms
+}
+
+pub fn scroll_to(st: ScrollState, y: i64) -> i64 {
+    st.target_1000 = scroll_clamp(y, st.max_scroll) * 1000
+    return st.target_1000 / 1000
+}
+
+pub fn scroll_by(st: ScrollState, delta: i64) -> i64 {
+    let next_t = scroll_clamp(st.target_1000 + delta * 1000, st.max_scroll * 1000)
+    st.target_1000 = next_t
+    return next_t / 1000
+}
+
+/// Advance scroll spring by `dt_ms`; returns `true` while still moving, `false` when settled.
+pub fn scroll_step(st: ScrollState, dt_ms: i64) -> bool {
+    let hi = st.max_scroll * 1000
+    if dt_ms <= 0 {
+        let dp0 = if st.pos_1000 >= st.target_1000 { st.pos_1000 - st.target_1000 } else { st.target_1000 - st.pos_1000 }
+        let av0 = if st.vel_1000 >= 0 { st.vel_1000 } else { -st.vel_1000 }
+        return !(dp0 <= 80 && av0 <= 250)
+    }
+    mut rem = if dt_ms > 33 { 33 } else { dt_ms }
+    mut pos = st.pos_1000
+    mut vel = st.vel_1000
+    let target = scroll_clamp(st.target_1000, hi)
+    while rem > 0 {
+        let step = if rem > 4 { 4 } else { rem }
+        let force = -260 * (pos - target) - 32 * vel
+        vel = vel + (force * step) / 1000
+        pos = pos + (vel * step) / 1000
+        rem -= step
+    }
+    if pos <= 0 {
+        pos = 0
+        if vel < 0 { vel = 0 }
+    } else if pos >= hi {
+        pos = hi
+        if vel > 0 { vel = 0 }
+    }
+    let dp = if pos >= target { pos - target } else { target - pos }
+    let av = if vel >= 0 { vel } else { -vel }
+    if dp <= 80 && av <= 250 {
+        st.pos_1000 = target
+        st.vel_1000 = 0
+        return false
+    }
+    st.pos_1000 = pos
+    st.vel_1000 = vel
+    return true
+}
+
+pub fn scroll_offset(st: ScrollState) -> i64 {
+    return st.pos_1000 / 1000
+}
+
+/// Estimate logical width of single-line text using the same UTF-8 metric as layout.
+pub fn text_est_w(s: str, font_size: i64, bold: bool) -> i64 {
+    let mult = if bold { 68 } else { 62 }
+    let adv = (font_size * mult) / 100
+    return utf8_codepoint_len(s) * adv + 6
+}
+
+/// O(L) UTF-8-aware hard-wrap for an overlong word; pushes full lines and returns the trailing segment.
+fn wrap_hard_word(lines: ptr, word: str, max_w: i64, font_size: i64, bold: bool) -> str {
+    let n = str_len(word)
+    let mult = if bold { 68 } else { 62 }
+    let raw_adv = (font_size * mult) / 100
+    let adv = if raw_adv < 1 { 1 } else { raw_adv }
+    let max_cps = if max_w > 6 { (max_w - 6) / adv } else { 1 }
+    let limit = if max_cps < 1 { 1 } else { max_cps }
+    mut start = 0
+    while start < n {
+        mut end = start
+        mut cnt = 0
+        while end < n && cnt < limit {
+            end = utf8_next_cp(word, end)
+            cnt += 1
+        }
+        let seg = str_slice(word, start, end - start)
+        if end >= n { return seg }
+        vec_push(lines, seg)
+        start = end
+    }
+    return ""
+}
+
+fn wrap_paragraph(lines: ptr, para: str, mw: i64, font_size: i64, bold: bool) -> i64 {
+    let pn = str_len(para)
+    mut cur = ""
+    mut pushed = 0
+    mut i = 0
+    while i < pn {
+        while i < pn && str_byte(para, i) == ' ' { i += 1 }
+        if i >= pn { break }
+        let ws = i
+        while i < pn && str_byte(para, i) != ' ' { i += 1 }
+        let word = str_slice(para, ws, i - ws)
+        if str_len(cur) == 0 {
+            if text_est_w(word, font_size, bold) <= mw { cur = word }
+            else { cur = wrap_hard_word(lines, word, mw, font_size, bold); pushed += 1 }
+        } else {
+            let cand = f"{cur} {word}"
+            if text_est_w(cand, font_size, bold) <= mw {
+                cur = cand
+            } else {
+                vec_push(lines, cur); pushed += 1
+                if text_est_w(word, font_size, bold) <= mw { cur = word }
+                else { cur = wrap_hard_word(lines, word, mw, font_size, bold) }
+            }
+        }
+    }
+    if str_len(cur) > 0 || pushed == 0 { vec_push(lines, cur) }
+    return 0
+}
+
+/// Greedy word-boundary + explicit-newline multi-line text wrapper (`Vec<str>`, always `>= 1` line).
+pub fn wrap_text(s: str, max_w: i64, font_size: i64, bold: bool) -> ptr {
+    let lines = vec_new()
+    let n = str_len(s)
+    if n == 0 { vec_push(lines, ""); return lines }
+    let mw = if max_w < 16 { 16 } else { max_w }
+    mut p = 0
+    while p <= n {
+        mut nl = p
+        while nl < n && str_byte(s, nl) != '\n' { nl += 1 }
+        let end = if nl > p && str_byte(s, nl - 1) == '\r' { nl - 1 } else { nl }
+        wrap_paragraph(lines, str_slice(s, p, end - p), mw, font_size, bold)
+        if nl >= n { break }
+        p = nl + 1
+    }
+    return lines
+}
+
+/// Declarative multi-line wrapped text column sized to `max(16, max_w)`.
+pub fn el_wrap(s: str, max_w: i64, font_size: i64, bold: bool, col_val: i64, line_gap: i64) -> El {
+    let mw = if max_w < 16 { 16 } else { max_w }
+    let lines = wrap_text(s, mw, font_size, bold)
+    mut box_el = el_gap(el_w(col(), mw), line_gap)
+    mut i = 0
+    while i < vec_len(lines) {
+        let ln: str = vec_get(lines, i)
+        box_el = el_child(box_el, el_color(el_font(text(ln), font_size, bold), col_val))
+        i += 1
+    }
+    return box_el
+}
+
+/// Editable single-line UTF-8 text input state with byte-offset caret guaranteed on codepoint boundaries.
+pub struct TextInputState {
+    text: str,
+    caret: i64,
+    focused: bool
+}
+
+pub fn text_input_new(initial: str) -> TextInputState {
+    return TextInputState { text: initial, caret: str_len(initial), focused: false }
+}
+
+pub fn text_input_clamp_caret(st: TextInputState) -> i64 {
+    let n = str_len(st.text)
+    if st.caret < 0 { st.caret = 0 }
+    if st.caret > n { st.caret = n }
+    while st.caret > 0 && st.caret < n && (str_byte(st.text, st.caret) & 192) == 128 {
+        st.caret -= 1
+    }
+    return st.caret
+}
+
+pub fn text_input_insert(st: TextInputState, ins: str) -> i64 {
+    text_input_clamp_caret(st)
+    let n = str_len(st.text)
+    let left = str_slice(st.text, 0, st.caret)
+    let right = str_slice(st.text, st.caret, n - st.caret)
+    st.text = str_concat(str_concat(left, ins), right)
+    st.caret += str_len(ins)
+    return st.caret
+}
+
+pub fn text_input_backspace(st: TextInputState) -> i64 {
+    text_input_clamp_caret(st)
+    if st.caret <= 0 { return 0 }
+    let prev = utf8_prev_cp(st.text, st.caret)
+    let n = str_len(st.text)
+    let left = str_slice(st.text, 0, prev)
+    let right = str_slice(st.text, st.caret, n - st.caret)
+    st.text = str_concat(left, right)
+    st.caret = prev
+    return st.caret
+}
+
+pub fn text_input_delete(st: TextInputState) -> i64 {
+    text_input_clamp_caret(st)
+    let n = str_len(st.text)
+    if st.caret >= n { return st.caret }
+    let nxt = utf8_next_cp(st.text, st.caret)
+    let left = str_slice(st.text, 0, st.caret)
+    let right = str_slice(st.text, nxt, n - nxt)
+    st.text = str_concat(left, right)
+    return st.caret
+}
+
+pub fn text_input_move_left(st: TextInputState) -> i64 {
+    text_input_clamp_caret(st)
+    st.caret = utf8_prev_cp(st.text, st.caret)
+    return st.caret
+}
+
+pub fn text_input_move_right(st: TextInputState) -> i64 {
+    text_input_clamp_caret(st)
+    st.caret = utf8_next_cp(st.text, st.caret)
+    return st.caret
+}
+
+pub fn text_input_home(st: TextInputState) -> i64 { st.caret = 0; return 0 }
+pub fn text_input_end(st: TextInputState) -> i64 { st.caret = str_len(st.text); return st.caret }
+
+/// Clipped, focus-aware editable text input component (`role="textbox"`).
+pub fn kit_text_input(k: Kit, key: str, st: TextInputState, placeholder: str, w: i64, act: i64) -> El {
+    text_input_clamp_caret(st)
+    let has_txt = str_len(st.text) > 0
+    let shown = if has_txt { st.text } else { placeholder }
+    let tc = if has_txt { k.text_base } else { k.text_muted }
+    let bd = if st.focused { k.focus } else { k.border_strong }
+    mut box_el = el_clip(
+    el_on_press(
+    el_stroke(
+    el_fill(
+    el_radius(
+    el_align_center(
+    el_pad_xy(
+    el_size(
+    el_focusable(el_label(el_role(el_key(row(), key), "textbox"), shown), true),
+    w, 34
+    ),
+    10, 0
+    )
+    ),
+    8
+    ),
+    k.layer_01
+    ),
+    bd
+    ),
+    act
+    )
+    )
+    box_el = el_child(box_el, el_color(el_font(text(shown), 13, false), tc))
+    if st.focused {
+        let before = str_slice(st.text, 0, st.caret)
+        let cx = 10 + (if str_len(before) > 0 { text_est_w(before, 13, false) - 4 } else { 0 })
+        let caret = el_absolute(el_fill(el_size(el(), 2, 18), k.accent), cx, 8)
+        box_el = el_child(box_el, caret)
+    }
+    return box_el
+}
+
+// =============================================================================
+// 6. SoA Flexbox Layout Engine (`rune-layout`)
+// =============================================================================
+
+/// Count UTF-8 codepoints (excluding continuation bytes `0x80..0xBF`) for accurate text width.
+fn utf8_codepoint_len(s: str) -> i64 {
+    let n = str_len(s)
+    mut cnt = 0
+    mut i = 0
+    while i < n {
+        let b = str_byte(s, i)
+        if (b & 192) != 128 { cnt += 1 }
+        i += 1
+    }
+    return cnt
+}
+
+fn clamp_nonneg(v: i64) -> i64 {
+    return if v < 0 { 0 } else { v }
+}
+
+fn measure_w(e: El) -> i64 {
+    if e.w >= 0 { return e.w }
+    if e.kind == EL_TEXT {
+        return text_est_w(e.text_val, e.font_size, e.font_bold)
+    }
+    let px = clamp_nonneg(e.pad_x)
+    let nc = vec_len(e.children)
+    if nc == 0 { return px * 2 }
+    mut flow_n = 0
+    mut acc = 0
+    mut max_w = 0
+    mut i = 0
+    while i < nc {
+        let ch: El = vec_get(e.children, i)
+        if !ch.is_abs {
+            let cw = measure_w(ch)
+            if e.kind == EL_ROW {
+                if flow_n > 0 { acc += e.gap }
+                acc += cw
+            } else if cw > max_w {
+                max_w = cw
+            }
+            flow_n += 1
+        }
+        i += 1
+    }
+    let inner = if e.kind == EL_ROW { acc } else { max_w }
+    return inner + px * 2
+}
+
+fn measure_h(e: El) -> i64 {
+    if e.h >= 0 { return e.h }
+    if e.kind == EL_TEXT {
+        return (e.font_size * 135) / 100
+    }
+    let py = clamp_nonneg(e.pad_y)
+    let nc = vec_len(e.children)
+    if nc == 0 { return py * 2 }
+    mut flow_n = 0
+    mut acc = 0
+    mut max_h = 0
+    mut i = 0
+    while i < nc {
+        let ch: El = vec_get(e.children, i)
+        if !ch.is_abs {
+            let chh = measure_h(ch)
+            if e.kind == EL_COL {
+                if flow_n > 0 { acc += e.gap }
+                acc += chh
+            } else if chh > max_h {
+                max_h = chh
+            }
+            flow_n += 1
+        }
+        i += 1
+    }
+    let inner = if e.kind == EL_COL { acc } else { max_h }
+    return inner + py * 2
+}
+
+trusted fn layout_measure_main(e: El, inner_w: i64, inner_h: i64, out_flow_n: ptr) -> i64 {
+    let nc = vec_len(e.children)
+    mut flow_n = 0
+    mut total_main = 0
+    mut i = 0
+    while i < nc {
+        let ch: El = vec_get(e.children, i)
+        if !ch.is_abs {
+            if flow_n > 0 { total_main += e.gap }
+            if e.kind == EL_ROW {
+                total_main += if ch.w_full { inner_w } else { measure_w(ch) }
+            } else {
+                total_main += if ch.h_full { inner_h } else { measure_h(ch) }
+            }
+            flow_n += 1
+        }
+        i += 1
+    }
+    store64(out_flow_n, 0, flow_n)
+    return total_main
+}
+
+trusted fn layout_walk(rt: RuneRuntime, e: El, rx: i64, ry: i64, rect_w: i64, rh: i64, cl_x: i64, cl_y: i64, cl_w: i64, cl_h: i64) -> i64 {
+    vec_push(rt.nodes, e)
+    vec_push(rt.lx, rx)
+    vec_push(rt.ly, ry)
+    vec_push(rt.lw, rect_w)
+    vec_push(rt.lh, rh)
+    vec_push(rt.cx, cl_x)
+    vec_push(rt.cy, cl_y)
+    vec_push(rt.cw, cl_w)
+    vec_push(rt.ch, cl_h)
+
+    let nc = vec_len(e.children)
+    if nc == 0 { return 0 }
+
+    mut ccx = cl_x
+    mut ccy = cl_y
+    mut ccw = cl_w
+    mut cch = cl_h
+    if e.clip {
+        let rw_pos = clamp_nonneg(rect_w)
+        let rh_pos = clamp_nonneg(rh)
+        if cl_w < 0 {
+            ccx = rx; ccy = ry; ccw = rw_pos; cch = rh_pos
+        } else {
+            let x0 = if cl_x > rx { cl_x } else { rx }
+            let y0 = if cl_y > ry { cl_y } else { ry }
+            let cl_x2 = cl_x + cl_w
+            let r_x2 = rx + rw_pos
+            let x1 = if cl_x2 < r_x2 { cl_x2 } else { r_x2 }
+            let cl_y2 = cl_y + cl_h
+            let r_y2 = ry + rh_pos
+            let y1 = if cl_y2 < r_y2 { cl_y2 } else { r_y2 }
+            ccx = x0; ccy = y0
+            ccw = clamp_nonneg(x1 - x0)
+            cch = clamp_nonneg(y1 - y0)
+        }
+    }
+
+    let px = clamp_nonneg(e.pad_x)
+    let py = clamp_nonneg(e.pad_y)
+    let inner_x = rx + px - e.scroll_x
+    let inner_y = ry + py - e.scroll_y
+    let inner_w = if rect_w > px * 2 { rect_w - px * 2 } else { 0 }
+    let inner_h = if rh > py * 2 { rh - py * 2 } else { 0 }
+
+    mut cur_x = inner_x
+    mut cur_y = inner_y
+    mut extra_gap = e.gap
+    if e.kind == EL_ROW || e.kind == EL_COL {
+        let fn_box = alloc(8)
+        let total_main = layout_measure_main(e, inner_w, inner_h, fn_box)
+        let flow_n = load64(fn_box, 0)
+        if e.center {
+            if e.kind == EL_COL && inner_h > total_main { cur_y = inner_y + (inner_h - total_main) / 2 }
+            if e.kind == EL_ROW && inner_w > total_main { cur_x = inner_x + (inner_w - total_main) / 2 }
+        } else if e.justify_between && flow_n > 1 {
+            if e.kind == EL_ROW && inner_w > total_main {
+                extra_gap = e.gap + (inner_w - total_main) / (flow_n - 1)
+            } else if e.kind == EL_COL && inner_h > total_main {
+                extra_gap = e.gap + (inner_h - total_main) / (flow_n - 1)
+            }
+        }
+    }
+
+    mut i = 0
+    while i < nc {
+        let ch: El = vec_get(e.children, i)
+        let cw = if ch.w_full { inner_w } else { measure_w(ch) }
+        let chh = if ch.h_full { inner_h } else { measure_h(ch) }
+        if ch.is_abs {
+            layout_walk(rt, ch, rx + ch.abs_x - e.scroll_x, ry + ch.abs_y - e.scroll_y, cw, chh, ccx, ccy, ccw, cch)
+        } else if e.kind == EL_ROW {
+            let cy = if e.center || e.align_center { inner_y + (inner_h - chh) / 2 } else { inner_y }
+            layout_walk(rt, ch, cur_x, cy, cw, chh, ccx, ccy, ccw, cch)
+            cur_x += cw + extra_gap
+        } else if e.kind == EL_COL {
+            let cx = if e.center || e.align_center { inner_x + (inner_w - cw) / 2 } else { inner_x }
+            layout_walk(rt, ch, cx, cur_y, cw, chh, ccx, ccy, ccw, cch)
+            cur_y += chh + extra_gap
+        } else {
+            let cx = if e.center || e.align_center { inner_x + (inner_w - cw) / 2 } else { inner_x }
+            let cy = if e.center || e.align_center { inner_y + (inner_h - chh) / 2 } else { inner_y }
+            layout_walk(rt, ch, cx, cy, cw, chh, ccx, ccy, ccw, cch)
+        }
+        i += 1
+    }
+    return 0
+}
+
+// =============================================================================
+// 7. Retained Runtime, Keyed Spring Tracks & Headless Automation (`rune-runtime`)
+// =============================================================================
+
+pub struct RuneRuntime {
+    width: i64,
+    height: i64,
+    scale: i64,
+    nodes: ptr,
+    lx: ptr,
+    ly: ptr,
+    lw: ptr,
+    lh: ptr,
+    cx: ptr,
+    cy: ptr,
+    cw: ptr,
+    ch: ptr,
+    node_tr: ptr,
+    rect_buf: ptr,
+    tr_ht: ptr,
+    tr_ht_cap: i64,
+    tr_keys: ptr,
+    tr_x: ptr,
+    tr_y: ptr,
+    tr_w: ptr,
+    tr_h: ptr,
+    tr_vx: ptr,
+    tr_vy: ptr,
+    tr_vw: ptr,
+    tr_vh: ptr,
+    tr_tx: ptr,
+    tr_ty: ptr,
+    tr_tw: ptr,
+    tr_th: ptr,
+    tr_k: ptr,
+    tr_c: ptr,
+    tr_act: ptr,
+    active_springs: i64,
+    commit_count: i64,
+    frame_count: i64,
+    hit_dirty: bool,
+    hit_n: i64,
+    hit_cols: i64,
+    hit_rows: i64,
+    hit_rects: ptr,
+    hit_offs: ptr,
+    hit_items: ptr
+}
+
+pub trusted fn rt_new(w: i64, h: i64, scale: i64) -> RuneRuntime {
+    let cw = if w < 0 { 0 } else if w > 8192 { 8192 } else { w }
+    let ch = if h < 0 { 0 } else if h > 8192 { 8192 } else { h }
+    let cs = if scale < 1 { 1 } else if scale > 4 { 4 } else { scale }
+    return RuneRuntime {
+        width: cw,
+        height: ch,
+        scale: cs,
+        nodes: vec_new(),
+        lx: vec_new(),
+        ly: vec_new(),
+        lw: vec_new(),
+        lh: vec_new(),
+        cx: vec_new(),
+        cy: vec_new(),
+        cw: vec_new(),
+        ch: vec_new(),
+        node_tr: vec_new(),
+        rect_buf: alloc(32),
+        tr_ht: vec_new(),
+        tr_ht_cap: 0,
+        tr_keys: vec_new(),
+        tr_x: vec_new(),
+        tr_y: vec_new(),
+        tr_w: vec_new(),
+        tr_h: vec_new(),
+        tr_vx: vec_new(),
+        tr_vy: vec_new(),
+        tr_vw: vec_new(),
+        tr_vh: vec_new(),
+        tr_tx: vec_new(),
+        tr_ty: vec_new(),
+        tr_tw: vec_new(),
+        tr_th: vec_new(),
+        tr_k: vec_new(),
+        tr_c: vec_new(),
+        tr_act: vec_new(),
+        active_springs: 0,
+        commit_count: 0,
+        frame_count: 0,
+        hit_dirty: false,
+        hit_n: 0,
+        hit_cols: 0,
+        hit_rows: 0,
+        hit_rects: 0,
+        hit_offs: 0,
+        hit_items: 0
+    }
+}
+
+fn rt_str_hash(s: str) -> i64 {
+    let n = str_len(s)
+    mut h = 2166136261
+    mut i = 0
+    while i < n {
+        h = ((h ^ str_byte(s, i)) * 16777619) & 2147483647
+        i += 1
+    }
+    return h
+}
+
+fn rt_ht_cap(n_keys: i64) -> i64 {
+    if n_keys <= 0 { return 0 }
+    mut cap = 64
+    while cap < n_keys * 2 + 8 { cap = cap * 2 }
+    return cap
+}
+
+fn rt_ht_new(cap: i64) -> ptr {
+    let t = vec_new()
+    mut i = 0
+    while i < cap { vec_push(t, -1); i += 1 }
+    return t
+}
+
+fn rt_ht_lookup(ht: ptr, cap: i64, keys: ptr, k: str) -> i64 {
+    if cap <= 0 || str_len(k) == 0 { return -1 }
+    let mask = cap - 1
+    mut slot = rt_str_hash(k) & mask
+    mut probes = 0
+    while probes < cap {
+        let idx = vec_get(ht, slot)
+        if idx < 0 { return -1 }
+        if str_eq(vec_get(keys, idx), k) { return idx }
+        slot = (slot + 1) & mask
+        probes += 1
+    }
+    return -1
+}
+
+fn rt_ht_insert(ht: ptr, cap: i64, k: str, idx: i64) -> i64 {
+    if cap <= 0 { return 0 }
+    let mask = cap - 1
+    mut slot = rt_str_hash(k) & mask
+    mut probes = 0
+    while probes < cap {
+        if vec_get(ht, slot) < 0 { vec_set(ht, slot, idx); return 0 }
+        slot = (slot + 1) & mask
+        probes += 1
+    }
+    return 0
+}
+
+fn rt_find_track(rt: RuneRuntime, k: str) -> i64 {
+    return rt_ht_lookup(rt.tr_ht, rt.tr_ht_cap, rt.tr_keys, k)
+}
+
+struct TrackBuf {
+    ht: ptr,
+    cap: i64,
+    keys: ptr,
+    x: ptr,
+    y: ptr,
+    w: ptr,
+    h: ptr,
+    vx: ptr,
+    vy: ptr,
+    vw: ptr,
+    vh: ptr,
+    tx: ptr,
+    ty: ptr,
+    tw: ptr,
+    th: ptr,
+    k: ptr,
+    c: ptr,
+    act: ptr
+}
+
+fn tb_new(cap: i64) -> TrackBuf {
+    return TrackBuf {
+        ht: rt_ht_new(cap),
+        cap,
+        keys: vec_new(),
+        x: vec_new(),
+        y: vec_new(),
+        w: vec_new(),
+        h: vec_new(),
+        vx: vec_new(),
+        vy: vec_new(),
+        vw: vec_new(),
+        vh: vec_new(),
+        tx: vec_new(),
+        ty: vec_new(),
+        tw: vec_new(),
+        th: vec_new(),
+        k: vec_new(),
+        c: vec_new(),
+        act: vec_new()
+    }
+}
+
+fn rt_count_keyed(nodes: ptr) -> i64 {
+    let n = vec_len(nodes)
+    mut c = 0
+    mut i = 0
+    while i < n {
+        let nd: El = vec_get(nodes, i)
+        if str_len(nd.key) > 0 { c += 1 }
+        i += 1
+    }
+    return c
+}
+
+fn rt_reconcile_keyed(rt: RuneRuntime, tb: TrackBuf, nd: El, i: i64) -> i64 {
+    let dup = rt_ht_lookup(tb.ht, tb.cap, tb.keys, nd.key)
+    if dup >= 0 { vec_push(rt.node_tr, dup); return 0 }
+    let ti = vec_len(tb.keys)
+    vec_push(rt.node_tr, ti)
+    rt_ht_insert(tb.ht, tb.cap, nd.key, ti)
+    let tx = vec_get(rt.lx, i) * 1000
+    let ty = vec_get(rt.ly, i) * 1000
+    let tw = vec_get(rt.lw, i) * 1000
+    let th = vec_get(rt.lh, i) * 1000
+    let old = rt_find_track(rt, nd.key)
+    vec_push(tb.keys, nd.key)
+    vec_push(tb.tx, tx); vec_push(tb.ty, ty); vec_push(tb.tw, tw); vec_push(tb.th, th)
+    vec_push(tb.k, nd.stiffness); vec_push(tb.c, nd.damping)
+    if old < 0 || nd.stiffness <= 0 {
+        vec_push(tb.x, tx); vec_push(tb.y, ty); vec_push(tb.w, tw); vec_push(tb.h, th)
+        vec_push(tb.vx, 0); vec_push(tb.vy, 0); vec_push(tb.vw, 0); vec_push(tb.vh, 0)
+        vec_push(tb.act, 0)
+        return 0
+    }
+    let ox = vec_get(rt.tr_x, old); let oy = vec_get(rt.tr_y, old)
+    let ow = vec_get(rt.tr_w, old); let oh = vec_get(rt.tr_h, old)
+    let ovx = vec_get(rt.tr_vx, old); let ovy = vec_get(rt.tr_vy, old)
+    let ovw = vec_get(rt.tr_vw, old); let ovh = vec_get(rt.tr_vh, old)
+    vec_push(tb.x, ox); vec_push(tb.y, oy); vec_push(tb.w, ow); vec_push(tb.h, oh)
+    vec_push(tb.vx, ovx); vec_push(tb.vy, ovy); vec_push(tb.vw, ovw); vec_push(tb.vh, ovh)
+    let moving = ox != tx || oy != ty || ow != tw || oh != th || ovx != 0 || ovy != 0 || ovw != 0 || ovh != 0
+    if moving { vec_push(tb.act, 1); return 1 }
+    vec_push(tb.act, 0)
+    return 0
+}
+
+/// Commit a new view tree: runs SoA layout, prunes unmounted spring tracks, deduplicates keys in O(T),
+/// and reconciles velocities/targets cleanly (`Tx::instant` on first mount, smooth spring afterwards).
+pub fn rt_commit(rt: RuneRuntime, root: El) -> i64 {
+    rt.nodes = vec_new()
+    rt.lx = vec_new(); rt.ly = vec_new(); rt.lw = vec_new(); rt.lh = vec_new()
+    rt.cx = vec_new(); rt.cy = vec_new(); rt.cw = vec_new(); rt.ch = vec_new()
+    rt.node_tr = vec_new()
+    layout_walk(rt, root, 0, 0, rt.width, rt.height, 0, 0, -1, -1)
+
+    let n = vec_len(rt.nodes)
+    let tb = tb_new(rt_ht_cap(rt_count_keyed(rt.nodes)))
+    mut active = 0
+    mut hit_c = 0
+    mut i = 0
+    while i < n {
+        let nd: El = vec_get(rt.nodes, i)
+        if nd.action_id != 0 { hit_c += 1 }
+        if str_len(nd.key) > 0 { active += rt_reconcile_keyed(rt, tb, nd, i) }
+        else { vec_push(rt.node_tr, -1) }
+        i += 1
+    }
+    rt.tr_ht = tb.ht; rt.tr_ht_cap = tb.cap; rt.tr_keys = tb.keys
+    rt.tr_x = tb.x; rt.tr_y = tb.y; rt.tr_w = tb.w; rt.tr_h = tb.h
+    rt.tr_vx = tb.vx; rt.tr_vy = tb.vy; rt.tr_vw = tb.vw; rt.tr_vh = tb.vh
+    rt.tr_tx = tb.tx; rt.tr_ty = tb.ty; rt.tr_tw = tb.tw; rt.tr_th = tb.th
+    rt.tr_k = tb.k; rt.tr_c = tb.c; rt.tr_act = tb.act
+    rt.active_springs = active
+    rt.commit_count += 1
+    rt.hit_n = 0
+    rt.hit_dirty = hit_c > 0
+    return active
+}
+
+/// Advance retained spring tracks by `dt_ms` without re-running the view function.
+/// Returns the count of still-active springs (`0` means idle — draw nothing!).
+pub fn rt_frame(rt: RuneRuntime, dt_ms: i64) -> i64 {
+    if rt.active_springs == 0 { return 0 }
+    if dt_ms <= 0 { return rt.active_springs }
+    let nt = vec_len(rt.tr_keys)
+    mut still = 0
+    mut i = 0
+    while i < nt {
+        if vec_get(rt.tr_act, i) != 0 {
+            let k = vec_get(rt.tr_k, i)
+            let c = vec_get(rt.tr_c, i)
+            let ax = spring_vec_step(rt.tr_x, rt.tr_vx, rt.tr_tx, i, k, c, dt_ms)
+            let ay = spring_vec_step(rt.tr_y, rt.tr_vy, rt.tr_ty, i, k, c, dt_ms)
+            let aw = spring_vec_step(rt.tr_w, rt.tr_vw, rt.tr_tw, i, k, c, dt_ms)
+            let ah = spring_vec_step(rt.tr_h, rt.tr_vh, rt.tr_th, i, k, c, dt_ms)
+            if ax || ay || aw || ah { still += 1 }
+            else { vec_set(rt.tr_act, i, 0) }
+        }
+        i += 1
+    }
+    rt.active_springs = still
+    rt.frame_count += 1
+    rt.hit_dirty = true
+    return still
+}
+
+/// Advance 60fps (`16ms`) frames until every active spring settles (capped at `max_frames`).
+pub fn rt_settle(rt: RuneRuntime, max_frames: i64) -> i64 {
+    mut f = 0
+    while f < max_frames && rt.active_springs > 0 {
+        rt_frame(rt, 16)
+        f += 1
+    }
+    return f
+}
+
+pub fn rt_is_idle(rt: RuneRuntime) -> bool { return rt.active_springs == 0 }
+
+fn rt_node_idx(rt: RuneRuntime, k: str) -> i64 {
+    if str_len(k) == 0 { return -1 }
+    let n = vec_len(rt.nodes)
+    mut i = 0
+    while i < n {
+        let nd: El = vec_get(rt.nodes, i)
+        if str_eq(nd.key, k) { return i }
+        i += 1
+    }
+    return -1
+}
+
+/// Read presented `(x10, y10, w10, h10)` of node `i` in O(1) via `node_tr` (DRY helper).
+trusted fn rt_node_rect10(rt: RuneRuntime, i: i64, out: ptr) -> i64 {
+    let ti = vec_get(rt.node_tr, i)
+    let x10 = if ti >= 0 { vec_get(rt.tr_x, ti) / 100 } else { vec_get(rt.lx, i) * 10 }
+    let y10 = if ti >= 0 { vec_get(rt.tr_y, ti) / 100 } else { vec_get(rt.ly, i) * 10 }
+    let w10 = if ti >= 0 { vec_get(rt.tr_w, ti) / 100 } else { vec_get(rt.lw, i) * 10 }
+    let h10 = if ti >= 0 { vec_get(rt.tr_h, ti) / 100 } else { vec_get(rt.lh, i) * 10 }
+    store64(out, 0, x10)
+    store64(out, 8, y10)
+    store64(out, 16, w10)
+    store64(out, 24, h10)
+    return 0
+}
+
+/// Locate the clickable center `(x, y)` of element `key` (`-1` if absent).
+pub fn rt_find_x(rt: RuneRuntime, k: str) -> i64 {
+    let i = rt_node_idx(rt, k)
+    if i < 0 { return -1 }
+    return vec_get(rt.lx, i) + vec_get(rt.lw, i) / 2
+}
+
+pub fn rt_find_y(rt: RuneRuntime, k: str) -> i64 {
+    let i = rt_node_idx(rt, k)
+    if i < 0 { return -1 }
+    return vec_get(rt.ly, i) + vec_get(rt.lh, i) / 2
+}
+
+/// Current presented (spring-animated) `x` coordinate in tenths of a point (`180` = `18.0`).
+pub fn rt_presented_x10(rt: RuneRuntime, k: str) -> i64 {
+    let ti = rt_find_track(rt, k)
+    if ti >= 0 { return vec_get(rt.tr_x, ti) / 100 }
+    let ni = rt_node_idx(rt, k)
+    if ni >= 0 { return vec_get(rt.lx, ni) * 10 }
+    return -1
+}
+
+/// Current presented (spring-animated) `w` span in tenths of a point.
+pub fn rt_presented_w10(rt: RuneRuntime, k: str) -> i64 {
+    let ti = rt_find_track(rt, k)
+    if ti >= 0 { return vec_get(rt.tr_w, ti) / 100 }
+    let ni = rt_node_idx(rt, k)
+    if ni >= 0 { return vec_get(rt.lw, ni) * 10 }
+    return -1
+}
+
+// Spatial hit-test grid constants: 128pt x 32pt cells (`>> 7`, `>> 5`), max 64 per axis,
+// 40-byte rect record `[x10, y10, x2_10, y2_10, action_id]`, 32-byte scratch bounds `[cx0, cx1, cy0, cy1]`.
+fn rt_hit_grid_dim(span: i64, shift: i64, round_add: i64) -> i64 {
+    mut d = if span > 0 { ((span + round_add) >> shift) + 2 } else { 2 }
+    if d > 64 { d = 64 }
+    return d
+}
+
+fn rt_hit_cell_x(px: i64, cols: i64) -> i64 {
+    mut cx = if px < 0 { 0 } else { (px >> 7) + 1 }
+    if cx >= cols { cx = cols - 1 }
+    return cx
+}
+
+fn rt_hit_cell_y(py: i64, rows: i64) -> i64 {
+    mut cy = if py < 0 { 0 } else { (py >> 5) + 1 }
+    if cy >= rows { cy = rows - 1 }
+    return cy
+}
+
+fn rt_hit_min_pt(v10: i64) -> i64 {
+    return if v10 < 0 { -1 } else { v10 / 10 }
+}
+
+fn rt_hit_max_pt(v2_10: i64) -> i64 {
+    let hi = v2_10 - 1
+    return if hi < 0 { -1 } else { hi / 10 }
+}
+
+trusted fn rt_hit_count_cells(counts: ptr, cols: i64, cx0: i64, cx1: i64, cy0: i64, cy1: i64) -> i64 {
+    mut cy = cy0
+    while cy <= cy1 {
+        let row_off = cy * cols
+        mut cx = cx0
+        while cx <= cx1 {
+            let co = (row_off + cx) * 8
+            store64(counts, co, load64(counts, co) + 1)
+            cx += 1
+        }
+        cy += 1
+    }
+    return 0
+}
+
+trusted fn rt_hit_fill_cells(cursor: ptr, items: ptr, cols: i64, base: i64, cx0: i64, cx1: i64, cy0: i64, cy1: i64) -> i64 {
+    mut cy = cy0
+    while cy <= cy1 {
+        let row_off = cy * cols
+        mut cx = cx0
+        while cx <= cx1 {
+            let co = (row_off + cx) * 8
+            let pos = load64(cursor, co)
+            store64(items, pos * 8, base)
+            store64(cursor, co, pos + 1)
+            cx += 1
+        }
+        cy += 1
+    }
+    return 0
+}
+
+/// Intersect node `i`'s presented rect in `rb` with its inherited clip rect (if any).
+/// Returns `false` if the visible rect is empty (clipped out or zero/negative area).
+trusted fn rt_clip_rect10(rt: RuneRuntime, i: i64, rb: ptr) -> bool {
+    mut x10 = load64(rb, 0)
+    mut y10 = load64(rb, 8)
+    let w10 = load64(rb, 16)
+    let h10 = load64(rb, 24)
+    if w10 <= 0 || h10 <= 0 { return false }
+    mut x2 = x10 + w10
+    mut y2 = y10 + h10
+    let cl_w = vec_get(rt.cw, i)
+    if cl_w >= 0 {
+        let cl_h = vec_get(rt.ch, i)
+        if cl_w == 0 || cl_h == 0 { return false }
+        let cx10 = vec_get(rt.cx, i) * 10
+        let cy10 = vec_get(rt.cy, i) * 10
+        let cx2 = cx10 + cl_w * 10
+        let cy2 = cy10 + cl_h * 10
+        if cx10 > x10 { x10 = cx10 }
+        if cy10 > y10 { y10 = cy10 }
+        if cx2 < x2 { x2 = cx2 }
+        if cy2 < y2 { y2 = cy2 }
+        if x2 <= x10 || y2 <= y10 { return false }
+        store64(rb, 0, x10)
+        store64(rb, 8, y10)
+        store64(rb, 16, x2 - x10)
+        store64(rb, 24, y2 - y10)
+    }
+    return true
+}
+
+/// Stage 1 of spatial index build: collect positive-area interactive rects in reverse paint order
+/// into `rects` (40B stride) and cell ranges into scratch `bounds` (32B stride), tallying `counts`.
+trusted fn rt_hit_collect(rt: RuneRuntime, cols: i64, rows: i64, rects: ptr, bounds: ptr, counts: ptr) -> i64 {
+    let rb = rt.rect_buf
+    mut h = 0
+    mut i = vec_len(rt.nodes) - 1
+    while i >= 0 {
+        let nd: El = vec_get(rt.nodes, i)
+        if nd.action_id != 0 {
+            rt_node_rect10(rt, i, rb)
+            if rt_clip_rect10(rt, i, rb) {
+                let x10 = load64(rb, 0)
+                let y10 = load64(rb, 8)
+                let x2 = x10 + load64(rb, 16)
+                let y2 = y10 + load64(rb, 24)
+                let base = h * 40
+                store64(rects, base, x10)
+                store64(rects, base + 8, y10)
+                store64(rects, base + 16, x2)
+                store64(rects, base + 24, y2)
+                store64(rects, base + 32, nd.action_id)
+                let cx0 = rt_hit_cell_x(rt_hit_min_pt(x10), cols)
+                let cx1 = rt_hit_cell_x(rt_hit_max_pt(x2), cols)
+                let cy0 = rt_hit_cell_y(rt_hit_min_pt(y10), rows)
+                let cy1 = rt_hit_cell_y(rt_hit_max_pt(y2), rows)
+                let bb = h * 32
+                store64(bounds, bb, cx0)
+                store64(bounds, bb + 8, cx1)
+                store64(bounds, bb + 16, cy0)
+                store64(bounds, bb + 24, cy1)
+                rt_hit_count_cells(counts, cols, cx0, cx1, cy0, cy1)
+                h += 1
+            }
+        }
+        i -= 1
+    }
+    return h
+}
+
+/// Stage 2 of spatial index build: prefix-sum `counts` into CSR `offs` and pack `items` in reverse paint order.
+trusted fn rt_hit_pack_csr(rt: RuneRuntime, h: i64, cols: i64, rows: i64, rects: ptr, bounds: ptr, counts: ptr) -> i64 {
+    let ncells = cols * rows
+    let offs = alloc((ncells + 1) * 8)
+    mut acc = 0
+    mut c = 0
+    while c < ncells {
+        let co = c * 8
+        let cnt = load64(counts, co)
+        store64(offs, co, acc)
+        store64(counts, co, acc)
+        acc += cnt
+        c += 1
+    }
+    store64(offs, ncells * 8, acc)
+
+    let items = alloc(acc * 8)
+    mut k = 0
+    while k < h {
+        let bb = k * 32
+        rt_hit_fill_cells(counts, items, cols, k * 40, load64(bounds, bb), load64(bounds, bb + 8), load64(bounds, bb + 16), load64(bounds, bb + 24))
+        k += 1
+    }
+    rt.hit_n = h
+    rt.hit_cols = cols
+    rt.hit_rows = rows
+    rt.hit_rects = rects
+    rt.hit_offs = offs
+    rt.hit_items = items
+    rt.hit_dirty = false
+    return h
+}
+
+/// Build the flat CSR 2D uniform spatial grid lazily on first hit query after commit or spring step.
+/// Scratch buffers (`bounds`, `counts`) live on the Goose-style data stack and are reclaimed before return.
+trusted fn rt_hit_build(rt: RuneRuntime) -> i64 {
+    let n = vec_len(rt.nodes)
+    mut hc = 0
+    mut i = 0
+    while i < n {
+        let nd: El = vec_get(rt.nodes, i)
+        if nd.action_id != 0 { hc += 1 }
+        i += 1
+    }
+    if hc <= 0 {
+        rt.hit_n = 0
+        rt.hit_dirty = false
+        return 0
+    }
+    let cols = rt_hit_grid_dim(rt.width, 7, 127)
+    let rows = rt_hit_grid_dim(rt.height, 5, 31)
+    let ncells = cols * rows
+    if ds_mark() == 0 { let _ = ds_alloc(8) }
+    let mark = ds_mark()
+    let scratch_rects = ds_alloc(hc * 40)
+    let bounds = ds_alloc(hc * 32)
+    let counts = ds_alloc(ncells * 8)
+    mut c = 0
+    while c < ncells { store64(counts, c * 8, 0); c += 1 }
+
+    let h = rt_hit_collect(rt, cols, rows, scratch_rects, bounds, counts)
+    if h == 0 {
+        ds_reset(mark)
+        rt.hit_n = 0
+        rt.hit_dirty = false
+        return 0
+    }
+    let rects = alloc(h * 40)
+    mut w = 0
+    while w < h * 5 {
+        store64(rects, w * 8, load64(scratch_rects, w * 8))
+        w += 1
+    }
+    rt_hit_pack_csr(rt, h, cols, rows, rects, bounds, counts)
+    ds_reset(mark)
+    return h
+}
+
+/// Reference reverse-paint-order linear hit-test oracle against half-open presented rects `[x, x+w) x [y, y+h)`.
+pub trusted fn rt_hit_action_linear(rt: RuneRuntime, px: i64, py: i64) -> i64 {
+    let rb = rt.rect_buf
+    let px10 = px * 10
+    let py10 = py * 10
+    mut i = vec_len(rt.nodes) - 1
+    while i >= 0 {
+        let nd: El = vec_get(rt.nodes, i)
+        if nd.action_id != 0 {
+            rt_node_rect10(rt, i, rb)
+            if rt_clip_rect10(rt, i, rb) {
+                let x10 = load64(rb, 0)
+                let y10 = load64(rb, 8)
+                let w10 = load64(rb, 16)
+                let h10 = load64(rb, 24)
+                if px10 >= x10 && px10 < x10 + w10 && py10 >= y10 && py10 < y10 + h10 {
+                    return nd.action_id
+                }
+            }
+        }
+        i -= 1
+    }
+    return 0
+}
+
+/// O(1) average-case spatial-grid hit-test for point `(px, py)` in reverse paint order.
+pub trusted fn rt_hit_action(rt: RuneRuntime, px: i64, py: i64) -> i64 {
+    if rt.hit_dirty { rt_hit_build(rt) }
+    if rt.hit_n == 0 { return 0 }
+    let cols = rt.hit_cols
+    let rows = rt.hit_rows
+    // Manually inlined `rt_hit_cell_x` (`>> 7`) and `rt_hit_cell_y` (`>> 5`) for query latency.
+    mut cx = if px < 0 { 0 } else { (px >> 7) + 1 }
+    if cx >= cols { cx = cols - 1 }
+    mut cy = if py < 0 { 0 } else { (py >> 5) + 1 }
+    if cy >= rows { cy = rows - 1 }
+    let offs = rt.hit_offs
+    let co = (cy * cols + cx) * 8
+    let start = load64(offs, co)
+    let end = load64(offs, co + 8)
+    if start >= end { return 0 }
+    let items = rt.hit_items
+    let rects = rt.hit_rects
+    let px10 = px * 10
+    let py10 = py * 10
+    mut k = start
+    while k < end {
+        let base = load64(items, k * 8)
+        if px10 >= load64(rects, base) && px10 < load64(rects, base + 16) {
+            if py10 >= load64(rects, base + 8) && py10 < load64(rects, base + 24) {
+                return load64(rects, base + 32)
+            }
+        }
+        k += 1
+    }
+    return 0
+}
+
+// =============================================================================
+// 8. Headless JSON Accessibility Tree & SVG / CPU-PPM Renderers
+// =============================================================================
+
+fn rune_fmt10(v10: i64) -> str {
+    let neg = v10 < 0
+    let a = if neg { -v10 } else { v10 }
+    let pfx = if neg { "-" } else { "" }
+    if (a % 10) == 0 { return f"{pfx}{a / 10}" }
+    return f"{pfx}{a / 10}.{a % 10}"
+}
+
+fn rune_alpha_str(a: i64) -> str {
+    let pct = (a * 100) / 255
+    if pct >= 100 { return "1" }
+    if pct <= 0 { return "0" }
+    if pct < 10 { return f"0.0{pct}" }
+    return f"0.{pct}"
+}
+
+/// Escape string for XML 1.0 text/attributes, stripping illegal control characters.
+fn rune_xml_esc(s: str) -> str {
+    let out = bytes_new(str_len(s) + 16)
+    mut i = 0
+    while i < str_len(s) {
+        let c = str_byte(s, i)
+        if c == '&' { bytes_push_str(out, "&amp;") }
+        else if c == '<' { bytes_push_str(out, "&lt;") }
+        else if c == '>' { bytes_push_str(out, "&gt;") }
+        else if c == '"' { bytes_push_str(out, "&quot;") }
+        else if c == '\'' { bytes_push_str(out, "&#39;") }
+        else if c >= 32 || c == '\n' || c == '\r' || c == '\t' { bytes_push(out, c) }
+        i += 1
+    }
+    return bytes_to_str(out)
+}
+
+/// RFC 8259 JSON string escaper covering quotes, backslashes, and all control bytes `< 0x20`.
+pub fn rune_json_esc(s: str) -> str {
+    let out = bytes_new(str_len(s) + 16)
+    mut i = 0
+    while i < str_len(s) {
+        let c = str_byte(s, i)
+        if c == '"' { bytes_push_str(out, "\\\"") }
+        else if c == '\\' { bytes_push_str(out, "\\\\") }
+        else if c == '\n' { bytes_push_str(out, "\\n") }
+        else if c == '\r' { bytes_push_str(out, "\\r") }
+        else if c == '\t' { bytes_push_str(out, "\\t") }
+        else if c < 32 {
+            bytes_push_str(out, "\\u00")
+            bytes_push(out, hex_digit_char(c >> 4))
+            bytes_push(out, hex_digit_char(c))
+        } else {
+            bytes_push(out, c)
+        }
+        i += 1
+    }
+    return bytes_to_str(out)
+}
+
+/// Dump the complete element + WAI-ARIA accessibility tree as RFC 8259 JSON (`--tree`).
+pub trusted fn rt_dump_tree_json(rt: RuneRuntime) -> str {
+    let out = bytes_new(4096)
+    let rb = rt.rect_buf
+    bytes_push_str(out, f"{{\"width\":{rt.width},\"height\":{rt.height},\"scale\":{rt.scale},\"active_springs\":{rt.active_springs},\"nodes\":[\n")
+    let n = vec_len(rt.nodes)
+    mut i = 0
+    while i < n {
+        let nd: El = vec_get(rt.nodes, i)
+        rt_node_rect10(rt, i, rb)
+        let px = load64(rb, 0)
+        let py = load64(rb, 8)
+        let pw = load64(rb, 16)
+        let ph = load64(rb, 24)
+        let chk = if nd.checked < 0 { "null" } else if nd.checked != 0 { "true" } else { "false" }
+        let foc = if nd.focusable { "true" } else { "false" }
+        let comma = if i + 1 < n { "," } else { "" }
+        let ek = rune_json_esc(nd.key)
+        let er = rune_json_esc(nd.role)
+        let elbl = rune_json_esc(if str_len(nd.label) > 0 { nd.label } else { nd.text_val })
+        bytes_push_str(out, f"  {{\"key\":\"{ek}\",\"role\":\"{er}\",\"label\":\"{elbl}\",\"checked\":{chk},\"focusable\":{foc},\"presented\":[{rune_fmt10(px)},{rune_fmt10(py)},{rune_fmt10(pw)},{rune_fmt10(ph)}]}}{comma}\n")
+        i += 1
+    }
+    bytes_push_str(out, "]}\n")
+    return bytes_to_str(out)
+}
+
+/// Render the current presented UI frame (with live spring coordinates & alpha) as a crisp SVG (`--snap`).
+pub trusted fn rt_render_svg(rt: RuneRuntime) -> str {
+    let out = bytes_new(16384)
+    let rb = rt.rect_buf
+    bytes_push_str(out, f"<svg xmlns=\"http://www.w3.org/2000/svg\" width=\"{rt.width}\" height=\"{rt.height}\" viewBox=\"0 0 {rt.width} {rt.height}\">\n")
+    bytes_push_str(out, """<defs>
+  <filter id="card-shadow" x="-8%" y="-8%" width="116%" height="124%">
+    <feDropShadow dx="0" dy="3" stdDeviation="6" flood-color="#000000" flood-opacity="0.16"/>
+  </filter>
+""")
+    let n = vec_len(rt.nodes)
+    mut ci = 0
+    while ci < n {
+        let cl_w = vec_get(rt.cw, ci)
+        let cl_h = vec_get(rt.ch, ci)
+        if cl_w > 0 && cl_h > 0 {
+            bytes_push_str(out, f"  <clipPath id=\"cp{ci}\"><rect x=\"{vec_get(rt.cx, ci)}\" y=\"{vec_get(rt.cy, ci)}\" width=\"{cl_w}\" height=\"{cl_h}\"/></clipPath>\n")
+        }
+        ci += 1
+    }
+    bytes_push_str(out, "</defs>\n")
+    mut i = 0
+    while i < n {
+        let cl_w = vec_get(rt.cw, i)
+        let cl_h = vec_get(rt.ch, i)
+        if cl_w >= 0 && (cl_w == 0 || cl_h == 0) { i += 1; continue }
+        let cp_attr = if cl_w > 0 { f" clip-path=\"url(#cp{i})\"" } else { "" }
+        let nd: El = vec_get(rt.nodes, i)
+        rt_node_rect10(rt, i, rb)
+        let x10 = load64(rb, 0)
+        let y10 = load64(rb, 8)
+        let raw_w10 = load64(rb, 16)
+        let raw_h10 = load64(rb, 24)
+        let w10 = if raw_w10 < 0 { 0 } else { raw_w10 }
+        let h10 = if raw_h10 < 0 { 0 } else { raw_h10 }
+        let rad = if nd.radius < 0 { 0 } else { nd.radius }
+        if nd.kind == EL_TEXT {
+            let ca = col_a(nd.color)
+            if nd.color == 0 || ca > 0 {
+                let tc = if nd.color != 0 { col_hex(nd.color) } else { "#e6e9f4" }
+                let fo = if nd.color != 0 && ca < 255 { f" fill-opacity=\"{rune_alpha_str(ca)}\"" } else { "" }
+                let wt = if nd.font_bold { "600" } else { "400" }
+                let base_y10 = y10 + (nd.font_size * 10) + 12
+                bytes_push_str(out, f"  <text x=\"{rune_fmt10(x10)}\" y=\"{rune_fmt10(base_y10)}\" font-family=\"system-ui, -apple-system, 'Segoe UI', sans-serif\" font-size=\"{nd.font_size}\" font-weight=\"{wt}\" fill=\"{tc}\"{fo}{cp_attr}>{rune_xml_esc(nd.text_val)}</text>\n")
+            }
+        } else {
+            let fa = col_a(nd.fill)
+            let sa = col_a(nd.stroke)
+            if fa > 0 || sa > 0 {
+                let fs = if fa > 0 { col_hex(nd.fill) } else { "none" }
+                let ss = if sa > 0 { col_hex(nd.stroke) } else { "none" }
+                let fop = if fa > 0 && fa < 255 { f" fill-opacity=\"{rune_alpha_str(fa)}\"" } else { "" }
+                let sop = if sa > 0 && sa < 255 { f" stroke-opacity=\"{rune_alpha_str(sa)}\"" } else { "" }
+                let sw = if sa > 0 { "1" } else { "0" }
+                let sh = if nd.shadow { " filter=\"url(#card-shadow)\"" } else { "" }
+                bytes_push_str(out, f"  <rect x=\"{rune_fmt10(x10)}\" y=\"{rune_fmt10(y10)}\" width=\"{rune_fmt10(w10)}\" height=\"{rune_fmt10(h10)}\" rx=\"{rad}\" fill=\"{fs}\"{fop} stroke=\"{ss}\" stroke-width=\"{sw}\"{sop}{sh}{cp_attr}/>\n")
+            }
+        }
+        i += 1
+    }
+    bytes_push_str(out, "</svg>\n")
+    return bytes_to_str(out)
+}
+
+fn ppm_fill_rrect(out: ptr, hdr_len: i64, bw: i64, bh: i64, rx: i64, ry: i64, rect_w: i64, rh: i64, rad: i64, col: i64, cl_x0: i64, cl_y0: i64, cl_x1: i64, cl_y1: i64) -> i64 {
+    let ca = col_a(col)
+    if ca == 0 || rect_w <= 0 || rh <= 0 { return 0 }
+    mut x0 = if rx < cl_x0 { cl_x0 } else { rx }
+    mut y0 = if ry < cl_y0 { cl_y0 } else { ry }
+    mut x1 = if rx + rect_w > cl_x1 { cl_x1 } else { rx + rect_w }
+    mut y1 = if ry + rh > cl_y1 { cl_y1 } else { ry + rh }
+    if x0 < 0 { x0 = 0 }
+    if y0 < 0 { y0 = 0 }
+    if x1 > bw { x1 = bw }
+    if y1 > bh { y1 = bh }
+    if x0 >= x1 || y0 >= y1 { return 0 }
+    let max_r = if rect_w < rh { rect_w / 2 } else { rh / 2 }
+    let r = if rad > max_r { max_r } else if rad < 0 { 0 } else { rad }
+    let r2_4 = (2 * r) * (2 * r)
+    let cr = col_r(col)
+    let cg = col_g(col)
+    let cb = col_b(col)
+    let inv_a = 255 - ca
+    mut y = y0
+    while y < y1 {
+        mut x = x0
+        while x < x1 {
+            mut inside = true
+            if r > 0 {
+                // Pixel-center distance in 2x coordinates: center of pixel `lx` is `2*lx + 1`
+                let cx2 = 2 * (x - rx) + 1
+                let cy2 = 2 * (y - ry) + 1
+                mut dx2 = 0
+                mut dy2 = 0
+                if cx2 < 2 * r { dx2 = 2 * r - cx2 }
+                else if cx2 > 2 * (rect_w - r) { dx2 = cx2 - 2 * (rect_w - r) }
+                if cy2 < 2 * r { dy2 = 2 * r - cy2 }
+                else if cy2 > 2 * (rh - r) { dy2 = cy2 - 2 * (rh - r) }
+                if dx2 > 0 && dy2 > 0 && (dx2 * dx2 + dy2 * dy2) > r2_4 { inside = false }
+            }
+            if inside {
+                let off = hdr_len + (y * bw + x) * 3
+                if ca == 255 {
+                    bytes_set(out, off, cr)
+                    bytes_set(out, off + 1, cg)
+                    bytes_set(out, off + 2, cb)
+                } else {
+                    let dr = bytes_get(out, off)
+                    let dg = bytes_get(out, off + 1)
+                    let db = bytes_get(out, off + 2)
+                    bytes_set(out, off, (cr * ca + dr * inv_a) / 255)
+                    bytes_set(out, off + 1, (cg * ca + dg * inv_a) / 255)
+                    bytes_set(out, off + 2, (cb * ca + db * inv_a) / 255)
+                }
+            }
+            x += 1
+        }
+        y += 1
+    }
+    return 0
+}
+
+/// Zero-dependency pure-Rama CPU software rasterizer (`rune-cpu-boot` model).
+/// Renders filled rounded rectangles (with pixel-center corner tests and straight-alpha blending)
+/// directly into a raw binary `P6` PPM `Vec<u8>` buffer.
+pub trusted fn rt_render_ppm(rt: RuneRuntime) -> ptr {
+    let bw = rt.width
+    let bh = rt.height
+    if bw <= 0 || bh <= 0 || bw > 8192 || bh > 8192 {
+        return bytes_new(0)
+    }
+    let px_bytes = bw * bh * 3
+    let hdr = f"P6\n{bw} {bh}\n255\n"
+    let hlen = str_len(hdr)
+    let tot_bytes = hlen + px_bytes
+    let out = bytes_new(tot_bytes + 16)
+    bytes_push_str(out, hdr)
+    mut z = 0
+    while z < px_bytes { bytes_push(out, 0); z += 1 }
+
+    let rb = rt.rect_buf
+    let n = vec_len(rt.nodes)
+    mut i = 0
+    while i < n {
+        let nd: El = vec_get(rt.nodes, i)
+        if nd.kind != EL_TEXT && col_a(nd.fill) > 0 {
+            let cl_w = vec_get(rt.cw, i)
+            let cl_h = vec_get(rt.ch, i)
+            if cl_w >= 0 && (cl_w == 0 || cl_h == 0) { i += 1; continue }
+            let cl_x0 = if cl_w > 0 { vec_get(rt.cx, i) } else { 0 }
+            let cl_y0 = if cl_w > 0 { vec_get(rt.cy, i) } else { 0 }
+            let cl_x1 = if cl_w > 0 { cl_x0 + cl_w } else { bw }
+            let cl_y1 = if cl_w > 0 { cl_y0 + cl_h } else { bh }
+            rt_node_rect10(rt, i, rb)
+            let rx = load64(rb, 0) / 10
+            let ry = load64(rb, 8) / 10
+            let rect_w = load64(rb, 16) / 10
+            let rh = load64(rb, 24) / 10
+            ppm_fill_rrect(out, hlen, bw, bh, rx, ry, rect_w, rh, nd.radius, nd.fill, cl_x0, cl_y0, cl_x1, cl_y1)
+        }
+        i += 1
+    }
+    return out
+}
+
+// =============================================================================
+// 9. Live Loopback HTTP Host (`--serve`, Zero-Libc Linux Sockets)
+// =============================================================================
+
+/// Parse a strictly decimal TCP port in `1..65535`; returns `-1` on invalid input.
+pub fn rune_parse_port(s: str) -> i64 {
+    let n = str_len(s)
+    if n == 0 || n > 5 { return -1 }
+    mut v = 0
+    mut i = 0
+    while i < n {
+        let d = str_byte(s, i) - '0'
+        if d < 0 || d > 9 { return -1 }
+        v = v * 10 + d
+        i += 1
+    }
+    if v < 1 || v > 65535 { return -1 }
+    return v
+}
+
+/// Extract a bounded signed integer query parameter `kname=<int>` from `qs`.
+pub fn rune_query_int(qs: str, kname: str, def_v: i64) -> i64 {
+    let qn = str_len(qs)
+    let kn = str_len(kname)
+    mut pos = 0
+    while pos < qn {
+        mut amp = str_find_byte(qs, pos, '&')
+        if amp < 0 { amp = qn }
+        let part = str_slice(qs, pos, amp - pos)
+        if str_len(part) > kn + 1 && str_starts_with(part, kname) && str_byte(part, kn) == '=' {
+            let val_s = str_slice(part, kn + 1, str_len(part) - kn - 1)
+            let vn = str_len(val_s)
+            if vn == 0 || vn > 7 { return def_v }
+            mut neg = false
+            mut j = 0
+            if str_byte(val_s, 0) == '-' { neg = true; j = 1 }
+            if j >= vn { return def_v }
+            mut acc = 0
+            while j < vn {
+                let d = str_byte(val_s, j) - '0'
+                if d < 0 || d > 9 { return def_v }
+                acc = acc * 10 + d
+                j += 1
+            }
+            return if neg { -acc } else { acc }
+        }
+        pos = amp + 1
+    }
+    return def_v
+}
+
+/// Write a full string to socket `fd` with `MSG_NOSIGNAL` (prevents `SIGPIPE` on client disconnect).
+pub trusted fn rune_http_write_all(fd: i64, s: str) -> i64 {
+    let n = str_len(s)
+    mut done = 0
+    while done < n {
+        let w = syscall6(44, fd, s + done, n - done, 16384, 0, 0)
+        if w == -4 { continue }
+        if w <= 0 { break }
+        done += w
+    }
+    return done
+}
+
+/// Send an HTTP/1.1 response with `Cache-Control: no-store` and optional extra headers.
+pub fn rune_http_send(cfd: i64, status: str, ctype: str, extra_hdr: str, body: str, send_body: bool) -> i64 {
+    let hdr = f"HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {str_len(body)}\r\nCache-Control: no-store\r\n{extra_hdr}Connection: close\r\n\r\n"
+    rune_http_write_all(cfd, hdr)
+    if send_body { rune_http_write_all(cfd, body) }
+    return 0
+}
+
+/// Bind and listen on loopback `127.0.0.1:<port>` with `SO_REUSEADDR`. Returns socket fd or `-1`.
+pub trusted fn rune_http_listen(port: i64) -> i64 {
+    if port < 1 || port > 65535 { return -1 }
+    let sfd = syscall3(41, 2, 1, 0)
+    if sfd < 0 { return -1 }
+    let one = alloc(8)
+    store32(one, 0, 1)
+    syscall5(54, sfd, 1, 2, one, 4)
+
+    let addr = alloc(16)
+    store64(addr, 0, 0)
+    store64(addr, 8, 0)
+    store8(addr, 0, 2)
+    store8(addr, 1, 0)
+    store8(addr, 2, (port >> 8) & 255)
+    store8(addr, 3, port & 255)
+    store8(addr, 4, 127)
+    store8(addr, 5, 0)
+    store8(addr, 6, 0)
+    store8(addr, 7, 1)
+
+    if syscall3(49, sfd, addr, 16) != 0 { syscall1(3, sfd); return -1 }
+    if syscall2(50, sfd, 32) != 0 { syscall1(3, sfd); return -1 }
+    return sfd
+}
+
+/// Build the minimal HTML shell that streams clicks to `POST /click` and drives `POST /frame`
+/// only while `X-Rune-Active > 0` (idle windows draw nothing).
+pub fn rune_live_page_html(title: str, w: i64, h: i64, bg_hex: str, init_svg: str, commits: i64, frames: i64, active: i64) -> str {
+    let css = r""":root{--bg:#111319;--fg:#eceff6;--mut:#8b909a;--bd:#2e313a;--card:#1a1c22}
+*{box-sizing:border-box}
+body{margin:0;min-height:100vh;display:flex;flex-direction:column;align-items:center;justify-content:center;gap:14px;padding:18px;font-family:system-ui,-apple-system,'Segoe UI',sans-serif;transition:background .22s ease,color .22s ease}
+.frame{border-radius:14px;overflow:hidden;box-shadow:0 18px 48px rgba(0,0,0,.38);border:1px solid rgba(128,136,152,.28);line-height:0;user-select:none;cursor:pointer}
+.frame svg{display:block;max-width:100%;height:auto}
+.bar{display:flex;align-items:center;gap:14px;flex-wrap:wrap;font-size:12px;opacity:.88}
+.pill{display:inline-flex;align-items:center;gap:6px;padding:4px 10px;border-radius:999px;border:1px solid rgba(128,136,152,.32);font-weight:600;font-variant-numeric:tabular-nums}
+.dot{width:8px;height:8px;border-radius:50%;background:#38bd80}
+.dot.anim{background:#5e92f4;box-shadow:0 0 8px #5e92f4}
+.btn{background:transparent;color:inherit;border:1px solid rgba(128,136,152,.38);border-radius:8px;padding:4px 11px;font-size:12px;cursor:pointer;font-weight:500}
+.btn:hover{border-color:#5e92f4}
+#tree-wrap{width:100%;max-width:880px;display:none}
+#tree-pre{margin:0;max-height:240px;overflow:auto;padding:12px 14px;border-radius:10px;border:1px solid rgba(128,136,152,.3);font:11.5px/1.45 ui-monospace,SFMono-Regular,Menlo,monospace;background:rgba(128,136,152,.08)}"""
+    let js = r"""(() => {
+  const stage = document.getElementById('stage');
+  const dot = document.getElementById('dot');
+  const stateEl = document.getElementById('state');
+  const statsEl = document.getElementById('stats');
+  const treeBtn = document.getElementById('tree-btn');
+  const treeWrap = document.getElementById('tree-wrap');
+  const treePre = document.getElementById('tree-pre');
+  const W = Number(document.body.dataset.w) || 880;
+  const H = Number(document.body.dataset.h) || 608;
+  let active = Number(document.body.dataset.active) || 0, rafId = 0, lastT = 0, busy = false, treeOpen = false;
+
+  function applyTheme(bg) {
+    if (!bg || bg[0] !== '#') return;
+    document.body.style.background = bg;
+    const r = parseInt(bg.slice(1, 3), 16) || 0;
+    const g = parseInt(bg.slice(3, 5), 16) || 0;
+    const b = parseInt(bg.slice(5, 7), 16) || 0;
+    const lum = 0.2126 * r + 0.7152 * g + 0.0722 * b;
+    document.body.style.color = lum > 140 ? '#18181c' : '#eceff6';
+  }
+
+  function updateHud(res) {
+    active = Number(res.headers.get('X-Rune-Active') || '0');
+    const c = res.headers.get('X-Rune-Commits') || '0';
+    const f = res.headers.get('X-Rune-Frames') || '0';
+    const bg = res.headers.get('X-Rune-Bg');
+    if (bg) applyTheme(bg);
+    statsEl.textContent = 'Commits: ' + c + ' · Frames: ' + f;
+    if (active > 0) {
+      dot.className = 'dot anim';
+      stateEl.textContent = 'ANIMATING · ' + active + ' spring' + (active === 1 ? '' : 's');
+      if (!rafId) { lastT = performance.now(); rafId = requestAnimationFrame(step); }
+    } else {
+      dot.className = 'dot';
+      stateEl.textContent = 'IDLE · 0 draws/s';
+      rafId = 0;
+    }
+  }
+
+  async function refreshTree() {
+    if (!treeOpen) return;
+    const r = await fetch('/tree');
+    if (r.ok) treePre.textContent = await r.text();
+  }
+
+  async function step(now) {
+    rafId = 0;
+    if (active <= 0) return;
+    if (busy) { rafId = requestAnimationFrame(step); return; }
+    busy = true;
+    const dt = Math.max(8, Math.min(33, Math.round(now - lastT) || 16));
+    lastT = now;
+    try {
+      const r = await fetch('/frame?dt=' + dt, { method: 'POST' });
+      if (r.ok) {
+        stage.innerHTML = await r.text();
+        updateHud(r);
+        if (active === 0) refreshTree();
+      }
+    } finally { busy = false; }
+  }
+
+  stage.addEventListener('click', async (ev) => {
+    const svg = stage.querySelector('svg');
+    if (!svg) return;
+    const rect = svg.getBoundingClientRect();
+    const x = Math.round(((ev.clientX - rect.left) / rect.width) * W);
+    const y = Math.round(((ev.clientY - rect.top) / rect.height) * H);
+    const r = await fetch('/click?x=' + x + '&y=' + y, { method: 'POST' });
+    if (r.ok) {
+      stage.innerHTML = await r.text();
+      updateHud(r);
+      refreshTree();
+    }
+  });
+
+  treeBtn.addEventListener('click', async () => {
+    treeOpen = !treeOpen;
+    treeWrap.style.display = treeOpen ? 'block' : 'none';
+    treeBtn.textContent = treeOpen ? 'Hide A11y Tree' : 'Inspect A11y Tree';
+    if (treeOpen) await refreshTree();
+  });
+
+  applyTheme(document.body.dataset.bg);
+  if (active > 0 && !rafId) { lastT = performance.now(); rafId = requestAnimationFrame(step); }
+})();"""
+    mut safe_bg = "#111319"
+    if len(bg_hex) == 7 && bg_hex[0] == '#' {
+        mut ok_hex = true
+        for hi in 1..7 {
+            if !is_hex_digit(bg_hex[hi]) { ok_hex = false; break }
+        }
+        if ok_hex { safe_bg = bg_hex }
+    }
+    let init_lbl = if active == 1 { "ANIMATING · 1 spring" }
+    else if active > 1 { f"ANIMATING · {active} springs" }
+    else { "IDLE · 0 draws/s" }
+    let dot_cls = if active > 0 { "dot anim" } else { "dot" }
+    let body_style = f"background:{safe_bg};color:#eceff6"
+    let w_s = f"{w}"
+    let h_s = f"{h}"
+    let act_s = f"{active}"
+    let stats_lbl = f"Commits: {commits} · Frames: {frames}"
+    return html! {
+        <!doctype html>
+        <html>
+        <head>
+            <meta charset="utf-8">
+            <title>{title}</title>
+            <link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 28 28'%3E%3Crect width='28' height='28' rx='7' fill='%235e92f4'/%3E%3Ctext x='9' y='20' font-family='sans-serif' font-size='16' font-weight='700' fill='%23fff'%3ER%3C/text%3E%3C/svg%3E">
+            <style>{!css}</style>
+        </head>
+        <body style={body_style} data-bg={safe_bg} data-w={w_s} data-h={h_s} data-active={act_s}>
+            <div class="frame" id="stage">{!init_svg}</div>
+            <div class="bar">
+                <span class="pill"><span class={dot_cls} id="dot"></span><span id="state">{init_lbl}</span></span>
+                <span class="pill" id="stats">{stats_lbl}</span>
+                <button class="btn" id="tree-btn" type="button">Inspect A11y Tree</button>
+            </div>
+            <div id="tree-wrap"><pre id="tree-pre"></pre></div>
+            <script>{!js}</script>
+        </body>
+        </html>
+    }
+}
+
+// =============================================================================
+// 10. Binary GPU Paint Stream (`rune-paint` ABI -> Vulkan 1.4 Uber-Quad Host)
+// =============================================================================
+
+/// Pack a Rune color into little-endian `R | (G << 8) | (B << 16) | (A << 24)` `u32`.
+pub fn col_pack_u32(c: i64) -> i64 {
+    return (col_r(c) & 255) | ((col_g(c) & 255) << 8) | ((col_b(c) & 255) << 16) | ((col_a(c) & 255) << 24)
+}
+
+fn rt_push_paint_rec(recs: ptr, x10: i64, y10: i64, w10: i64, h10: i64, kind: i64, rad10: i64, fill_u: i64, stroke_u: i64, sw10: i64, sh: i64, fs: i64, fb: i64, toff: i64, tlen: i64) -> i64 {
+    bytes_push_u32(recs, x10); bytes_push_u32(recs, y10); bytes_push_u32(recs, w10); bytes_push_u32(recs, h10)
+    bytes_push_u32(recs, kind); bytes_push_u32(recs, rad10); bytes_push_u32(recs, fill_u); bytes_push_u32(recs, stroke_u)
+    bytes_push_u32(recs, sw10); bytes_push_u32(recs, sh); bytes_push_u32(recs, fs); bytes_push_u32(recs, fb)
+    bytes_push_u32(recs, toff); bytes_push_u32(recs, tlen); bytes_push_u32(recs, 0); bytes_push_u32(recs, 0)
+    return 1
+}
+
+/// Emit one complete binary `RNPT` GPU display list (40-byte header + N x 64-byte records + UTF-8 table).
+pub trusted fn rt_emit_paint_frame(rt: RuneRuntime, bg_col: i64) -> ptr {
+    let recs = bytes_new(4096)
+    let strs = bytes_new(1024)
+    let rb = rt.rect_buf
+    let n = vec_len(rt.nodes)
+    mut emitted = 0
+    mut cur_cx = 0
+    mut cur_cy = 0
+    mut cur_cw = -1
+    mut cur_ch = -1
+    mut i = 0
+    while i < n {
+        let cl_w = vec_get(rt.cw, i)
+        let cl_h = vec_get(rt.ch, i)
+        if cl_w >= 0 && (cl_w == 0 || cl_h == 0) { i += 1; continue }
+        let cl_x = vec_get(rt.cx, i)
+        let cl_y = vec_get(rt.cy, i)
+        let nd: El = vec_get(rt.nodes, i)
+        rt_node_rect10(rt, i, rb)
+        let x10 = load64(rb, 0); let y10 = load64(rb, 8)
+        let w10 = clamp_nonneg(load64(rb, 16)); let h10 = clamp_nonneg(load64(rb, 24))
+        mut will_emit = false
+        if nd.kind == EL_TEXT {
+            will_emit = (nd.color == 0 || col_a(nd.color) > 0) && str_len(nd.text_val) > 0
+        } else {
+            will_emit = (col_a(nd.fill) > 0 || col_a(nd.stroke) > 0) && w10 > 0 && h10 > 0
+        }
+        if will_emit {
+            if cl_x != cur_cx || cl_y != cur_cy || cl_w != cur_cw || cl_h != cur_ch {
+                let pcx = if cl_w > 0 { cl_x * 10 } else { 0 }
+                let pcy = if cl_w > 0 { cl_y * 10 } else { 0 }
+                let pcw = if cl_w > 0 { cl_w * 10 } else { 0 }
+                let pch = if cl_w > 0 { cl_h * 10 } else { 0 }
+                emitted += rt_push_paint_rec(recs, pcx, pcy, pcw, pch, 2, 0, 0, 0, 0, 0, 0, 0, 0, 0)
+                cur_cx = cl_x; cur_cy = cl_y; cur_cw = cl_w; cur_ch = cl_h
+            }
+            if nd.kind == EL_TEXT {
+                let tc = if nd.color != 0 { nd.color } else { rgb(230, 233, 244) }
+                let toff = bytes_len(strs)
+                bytes_push_str(strs, nd.text_val)
+                emitted += rt_push_paint_rec(recs, x10, y10, w10, h10, 1, 0, col_pack_u32(tc), 0, 0, 0, nd.font_size, if nd.font_bold { 1 } else { 0 }, toff, str_len(nd.text_val))
+            } else {
+                let fa = col_a(nd.fill); let sa = col_a(nd.stroke)
+                let rad10 = clamp_nonneg(nd.radius) * 10
+                emitted += rt_push_paint_rec(recs, x10, y10, w10, h10, 0, rad10, if fa > 0 { col_pack_u32(nd.fill) } else { 0 }, if sa > 0 { col_pack_u32(nd.stroke) } else { 0 }, if sa > 0 { 10 } else { 0 }, if nd.shadow { 1 } else { 0 }, 0, 0, 0, 0)
+            }
+        }
+        i += 1
+    }
+    let out = bytes_new(40 + bytes_len(recs) + bytes_len(strs) + 16)
+    bytes_push_u32(out, 1414549074)
+    bytes_push_u32(out, rt.width); bytes_push_u32(out, rt.height); bytes_push_u32(out, rt.scale)
+    bytes_push_u32(out, rt.active_springs); bytes_push_u32(out, rt.commit_count); bytes_push_u32(out, rt.frame_count)
+    bytes_push_u32(out, emitted); bytes_push_u32(out, col_pack_u32(bg_col)); bytes_push_u32(out, bytes_len(strs))
+    bytes_push_bytes(out, recs)
+    bytes_push_bytes(out, strs)
+    return out
+}
+
+/// Write a raw `Vec<u8>` buffer completely to `stdout` (`fd = 1`), retrying on `EINTR`.
+pub trusted fn rune_write_bytes_stdout(buf: ptr) -> i64 {
+    let p = bytes_ptr(buf)
+    let n = bytes_len(buf)
+    mut done = 0
+    while done < n {
+        let w = syscall3(1, 1, p + done, n - done)
+        if w == -4 { continue }
+        if w <= 0 { return -1 }
+        done += w
+    }
+    return done
+}
+
+/// Write a `Vec<u8>` buffer to `path`, returning `false` and printing a diagnostic on short/failed write.
+pub fn rune_write_checked(tag: str, path: str, buf: ptr) -> bool {
+    let want = bytes_len(buf)
+    let written = write_file(path, buf)
+    if written != want {
+        eprintln(f"[{tag}] error: failed to write {path} ({written}/{want} bytes)")
+        return false
+    }
+    return true
+}
+
+/// Read one LF-terminated command line from `stdin` (`fd = 0`), retrying on `EINTR` and draining overlong lines.
+pub trusted fn rune_read_stdin_line() -> str {
+    let out = bytes_new(64)
+    let ch = bytes_new(4)
+    bytes_push(ch, 0)
+    let chp = bytes_ptr(ch)
+    loop {
+        let r = syscall3(0, 0, chp, 1)
+        if r == -4 { continue }
+        if r <= 0 {
+            if bytes_len(out) == 0 { return "" }
+            break
+        }
+        let b = bytes_get(ch, 0)
+        if b == '\n' { break }
+        if b != '\r' && bytes_len(out) < 512 { bytes_push(out, b) }
+    }
+    return bytes_to_str(out)
+}

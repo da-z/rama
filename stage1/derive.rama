@@ -1,0 +1,151 @@
+//! Writes the body of `impl Data for Hut`, which has none in the source.
+//!
+//! `proto Data` of `std/data` describes how a type becomes data, such as JSON, and back. For a struct or an enum, its
+//! fields say everything that is needed: each is written and read under its own name, and one with a default value may
+//! be missing. The body is generated as text before names are resolved, and its names mean what they mean in the file that
+//! declares the type, so `impl Data for m.Hut` works too.
+
+use stage1/lex
+use stage1/parse
+use stage1/modules
+use stage1/sema
+
+/// Completes every `impl` without a body.
+pub fn s1_derive(a: S1Ast, items: Vec<i64>) {
+    for nd in items { if nd_kind(a, nd) == ND1_IMPL && nd_op(a, nd) == IMPL1_NO_BODY { derive_impl(a, nd) } }
+}
+
+fn derive_impl(a: S1Ast, nd: i64) {
+    nd_set_op(a, nd, 0)
+    let (proto_name, type_name) = (s1_sym_str(a.pool, nd_sym(a, nd)), s1_sym_str(a.pool, nd_sym2(a, nd)))
+    let from = derive_module(a, nd)
+    let (_proto, home) = derive_find(a, from, proto_name)
+    if home < 0 || !s1_module(a, home).path.ends_with("std/data.rama") {
+        s1_err(a, nd_line(a, nd), "missing_body", f"`impl {proto_name} for {type_name}` needs its functions in `{{ .. }}`: only those of `Data` in `std/data` follow from the fields")
+        return
+    }
+    let (decl, decl_home) = derive_find(a, from, type_name)
+    if decl == 0 || nd_kind(a, decl) == ND1_PROTO {
+        s1_err(a, nd_line(a, nd), "missing_body", f"`impl {proto_name} for {type_name}` needs its functions in `{{ .. }}`: `{type_name}` is neither a struct nor an enum")
+        return
+    }
+    let own_name = s1_sym_str(a.pool, nd_sym(a, decl))
+    let text = if nd_kind(a, decl) == ND1_STRUCT { derive_struct(a, decl, own_name) } else { derive_enum(a, decl, own_name) }
+    let first = vec_len(a.nodes)
+    let out: Vec<i64> = []
+    s1_parse_items(a, s1_lex(text, text.len(), a.pool), out)
+    let line = nd_line(a, nd)
+    derive_defaults(a, decl, first)
+    for i in first..vec_len(a.nodes) { derive_set_line(a, i, line) }
+    a.mods.prefixed = 1
+    a.mods.generated.push(S1Generated { from: first, to: vec_len(a.nodes), ext: home, has_prefix: true })
+    nd_set_kids(a, nd, derive_kids(a, out[0]))
+    a.mods.derived.push(nd)
+    a.mods.derived.push(decl_home)
+}
+
+fn derive_kids(a: S1Ast, nd: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for i in 0..nd_klen(a, nd) { out.push(nd_kid(a, nd, i)) }
+    return out
+}
+
+trusted fn derive_set_line(a: S1Ast, nd: i64, line: i64) { store64(nd_ptr(a, nd), 24, line) }
+
+// The module that has the item
+fn derive_module(a: S1Ast, item: i64) -> i64 {
+    for m in 0..a.mods.list.len() {
+        for nd in s1_module(a, m).items { if nd == item { return m } }
+    }
+    return a.mods.main
+}
+
+// The type `name`, which can have a prefix, as module `from` sees it, and the module that defines it, or `(0, -1)`
+fn derive_find(a: S1Ast, from: i64, name: str) -> (i64, i64) {
+    let dot = name.find(".")
+    if dot < 0 { return derive_search(a, from, s1_intern(a.pool, name), []) }
+    let prefix = s1_intern(a.pool, name[..dot])
+    for u in s1_module(a, from).uses { if u.prefix == prefix { return derive_search(a, u.target, s1_intern(a.pool, name[dot + 1..]), []) } }
+    return (0, -1)
+}
+
+fn derive_search(a: S1Ast, m: i64, sm: i64, seen: Vec<i64>) -> (i64, i64) {
+    for x in seen { if x == m { return (0, -1) } }
+    seen.push(m)
+    for nd in s1_module(a, m).items {
+        let k = nd_kind(a, nd)
+        if nd_sym(a, nd) == sm && (k == ND1_STRUCT || k == ND1_ENUM || k == ND1_PROTO) { return (nd, m) }
+    }
+    for u in s1_module(a, m).uses {
+        if u.prefix != 0 { continue }
+        let (nd, at) = derive_search(a, u.target, sm, seen)
+        if nd != 0 { return (nd, at) }
+    }
+    return (0, -1)
+}
+
+fn derive_struct(a: S1Ast, decl: i64, name: str) -> str {
+    let (names, values, fields) = (Vec<u8>.with_cap(128), Vec<u8>.with_cap(128), Vec<u8>.with_cap(256))
+    for i in 0..nd_klen(a, decl) {
+        let f = nd_kid(a, decl, i)
+        let (field, ty) = (s1_sym_str(a.pool, nd_sym(a, f)), s1_sym_str(a.pool, nd_sym2(a, f)))
+        let sep = if i > 0 { ", " } else { "" }
+        names.append(f"{sep}\"{field}\"")
+        values.append(f"{sep}self.{field}.to_data()")
+        fields.append(if nd_a(a, f) == 0 { f"{sep}{field}: __ext.read_field<{ty}>(v, \"{field}\")?" }
+        else { f"{sep}{field}: __ext.read_field_or<{ty}>(v, \"{field}\", __default)?" })
+    }
+    let value = if fields.len() == 0 { name } else { f"{name} {{ {fields.to_str()} }}" }
+    let head = f"impl __ext.Data for {name} {{ fn to_data(self) -> __ext.Value = __ext.Record([{names.to_str()}], [{values.to_str()}])"
+    return f"{head}; fn from_data(v: __ext.Value) -> {name} | __ext.DataError {{ __ext.check_record(v)?; return {value} }} }}"
+}
+
+// `Closed` is written as `"Closed"`, `Circle(r)` as `{"Circle": r}`, and `Box(w, h)` as `{"Box": [w, h]}`.
+fn derive_enum(a: S1Ast, decl: i64, name: str) -> str {
+    let (arms, reads, wanted) = (Vec<u8>.with_cap(256), Vec<u8>.with_cap(256), Vec<u8>.with_cap(64))
+    for i in 0..nd_klen(a, decl) {
+        let v = nd_kid(a, decl, i)
+        let (variant, n) = (s1_sym_str(a.pool, nd_sym(a, v)), nd_klen(a, v))
+        let (vars, values, args) = (Vec<u8>.with_cap(32), Vec<u8>.with_cap(64), Vec<u8>.with_cap(64))
+        for j in 0..n {
+            let (sep, ty) = (if j > 0 { ", " } else { "" }, s1_sym_str(a.pool, nd_sym2(a, nd_kid(a, v, j))))
+            let item = if n == 1 { "__ext.variant_value(v)" } else { f"__ext.variant_value(v).at({j})" }
+            vars.append(f"{sep}a{j}")
+            values.append(f"{sep}a{j}.to_data()")
+            args.append(f"{sep}__ext.read_as<{ty}>({item})?")
+        }
+        let list = if n == 1 { values.to_str() } else { f"__ext.List([{values.to_str()}])" }
+        let (pat, out) = if n == 0 { (variant, f"__ext.Text(\"{variant}\")") }
+        else { (f"{variant}({vars.to_str()})", f"__ext.Record([\"{variant}\"], [{list}])") }
+        arms.append(f"{pat} => {out},\n")
+        let value = if n == 0 { variant } else { f"{variant}({args.to_str()})" }
+        reads.append(f"if name == \"{variant}\" {{ __ext.check_variant(v, name, {n})?; return {value} }}\n")
+        wanted.append(if i == 0 { "" } else if i + 1 == nd_klen(a, decl) { " or " } else { ", " }).append(f"`{variant}`")
+    }
+    let head = f"impl __ext.Data for {name} {{ fn to_data(self) -> __ext.Value {{ return match self {{ {arms.to_str()} }} }}"
+    let body = f"let name = __ext.variant_name(v)\n{reads.to_str()}return __ext.wrong(\"{wanted.to_str()}\", v)"
+    return f"{head}\nfn from_data(v: __ext.Value) -> {name} | __ext.DataError {{ {body} }} }}"
+}
+
+// Puts the default values of the fields where the generated text says `__default`.
+fn derive_defaults(a: S1Ast, decl: i64, first: i64) {
+    let (mark, holes) = (s1_intern(a.pool, "__default"), [0])
+    for i in first..vec_len(a.nodes) { if nd_kind(a, i) == ND1_IDENT && nd_sym(a, i) == mark { holes.push(i) } }
+    mut n = 0
+    for i in 0..nd_klen(a, decl) {
+        let value = nd_a(a, nd_kid(a, decl, i))
+        if value == 0 || nd_kind(a, decl) != ND1_STRUCT || n + 1 >= holes.len() { continue }
+        n += 1
+        let (hole, copy) = (holes[n], s1_clone_ast_subst(a, value, [], []))
+        nd_set_kind(a, hole, nd_kind(a, copy))
+        nd_set_op(a, hole, nd_op(a, copy))
+        nd_set_flags(a, hole, nd_flags(a, copy))
+        nd_set_sym(a, hole, nd_sym(a, copy))
+        nd_set_sym2(a, hole, nd_sym2(a, copy))
+        nd_set_ival(a, hole, nd_ival(a, copy))
+        nd_set_a(a, hole, nd_a(a, copy))
+        nd_set_b(a, hole, nd_b(a, copy))
+        nd_set_c(a, hole, nd_c(a, copy))
+        nd_set_kids(a, hole, derive_kids(a, copy))
+    }
+}

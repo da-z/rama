@@ -1,0 +1,240 @@
+//! # Rama Interactive Reactive Notebook (`apps/notebook/notebook.rama`)
+//!
+//! Zero-libc, pure-Rama Jupyter-like web notebook built on `apps/web/`,
+//! `apps/web/ui_shell.rama` (OpenCode `oc-2` design system), `std/linalg.rama`,
+//! and `std/df.rama`:
+//! - Dual dark/light OpenCode `oc-2` workspace shell with resizable left rail
+//! - Interactive code cells with `POST /api/eval` live Rama execution (`Cmd/Ctrl+Enter` or `Shift+Enter`)
+//! - Built-in `DataFrame` theme-adaptive inline SVG bar charts & native `f64` linear algebra
+//!
+//! Run:
+//!   ./stage1/rama run apps/notebook/notebook.rama -- --port 8088
+//!   ./stage1/rama run apps/notebook/notebook.rama -- --self-test
+
+use apps/web/web as web
+use std/sys
+use apps/web/ui_shell
+use apps/web/chart
+use std/linalg
+use std/df
+use ext/html@0.1.0
+use ext/json@0.1.0 as json
+
+pub fn nb_render_home() -> str {
+    let logo = ui_oc_wordmark()
+    let df = DataFrame.new()
+    let ms = Vec<f64>.with_cap(5)
+    ms.push(0.24); ms.push(4.38); ms.push(8.44); ms.push(8.84); ms.push(9.22)
+    df.add_col("ms", ms)
+    let chart = chart_bar_svg(df.col("ms"), "Rama GPU vs CPU Benchmark (ms, lower is better)", 560, 172)
+    let init_code = "let v = [1, 2, 3, 4, 5]\nprintln(v.map(_ * 10).fold(0, |a, b| a + b))"
+    let body = html! {
+        <div id="app-shell" class="app-shell">
+            <aside class="rail" aria-label="Notebook navigation">
+                <div id="rail-resize" class="resize-handle" role="separator" aria-orientation="vertical" aria-label="Resize sidebar"></div>
+                <div class="rail-top"><a class="brand" href="/">{!logo}<span class="brand-sub">Notebook</span></a></div>
+                <div class="rail-sec-lbl">Cells</div>
+                <nav class="rail-nav">
+                    <a class="rail-link active" href="#cell-1"><span class="rail-link-l">{!ui_ico_chart()}<span>Benchmark Plot</span></span><span class="rail-count">01</span></a>
+                    <a class="rail-link" href="#cell-2"><span class="rail-link-l">{!ui_ico_code()}<span>Live Evaluator</span></span><span class="rail-count">02</span></a>
+                </nav>
+                <div class="rail-sec-lbl">Presets</div>
+                <div class="rail-nav">
+                    <button type="button" class="rail-link" data-preset="fold"><span class="rail-link-l">{!ui_ico_play()}<span>Pipeline fold</span></span></button>
+                    <button type="button" class="rail-link" data-preset="fib"><span class="rail-link-l">{!ui_ico_play()}<span>Fibonacci loop</span></span></button>
+                    <button type="button" class="rail-link" data-preset="strings"><span class="rail-link-l">{!ui_ico_play()}<span>String repeat</span></span></button>
+                </div>
+                <div class="rail-hw">
+                    <div class="hw-head"><span class="hw-name">Rama Kernel</span><span class="hw-tag">stage1</span></div>
+                    <div class="meter"><div class="meter-row"><span>Runtime</span><span>zero-libc</span></div><div class="meter-track"><div class="meter-fill ok" style="width:100%"></div></div></div>
+                    <div class="meter"><div class="meter-row"><span>Numerics</span><span>SSE2 f64</span></div><div class="meter-track"><div class="meter-fill accent" style="width:72%"></div></div></div>
+                </div>
+                <div class="rail-foot">
+                    <button id="theme-toggle" type="button" class="theme-toggle" aria-label="Toggle color theme">{!ui_ico_theme()}<span id="theme-lbl">Dark</span></button>
+                    <span class="hw-tag">v0.58</span>
+                </div>
+            </aside>
+
+            <div class="workspace">
+                <header class="hdr">
+                    <div class="hdr-left">
+                        <button id="rail-toggle" type="button" class="btn ghost icon" title="Toggle sidebar (Ctrl/Cmd+B)" aria-label="Toggle sidebar">{!ui_ico_sidebar()}</button>
+                        <span class="hdr-crumb">Rama</span><span class="hdr-sep">/</span><span class="hdr-title">Notebook</span>
+                        <span class="hdr-sub">Interactive reactive kernel &amp; SoA DataFrame plots</span>
+                    </div>
+                    <div class="hdr-right">
+                        <span class="live-pill"><span id="kern-pip" class="live-pip"></span><span id="kern-lbl">Ready</span></span>
+                        <button id="run-btn-top" type="button" class="btn contrast">{!ui_ico_play()}<span>Run Cell</span><span class="kbd">Ctrl+↵</span></button>
+                    </div>
+                </header>
+
+                <main class="scroll">
+                    <div class="container">
+                        <section class="kpi-grid" aria-label="Kernel summary">
+                            <div class="kpi"><span class="kpi-lbl">GPU affine (RTX 5080)</span><span class="kpi-val">0.24 ms</span><span class="kpi-sub">787.8 GB/s · zero nvcc</span></div>
+                            <div class="kpi"><span class="kpi-lbl">CPU qsort 200k</span><span class="kpi-val">4.36 ms</span><span class="kpi-sub">stage1 -O2 · 1,604 KiB RSS</span></div>
+                            <div class="kpi"><span class="kpi-lbl">Linear solver</span><span class="kpi-val">Mat f64</span><span class="kpi-sub">std/linalg · 13 proofs</span></div>
+                        </section>
+
+                        <section id="cell-1" class="panel">
+                            <div class="panel-hdr"><span class="panel-title">{!ui_ico_chart()}<span>Cell 1 · Inline DataFrame SVG Plot</span></span><span class="chip accent">std/df.rama</span></div>
+                            <div class="panel-body">
+                                <div class="chart-wrap">
+                                    {!chart}
+                                    <div class="chart-legend">
+                                        <div><strong>Rama GPU</strong>0.24 ms</div>
+                                        <div><strong>Rama CPU</strong>4.38 ms</div>
+                                        <div><strong>Goose</strong>8.44 ms</div>
+                                        <div><strong>C -O3</strong>8.84 ms</div>
+                                        <div><strong>Rust</strong>9.22 ms</div>
+                                    </div>
+                                </div>
+                            </div>
+                        </section>
+
+                        <section id="cell-2" class="panel">
+                            <div class="panel-hdr">
+                                <span class="panel-title">{!ui_ico_code()}<span>Cell 2 · Live Rama Code</span></span>
+                                <div style="display:flex;align-items:center;gap:8px">
+                                    <span id="eval-ms" class="chip">idle</span>
+                                    <button id="run-btn" type="button" class="btn sm contrast">Run</button>
+                                </div>
+                            </div>
+                            <div class="panel-body">
+                                <textarea id="code" class="code-editor" spellcheck="false" aria-label="Rama source cell">{init_code}</textarea>
+                                <pre id="out" class="out-box">Ready. Press Ctrl+Enter or Shift+Enter to compile and run.</pre>
+                            </div>
+                        </section>
+                    </div>
+                </main>
+            </div>
+        </div>
+    }
+    let nb_js = r#"
+(function(){
+  var codeEl=document.getElementById('code');
+  var outEl=document.getElementById('out');
+  var msEl=document.getElementById('eval-ms');
+  var pipEl=document.getElementById('kern-pip');
+  var lblEl=document.getElementById('kern-lbl');
+  var presets={
+    fold:'let v = [1, 2, 3, 4, 5]\nprintln(v.map(_ * 10).fold(0, |a, b| a + b))',
+    fib:'mut a = 0\nmut b = 1\nfor _ in 0..12 { a, b = b, a + b }\nprintln(f"fib(12) = {a}")',
+    strings:'println("Rama! " * 3)'
+  };
+  async function runCell(){
+    if(!codeEl||!outEl)return;
+    if(pipEl)pipEl.classList.add('busy');
+    if(lblEl)lblEl.textContent='Compiling...';
+    if(msEl){msEl.className='chip warn';msEl.textContent='running';}
+    try{
+      var r=await fetch('/api/eval',{method:'POST',body:codeEl.value});
+      var j=await r.json();
+      outEl.textContent=(j.stdout&&j.stdout.length)?j.stdout:(j.error||'(no output)');
+      if(msEl){msEl.className=j.ok?'chip ok':'chip err';msEl.textContent=(j.ms||0)+' ms';}
+    }catch(e){
+      outEl.textContent='Network error: '+e;
+      if(msEl){msEl.className='chip err';msEl.textContent='error';}
+    }finally{
+      if(pipEl)pipEl.classList.remove('busy');
+      if(lblEl)lblEl.textContent='Ready';
+    }
+  }
+  var b1=document.getElementById('run-btn');
+  var b2=document.getElementById('run-btn-top');
+  if(b1)b1.addEventListener('click',runCell);
+  if(b2)b2.addEventListener('click',runCell);
+  if(codeEl)codeEl.addEventListener('keydown',function(ev){
+    if((ev.metaKey||ev.ctrlKey||ev.shiftKey)&&ev.key==='Enter'){ev.preventDefault();runCell();}
+  });
+  document.querySelectorAll('[data-preset]').forEach(function(btn){
+    btn.addEventListener('click',function(){
+      var p=presets[btn.dataset.preset];
+      if(p&&codeEl){codeEl.value=p;codeEl.focus();}
+    });
+  });
+})();"#
+    return ui_oc_page("Rama Notebook", "rnb", body, nb_js)
+}
+
+trusted fn nb_eval_code(src: str) -> json.Value {
+    let base = "/tmp"
+    let id = clock_ns() & 1048575
+    let path = f"{base}/rama_nb_{id}.rama"
+    let full = f"fn main() -> i64 {{\n{src}\n    return 0\n}}\n"
+    write_file(path, str_to_bytes(full))
+    let bin = "./stage1/rama"
+    let t0 = clock_ns()
+    let (txt, rc) = exec_capture_rc(bin, "run", "--allow-unformatted", path)
+    let dt_ms = (clock_ns() - t0) / 1000000
+    return json! { "ok": rc == 0, "ms": dt_ms, "stdout": txt }
+}
+
+struct NotebookApp
+
+impl web.HttpHandler for NotebookApp {
+    fn handle(self, cx: web.Cx) {
+        cx.security_headers()
+        if cx.get("/") {
+            cx.html(nb_render_home())
+            return
+        }
+        if cx.post("/api/eval") {
+            cx.json(nb_eval_code(cx.body()))
+            return
+        }
+        if cx.get("/health") {
+            cx.json(json! { "status": "ok", "app": "rama-notebook" })
+            return
+        }
+    }
+}
+
+fn nb_self_test() -> i64 {
+    // 1. Test std/linalg.rama: solve 2x2 linear system [2, 1; 1, 3] * x = [5, 10] -> x = [1, 3]
+    let a = Mat.zeros(2, 2)
+    a.set(0, 0, 2.0); a.set(0, 1, 1.0)
+    a.set(1, 0, 1.0); a.set(1, 1, 3.0)
+    let b = Vec<f64>.with_cap(2); b.push(5.0); b.push(10.0)
+    let x = a.solve_linear(b)
+    assert_eq(to_i64(x[0] * 100.0 + 0.5), 100)
+    assert_eq(to_i64(x[1] * 100.0 + 0.5), 300)
+    let id2 = Mat.eye(2)
+    let prod = a.matmul(id2)
+    assert_eq(to_i64(prod.get(0, 0) * 10.0), 20)
+    assert_eq(to_i64(prod.get(1, 1) * 10.0), 30)
+
+    // 2. Test std/df.rama: DataFrame stats, filter_gt, and inline SVG bar chart
+    let df = DataFrame.new()
+    let vals = Vec<f64>.with_cap(4)
+    vals.push(10.0); vals.push(20.0); vals.push(30.0); vals.push(40.0)
+    df.add_col("score", vals)
+    assert_eq(to_i64(df.sum("score")), 100)
+    assert_eq(to_i64(df.mean("score")), 25)
+    let hi = df.filter_gt("score", 25.0)
+    assert_eq(hi.nrows, 2)
+    assert_eq(to_i64(hi.min_val("score")), 30)
+    assert_eq(to_i64(hi.max_val("score")), 40)
+    let svg = chart_bar_svg(df.col("score"), "Scores", 320, 120)
+    assert(svg.contains("<svg") && svg.contains("#287BEC"))
+
+    // 3. Test Notebook HTML page rendering (OpenCode oc-2 shell + wordmark + SVG chart + eval endpoint)
+    let html = nb_render_home()
+    assert(html.contains("Rama Notebook") && html.contains("/api/eval") && html.contains("<svg") && html.contains("resize-handle"))
+    println(f"NOTEBOOK_OK|{to_i64(x[0])},{to_i64(x[1])}|{to_i64(df.mean(\"score\"))}|{hi.nrows}")
+    return 0
+}
+
+fn main(args: Vec<str>) -> i64 {
+    if args.len() >= 1 && args[0] == "--self-test" {
+        return nb_self_test()
+    }
+    if args.len() >= 2 && args[0] == "--dump-html" {
+        write_file(args[1], str_to_bytes(nb_render_home()))
+        return 0
+    }
+    let server = web.listen(web.Config.from_args(args, 8088)) else { eprintln("rama-notebook: the port is already in use"); return 1 }
+    println(f"Rama Notebook listening on http://127.0.0.1:{server.port}/")
+    web.serve(server, NotebookApp)
+    return 0
+}

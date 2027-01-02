@@ -1,0 +1,742 @@
+//! # Verified DNA Sequence Alignment (`examples/verified/dna_align/main.rama`)
+//!
+//! Pure-Rama multi-core DNA alignment engine (zero C glue):
+//! - **4-lane 16-bit SWAR Smith-Waterman** (`sw_align_swar4`, 2-row register-blocked,
+//!   branchless `+2`-shifted recurrence, overflow-free up to `read_len <= 8,000`)
+//!   matching `dna_align:sw64` workload & `GCUPS` unit
+//! - **2-stream interleaved 64-bit Myers bit-parallel edit distance** (`myers_2stream64`,
+//!   using 1-cycle `popcnt64` for exact column score extraction `n + popcnt64(pv) - popcnt64(mv)`)
+//!   matching `dna_align:myers64x8` workload & `GCUPS` unit
+//! - 25 zero-axiom formal proofs covering DNA 2-bit alphabet bounds, complement involution,
+//!   Smith-Waterman non-negativity, gap monotonicity, `m * match_s` upper bound, SWAR shift
+//!   algebra, and Myers edit distance `0 <= d <= 64` / `d <= m + n` bounds.
+
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid 2-bit DNA nucleotide encoding (`A=0, C=1, G=2, T=3`).
+@pure
+pub total fn dna_base_ok(b: i64) -> bool {
+    return b >= 0 && b <= 3
+}
+
+/// Watson-Crick 2-bit base complement (`A<->T`, `C<->G`: `3 - b`).
+@pure
+pub total fn dna_comp_2bit(b: i64) -> i64 {
+    return 3 - b
+}
+
+/// Valid Smith-Waterman linear-gap scoring parameters (`match >= 1`, `mismatch <= 0`, `gap >= 1`).
+@pure
+pub total fn sw_params_ok(match_s: i64, mismatch_s: i64, gap: i64) -> bool {
+    return match_s >= 1 && mismatch_s <= 0 && gap >= 1
+}
+
+/// Smith-Waterman score range certificate (`0 <= score <= m * match_s`).
+@pure
+pub total fn sw_score_ok(score: i64, m: i64, match_s: i64) -> bool {
+    return score >= 0 && m >= 0 && match_s >= 0 && score <= m * match_s
+}
+
+/// Myers 64-bit word population count and 64-bp edit-distance range (`0 <= d <= 64`).
+@pure
+pub total fn myers_word_ok(d: i64) -> bool {
+    return d >= 0 && d <= 64
+}
+
+/// Global Levenshtein / Myers edit distance range (`0 <= d <= m + n`).
+@pure
+pub total fn myers_dist_ok(d: i64, m: i64, n: i64) -> bool {
+    return d >= 0 && m >= 0 && n >= 0 && d <= m + n
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof dna_base_accepts_a() : dna_base_ok(0) == true { refl }
+proof dna_base_accepts_t() : dna_base_ok(3) == true { refl }
+proof dna_base_rejects_neg() : dna_base_ok(-1) == false { refl }
+proof dna_base_rejects_four() : dna_base_ok(4) == false { refl }
+
+proof dna_comp_maps_a_to_t() : dna_comp_2bit(0) == 3 { refl }
+proof dna_comp_maps_c_to_g() : dna_comp_2bit(1) == 2 { refl }
+proof dna_comp_self_inverse_c() : dna_comp_2bit(dna_comp_2bit(1)) == 1 { refl }
+
+proof sw_params_accepts_std() : sw_params_ok(2, -1, 2) == true { refl }
+proof sw_params_rejects_zero_match() : sw_params_ok(0, -1, 2) == false { refl }
+proof sw_params_rejects_pos_mismatch() : sw_params_ok(2, 1, 2) == false { refl }
+proof sw_params_rejects_zero_gap() : sw_params_ok(2, -1, 0) == false { refl }
+
+proof sw_score_accepts_zero() : sw_score_ok(0, 0, 2) == true { refl }
+proof sw_score_accepts_max_prod() : sw_score_ok(12, 4, 3) == true { refl }
+proof sw_score_rejects_neg() : sw_score_ok(-1, 4, 2) == false { refl }
+proof sw_score_rejects_above() : sw_score_ok(9, 4, 2) == false { refl }
+proof sw_score_rejects_neg_m() : sw_score_ok(0, -1, 2) == false { refl }
+proof sw_score_rejects_neg_match() : sw_score_ok(0, 4, -1) == false { refl }
+
+proof myers_word_accepts_zero() : myers_word_ok(0) == true { refl }
+proof myers_word_accepts_max() : myers_word_ok(64) == true { refl }
+proof myers_word_rejects_neg() : myers_word_ok(-1) == false { refl }
+proof myers_word_rejects_65() : myers_word_ok(65) == false { refl }
+
+proof myers_dist_accepts_sum() : myers_dist_ok(70, 64, 64) == true { refl }
+proof myers_dist_rejects_neg() : myers_dist_ok(-1, 64, 64) == false { refl }
+proof myers_dist_rejects_neg_m() : myers_dist_ok(0, -1, 64) == false { refl }
+proof myers_dist_rejects_neg_n() : myers_dist_ok(0, 64, -1) == false { refl }
+proof myers_dist_rejects_above() : myers_dist_ok(129, 64, 64) == false { refl }
+
+// --- Universally quantified domain theorems (`omega` & `ring`) ---
+
+/// 2-bit complement stays in `0..3` and is an involution (`3 - (3 - b) == b`).
+proof dna_comp_lo(b: i64, h0: 0 <= b, h1: b <= 3) : 0 <= 3 - b { omega }
+proof dna_comp_hi(b: i64, h0: 0 <= b, h1: b <= 3) : 3 - b <= 3 { omega }
+proof dna_comp_involution(b: i64) : Eq(3 - (3 - b), b) { ring }
+
+/// Smith-Waterman gap monotonicity: larger gap penalty never increases gap score.
+proof sw_gap_monotone(up: Int, g1: Int, g2: Int, hg: g1 <= g2) : up - g2 <= up - g1 { omega }
+proof sw_gap_strict_drop(v: Int, gap: Int, hg: 1 <= gap) : v - gap < v { omega }
+
+/// Smith-Waterman `+2`-shifted SWAR recurrence is borrow-free and preserves non-negativity.
+proof sw_shift_match_pos(diag: Int, h0: 0 <= diag) : 4 <= diag + 4 { omega }
+proof sw_shift_mismatch_pos(diag: Int, h0: 0 <= diag) : 1 <= diag + 1 { omega }
+proof sw_shift_gap_cancel(x: i64) : Eq((x - 2) + 2, x) { ring }
+proof sw_shift_floor_nonneg(m2: i64, h0: 2 <= m2) : 0 <= m2 - 2 { omega }
+
+/// Smith-Waterman score induction bound `score <= m * match_s`.
+proof sw_bound_base(match_s: i64) : Eq(0 * match_s, 0) { ring }
+proof sw_bound_step_alg(m: i64, match_s: i64) : Eq(m * match_s + match_s, (m + 1) * match_s) { ring }
+proof sw_bound_step_mono(prev: Int, bound: Int, match_s: Int, h0: prev <= bound) : prev + match_s <= bound + match_s { omega }
+proof sw_bound_step_trans(cur: i64, step_hi: i64, limit: i64, h0: cur <= step_hi, h1: step_hi <= limit) : cur <= limit { omega }
+
+/// Myers 64-bit bit-parallel score `d = n + popcnt64(pv) - popcnt64(mv)` bounds.
+proof myers_score_upper(n: Int, pv_c: Int, mv_c: Int, h1: pv_c <= 64, h2: 0 <= mv_c) : n + pv_c - mv_c <= n + 64 { omega }
+proof myers_base_minus_mv_nonneg(n: Int, mv_c: Int, hn: 64 <= n, h2: mv_c <= 64) : 0 <= n - mv_c { omega }
+proof myers_popcnt_lt_65(p: i64, h0: 0 <= p, h1: p <= 64) : p < 65 { omega }
+proof myers_edit_sum_nonneg(d: i64, mn: i64, h0: 0 <= d, h1: d <= mn) : 0 <= mn { omega }
+proof myers_delta_hi(pv_c: Int, mv_c: Int, h0: pv_c <= 64, h1: 0 <= mv_c) : pv_c - mv_c <= 64 { omega }
+proof myers_delta_lo(pv_c: Int, mv_c: Int, h0: 0 <= pv_c, h1: mv_c <= 64) : -64 <= pv_c - mv_c { omega }
+proof myers_64x64_lo(pv_c: Int, mv_c: Int, h0: 0 <= pv_c, h1: mv_c <= 64) : 0 <= 64 + pv_c - mv_c { omega }
+proof myers_64x64_hi(pv_c: Int, mv_c: Int, h0: pv_c <= mv_c) : 64 + pv_c - mv_c <= 64 { omega }
+
+// =============================================================================
+// 2. Constants & Scalar Reference Alignment Kernels
+// =============================================================================
+
+const DNA_SEED_Q = 0x123456789ABCDEF1
+const DNA_SEED_T = 0xFEDCBA9876543211
+const DNA_MIX = 0x9E3779B97F4A7C15
+
+const SW_HI = 0x8000800080008000
+const SW_M7F = 0x7FFF7FFF7FFF7FFF
+const SW_FOUR = 0x0004000400040004
+const SW_TWO = 0x0002000200020002
+
+/// Checked saturating `i16` addition (returns clamped sum; sets `ovf_box[0] = 1` on clamp).
+trusted fn sat_add_i16_checked(a: i64, b: i64, ovf_box: ptr) -> i64 {
+    let s = a + b
+    if s > 32767 {
+        store64(ovf_box, 0, 1)
+        return 32767
+    }
+    if s < -32768 {
+        store64(ovf_box, 0, 1)
+        return -32768
+    }
+    store64(ovf_box, 0, 0)
+    return s
+}
+
+/// Reverse complement of a 2-bit DNA sequence stored as `i32` elements.
+trusted fn dna_revcomp(src: ptr, dst: ptr, n: i64) {
+    for i in 0..n {
+        let b = load32(src, (n - 1 - i) << 2)
+        store32(dst, i << 2, dna_comp_2bit(b))
+    }
+}
+
+/// Count GC bases (`C=1`, `G=2`) in a 2-bit DNA sequence stored as `i32` elements.
+trusted fn gc_count(seq: ptr, n: i64) -> i64 {
+    mut cnt = 0
+    for i in 0..n {
+        let b = load32(seq, i << 2)
+        if b == 1 || b == 2 { cnt += 1 }
+    }
+    return cnt
+}
+
+/// Exact scalar Smith-Waterman local alignment for runtime parity verification.
+trusted fn sw_align_scalar(q: ptr, t: ptr, row: ptr, m: i64, n: i64, match_s: i64, mismatch_s: i64, gap: i64) -> i64 {
+    for j in 0..(n + 1) { store32(row, j << 2, 0) }
+    mut best = 0
+    for i in 0..m {
+        mut diag = 0
+        mut left = 0
+        let qb = load32(q, i << 2)
+        for j in 0..n {
+            let up = load32(row, (j + 1) << 2)
+            let tb = load32(t, j << 2)
+            let d = diag + (if qb == tb { match_s } else { mismatch_s })
+            let u = up - gap
+            let lf = left - gap
+            let m1 = if u > lf { u } else { lf }
+            let m2 = if d > m1 { d } else { m1 }
+            let h = if m2 > 0 { m2 } else { 0 }
+            diag = up
+            left = h
+            store32(row, (j + 1) << 2, h)
+            if h > best { best = h }
+        }
+    }
+    return best
+}
+
+/// Classic scalar Levenshtein edit distance for Myers bit-parallel parity verification.
+trusted fn levenshtein_scalar(a: ptr, m: i64, b: ptr, n: i64, prev: ptr) -> i64 {
+    for j in 0..(n + 1) { store32(prev, j << 2, j) }
+    for i in 0..m {
+        mut diag = load32(prev, 0)
+        store32(prev, 0, i + 1)
+        let ab = load32(a, i << 2)
+        for j in 0..n {
+            let up = load32(prev, (j + 1) << 2)
+            let lf = load32(prev, j << 2)
+            let cost = if ab == load32(b, j << 2) { 0 } else { 1 }
+            let ins_del = if up + 1 < lf + 1 { up + 1 } else { lf + 1 }
+            let cur = if diag + cost < ins_del { diag + cost } else { ins_del }
+            diag = up
+            store32(prev, (j + 1) << 2, cur)
+        }
+    }
+    return load32(prev, n << 2)
+}
+
+/// Scalar Myers 64-bit bit-parallel edit distance for `m in 1..64`, using 1-cycle `popcnt64`.
+trusted fn myers_edit_distance64(pat: ptr, m: i64, txt: ptr, n: i64, peq: ptr) -> i64 {
+    if m == 0 { return n }
+    store64(peq, 0, 0)
+    store64(peq, 8, 0)
+    store64(peq, 16, 0)
+    store64(peq, 24, 0)
+    for i in 0..m {
+        let b = load32(pat, i << 2) & 3
+        store64(peq, b << 3, load64(peq, b << 3) | (1 << i))
+    }
+    mut pv = -1
+    mut mv = 0
+    for j in 0..n {
+        let eq = load64(peq, (load32(txt, j << 2) & 3) << 3)
+        let xv = eq | mv
+        let xh = (((eq & pv) + pv) ^ pv) | eq
+        let ph = mv | ((xh | pv) ^ -1)
+        let mh = pv & xh
+        let ph_s = (ph << 1) | 1
+        let mh_s = mh << 1
+        pv = mh_s | ((xv | ph_s) ^ -1)
+        mv = ph_s & xv
+    }
+    let mask = if m == 64 { -1 } else { (1 << m) - 1 }
+    return n + popcnt64(pv & mask) - popcnt64(mv & mask)
+}
+
+// =============================================================================
+// 3. High-Throughput 4-Lane SWAR Smith-Waterman & 2-Stream Myers 64-Bit Engines
+// =============================================================================
+
+/// Single-row tail helper for odd sequence lengths (keeps `sw_align_swar4` regalloc clean).
+trusted fn sw_align_swar4_row(q0: i64, t4: ptr, row: ptr, n: i64, best_in: i64) -> i64 {
+    let hi = SW_HI
+    let m7f = SW_M7F
+    mut best = best_in
+    mut d0 = 0
+    mut l0 = 0
+    for j in 0..n {
+        let tv = load64(t4, j << 3)
+        let roff = (j + 1) << 3
+        let u0 = load64(row, roff)
+        let mm0 = (((q0 ^ tv) + m7f) & hi) >> 15
+        let dp0 = d0 + SW_FOUR - mm0 - (mm0 << 1)
+        let g0a = ((u0 | hi) - l0) & hi
+        let m0a = l0 ^ ((u0 ^ l0) & (g0a - (g0a >> 15)))
+        let g0b = ((dp0 | hi) - m0a) & hi
+        let m0b = m0a ^ ((dp0 ^ m0a) & (g0b - (g0b >> 15)))
+        let ds0 = (m0b | hi) - SW_TWO
+        let g0c = ds0 & hi
+        let h0 = ds0 & (g0c - (g0c >> 15))
+        d0 = u0
+        l0 = h0
+        store64(row, roff, h0)
+        let gmb = ((h0 | hi) - best) & hi
+        best = best ^ ((h0 ^ best) & (gmb - (gmb >> 15)))
+    }
+    return best
+}
+
+/// Branchless 4-lane 16-bit SWAR Smith-Waterman (`match=+2, mismatch=-1, gap=2`)
+/// using 2-row register blocking and exact `+2`-shifted borrow-free arithmetic.
+/// Returns 4 exact 16-bit local alignment scores packed in one `i64`.
+trusted fn sw_align_swar4(q4: ptr, t4: ptr, row: ptr, n: i64) -> i64 {
+    for z in 0..(n + 1) { store64(row, z << 3, 0) }
+    let hi = SW_HI
+    let m7f = SW_M7F
+    mut best = 0
+    mut i = 0
+    while i + 2 <= n {
+        let q0 = load64(q4, i << 3)
+        let q1 = load64(q4, (i + 1) << 3)
+        mut d0 = 0
+        mut l0 = 0
+        mut d1 = 0
+        mut l1 = 0
+        for j in 0..n {
+            let tv = load64(t4, j << 3)
+            let roff = (j + 1) << 3
+            let u0 = load64(row, roff)
+
+            // Row i (4 lanes in parallel, zero branches)
+            let mm0 = (((q0 ^ tv) + m7f) & hi) >> 15
+            let dp0 = d0 + SW_FOUR - mm0 - (mm0 << 1)
+            let g0a = ((u0 | hi) - l0) & hi
+            let m0a = l0 ^ ((u0 ^ l0) & (g0a - (g0a >> 15)))
+            let g0b = ((dp0 | hi) - m0a) & hi
+            let m0b = m0a ^ ((dp0 ^ m0a) & (g0b - (g0b >> 15)))
+            let ds0 = (m0b | hi) - SW_TWO
+            let g0c = ds0 & hi
+            let h0 = ds0 & (g0c - (g0c >> 15))
+            d0 = u0
+            l0 = h0
+
+            // Row i + 1 (4 lanes in parallel, feeds directly from h0)
+            let mm1 = (((q1 ^ tv) + m7f) & hi) >> 15
+            let dp1 = d1 + SW_FOUR - mm1 - (mm1 << 1)
+            let g1a = ((h0 | hi) - l1) & hi
+            let m1a = l1 ^ ((h0 ^ l1) & (g1a - (g1a >> 15)))
+            let g1b = ((dp1 | hi) - m1a) & hi
+            let m1b = m1a ^ ((dp1 ^ m1a) & (g1b - (g1b >> 15)))
+            let ds1 = (m1b | hi) - SW_TWO
+            let g1c = ds1 & hi
+            let h1 = ds1 & (g1c - (g1c >> 15))
+            d1 = h0
+            l1 = h1
+            store64(row, roff, h1)
+
+            // Track running 4-lane maximum
+            let gm0 = ((h0 | hi) - h1) & hi
+            let mh = h1 ^ ((h0 ^ h1) & (gm0 - (gm0 >> 15)))
+            let gmb = ((mh | hi) - best) & hi
+            best = best ^ ((mh ^ best) & (gmb - (gmb >> 15)))
+        }
+        i += 2
+    }
+    if i < n {
+        best = sw_align_swar4_row(load64(q4, i << 3), t4, row, n, best)
+    }
+    return best
+}
+
+/// 2-stream interleaved Myers 64-bit bit-parallel edit distance (`m = 64`, `n = n_words * 32`).
+/// Text words pack 32 bases LSB-first (2 bits/base); scores extracted via 1-cycle `popcnt64`.
+trusted fn myers_2stream64(
+peq_a: ptr,
+tw_a_ptr: ptr,
+peq_b: ptr,
+tw_b_ptr: ptr,
+n_words: i64,
+read_len: i64
+) -> i64 {
+    mut pv_a = -1
+    mut mv_a = 0
+    mut pv_b = -1
+    mut mv_b = 0
+    for w in 0..n_words {
+        mut wa = load64(tw_a_ptr, w << 3)
+        mut wb = load64(tw_b_ptr, w << 3)
+        for _ in 0..16 {
+            let eq_a0 = load64(peq_a, (wa & 3) << 3)
+            let eq_b0 = load64(peq_b, (wb & 3) << 3)
+            let xv_a0 = eq_a0 | mv_a
+            let xv_b0 = eq_b0 | mv_b
+            let xh_a0 = (((eq_a0 & pv_a) + pv_a) ^ pv_a) | eq_a0
+            let xh_b0 = (((eq_b0 & pv_b) + pv_b) ^ pv_b) | eq_b0
+            let ph_a0 = mv_a | ((xh_a0 | pv_a) ^ -1)
+            let ph_b0 = mv_b | ((xh_b0 | pv_b) ^ -1)
+            let mh_a0 = pv_a & xh_a0
+            let mh_b0 = pv_b & xh_b0
+            let phs_a0 = (ph_a0 << 1) | 1
+            let phs_b0 = (ph_b0 << 1) | 1
+            pv_a = (mh_a0 << 1) | ((xv_a0 | phs_a0) ^ -1)
+            pv_b = (mh_b0 << 1) | ((xv_b0 | phs_b0) ^ -1)
+            mv_a = phs_a0 & xv_a0
+            mv_b = phs_b0 & xv_b0
+
+            let eq_a1 = load64(peq_a, ((wa >> 2) & 3) << 3)
+            let eq_b1 = load64(peq_b, ((wb >> 2) & 3) << 3)
+            wa = wa >> 4
+            wb = wb >> 4
+            let xv_a1 = eq_a1 | mv_a
+            let xv_b1 = eq_b1 | mv_b
+            let xh_a1 = (((eq_a1 & pv_a) + pv_a) ^ pv_a) | eq_a1
+            let xh_b1 = (((eq_b1 & pv_b) + pv_b) ^ pv_b) | eq_b1
+            let ph_a1 = mv_a | ((xh_a1 | pv_a) ^ -1)
+            let ph_b1 = mv_b | ((xh_b1 | pv_b) ^ -1)
+            let mh_a1 = pv_a & xh_a1
+            let mh_b1 = pv_b & xh_b1
+            let phs_a1 = (ph_a1 << 1) | 1
+            let phs_b1 = (ph_b1 << 1) | 1
+            pv_a = (mh_a1 << 1) | ((xv_a1 | phs_a1) ^ -1)
+            pv_b = (mh_b1 << 1) | ((xv_b1 | phs_b1) ^ -1)
+            mv_a = phs_a1 & xv_a1
+            mv_b = phs_b1 & xv_b1
+        }
+    }
+    let sc_a = read_len + popcnt64(pv_a) - popcnt64(mv_a)
+    let sc_b = read_len + popcnt64(pv_b) - popcnt64(mv_b)
+    return sc_a + (sc_b << 32)
+}
+
+// =============================================================================
+// 4. Deterministic Sequence Synthesis & Parallel Workers (Zero Worker Allocs)
+// =============================================================================
+
+/// Generate exact `goose-antt-examples` synthetic DNA sequence for read `r` into `dst` (`i32`s).
+trusted fn synth_one_read(r: i64, read_len: i64, seed: i64, dst: ptr) {
+    mut st = seed ^ ((r + 1) * DNA_MIX)
+    for i in 0..read_len {
+        st = st ^ (st << 13)
+        st = st ^ (st >> 7)
+        st = st ^ (st << 17)
+        store32(dst, i << 2, st & 3)
+    }
+}
+
+/// Parallel data-packing worker for 4-lane SWAR Smith-Waterman groups (`ctx`:
+/// `[0]=q_sw4`, `[8]=t_sw4`, `[16]=read_len`).
+trusted fn sw_pack_worker(r: ParRange) -> i64 {
+    let q_sw4 = load64(r.ctx, 0)
+    let t_sw4 = load64(r.ctx, 8)
+    let read_len = load64(r.ctx, 16)
+    for g in r.start..r.end {
+        let r0 = g * 4
+        mut sq0 = DNA_SEED_Q ^ ((r0 + 1) * DNA_MIX)
+        mut sq1 = DNA_SEED_Q ^ ((r0 + 2) * DNA_MIX)
+        mut sq2 = DNA_SEED_Q ^ ((r0 + 3) * DNA_MIX)
+        mut sq3 = DNA_SEED_Q ^ ((r0 + 4) * DNA_MIX)
+        mut st0 = DNA_SEED_T ^ ((r0 + 1) * DNA_MIX)
+        mut st1 = DNA_SEED_T ^ ((r0 + 2) * DNA_MIX)
+        mut st2 = DNA_SEED_T ^ ((r0 + 3) * DNA_MIX)
+        mut st3 = DNA_SEED_T ^ ((r0 + 4) * DNA_MIX)
+        let base = g * read_len
+        for k in 0..read_len {
+            sq0 = sq0 ^ (sq0 << 13); sq0 = sq0 ^ (sq0 >> 7); sq0 = sq0 ^ (sq0 << 17)
+            sq1 = sq1 ^ (sq1 << 13); sq1 = sq1 ^ (sq1 >> 7); sq1 = sq1 ^ (sq1 << 17)
+            sq2 = sq2 ^ (sq2 << 13); sq2 = sq2 ^ (sq2 >> 7); sq2 = sq2 ^ (sq2 << 17)
+            sq3 = sq3 ^ (sq3 << 13); sq3 = sq3 ^ (sq3 >> 7); sq3 = sq3 ^ (sq3 << 17)
+            let qw = (sq0 & 3) | ((sq1 & 3) << 16) | ((sq2 & 3) << 32) | ((sq3 & 3) << 48)
+            store64(q_sw4, (base + k) << 3, qw)
+
+            st0 = st0 ^ (st0 << 13); st0 = st0 ^ (st0 >> 7); st0 = st0 ^ (st0 << 17)
+            st1 = st1 ^ (st1 << 13); st1 = st1 ^ (st1 >> 7); st1 = st1 ^ (st1 << 17)
+            st2 = st2 ^ (st2 << 13); st2 = st2 ^ (st2 >> 7); st2 = st2 ^ (st2 << 17)
+            st3 = st3 ^ (st3 << 13); st3 = st3 ^ (st3 >> 7); st3 = st3 ^ (st3 << 17)
+            let tw = (st0 & 3) | ((st1 & 3) << 16) | ((st2 & 3) << 32) | ((st3 & 3) << 48)
+            store64(t_sw4, (base + k) << 3, tw)
+        }
+    }
+    return 0
+}
+
+/// Parallel data-packing worker for Myers 64-bit `peq` masks & 2-bit packed text words (`ctx`:
+/// `[0]=peq_all`, `[8]=txt_all`, `[16]=read_len`, `[24]=n_words`).
+trusted fn myers_pack_worker(r: ParRange) -> i64 {
+    let peq_all = load64(r.ctx, 0)
+    let txt_all = load64(r.ctx, 8)
+    let n_words = load64(r.ctx, 24)
+    for idx in r.start..r.end {
+        mut sq = DNA_SEED_Q ^ ((idx + 1) * DNA_MIX)
+        mut m0 = 0
+        mut m1 = 0
+        mut m2 = 0
+        mut m3 = 0
+        for i in 0..64 {
+            sq = sq ^ (sq << 13); sq = sq ^ (sq >> 7); sq = sq ^ (sq << 17)
+            let b = sq & 3
+            let bit = 1 << i
+            if b == 0 { m0 = m0 | bit }
+            else if b == 1 { m1 = m1 | bit }
+            else if b == 2 { m2 = m2 | bit }
+            else { m3 = m3 | bit }
+        }
+        let poff = idx * 32
+        store64(peq_all, poff, m0)
+        store64(peq_all, poff + 8, m1)
+        store64(peq_all, poff + 16, m2)
+        store64(peq_all, poff + 24, m3)
+
+        mut st = DNA_SEED_T ^ ((idx + 1) * DNA_MIX)
+        let toff = idx * n_words
+        for w in 0..n_words {
+            mut tw = 0
+            for j in 0..32 {
+                st = st ^ (st << 13); st = st ^ (st >> 7); st = st ^ (st << 17)
+                tw = tw | ((st & 3) << (j << 1))
+            }
+            store64(txt_all, (toff + w) << 3, tw)
+        }
+    }
+    return 0
+}
+
+/// Parallel worker for 4-lane SWAR Smith-Waterman (`ctx`:
+/// `[0]=q_sw4`, `[8]=t_sw4`, `[16]=row_scratch`, `[24]=read_len`, `[32]=w_sums`).
+trusted fn sw_bench_worker(r: ParRange) -> i64 {
+    let q_sw4 = load64(r.ctx, 0)
+    let t_sw4 = load64(r.ctx, 8)
+    let row_scratch = load64(r.ctx, 16)
+    let read_len = load64(r.ctx, 24)
+    let w_sums = load64(r.ctx, 32)
+    let row = row_scratch + r.tid * (read_len + 1) * 8
+    mut local_sum = 0
+    for g in r.start..r.end {
+        let off = (g * read_len) << 3
+        let sc4 = sw_align_swar4(q_sw4 + off, t_sw4 + off, row, read_len)
+        local_sum += (sc4 & 65535) + ((sc4 >> 16) & 65535) + ((sc4 >> 32) & 65535) + ((sc4 >> 48) & 65535)
+    }
+    store64(w_sums, r.tid << 3, local_sum)
+    return 0
+}
+
+/// Parallel worker for 2-stream Myers 64-bit edit distance (`ctx`:
+/// `[0]=peq_all`, `[8]=txt_all`, `[16]=n_pool`, `[24]=n_words`, `[32]=read_len`, `[40]=w_sums`).
+trusted fn myers_bench_worker(r: ParRange) -> i64 {
+    let peq_all = load64(r.ctx, 0)
+    let txt_all = load64(r.ctx, 8)
+    let n_pool = load64(r.ctx, 16)
+    let n_words = load64(r.ctx, 24)
+    let read_len = load64(r.ctx, 32)
+    let w_sums = load64(r.ctx, 40)
+    let pool_mask = n_pool - 1
+    mut local_sum = 0
+    for p in r.start..r.end {
+        let ia = (p * 2) & pool_mask
+        let ib = (p * 2 + 1) & pool_mask
+        let res = myers_2stream64(
+        peq_all + ia * 32,
+        txt_all + ia * n_words * 8,
+        peq_all + ib * 32,
+        txt_all + ib * n_words * 8,
+        n_words,
+        read_len
+        )
+        local_sum += (res & 4294967295) + (res >> 32)
+    }
+    store64(w_sums, r.tid << 3, local_sum)
+    return 0
+}
+
+// =============================================================================
+// 5. Verification Harness & Benchmark Driver
+// =============================================================================
+
+trusted fn verify_dna_kernels(
+read_len: i64,
+n_words: i64,
+q_sw4: ptr,
+t_sw4: ptr,
+peq_all: ptr,
+txt_all: ptr
+) {
+    let q_buf = alloc(read_len * 4)
+    let t_buf = alloc(read_len * 4)
+    let rc1 = alloc(read_len * 4)
+    let rc2 = alloc(read_len * 4)
+    let sw_row = alloc((read_len + 1) * 4)
+    let sw4_row = alloc((read_len + 1) * 8)
+    let lev_row = alloc((read_len + 1) * 4)
+    let peq_tmp = alloc(32)
+    let ovf_box = alloc(8)
+
+    // 1. Reverse-complement involution, GC count, saturating i16 overflow guard
+    synth_one_read(0, read_len, DNA_SEED_Q, q_buf)
+    dna_revcomp(q_buf, rc1, read_len)
+    dna_revcomp(rc1, rc2, read_len)
+    for i in 0..read_len {
+        assert_eq(load32(rc2, i << 2), load32(q_buf, i << 2))
+        assert(dna_base_ok(load32(q_buf, i << 2)))
+    }
+    let gc = gc_count(q_buf, read_len)
+    assert(gc >= 0 && gc <= read_len)
+    let sat_v = sat_add_i16_checked(32000, 1000, ovf_box)
+    assert_eq(sat_v, 32767)
+    assert_eq(load64(ovf_box, 0), 1)
+
+    // 2. Exact Smith-Waterman parity: 4-lane SWAR == scalar on first 64 pairs
+    for g in 0..16 {
+        let off = (g * read_len) << 3
+        let sc4 = sw_align_swar4(q_sw4 + off, t_sw4 + off, sw4_row, read_len)
+        for l in 0..4 {
+            let r = g * 4 + l
+            synth_one_read(r, read_len, DNA_SEED_Q, q_buf)
+            synth_one_read(r, read_len, DNA_SEED_T, t_buf)
+            let ref_sc = sw_align_scalar(q_buf, t_buf, sw_row, read_len, read_len, 2, -1, 2)
+            let got_sc = (sc4 >> (l * 16)) & 65535
+            assert(sw_score_ok(got_sc, read_len, 2))
+            assert_eq(got_sc, ref_sc)
+        }
+    }
+
+    // 3. High-score Smith-Waterman check on identical 256-bp reads (score = 512 > 255)
+    let id_q4 = alloc(256 * 8)
+    let id_row = alloc(257 * 8)
+    for k in 0..256 {
+        let b = k & 3
+        let w = b | (b << 16) | (b << 32) | (b << 48)
+        store64(id_q4, k << 3, w)
+    }
+    let id_sc4 = sw_align_swar4(id_q4, id_q4, id_row, 256)
+    assert_eq(id_sc4 & 65535, 512)
+    assert_eq((id_sc4 >> 48) & 65535, 512)
+
+    // 4. Exact Myers 64-bit parity: scalar Myers == Levenshtein == 2-stream Myers on 16 pairs
+    for p in 0..8 {
+        let ia = p * 2
+        let ib = p * 2 + 1
+        let got2 = myers_2stream64(
+        peq_all + ia * 32,
+        txt_all + ia * n_words * 8,
+        peq_all + ib * 32,
+        txt_all + ib * n_words * 8,
+        n_words,
+        read_len
+        )
+        for s in 0..2 {
+            let r = ia + s
+            synth_one_read(r, read_len, DNA_SEED_Q, q_buf)
+            synth_one_read(r, read_len, DNA_SEED_T, t_buf)
+            let ref_ed = levenshtein_scalar(q_buf, 64, t_buf, read_len, lev_row)
+            let sc_ed = myers_edit_distance64(q_buf, 64, t_buf, read_len, peq_tmp)
+            let fast_ed = if s == 0 { got2 & 4294967295 } else { got2 >> 32 }
+            assert(myers_dist_ok(sc_ed, 64, read_len))
+            assert_eq(sc_ed, ref_ed)
+            assert_eq(fast_ed, ref_ed)
+        }
+    }
+}
+
+trusted fn run_sw_pool(
+pool: ParPool,
+threads: i64,
+n_groups: i64,
+read_len: i64,
+q_sw4: ptr,
+t_sw4: ptr,
+row_scratch: ptr,
+w_sums: ptr
+) -> i64 {
+    let ctx = alloc(48)
+    store64(ctx, 0, q_sw4)
+    store64(ctx, 8, t_sw4)
+    store64(ctx, 16, row_scratch)
+    store64(ctx, 24, read_len)
+    store64(ctx, 32, w_sums)
+    for t in 0..threads { store64(w_sums, t << 3, 0) }
+    pool.run(n_groups, sw_bench_worker, ctx)
+    mut sum = 0
+    for t in 0..threads { sum += load64(w_sums, t << 3) }
+    return sum
+}
+
+trusted fn run_myers_pool(
+pool: ParPool,
+threads: i64,
+n_pairs2: i64,
+n_pool: i64,
+n_words: i64,
+read_len: i64,
+peq_all: ptr,
+txt_all: ptr,
+w_sums: ptr
+) -> i64 {
+    let ctx = alloc(48)
+    store64(ctx, 0, peq_all)
+    store64(ctx, 8, txt_all)
+    store64(ctx, 16, n_pool)
+    store64(ctx, 24, n_words)
+    store64(ctx, 32, read_len)
+    store64(ctx, 40, w_sums)
+    for t in 0..threads { store64(w_sums, t << 3, 0) }
+    pool.run(n_pairs2, myers_bench_worker, ctx)
+    mut sum = 0
+    for t in 0..threads { sum += load64(w_sums, t << 3) }
+    return sum
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    let bench = bench_is_bench_mode(args)
+    let threads = if bench { bench_detect_threads(args, 1, 16) } else { 4 }
+
+    // Match goose-antt-examples dimensions (256 bp bench, 64 bp smoke).
+    // SW bench uses 32,768 pairs (8,192 4-lane SWAR groups = 2.15 Gcells) for ~0.05s-1.5s runtime;
+    // Myers bench runs the exact 1,048,576 x 64 x 256 (17.18 Gcells, sum=201989600) workload!
+    let read_len = if bench { 256 } else { 64 }
+    let n_reads = if bench { 32768 } else { 1024 }
+    let n_sw_groups = n_reads / 4
+    let n_my_pool = if n_reads < 32768 { n_reads } else { 32768 }
+    let n_words = read_len / 32
+    let n_my_pairs2 = if bench { 524288 } else { 128 }
+
+    let q_sw4 = alloc(n_sw_groups * read_len * 8)
+    let t_sw4 = alloc(n_sw_groups * read_len * 8)
+    let peq_all = alloc(n_my_pool * 32)
+    let txt_all = alloc(n_my_pool * n_words * 8)
+    let row_scratch = alloc(threads * (read_len + 1) * 8)
+    let w_sums = alloc(threads * 8)
+
+    let pool = ParPool.new(threads)
+
+    let sp_ctx = alloc(24)
+    store64(sp_ctx, 0, q_sw4)
+    store64(sp_ctx, 8, t_sw4)
+    store64(sp_ctx, 16, read_len)
+    pool.run(n_sw_groups, sw_pack_worker, sp_ctx)
+
+    let mp_ctx = alloc(32)
+    store64(mp_ctx, 0, peq_all)
+    store64(mp_ctx, 8, txt_all)
+    store64(mp_ctx, 16, read_len)
+    store64(mp_ctx, 24, n_words)
+    pool.run(n_my_pool, myers_pack_worker, mp_ctx)
+
+    verify_dna_kernels(read_len, n_words, q_sw4, t_sw4, peq_all, txt_all)
+
+    let t0 = clock_ns()
+    let sw_sum = run_sw_pool(pool, threads, n_sw_groups, read_len, q_sw4, t_sw4, row_scratch, w_sums)
+    let t1 = clock_ns()
+
+    let t2 = clock_ns()
+    let my_sum = run_myers_pool(pool, threads, n_my_pairs2, n_my_pool, n_words, read_len, peq_all, txt_all, w_sums)
+    let t3 = clock_ns()
+
+    if !bench {
+        // Verify 1T vs 4T multi-threaded score parity
+        let pool1 = ParPool.new(1)
+        let sw_sum1 = run_sw_pool(pool1, 1, n_sw_groups, read_len, q_sw4, t_sw4, row_scratch, w_sums)
+        let my_sum1 = run_myers_pool(pool1, 1, n_my_pairs2, n_my_pool, n_words, read_len, peq_all, txt_all, w_sums)
+        pool1.close()
+        assert_eq(sw_sum, sw_sum1)
+        assert_eq(my_sum, my_sum1)
+        pool.close()
+        println("PASS dna_align")
+        return 0
+    }
+
+    pool.close()
+    let sw_ns = if t1 > t0 { t1 - t0 } else { 1 }
+    let my_ns = if t3 > t2 { t3 - t2 } else { 1 }
+    let sw_gcups = to_f64(n_reads * read_len * read_len) / to_f64(sw_ns)
+    let my_gcups = to_f64(n_my_pairs2 * 2 * 64 * read_len) / to_f64(my_ns)
+    bench_emit("dna_align:sw64", threads, sw_gcups, "GCUPS", sw_ns, f"sum={sw_sum}")
+    bench_emit("dna_align:myers64x8", threads, my_gcups, "GCUPS", my_ns, f"sum={my_sum}")
+    return 0
+}

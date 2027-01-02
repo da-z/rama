@@ -1,0 +1,42 @@
+const N = 16777216
+const M32 = 4294967295
+
+fn run_affine(in0: Vec<i32>, in1: Vec<i32>, out: Vec<i32>) {
+    for i in 0..N {
+        out[i] = (in0[i] * 3 + in1[i] * 7 + 13) & M32
+    }
+}
+
+fn run_mix16(in0: Vec<i32>, in1: Vec<i32>, out: Vec<i32>) {
+    for i in 0..N {
+        mut x = in0[i] & M32
+        mut y = in1[i] & M32
+        for _ in 0..16 {
+            x = (((x ^ (x >> 13)) * 1540483477 + y) & M32)
+            y = (((y ^ (y >> 15)) * 2246822519 + x) & M32)
+        }
+        out[i] = x ^ y
+    }
+}
+
+fn main(args: Vec<str>) -> i64 {
+    let mode = args[0]
+    let in0 = Vec<i32>.with_cap(N)
+    let in1 = Vec<i32>.with_cap(N)
+    let out = Vec<i32>.with_cap(N)
+    for i in 0..N {
+        in0.push((i * 2654435761) & M32)
+        in1.push((i * 2246822519 + 1) & M32)
+        out.push(0)
+    }
+    let t0 = clock_ns()
+    if mode == "affine" { run_affine(in0, in1, out) }
+    else { run_mix16(in0, in1, out) }
+    let t1 = clock_ns()
+    mut chk = 0
+    for i in 0..N {
+        chk = (chk + (out[i] & M32)) & M32
+    }
+    println(f"Rama CPU|{(t1 - t0) / 1000}|{chk}")
+    return 0
+}

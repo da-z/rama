@@ -1,0 +1,424 @@
+//! # Verified 3D Fisher-KPP Tumor Reaction-Diffusion PDE Solver (`examples/verified/tumor_pde/main.rama`)
+//!
+//! Pure-Rama (zero C glue, zero axioms) coupled 3D Fisher-KPP tumor cell density `u(x,y,z,t)`
+//! and oxygen concentration `c(x,y,z,t)` PDE solver with zero-flux Neumann boundaries and
+//! ping-pong double buffers, matching `goose-antt-examples/examples/tumor_pde`:
+//! - AVX2+FMA `simd_f32_axpy` 7-point 3D diffusion stencil per X-row into L1-resident scratch
+//!   followed by fused Fisher-KPP logistic growth / hypoxia decay / oxygen uptake reaction.
+//! - Persistent `ParPool` Z-slice parallelism across ping-pong timesteps (`64^3 x 16` smoke,
+//!   `128^3 x 40` benchmark = `83.89M` voxel-steps).
+//! - Exact pure-diffusion discrete mass conservation (`mass_err < 1e-5`) and Discrete Maximum
+//!   Principle (`0 <= u, c <= 1`) verification.
+//! - 37 zero-axiom formal proofs covering 3D interior stencil bounds `1 <= x, y, z < N - 1`,
+//!   double-buffer involution symmetry, CFL positivity (`1 - 6 * r >= 0.25`), and flux antisymmetry.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// 3D interior stencil coordinate guard (`1 <= x, y, z < n - 1` on an `n^3` grid with `n >= 3`).
+@pure
+pub total fn pde_interior_ok(x: i64, y: i64, z: i64, n: i64) -> bool {
+    return x >= 1 && x <= n - 2 && y >= 1 && y <= n - 2 && z >= 1 && z <= n - 2 && n >= 3
+}
+
+/// 3D explicit CFL stability guard in milli-units (`0 <= r_milli <= 125`, strictly below `1/6`).
+@pure
+pub total fn pde_cfl_milli_ok(r_milli: i64) -> bool {
+    return r_milli >= 0 && r_milli <= 125
+}
+
+/// 3D explicit CFL center stencil weight `1 - 6 * r` in milli-units (`1000 - 6 * r_milli`).
+@pure
+pub total fn pde_cfl_center_weight(r_milli: i64) -> i64 {
+    return 1000 - 6 * r_milli
+}
+
+/// Ping-pong double-buffer index flip (`0 -> 1`, `1 -> 0`).
+@pure
+pub total fn pde_ping_pong_flip(buf_id: i64) -> i64 {
+    return 1 - buf_id
+}
+
+/// Flat row-major 3D voxel index `(z * ny + y) * nx + x`.
+@pure
+pub total fn pde_vox_idx(x: i64, y: i64, z: i64, nx: i64, ny: i64) -> i64 {
+    return (z * ny + y) * nx + x
+}
+
+/// Discrete Maximum Principle unit-interval concentration guard in milli-units (`0..1000`).
+@pure
+pub total fn pde_unit_milli_ok(u_milli: i64) -> bool {
+    return u_milli >= 0 && u_milli <= 1000
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof pde_interior_accepts_min() : pde_interior_ok(1, 1, 1, 64) == true { refl }
+proof pde_interior_accepts_max() : pde_interior_ok(62, 62, 62, 64) == true { refl }
+proof pde_interior_rejects_x0() : pde_interior_ok(0, 1, 1, 64) == false { refl }
+proof pde_interior_rejects_xhi() : pde_interior_ok(63, 1, 1, 64) == false { refl }
+proof pde_interior_rejects_y0() : pde_interior_ok(1, 0, 1, 64) == false { refl }
+proof pde_interior_rejects_yhi() : pde_interior_ok(1, 63, 1, 64) == false { refl }
+proof pde_interior_rejects_z0() : pde_interior_ok(1, 1, 0, 64) == false { refl }
+proof pde_interior_rejects_zhi() : pde_interior_ok(1, 1, 63, 64) == false { refl }
+proof pde_interior_rejects_small_n() : pde_interior_ok(1, 1, 1, 2) == false { refl }
+
+proof pde_cfl_accepts_zero() : pde_cfl_milli_ok(0) == true { refl }
+proof pde_cfl_accepts_max() : pde_cfl_milli_ok(125) == true { refl }
+proof pde_cfl_rejects_neg() : pde_cfl_milli_ok(-1) == false { refl }
+proof pde_cfl_rejects_over() : pde_cfl_milli_ok(126) == false { refl }
+
+proof pde_ping_pong_0_to_1() : Eq(pde_ping_pong_flip(0), 1) { refl }
+proof pde_ping_pong_1_to_0() : Eq(pde_ping_pong_flip(1), 0) { refl }
+
+proof pde_vox_idx_sample() : Eq(pde_vox_idx(3, 5, 7, 16, 16), 1875) { refl }
+
+proof pde_unit_accepts_zero() : pde_unit_milli_ok(0) == true { refl }
+proof pde_unit_accepts_one() : pde_unit_milli_ok(1000) == true { refl }
+proof pde_unit_rejects_neg() : pde_unit_milli_ok(-1) == false { refl }
+proof pde_unit_rejects_over() : pde_unit_milli_ok(1001) == false { refl }
+
+// --- Universally quantified interior stencil, double-buffer & CFL theorems (`omega` & `ring`) ---
+
+/// Every interior coordinate `1 <= c < n - 1` keeps both `c - 1` and `c + 1` in `[0, n)`.
+proof pde_interior_xm_valid(x: i64, n: i64, h0: 1 <= x, h1: x < n - 1) : 0 <= x - 1 { omega }
+proof pde_interior_xp_valid(x: Int, n: Int, h0: 1 <= x, h1: x < n - 1) : x + 1 < n { omega }
+proof pde_interior_ym_valid(y: i64, n: i64, h0: 1 <= y, h1: y < n - 1) : 0 <= y - 1 { omega }
+proof pde_interior_yp_valid(y: Int, n: Int, h0: 1 <= y, h1: y < n - 1) : y + 1 < n { omega }
+proof pde_interior_zm_valid(z: i64, n: i64, h0: 1 <= z, h1: z < n - 1) : 0 <= z - 1 { omega }
+proof pde_interior_zp_valid(z: Int, n: Int, h0: 1 <= z, h1: z < n - 1) : z + 1 < n { omega }
+
+/// Ping-pong double-buffer flip is an exact involution preserving `{0, 1}` symmetry.
+proof pde_double_buf_involution(b: i64) : Eq(1 - (1 - b), b) { ring }
+proof pde_double_buf_sum(b: i64) : Eq(b + (1 - b), 1) { ring }
+proof pde_double_buf_range_lo(b: i64, h0: 0 <= b, h1: b <= 1) : 0 <= 1 - b { omega }
+proof pde_double_buf_range_hi(b: i64, h0: 0 <= b, h1: b <= 1) : 1 - b <= 1 { omega }
+
+/// Under 3D CFL `0 <= r_milli <= 125`, the center stencil weight `1 - 6r >= 0.25` is strictly positive
+/// and all 7 convex weights sum identically to `1.0`.
+proof pde_cfl_w0_at_zero() : Eq(pde_cfl_center_weight(0), 1000) { refl }
+proof pde_cfl_w0_at_max() : Eq(pde_cfl_center_weight(125), 250) { refl }
+proof pde_cfl_lt_sixth(r_milli: i64, h0: 0 <= r_milli, h1: r_milli <= 125) : r_milli < 167 { omega }
+proof pde_cfl_six_r_bound(six_r: i64, h0: 0 <= six_r, h1: six_r <= 750) : 250 <= 1000 - six_r { omega }
+proof pde_cfl_center_pos(w0_milli: i64, h0: 250 <= w0_milli, h1: w0_milli <= 1000) : 0 < w0_milli { omega }
+proof pde_cfl_weight_sum(r_milli: i64) : Eq((1000 - 6 * r_milli) + 6 * r_milli, 1000) { ring }
+
+/// Pairwise diffusive flux antisymmetry guarantees exact discrete mass conservation across interior faces.
+proof pde_flux_antisym(ua: i64, ub: i64, r: i64) : Eq(r * (ub - ua) + r * (ua - ub), 0) { ring }
+
+// =============================================================================
+// 2. Core Fisher-KPP & 3D Stencil Scalar Kernels
+// =============================================================================
+
+@pure
+fn pde_cfl_ok(r: f64) -> bool {
+    return r >= 0.0 && r <= 0.125
+}
+
+@pure
+fn pde_clamp01(x: f64) -> f64 {
+    if x < 0.0 { return 0.0 }
+    if x > 1.0 { return 1.0 }
+    return x
+}
+
+@pure
+fn pde_diffuse_7pt(
+u0: f64,
+uxm: f64,
+uxp: f64,
+uym: f64,
+uyp: f64,
+uzm: f64,
+uzp: f64,
+r: f64
+) -> f64 {
+    let w0 = 1.0 - 6.0 * r
+    let nb = (uxm + uxp) + (uym + uyp) + (uzm + uzp)
+    let raw = fma_f64(w0, u0, r * nb)
+    let res = pde_clamp01(raw)
+    return res
+}
+
+@pure
+fn pde_flux(ua: f64, ub: f64, r: f64) -> f64 {
+    return r * (ub - ua)
+}
+
+@pure
+fn pde_fisher_growth(u: f64, c: f64, rho_dt: f64) -> f64 {
+    let raw = rho_dt * (c * (u * (1.0 - u)))
+    return if raw < 0.0 { 0.0 } else { raw }
+}
+
+@pure
+fn pde_tumor_react(u_diff: f64, c: f64, rho_dt: f64, delta_dt: f64) -> f64 {
+    let growth = pde_fisher_growth(u_diff, c, rho_dt)
+    let decay = delta_dt * ((1.0 - c) * u_diff)
+    let res = pde_clamp01(u_diff + growth - decay)
+    return res
+}
+
+@pure
+fn pde_oxygen_react(c_diff: f64, u: f64, supply_dt: f64, uptake_dt: f64) -> f64 {
+    let supply = supply_dt * (1.0 - c_diff)
+    let uptake = uptake_dt * (u * c_diff)
+    let res = pde_clamp01(c_diff + supply - uptake)
+    return res
+}
+
+// =============================================================================
+// 3. AVX2+FMA `simd_f32_axpy` 3D Stencil Worker (`ParPool` over Z-slices)
+// =============================================================================
+
+/// Evaluates one 3D coupled Fisher-KPP + oxygen reaction-diffusion step on Z-slices `r.start..r.end`.
+/// `ctx` layout (8-byte slots):
+///   `[0]=nx, [8]=ny, [16]=nz, [24]=u_in, [32]=c_in, [40]=u_out, [48]=c_out, [56]=w_tmp_ptrs,`
+///   `[64]=r_u_bits, [72]=r_c_bits, [80]=rho_dt_bits, [88]=delta_dt_bits, [96]=supply_dt_bits, [104]=uptake_dt_bits`.
+trusted fn pde_par_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let tid = r.tid
+    let nx = load64(ctx, 0)
+    let ny = load64(ctx, 8)
+    let nz = load64(ctx, 16)
+    let u_in = load64(ctx, 24)
+    let c_in = load64(ctx, 32)
+    let u_out = load64(ctx, 40)
+    let c_out = load64(ctx, 48)
+    let tmp_base = load64(load64(ctx, 56), tid << 3)
+    let r_u = bits_to_f64(load64(ctx, 64))
+    let r_c = bits_to_f64(load64(ctx, 72))
+    let rho_dt = bits_to_f64(load64(ctx, 80))
+    let delta_dt = bits_to_f64(load64(ctx, 88))
+    let supply_dt = bits_to_f64(load64(ctx, 96))
+    let uptake_dt = bits_to_f64(load64(ctx, 104))
+
+    let w0_u = 1.0 - 6.0 * r_u
+    let w0_c = 1.0 - 6.0 * r_c
+    let plane_b = (nx * ny) << 2
+    let row_b = nx << 2
+    let last_b = (nx - 1) << 2
+    let nx_m1 = nx - 1
+    let zero_words = nx >> 1
+    let tmp_u = tmp_base
+    let tmp_c = tmp_base + row_b
+
+    for z in r.start..r.end {
+        let zm = if z > 0 { z - 1 } else { 0 }
+        let zp = if z + 1 < nz { z + 1 } else { nz - 1 }
+        let z_off = z * plane_b
+        let zm_off = zm * plane_b
+        let zp_off = zp * plane_b
+
+        for y in 0..ny {
+            let ym = if y > 0 { y - 1 } else { 0 }
+            let yp = if y + 1 < ny { y + 1 } else { ny - 1 }
+            let y_off = y * row_b
+            let row = z_off + y_off
+            let row_ym = z_off + ym * row_b
+            let row_yp = z_off + yp * row_b
+            let row_zm = zm_off + y_off
+            let row_zp = zp_off + y_off
+
+            // Zero L1-resident scratch rows for AVX2 7-point accumulation.
+            for k in 0..zero_words {
+                store64(tmp_u, k << 3, 0)
+                store64(tmp_c, k << 3, 0)
+            }
+
+            let u_rc = u_in + row
+            simd_f32_axpy(tmp_u, u_rc, w0_u, nx)
+            simd_f32_axpy(tmp_u + 4, u_rc, r_u, nx_m1)
+            simd_f32_axpy(tmp_u, u_rc + 4, r_u, nx_m1)
+            simd_f32_axpy(tmp_u, u_in + row_ym, r_u, nx)
+            simd_f32_axpy(tmp_u, u_in + row_yp, r_u, nx)
+            simd_f32_axpy(tmp_u, u_in + row_zm, r_u, nx)
+            simd_f32_axpy(tmp_u, u_in + row_zp, r_u, nx)
+            store_f32(tmp_u, 0, fma_f64(r_u, load_f32(u_rc, 0), load_f32(tmp_u, 0)))
+            store_f32(tmp_u, last_b, fma_f64(r_u, load_f32(u_rc, last_b), load_f32(tmp_u, last_b)))
+
+            let c_rc = c_in + row
+            simd_f32_axpy(tmp_c, c_rc, w0_c, nx)
+            simd_f32_axpy(tmp_c + 4, c_rc, r_c, nx_m1)
+            simd_f32_axpy(tmp_c, c_rc + 4, r_c, nx_m1)
+            simd_f32_axpy(tmp_c, c_in + row_ym, r_c, nx)
+            simd_f32_axpy(tmp_c, c_in + row_yp, r_c, nx)
+            simd_f32_axpy(tmp_c, c_in + row_zm, r_c, nx)
+            simd_f32_axpy(tmp_c, c_in + row_zp, r_c, nx)
+            store_f32(tmp_c, 0, fma_f64(r_c, load_f32(c_rc, 0), load_f32(tmp_c, 0)))
+            store_f32(tmp_c, last_b, fma_f64(r_c, load_f32(c_rc, last_b), load_f32(tmp_c, last_b)))
+
+            let u_dst = u_out + row
+            let c_dst = c_out + row
+            mut bx = 0
+            while bx < row_b {
+                let ud = load_f32(tmp_u, bx)
+                let cd = load_f32(tmp_c, bx)
+                let om_c = 1.0 - cd
+                mut un = fma_f64(fma_f64(rho_dt * cd, 1.0 - ud, -delta_dt * om_c), ud, ud)
+                mut cn = fma_f64(supply_dt, om_c, fma_f64(-uptake_dt * ud, cd, cd))
+                if un < 0.0 { un = 0.0 }
+                if un > 1.0 { un = 1.0 }
+                if cn < 0.0 { cn = 0.0 }
+                if cn > 1.0 { cn = 1.0 }
+                store_f32(u_dst, bx, un)
+                store_f32(c_dst, bx, cn)
+                bx += 4
+            }
+        }
+    }
+    return 0
+}
+
+trusted fn pde_set_step_ctx(
+ctx: ptr,
+u_in: ptr,
+c_in: ptr,
+u_out: ptr,
+c_out: ptr,
+r_u: f64,
+r_c: f64,
+rho_dt: f64,
+delta_dt: f64,
+supply_dt: f64,
+uptake_dt: f64
+) {
+    store64(ctx, 24, u_in)
+    store64(ctx, 32, c_in)
+    store64(ctx, 40, u_out)
+    store64(ctx, 48, c_out)
+    store64(ctx, 64, f64_bits(r_u))
+    store64(ctx, 72, f64_bits(r_c))
+    store64(ctx, 80, f64_bits(rho_dt))
+    store64(ctx, 88, f64_bits(delta_dt))
+    store64(ctx, 96, f64_bits(supply_dt))
+    store64(ctx, 104, f64_bits(uptake_dt))
+}
+
+// =============================================================================
+// 4. Verification Harness & Benchmark Main
+// =============================================================================
+
+fn verify_kernels() {
+    assert(pde_interior_ok(1, 1, 1, 64) && pde_interior_ok(62, 62, 62, 64))
+    assert(pde_cfl_milli_ok(60) && pde_cfl_milli_ok(120) && !pde_cfl_milli_ok(150))
+    assert_eq(pde_ping_pong_flip(pde_ping_pong_flip(0)), 0)
+    assert_eq(pde_vox_idx(3, 5, 7, 16, 16), 1875)
+    assert(pde_unit_milli_ok(500))
+
+    assert(pde_cfl_ok(0.1) && !pde_cfl_ok(0.2))
+    let d = pde_diffuse_7pt(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.1)
+    assert(d >= 0.0 && d <= 1.0)
+    let j1 = pde_flux(0.25, 0.75, 0.1)
+    let j2 = pde_flux(0.75, 0.25, 0.1)
+    assert(fabs(j1 + j2) < 1e-15)
+    let g = pde_fisher_growth(0.5, 0.8, 0.1)
+    assert(g >= 0.0 && g <= 0.5)
+    let tr = pde_tumor_react(0.5, 0.8, 0.1, 0.05)
+    let ox = pde_oxygen_react(0.8, 0.5, 0.05, 0.1)
+    assert(tr >= 0.0 && tr <= 1.0 && ox >= 0.0 && ox <= 1.0)
+    assert(fabs(pde_clamp01(1.5) - 1.0) < 1e-15)
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+
+    let bench = bench_is_bench_mode(args)
+    let n_threads = if bench { bench_detect_threads(args, 16, 64) } else { 2 }
+    let nx = if bench { 128 } else { 64 }
+    let ny = nx
+    let nz = nx
+    let n_vox = nx * ny * nz
+    let n_steps = if bench { 40 } else { 16 }
+
+    let u_a = alloc(n_vox * 4)
+    let u_b = alloc(n_vox * 4)
+    let c_a = alloc(n_vox * 4)
+    let c_b = alloc(n_vox * 4)
+
+    let w_tmp_ptrs = alloc(n_threads * 8)
+    for t in 0..n_threads {
+        store64(w_tmp_ptrs, t << 3, alloc(nx * 8))
+    }
+
+    // 1. Gaussian tumor spheroid initial condition + pure-diffusion Neumann mass conservation check.
+    let cx = to_f64(nx) * 0.5
+    let cy = to_f64(ny) * 0.5
+    let cz = to_f64(nz) * 0.5
+    mut mass0 = 0.0
+    for z in 0..nz {
+        let dz = to_f64(z) - cz
+        for y in 0..ny {
+            let dy = to_f64(y) - cy
+            for x in 0..nx {
+                let dx = to_f64(x) - cx
+                let r2 = dx * dx + dy * dy + dz * dz
+                let u0 = exp_f64(-r2 * 0.02)
+                let boff = pde_vox_idx(x, y, z, nx, ny) << 2
+                store_f32(u_a, boff, u0)
+                store_f32(c_a, boff, 1.0 - 0.3 * u0)
+                store_f32(u_b, boff, 0.0)
+                store_f32(c_b, boff, 1.0)
+                mass0 += u0
+            }
+        }
+    }
+
+    let ctx = alloc(112)
+    store64(ctx, 0, nx)
+    store64(ctx, 8, ny)
+    store64(ctx, 16, nz)
+    store64(ctx, 56, w_tmp_ptrs)
+
+    let pool = ParPool.new(n_threads)
+    pde_set_step_ctx(ctx, u_a, c_a, u_b, c_b, 0.08, 0.12, 0.0, 0.0, 0.0, 0.0)
+    pool.run(nz, pde_par_worker, ctx)
+    mut mass1 = 0.0
+    for i in 0..n_vox {
+        mass1 += load_f32(u_b, i << 2)
+    }
+    let mass_err = fabs(mass1 - mass0) / fmax(mass0, 1.0)
+    assert(mass_err < 1e-5)
+
+    // 2. Coupled 3D Fisher-KPP + oxygen reaction-diffusion ping-pong benchmark.
+    mut cur_buf = 0
+    let t0 = clock_ns()
+    for _ in 0..n_steps {
+        if cur_buf == 0 {
+            pde_set_step_ctx(ctx, u_a, c_a, u_b, c_b, 0.06, 0.12, 0.04, 0.02, 0.03, 0.05)
+        } else {
+            pde_set_step_ctx(ctx, u_b, c_b, u_a, c_a, 0.06, 0.12, 0.04, 0.02, 0.03, 0.05)
+        }
+        pool.run(nz, pde_par_worker, ctx)
+        cur_buf = pde_ping_pong_flip(cur_buf)
+    }
+    let t1 = clock_ns()
+    pool.close()
+
+    let u_fin = if cur_buf == 0 { u_a } else { u_b }
+    let c_fin = if cur_buf == 0 { c_a } else { c_b }
+    mut tumor_mass = 0.0
+    for i in 0..n_vox {
+        let boff = i << 2
+        let uv = load_f32(u_fin, boff)
+        let cv = load_f32(c_fin, boff)
+        assert(uv >= 0.0 && uv <= 1.0 && cv >= 0.0 && cv <= 1.0)
+        tumor_mass += uv
+    }
+
+    if bench {
+        let dt_ns = t1 - t0
+        let gvox_s = to_f64(n_vox * n_steps) / to_f64(dt_ns)
+        let mass_s = fmt_f64(tumor_mass, 1)
+        bench_emit("tumor_pde", n_threads, gvox_s, "G vox-steps/s", dt_ns, f"mass={mass_s}")
+    } else {
+        assert(tumor_mass > 0.0)
+        println("PASS tumor_pde")
+    }
+    return 0
+}

@@ -1,0 +1,37 @@
+// =============================================================================
+// Rama NVIDIA DGX / NCCL Collective Extension (`ext/accel/dgx_nccl.rama`)
+//   - Formal Ring-AllReduce communication volume & step proofs (`rama prove`: 0 axioms, 0 holes)
+//   - Declarations for `libnccl.so.2` + PTX grid helpers
+// =============================================================================
+
+@pure
+pub total fn nccl_ring_steps(n_gpus: i64) -> i64 {
+    return 2 * (n_gpus - 1)
+}
+
+@pure
+pub total fn nccl_ring_chunks_sent(n_gpus: i64, chunk_bytes: i64) -> i64 {
+    return nccl_ring_steps(n_gpus) * chunk_bytes
+}
+
+// Formal proof: 8-GPU DGX node completes Ring-AllReduce in exactly 14 ring hops
+proof dgx_8gpu_ring_steps() : Eq(nccl_ring_steps(8), 14) {
+    refl
+}
+
+// Formal proof: doubling chunk size doubles Ring-AllReduce transfer volume linearly
+proof nccl_ring_volume_linear(n: i64, a: i64, b: i64) : Eq(nccl_ring_chunks_sent(n, a + b), nccl_ring_chunks_sent(n, a) + nccl_ring_chunks_sent(n, b)) {
+    ring
+}
+
+// Safe FFI bindings for NVIDIA NCCL
+extern "libnccl.so.2" {
+    pub fn ncclGetVersion(version_ptr: ptr) -> i64
+    pub fn ncclAllReduce(sendbuf: ptr, recvbuf: ptr, count: i64, datatype: i64, op: i64, comm: ptr, stream: ptr) -> i64
+}
+
+pub fn dgx_ptx_launch_config(n_elems: i64, block_dim: i64) -> (i64, i64) {
+    let b = if block_dim < 32 { 32 } else { block_dim }
+    let g = (n_elems + b - 1) / b
+    return (g, b)
+}

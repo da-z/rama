@@ -1,0 +1,247 @@
+//! # Rama-Rune `todo` Example (`apps/rune/examples/todo.rama`)
+//!
+//! Direct pure-Rama port of `anomalyco/rune/examples/todo` (`360x240`):
+//! keyed todo list with add/toggle/remove, spring-animated progress bar, and timed-curves mode.
+
+use apps/rune/rune
+
+const ACT_ADD = 1
+const ACT_CURVES = 2
+const ACT_ITEM_BASE = 1000
+fn act_toggle_id(id: i64) -> i64 { return ACT_ITEM_BASE + id * 2 }
+fn act_remove_id(id: i64) -> i64 { return ACT_ITEM_BASE + id * 2 + 1 }
+
+struct TodoState {
+    ids: ptr,
+    titles: ptr,
+    dones: ptr,
+    next_id: i64,
+    timed: bool
+}
+
+fn todo_default() -> TodoState {
+    let ids = vec_new(); let titles = vec_new(); let dones = vec_new()
+    vec_push(ids, 0); vec_push(titles, "Write the view"); vec_push(dones, 1)
+    vec_push(ids, 1); vec_push(titles, "Run it headless"); vec_push(dones, 0)
+    vec_push(ids, 2); vec_push(titles, "Ship it"); vec_push(dones, 0)
+    return TodoState { ids, titles, dones, next_id: 3, timed: false }
+}
+
+fn todo_apply(s: TodoState, act: i64) -> bool {
+    if act == ACT_ADD {
+        let nid = s.next_id
+        vec_push(s.ids, nid)
+        vec_push(s.titles, f"Todo {nid + 1}")
+        vec_push(s.dones, 0)
+        s.next_id += 1
+        return true
+    }
+    if act == ACT_CURVES { s.timed = !s.timed; return true }
+    if act >= ACT_ITEM_BASE && ((act - ACT_ITEM_BASE) % 2) == 0 {
+        let want = (act - ACT_ITEM_BASE) / 2
+        mut i = 0
+        while i < vec_len(s.ids) {
+            if vec_get(s.ids, i) == want {
+                vec_set(s.dones, i, if vec_get(s.dones, i) != 0 { 0 } else { 1 })
+                return true
+            }
+            i += 1
+        }
+        return false
+    }
+    if act >= ACT_ITEM_BASE {
+        let want = (act - ACT_ITEM_BASE) / 2
+        let n_ids = vec_new(); let n_titles = vec_new(); let n_dones = vec_new()
+        mut found = false
+        mut i = 0
+        while i < vec_len(s.ids) {
+            if vec_get(s.ids, i) == want {
+                found = true
+            } else {
+                vec_push(n_ids, vec_get(s.ids, i))
+                vec_push(n_titles, vec_get(s.titles, i))
+                vec_push(n_dones, vec_get(s.dones, i))
+            }
+            i += 1
+        }
+        if found { s.ids = n_ids; s.titles = n_titles; s.dones = n_dones }
+        return found
+    }
+    return false
+}
+
+fn todo_progress(k: Kit, done: i64, total_n: i64, timed: bool) -> El {
+    let denom = if total_n > 0 { total_n } else { 1 }
+    let w = (312 * done) / denom
+    let mot = if timed { motion_snappy() } else { motion_gentle() }
+    let bar = el_motion(el_fill(el_radius(el_size(el_key(el(), "bar"), w, 4), 2), k.accent), mot)
+    return el_child(el_fill(el_radius(el_size(el_key(el(), "track"), 312, 4), 2), k.control_off), bar)
+}
+
+fn todo_row(k: Kit, id: i64, title: str, done: bool) -> El {
+    let chk = el_on_press(
+    el_fill(
+    el_radius(
+    el_size(el_checked(el_label(el_role(el_key(el(), f"check-{id}"), "switch"), title), done), 16, 16),
+    8
+    ),
+    if done { k.accent } else { k.control_off }
+    ),
+    act_toggle_id(id)
+    )
+    let ttl = el_w(el_color(el_font(text(title), 13, false), if done { k.text_muted } else { k.text_base }), 194)
+    let rem = el_on_press(
+    el_key(el_role(el_label(el_color(el_font(text("Remove"), 11, false), k.text_muted), f"Remove {title}"), "button"), f"remove-{id}"),
+    act_remove_id(id)
+    )
+    return el_child(
+    el_child(
+    el_child(
+    el_motion(
+    el_fill(el_radius(el_align_center(el_gap(el_pad_xy(el_size(el_key(row(), f"todo-{id}"), 312, 36), 12, 0), 12)), 8), k.layer_01),
+    motion_snappy()
+    ),
+    chk
+    ),
+    ttl
+    ),
+    rem
+    )
+}
+
+fn todo_view(s: TodoState) -> El {
+    let k = kit_neutral(true)
+    let n = vec_len(s.ids)
+    mut done_n = 0
+    mut list = el_gap(el_key(col(), "list"), 4)
+    mut i = 0
+    while i < n {
+        let id = vec_get(s.ids, i)
+        let title: str = vec_get(s.titles, i)
+        let done = vec_get(s.dones, i) != 0
+        if done { done_n += 1 }
+        if i < 4 { list = el_child(list, todo_row(k, id, title, done)) }
+        i += 1
+    }
+    let add_btn = el_on_press(
+    el_key(el_role(el_label(el_color(el_font(text("Add a todo"), 12, true), k.accent), "Add a todo"), "button"), "add"),
+    ACT_ADD
+    )
+    let crv_btn = el_on_press(
+    el_key(el_role(el_label(el_color(el_font(text("Timed curves"), 12, false), if s.timed { k.accent } else { k.text_muted }), "Timed curves"), "button"), "curves"),
+    ACT_CURVES
+    )
+    let footer = el_child(el_child(el_align_center(el_justify_between(el_w(row(), 312))), add_btn), crv_btn)
+    return el_child(
+    el_child(
+    el_child(el_fill(el_gap(el_pad(el_h_full(el_w_full(col())), 24), 12), k.page), todo_progress(k, done_n, n, s.timed)),
+    list
+    ),
+    footer
+    )
+}
+
+fn run_test() -> i64 {
+    let s = todo_default()
+    let rt = rt_new(360, 240, 2)
+    rt_commit(rt, todo_view(s))
+    let w0 = rt_presented_w10(rt, "bar") // 1/3 of 312 = 104 -> 1040
+
+    // Toggle item 1 -> 2/3 of 312 = 208 -> 2080
+    let cx = rt_find_x(rt, "check-1"); let cy = rt_find_y(rt, "check-1")
+    if cx < 0 || !todo_apply(s, rt_hit_action(rt, cx, cy)) { eprintln("FAIL: check-1 hit"); return 1 }
+    rt_commit(rt, todo_view(s))
+    mut f = 0
+    while f < 6 { rt_frame(rt, 16); f += 1 }
+    let w_mid = rt_presented_w10(rt, "bar")
+    rt_settle(rt, 120)
+    let w1 = rt_presented_w10(rt, "bar")
+    if !(w0 < w_mid && w_mid < w1) || w1 != 2080 || !rt_is_idle(rt) {
+        eprintln(f"FAIL: progress spring w0={w0} mid={w_mid} w1={w1}")
+        return 1
+    }
+
+    // Add item 4 & remove item 0
+    let ax = rt_find_x(rt, "add"); let ay = rt_find_y(rt, "add")
+    if ax < 0 || !todo_apply(s, rt_hit_action(rt, ax, ay)) { eprintln("FAIL: add hit"); return 1 }
+    rt_commit(rt, todo_view(s))
+    let rx = rt_find_x(rt, "remove-0"); let ry = rt_find_y(rt, "remove-0")
+    if rx < 0 || !todo_apply(s, rt_hit_action(rt, rx, ry)) { eprintln("FAIL: remove-0 hit"); return 1 }
+    rt_commit(rt, todo_view(s))
+    rt_settle(rt, 120)
+    if vec_len(s.ids) != 3 || rt_presented_x10(rt, "todo-0") != -1 || !rt_is_idle(rt) {
+        eprintln("FAIL: add/remove reconciliation failed")
+        return 1
+    }
+    println(f"[todo] PASS progress spring {w0}->{w_mid}->{w1}, add/remove keyed prune, idle=true")
+    return 0
+}
+
+fn run_gpu_ipc() -> i64 {
+    let s = todo_default()
+    let rt = rt_new(360, 240, 2)
+    let k = kit_neutral(true)
+    rt_commit(rt, todo_view(s))
+    loop {
+        let line = str_trim(rune_read_stdin_line())
+        if str_len(line) == 0 || line == "QUIT" { break }
+        if str_starts_with(line, "CLICK ") {
+            let p = str_split_byte(line, ' ')
+            if vec_len(p) >= 3 && todo_apply(s, rt_hit_action(rt, str_to_int(vec_get(p, 1)), str_to_int(vec_get(p, 2)))) {
+                rt_commit(rt, todo_view(s))
+            }
+        } else if str_starts_with(line, "FRAME ") {
+            rt_frame(rt, str_to_int(str_slice(line, 6, str_len(line) - 6)))
+        } else if str_starts_with(line, "SCENE ") {
+            let sc = str_trim(str_slice(line, 6, str_len(line) - 6))
+            match sc {
+                "timed" => s.timed = true
+                "default" => s.timed = false
+                _ => { eprintln(f"[todo] unknown scene '{sc}'"); return 2 }
+            }
+            rt_commit(rt, todo_view(s))
+        }
+        if rune_write_bytes_stdout(rt_emit_paint_frame(rt, k.page)) < 0 { break }
+    }
+    return 0
+}
+
+fn main(args: Vec<str>) -> i64 {
+    mut snap = ""; mut tree = ""; mut scene = "default"
+    mut do_test = false; mut do_gpu = false
+    mut i = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--test" => do_test = true
+            "--gpu-ipc" => do_gpu = true
+            "--snap" => {
+                if i + 1 >= args.len() { eprintln("[todo] missing path after --snap"); return 2 }
+                i += 1; snap = args[i]
+            }
+            "--tree" => {
+                if i + 1 >= args.len() { eprintln("[todo] missing path after --tree"); return 2 }
+                i += 1; tree = args[i]
+            }
+            "--scene" => {
+                if i + 1 >= args.len() { eprintln("[todo] missing value after --scene"); return 2 }
+                i += 1; scene = args[i]
+            }
+            _ => { eprintln(f"[todo] unknown arg: {a}"); return 2 }
+        }
+        i += 1
+    }
+    if do_gpu { return run_gpu_ipc() }
+    if do_test || (str_len(snap) == 0 && str_len(tree) == 0) { return run_test() }
+    if scene != "default" && scene != "timed" {
+        eprintln(f"[todo] unknown scene '{scene}' (expected 'default' or 'timed')")
+        return 2
+    }
+    let s = todo_default()
+    if scene == "timed" { s.timed = true }
+    let rt = rt_new(360, 240, 2)
+    rt_commit(rt, todo_view(s))
+    if str_len(snap) > 0 && !rune_write_checked("todo", snap, str_to_bytes(rt_render_svg(rt))) { return 1 }
+    if str_len(tree) > 0 && !rune_write_checked("todo", tree, str_to_bytes(rt_dump_tree_json(rt))) { return 1 }
+    return 0
+}

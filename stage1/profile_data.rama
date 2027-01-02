@@ -1,0 +1,264 @@
+//! A profile as JSON, for other tools and for the page of `rama profile -o report.html`.
+
+use stage1/lex
+use stage1/parse
+use stage1/perf
+use stage1/perf_gpu
+use stage1/profile
+
+const SHOWN_PIECES = 30000 // of work on the GPU, from the middle of the run
+const SLICES = 1200 // of the run, for the overview
+
+fn data_text(out: Vec<u8>, s: str) {
+    bytes_push(out, '"')
+    for i in 0..str_len(s) {
+        let c = str_byte(s, i)
+        if c == '"' || c == '\\' { bytes_push(out, '\\'); bytes_push(out, c) }
+        else if c == '\n' { bytes_push_str(out, "\\n") }
+        else if c == '<' { bytes_push_str(out, "\\u003c") } // the page holds the data in a `<script>`
+        else if c < 32 { bytes_push(out, ' ') }
+        else { bytes_push(out, c) }
+    }
+    bytes_push(out, '"')
+}
+
+fn data_key(out: Vec<u8>, name: str) {
+    let last = bytes_get(out, bytes_len(out) - 1)
+    if last != '{' && last != '[' { bytes_push(out, ',') }
+    if name == "" { return }
+    data_text(out, name)
+    bytes_push(out, ':')
+}
+
+fn data_number(out: Vec<u8>, name: str, x: i64) {
+    data_key(out, name)
+    bytes_push_str(out, int_to_str(x))
+}
+
+fn data_string(out: Vec<u8>, name: str, s: str) {
+    data_key(out, name)
+    data_text(out, s)
+}
+
+fn data_list(out: Vec<u8>, name: str, list: Vec<i64>) {
+    data_open(out, name, '[')
+    for x in list { data_number(out, "", x) }
+    bytes_push(out, ']')
+}
+
+fn data_open(out: Vec<u8>, name: str, bracket: i64) {
+    data_key(out, name)
+    bytes_push(out, bracket)
+}
+
+fn data_place(out: Vec<u8>, p: Profile, line: i64) {
+    if line == 0 { return }
+    data_string(out, "file", p.file(line))
+    data_number(out, "line", line & ((1 << LINE_BITS) - 1))
+}
+
+/// Everything except for the single samples. `is_page` adds what only the page shows: the source and the time line.
+pub fn profile_data(p: Profile, title: str, is_page: bool) -> str {
+    let out: Vec<u8> = []
+    let t = p.trace
+    bytes_push(out, '{')
+    data_string(out, "title", title)
+    data_number(out, "exit_code", t.status)
+    data_number(out, "wall_ns", t.end - t.begin)
+    data_number(out, "user_ns", t.user_us * 1000)
+    data_number(out, "system_ns", t.system_us * 1000)
+    data_number(out, "peak_bytes", t.peak_kib * 1024)
+    data_number(out, "lost_samples", t.lost)
+    data_string(out, "unit", if t.clock { "ns" } else { "cycles" })
+    data_open(out, "events", '{')
+    for e in 0..PERF_EVENTS { data_number(out, event_name(e), p.all[e]) }
+    bytes_push(out, '}')
+
+    data_open(out, "threads", '[')
+    let times = p.threads()
+    for i in 0..t.tids.len() {
+        data_open(out, "", '{')
+        data_number(out, "id", t.tids[i])
+        data_number(out, "begin_ns", t.births[i] - t.begin)
+        data_number(out, "end_ns", (if t.deaths[i] == 0 { t.end } else { t.deaths[i] }) - t.begin)
+        data_number(out, "runs_ns", times[i * 2])
+        data_number(out, "no_processor_ns", times[i * 2 + 1])
+        bytes_push(out, '}')
+    }
+    bytes_push(out, ']')
+
+    data_open(out, "functions", '[')
+    let f = p.functions
+    for i in f.order(SAMPLE_CPU) {
+        if f.get(i, PERF_EVENTS) * 2000 < p.all[SAMPLE_CPU] { continue }
+        data_open(out, "", '{')
+        data_string(out, "name", profile_name(p.names[f.keys[i]]))
+        data_place(out, p, p.heads[f.keys[i]])
+        data_number(out, "own", f.get(i, SAMPLE_CPU))
+        data_number(out, "with_calls", f.get(i, PERF_EVENTS))
+        for e in 1..PERF_EVENTS { data_number(out, event_name(e), f.get(i, e)) }
+        bytes_push(out, '}')
+    }
+    bytes_push(out, ']')
+
+    data_open(out, "lines", '[')
+    let l = p.lines
+    for i in l.order(SAMPLE_CPU) {
+        if l.get(i, SAMPLE_CPU) * 2000 < p.all[SAMPLE_CPU] { continue }
+        data_open(out, "", '{')
+        data_place(out, p, l.keys[i])
+        data_number(out, "own", l.get(i, SAMPLE_CPU))
+        for e in 1..PERF_EVENTS { data_number(out, event_name(e), l.get(i, e)) }
+        data_string(out, "text", p.source(l.keys[i]))
+        bytes_push(out, '}')
+    }
+    bytes_push(out, ']')
+    data_tree(out, p)
+    data_gpu(out, p)
+    if is_page {
+        data_sources(out, p)
+        data_timeline(out, p)
+    }
+    bytes_push(out, '}')
+    return bytes_to_str(out)
+}
+
+fn event_name(e: i64) -> str = match e { SAMPLE_CPU => "cpu", SAMPLE_INSTRUCTIONS => "instructions", SAMPLE_CACHE => "cache_misses", _ => "wrong_branches" }
+
+/// The calls with the costs of each: `up` is the number of the caller in this list, or -1
+fn data_tree(out: Vec<u8>, p: Profile) {
+    let t = p.tree
+    let numbers = vec_fill(t.ups.len(), -1)
+    mut count = 0
+    data_list(out, "totals", t.all[..KINDS])
+    data_open(out, "calls", '[')
+    for i in 1..t.ups.len() {
+        mut is_shown = false
+        for k in 0..KINDS { if t.all[i * KINDS + k] * 2000 > t.all[k] { is_shown = true } }
+        if !is_shown { continue }
+        numbers[i] = count
+        count += 1
+        data_open(out, "", '{')
+        data_number(out, "up", numbers[t.ups[i]])
+        data_string(out, "name", profile_name(p.names[t.fns[i]]))
+        data_place(out, p, p.heads[t.fns[i]])
+        data_list(out, "own", t.own[i * KINDS..i * KINDS + KINDS])
+        data_list(out, "all", t.all[i * KINDS..i * KINDS + KINDS])
+        bytes_push(out, '}')
+    }
+    bytes_push(out, ']')
+}
+
+fn data_gpu(out: Vec<u8>, p: Profile) {
+    let g = p.trace.gpu
+    let w = g.work
+    if p.trace.marks.kernels.len() == 0 { return }
+    data_open(out, "gpu", '{')
+    data_number(out, "busy_ns", profile_busy(w))
+    data_open(out, "work", '[')
+    let sums = profile_work(w)
+    for i in sums.order(0) {
+        let kind = sums.keys[i] & 15
+        let id = sums.keys[i] >> 4
+        data_open(out, "", '{')
+        data_string(out, "name", work_name(g, kind, id))
+        if kind == GPU_KERNEL { data_place(out, p, p.kernel_line(g.names[id])) }
+        data_number(out, "ns", sums.get(i, 0))
+        data_number(out, "runs", sums.get(i, 1))
+        data_number(out, if kind == GPU_KERNEL { "groups" } else { "bytes" }, sums.get(i, 2))
+        if kind == GPU_KERNEL { data_number(out, "threads", sums.get(i, 3)) }
+        bytes_push(out, '}')
+    }
+    bytes_push(out, ']')
+    data_open(out, "sensors", '[') // time, watts, degrees, MHz, MiB in use
+    for i in 0..g.sensors.len() / GPU_SENSORS {
+        let at = i * GPU_SENSORS
+        data_list(out, "", [g.sensors[at] - p.trace.begin, g.sensors[at + 1], g.sensors[at + 2], g.sensors[at + 3], g.sensors[at + 4]])
+    }
+    bytes_push(out, ']')
+    bytes_push(out, '}')
+}
+
+/// The source around the lines that cost time: pairs of a first line and the text from there on
+fn data_sources(out: Vec<u8>, p: Profile) {
+    data_open(out, "sources", '{')
+    let done: Vec<i64> = []
+    for i in p.lines.order(SAMPLE_CPU) {
+        if p.lines.get(i, SAMPLE_CPU) * 1000 < p.all[SAMPLE_CPU] { break }
+        let line = p.lines.keys[i]
+        let file = line >> LINE_BITS
+        mut seen = false
+        for d in done { if d == file { seen = true } }
+        if seen { continue }
+        done.push(file)
+        p.source(line)
+        data_string(out, p.file(line), p.sources[file])
+    }
+    bytes_push(out, '}')
+}
+
+fn data_timeline(out: Vec<u8>, p: Profile) {
+    let t = p.trace
+    let slice = (t.end - t.begin) / SLICES + 1
+    data_number(out, "slice_ns", slice)
+    data_open(out, "running", '[') // thread by thread, how much of each slice it ran, in percent
+    for i in 0..t.tids.len() {
+        let busy = vec_fill(SLICES, 0)
+        mut since = 0
+        for k in 0..t.switches.len() / 3 {
+            if t.switches[k * 3 + 1] != t.tids[i] { continue }
+            if since != 0 { data_spread(busy, since - t.begin, t.switches[k * 3] - t.begin, slice) }
+            since = if t.switches[k * 3 + 2] == RUNS { t.switches[k * 3] } else { 0 }
+        }
+        for k in 0..SLICES { busy[k] = busy[k] * 100 / slice }
+        data_list(out, "", busy)
+    }
+    bytes_push(out, ']')
+    let w = t.gpu.work
+    let n = w.len() / GPU_WORK
+    if n == 0 { return }
+    let queues: Vec<i64> = []
+    let lanes: Vec<Vec<i64>> = []
+    for i in 0..n {
+        mut q = -1
+        for k in 0..queues.len() { if queues[k] == w[i * GPU_WORK + 3] { q = k } }
+        if q < 0 { q = queues.len(); queues.push(w[i * GPU_WORK + 3]); lanes.push(vec_fill(SLICES, 0)) }
+        data_spread(lanes[q], w[i * GPU_WORK + 1] - t.begin, w[i * GPU_WORK + 2] - t.begin, slice)
+    }
+    data_open(out, "queues", '[')
+    for lane in lanes {
+        for k in 0..SLICES { lane[k] = min(100, lane[k] * 100 / slice) }
+        data_list(out, "", lane)
+    }
+    bytes_push(out, ']')
+    let names: Vec<i64> = []
+    data_open(out, "pieces", '[') // queue, name, begin, and time of each, in groups of 4
+    let first = max(0, (n - SHOWN_PIECES) / 2)
+    for i in first..min(n, first + SHOWN_PIECES) {
+        let r = i * GPU_WORK
+        let key = w[r + 4] * 16 + w[r]
+        mut name = -1
+        for k in 0..names.len() { if names[k] == key { name = k; break } }
+        if name < 0 { name = names.len(); names.push(key) }
+        for k in 0..queues.len() { if queues[k] == w[r + 3] { data_number(out, "", k) } }
+        data_number(out, "", name)
+        data_number(out, "", w[r + 1] - t.begin)
+        data_number(out, "", w[r + 2] - w[r + 1])
+    }
+    bytes_push(out, ']')
+    data_open(out, "piece_names", '[')
+    for key in names { data_string(out, "", work_name(t.gpu, key & 15, key >> 4)) }
+    bytes_push(out, ']')
+}
+
+/// Adds the time between `from` and `to` to the slices it touches
+fn data_spread(busy: Vec<i64>, from: i64, to: i64, slice: i64) {
+    mut at = max(from, 0)
+    while at < to {
+        let k = at / slice
+        if k >= busy.len() { return }
+        let end = min(to, (k + 1) * slice)
+        busy[k] = busy[k] + end - at
+        at = end
+    }
+}

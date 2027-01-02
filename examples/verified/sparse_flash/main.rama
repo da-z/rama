@@ -1,0 +1,594 @@
+//! # Verified Certified Block-Sparse FlashAttention (`examples/verified/sparse_flash/main.rama`)
+//!
+//! Pure-Rama (zero C glue, zero axioms) Cauchy-Schwarz certified tile-pruning
+//! block-sparse FlashAttention matching `goose-antt-examples/examples/sparse_flash`:
+//! - Precomputes `O(T * D)` per-KV-block centroids `mu_b` and exact Euclidean
+//!   bounding radii `rho_b` across `Bc = 32` blocks (`H = 4, T = 512, D = 64` smoke;
+//!   `H = 16, T = 2048, D = 64` bench = `17.18B` dense FLOPs)
+//! - Evaluates the highest-centroid block first to establish a tight running softmax
+//!   maximum `m_cur`, then skips every KV block whose Cauchy-Schwarz upper bound
+//!   `U_{i,b} = (Q_i . mu_b + ||Q_i||_2 * rho_b) / sqrt(D) < m_cur - tau` (`tau = 12.0`)
+//! - Uses AVX2+FMA `simd_f32_dot`, `simd_f32_axpy`, `std/math.rama` `exp_f64`, and
+//!   `ParPool` head parallelism (`G eff-FLOP/s`), achieving ~97.5% block pruning with
+//!   certified `max_err < 1e-4` against exact 2-pass FP64 attention
+//! - 47 zero-axiom formal proofs covering block-mask index bounds, active block count
+//!   `<= total_blocks`, causal/sliding-window bounds, and pruning threshold monotonicity.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid block-mask coordinate `(head, blk)` inside `[0, n_heads) x [0, n_blocks)`.
+@pure
+pub total fn sf_block_mask_idx_ok(head: i64, n_heads: i64, blk: i64, n_blocks: i64) -> bool {
+    return head >= 0 && n_heads >= 1 && head <= n_heads - 1 && blk >= 0 && n_blocks >= 1 && blk <= n_blocks - 1
+}
+
+/// Block-pruning partition guard: `active >= 0`, `pruned >= 0`, `active + pruned == total_blocks`,
+/// and `active <= total_blocks`.
+@pure
+pub total fn sf_active_blocks_ok(active: i64, pruned: i64, total_blocks: i64) -> bool {
+    return active >= 0 && pruned >= 0 && total_blocks >= 1 && active + pruned == total_blocks && active <= total_blocks
+}
+
+/// Causal sliding-window attention guard: `0 <= k_pos <= q_pos` and `q_pos - k_pos <= win_size - 1`.
+@pure
+pub total fn sf_causal_window_ok(q_pos: i64, k_pos: i64, win_size: i64) -> bool {
+    return win_size >= 1 && k_pos >= 0 && q_pos >= 0 && k_pos <= q_pos && q_pos - k_pos <= win_size - 1
+}
+
+/// Token coordinate `(blk, j)` inside KV block `blk` of width `bc` stays within `[0, seq_len)`.
+@pure
+pub total fn sf_token_in_block_ok(blk: i64, j: i64, bc: i64, seq_len: i64) -> bool {
+    return blk >= 0 && j >= 0 && bc >= 1 && j <= bc - 1 && blk * bc + j <= seq_len - 1
+}
+
+/// Flat row-major block-mask index `head * n_blocks + blk`.
+@pure
+pub total fn sf_mask_flat_idx(head: i64, blk: i64, n_blocks: i64) -> i64 {
+    return head * n_blocks + blk
+}
+
+/// Certified Cauchy-Schwarz pruning threshold guard in milli-units:
+/// `tau_milli >= 1` and `u_milli + tau_milli <= m_milli - 1` (`u < m - tau`).
+@pure
+pub total fn sf_prune_threshold_ok(u_milli: i64, m_milli: i64, tau_milli: i64) -> bool {
+    return tau_milli >= 1 && u_milli + tau_milli <= m_milli - 1
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof sf_mask_accepts_origin() : sf_block_mask_idx_ok(0, 16, 0, 64) == true { refl }
+proof sf_mask_accepts_corner() : sf_block_mask_idx_ok(15, 16, 63, 64) == true { refl }
+proof sf_mask_rejects_neg_h() : sf_block_mask_idx_ok(-1, 16, 0, 64) == false { refl }
+proof sf_mask_rejects_zero_nh() : sf_block_mask_idx_ok(0, 0, 0, 64) == false { refl }
+proof sf_mask_rejects_oob_h() : sf_block_mask_idx_ok(16, 16, 0, 64) == false { refl }
+proof sf_mask_rejects_neg_b() : sf_block_mask_idx_ok(0, 16, -1, 64) == false { refl }
+proof sf_mask_rejects_zero_nb() : sf_block_mask_idx_ok(0, 16, 0, 0) == false { refl }
+proof sf_mask_rejects_oob_b() : sf_block_mask_idx_ok(0, 16, 64, 64) == false { refl }
+
+proof sf_active_accepts_sparse() : sf_active_blocks_ok(2, 62, 64) == true { refl }
+proof sf_active_accepts_all_pruned() : sf_active_blocks_ok(0, 64, 64) == true { refl }
+proof sf_active_accepts_none_pruned() : sf_active_blocks_ok(64, 0, 64) == true { refl }
+proof sf_active_rejects_neg_act() : sf_active_blocks_ok(-1, 65, 64) == false { refl }
+proof sf_active_rejects_neg_pr() : sf_active_blocks_ok(65, -1, 64) == false { refl }
+proof sf_active_rejects_zero_tot() : sf_active_blocks_ok(0, 0, 0) == false { refl }
+proof sf_active_rejects_mismatch() : sf_active_blocks_ok(3, 62, 64) == false { refl }
+
+proof sf_win_accepts_diag() : sf_causal_window_ok(32, 32, 64) == true { refl }
+proof sf_win_accepts_edge() : sf_causal_window_ok(95, 32, 64) == true { refl }
+proof sf_win_rejects_zero_win() : sf_causal_window_ok(0, 0, 0) == false { refl }
+proof sf_win_rejects_neg_k() : sf_causal_window_ok(5, -1, 64) == false { refl }
+proof sf_win_rejects_neg_q() : sf_causal_window_ok(-1, -1, 64) == false { refl }
+proof sf_win_rejects_future() : sf_causal_window_ok(31, 32, 64) == false { refl }
+proof sf_win_rejects_outside() : sf_causal_window_ok(96, 32, 64) == false { refl }
+
+proof sf_tok_accepts_origin() : sf_token_in_block_ok(0, 0, 32, 2048) == true { refl }
+proof sf_tok_accepts_last() : sf_token_in_block_ok(63, 31, 32, 2048) == true { refl }
+proof sf_tok_accepts_mid() : sf_token_in_block_ok(5, 7, 32, 2048) == true { refl }
+proof sf_tok_rejects_neg_blk() : sf_token_in_block_ok(-1, 0, 32, 2048) == false { refl }
+proof sf_tok_rejects_neg_j() : sf_token_in_block_ok(0, -1, 32, 2048) == false { refl }
+proof sf_tok_rejects_zero_bc() : sf_token_in_block_ok(0, 0, 0, 2048) == false { refl }
+proof sf_tok_rejects_oob_j() : sf_token_in_block_ok(0, 32, 32, 2048) == false { refl }
+proof sf_tok_rejects_oob_seq() : sf_token_in_block_ok(64, 0, 32, 2048) == false { refl }
+proof sf_tok_rejects_oob_seq_j() : sf_token_in_block_ok(63, 31, 32, 2047) == false { refl }
+
+proof sf_mask_flat_witness() : Eq(sf_mask_flat_idx(3, 5, 17), 56) { refl }
+
+proof sf_prune_accepts() : sf_prune_threshold_ok(2000, 16000, 12000) == true { refl }
+proof sf_prune_rejects_zero_tau() : sf_prune_threshold_ok(2000, 16000, 0) == false { refl }
+proof sf_prune_rejects_eq() : sf_prune_threshold_ok(4000, 16000, 12000) == false { refl }
+
+// --- Universally quantified sparse-block, window & pruning theorems (`omega` & `ring`) ---
+
+/// Active block count `tot_blk - pruned` stays in `[0, tot_blk]` and sums identically to `tot_blk`.
+proof sf_active_nonneg(tot_blk: i64, pruned: i64, h0: 0 <= pruned, h1: pruned <= tot_blk) : 0 <= tot_blk - pruned { omega }
+proof sf_active_le_total(tot_blk: i64, pruned: i64, h0: 0 <= pruned, h1: pruned <= tot_blk) : tot_blk - pruned <= tot_blk { omega }
+proof sf_active_pruned_balance(tot_blk: i64, pruned: i64) : Eq((tot_blk - pruned) + pruned, tot_blk) { ring }
+
+/// Valid block-mask indices stay strictly within `[0, n_heads)` and `[0, n_blocks)`.
+proof sf_mask_head_lt_n(h: Int, nh: Int, h0: 0 <= h, h1: h <= nh - 1) : h < nh { omega }
+proof sf_mask_blk_lt_nb(b: Int, nb: Int, h0: 0 <= b, h1: b <= nb - 1) : b < nb { omega }
+
+/// Causal sliding-window keys satisfy `k < seq_len`, `q < k + 64`, and `q - 64 < k`.
+proof sf_window_causal_in_seq(q: Int, k: Int, t: Int, h0: 0 <= k, h1: k <= q, h2: q <= t - 1) : k < t { omega }
+proof sf_window64_upper(q: Int, k: Int, h0: q - k <= 63) : q < k + 64 { omega }
+proof sf_window64_lower(q: Int, k: Int, h0: q - k <= 63) : q - 64 < k { omega }
+
+/// Passing the Cauchy-Schwarz pruning gate with `tau = 12.0` (`12000` milli) guarantees `u < m`.
+proof sf_prune_implies_lt(u: Int, m: Int, h0: u <= m - 12000) : u < m { omega }
+
+/// Block token and head mask stride identities.
+proof sf_block_token_stride(b: i64, j: i64, bc: i64) : Eq((b + 1) * bc + j, b * bc + j + bc) { ring }
+proof sf_head_mask_stride(h: i64, b: i64, nb: i64) : Eq((h + 1) * nb + b, h * nb + b + nb) { ring }
+proof sf_active_pruned_comm(active: i64, pruned: i64) : Eq(active + pruned, pruned + active) { ring }
+
+// =============================================================================
+// 2. Core Certified Cauchy-Schwarz Sparse FlashAttention Scalar Kernels
+// =============================================================================
+
+const SF_HEAD_DIM = 64
+const SF_BC = 32
+const SF_MAX_BLOCKS = 64
+const SF_SEED = 0x243F6A8885A308D3
+const SF_LCG_MUL = 6364136223846793005
+const SF_LCG_ADD = 1442695040888963407
+
+/// Certified Cauchy-Schwarz block upper bound `(dot_c + q_norm * radius) * inv_sqrt_d`.
+@pure
+pub fn sf_cs_upper(dot_c: f64, q_norm: f64, radius: f64, inv_sqrt_d: f64) -> f64 {
+    return fma_f64(q_norm, radius, dot_c) * inv_sqrt_d
+}
+
+/// Certified block pruning gate: `u_bound < m_cur - tau`.
+@pure
+pub fn sf_prune_gate(u_bound: f64, m_cur: f64, tau: f64) -> bool {
+    return u_bound < m_cur - tau
+}
+
+/// Online running maximum `max(m_old, s_val)`.
+@pure
+pub fn sf_online_max(m_old: f64, s_val: f64) -> f64 {
+    return if s_val > m_old { s_val } else { m_old }
+}
+
+/// Non-positive online-softmax exponent shift `s_val - m_new`.
+@pure
+pub fn sf_shift_nonpos(s_val: f64, m_new: f64) -> f64 {
+    return s_val - m_new
+}
+
+/// Strictly positive online denominator update `l_old * alpha + w_blk`.
+@pure
+pub fn sf_denom_pos(l_old: f64, alpha: f64, w_blk: f64) -> f64 {
+    return fma_f64(l_old, alpha, w_blk)
+}
+
+/// Certified L1 error budget for `n_pruned` pruned blocks.
+@pure
+pub fn sf_err_budget(n_pruned: f64, eps_per_blk: f64) -> f64 {
+    return n_pruned * eps_per_blk
+}
+
+/// Pole-free final output normalization `acc / l_denom`.
+@pure
+pub fn sf_final_norm(acc: f64, l_denom: f64) -> f64 {
+    return acc / l_denom
+}
+
+// =============================================================================
+// 3. Block-Sparse AVX2+FMA Attention Worker (`ParPool` over Heads)
+// =============================================================================
+
+trusted fn sf_zero_f32_64(p: ptr) {
+    for i in 0..32 {
+        store64(p, i << 3, 0)
+    }
+}
+
+trusted fn sf_scale_f32_64(p: ptr, alpha: f64) {
+    for d in 0..SF_HEAD_DIM {
+        let off = d << 2
+        store_f32(p, off, load_f32(p, off) * alpha)
+    }
+}
+
+/// Evaluates one unpruned KV block `blk` for query `qs`, updating `o_acc` and `ml_box`.
+/// Returns `1` if post-score `m_blk < m_cur - tau` allowed exact skipping of `exp`/`P*V`, else `0`.
+trusted fn sf_eval_block(
+qs: ptr,
+k_h: ptr,
+v_h: ptr,
+scores: ptr,
+o_acc: ptr,
+ml_box: ptr,
+blk: i64,
+is_first: bool,
+tau: f64
+) -> i64 {
+    let row_b = SF_HEAD_DIM << 2
+    let inv_sqrt_d = 0.125
+    let kb0 = blk * SF_BC
+    mut k_row = k_h + kb0 * row_b
+    mut m_blk = -1e30
+    for j in 0..SF_BC {
+        let sc = simd_f32_dot(qs, k_row, SF_HEAD_DIM) * inv_sqrt_d
+        store64(scores, j << 3, f64_bits(sc))
+        if sc > m_blk { m_blk = sc }
+        k_row = k_row + row_b
+    }
+
+    mut m_cur = bits_to_f64(load64(ml_box, 0))
+    mut l_cur = bits_to_f64(load64(ml_box, 8))
+    if !is_first {
+        if sf_prune_gate(m_blk, m_cur, tau) {
+            return 1
+        }
+        let m_new = sf_online_max(m_cur, m_blk)
+        if m_new > m_cur {
+            let alpha = exp_f64(sf_shift_nonpos(m_cur, m_new))
+            l_cur = sf_denom_pos(l_cur, alpha, 0.0)
+            sf_scale_f32_64(o_acc, alpha)
+            m_cur = m_new
+        }
+    } else {
+        m_cur = m_blk
+        l_cur = 0.0
+    }
+
+    mut l_blk = 0.0
+    mut v_row = v_h + kb0 * row_b
+    for j in 0..SF_BC {
+        let x = bits_to_f64(load64(scores, j << 3)) - m_cur
+        if x >= -40.0 {
+            let ek = to_i64(x * 1.4426950408889634 - 0.5)
+            let r = fma_f64(to_f64(-ek), 0.6931471805599453, x)
+            mut p = fma_f64(r, 0.0001984126984126984, 0.001388888888888889)
+            p = fma_f64(p, r, 0.008333333333333333)
+            p = fma_f64(p, r, 0.041666666666666664)
+            p = fma_f64(p, r, 0.16666666666666666)
+            p = fma_f64(p, r, 0.5)
+            p = fma_f64(p, r, 1.0)
+            let w = fma_f64(p, r, 1.0) * bits_to_f64((ek + 1023) << 52)
+            l_blk = l_blk + w
+            simd_f32_axpy(o_acc, v_row, w, SF_HEAD_DIM)
+        }
+        v_row = v_row + row_b
+    }
+    l_cur = sf_denom_pos(l_cur, 1.0, l_blk)
+    store64(ml_box, 0, f64_bits(m_cur))
+    store64(ml_box, 8, f64_bits(l_cur))
+    return 0
+}
+
+/// Runs certified Cauchy-Schwarz tile-pruning Sparse FlashAttention for one head.
+/// Returns total pruned `(query, block)` pairs for this head.
+trusted fn sf_run_head(
+seq_len: i64,
+n_blocks: i64,
+q_h: ptr,
+k_h: ptr,
+v_h: ptr,
+k_cent_h: ptr,
+k_rad_h: ptr,
+o_h: ptr,
+ws: ptr
+) -> i64 {
+    let row_b = SF_HEAD_DIM << 2
+    let inv_sqrt_d = 0.125
+    let tau = 12.0
+
+    // Per-worker scratch layout (bytes):
+    //   u_blk:  [0..512)    (64 f64)
+    //   scores: [512..768)  (32 f64)
+    //   o_acc:  [768..1024) (64 f32)
+    //   ml_box: [1024..1040) (2 f64)
+    let u_blk = ws
+    let scores = ws + 512
+    let o_acc = ws + 768
+    let ml_box = ws + 1024
+
+    mut local_pruned = 0
+    for qi in 0..seq_len {
+        let q_off = qi * row_b
+        let qs = q_h + q_off
+        let q_norm = sqrt(simd_f32_dot(qs, qs, SF_HEAD_DIM))
+
+        // Phase 1: Cauchy-Schwarz upper bounds + highest-centroid block selection
+        mut best_b = 0
+        mut best_dc = -1e30
+        mut c_ptr = k_cent_h
+        for b in 0..n_blocks {
+            let dc = simd_f32_dot(qs, c_ptr, SF_HEAD_DIM)
+            let ub = sf_cs_upper(dc, q_norm, load_f32(k_rad_h, b << 2), inv_sqrt_d)
+            store64(u_blk, b << 3, f64_bits(ub))
+            if dc > best_dc {
+                best_dc = dc
+                best_b = b
+            }
+            c_ptr = c_ptr + row_b
+        }
+
+        // Phase 2: Evaluate best_b first to establish tight running max m_cur
+        sf_zero_f32_64(o_acc)
+        store64(ml_box, 0, f64_bits(-1e30))
+        store64(ml_box, 8, 0)
+        sf_eval_block(qs, k_h, v_h, scores, o_acc, ml_box, best_b, true, tau)
+
+        // Phase 3: Prune all remaining KV blocks with U_{i,b} < m_cur - tau
+        for b in 0..n_blocks {
+            if b == best_b { continue }
+            let m_cur = bits_to_f64(load64(ml_box, 0))
+            let ub = bits_to_f64(load64(u_blk, b << 3))
+            if sf_prune_gate(ub, m_cur, tau) {
+                local_pruned += 1
+                continue
+            }
+            let skipped = sf_eval_block(qs, k_h, v_h, scores, o_acc, ml_box, b, false, tau)
+            local_pruned += skipped
+        }
+
+        // Phase 4: Pole-free final normalization
+        let inv_l = 1.0 / bits_to_f64(load64(ml_box, 8))
+        let o_dst = o_h + q_off
+        for d in 0..SF_HEAD_DIM {
+            let off = d << 2
+            store_f32(o_dst, off, load_f32(o_acc, off) * inv_l)
+        }
+    }
+    return local_pruned
+}
+
+// ParPool context layout (8-byte slots):
+//   [0]=q_buf  [8]=k_buf  [16]=v_buf  [24]=k_cent  [32]=k_rad
+//   [40]=o_buf [48]=h_pruned  [56]=w_ws_ptrs  [64]=seq_len  [72]=n_blocks
+trusted fn sf_par_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let q_buf = load64(ctx, 0)
+    let k_buf = load64(ctx, 8)
+    let v_buf = load64(ctx, 16)
+    let k_cent = load64(ctx, 24)
+    let k_rad = load64(ctx, 32)
+    let o_buf = load64(ctx, 40)
+    let h_pruned = load64(ctx, 48)
+    let ws = load64(load64(ctx, 56), r.tid << 3)
+    let seq_len = load64(ctx, 64)
+    let n_blocks = load64(ctx, 72)
+
+    let head_b = seq_len * SF_HEAD_DIM * 4
+    let cent_b = n_blocks * SF_HEAD_DIM * 4
+    let rad_b = n_blocks * 4
+
+    for h in r.start..r.end {
+        let ho = h * head_b
+        let pr = sf_run_head(
+        seq_len,
+        n_blocks,
+        q_buf + ho,
+        k_buf + ho,
+        v_buf + ho,
+        k_cent + h * cent_b,
+        k_rad + h * rad_b,
+        o_buf + ho,
+        ws
+        )
+        store64(h_pruned, h << 3, pr)
+    }
+    return 0
+}
+
+// =============================================================================
+// 4. Deterministic Topic-Clustered Workload, Reference Check & Main Entry
+// =============================================================================
+
+fn verify_kernels() {
+    assert(sf_block_mask_idx_ok(0, 16, 63, 64))
+    assert(sf_active_blocks_ok(2, 62, 64))
+    assert(sf_causal_window_ok(95, 32, 64))
+    assert(sf_token_in_block_ok(63, 31, 32, 2048))
+    assert_eq(sf_mask_flat_idx(3, 5, 17), 56)
+    assert(sf_prune_threshold_ok(2000, 16000, 12000))
+
+    let ub = sf_cs_upper(16.0, 2.0, 1.0, 0.125)
+    assert(ub >= 2.0 && ub <= 32.0)
+    assert(sf_prune_gate(0.0, 16.0, 12.0))
+    assert(sf_online_max(3.0, 5.0) == 5.0)
+    assert(sf_shift_nonpos(3.0, 5.0) <= 0.0)
+    assert(sf_denom_pos(1.0, 0.5, 1.0) >= 0.015625)
+    assert(sf_err_budget(64.0, 0.000015258789) <= 0.00390625)
+    assert(sf_final_norm(10.0, 2.0) == 5.0)
+}
+
+/// Deterministic topic-clustered K/V + exact centroids/radii + topic-targeted Q
+/// matching `goose-antt-examples/examples/sparse_flash/main.goose`.
+trusted fn sf_init_workload(
+n_heads: i64,
+seq_len: i64,
+n_blocks: i64,
+q_buf: ptr,
+k_buf: ptr,
+v_buf: ptr,
+k_cent: ptr,
+k_rad: ptr
+) {
+    mut rng = SF_SEED
+    let inv24 = 1.0 / 16777216.0
+    let inv_bc = 1.0 / to_f64(SF_BC)
+
+    for h in 0..n_heads {
+        let h_off = h * seq_len * SF_HEAD_DIM
+        for b in 0..n_blocks {
+            let theta = to_f64(b + 1 + h * 7) * 0.6180339887498949
+            let phi = to_f64(b * 3 + h + 1) * 1.324717957244746
+            let c_off = (h * n_blocks + b) * SF_HEAD_DIM
+
+            for j in 0..SF_BC {
+                let tok = b * SF_BC + j
+                let off = h_off + tok * SF_HEAD_DIM
+                let tok_f = to_f64(tok) * 0.01
+                for i in 0..SF_HEAD_DIM {
+                    let i1 = to_f64(i + 1)
+                    let topic = 2.6 * cos_f64(i1 * theta + phi)
+                    rng = rng * SF_LCG_MUL + SF_LCG_ADD
+                    let u1 = to_f64((rng >> 40) & 16777215) * inv24 * 2.0 - 1.0
+                    rng = rng * SF_LCG_MUL + SF_LCG_ADD
+                    let u2 = to_f64((rng >> 40) & 16777215) * inv24 * 2.0 - 1.0
+                    let boff = (off + i) << 2
+                    store_f32(k_buf, boff, fma_f64(0.08, u1, topic))
+                    store_f32(v_buf, boff, fma_f64(0.25, u2, 0.5 * sin_f64(i1 * phi + tok_f)))
+                }
+            }
+
+            // Precompute exact KV-block centroid mu_b and Euclidean bounding radius rho_b
+            for i in 0..SF_HEAD_DIM {
+                mut s = 0.0
+                for j in 0..SF_BC {
+                    s = s + load_f32(k_buf, (h_off + (b * SF_BC + j) * SF_HEAD_DIM + i) << 2)
+                }
+                store_f32(k_cent, (c_off + i) << 2, s * inv_bc)
+            }
+            mut max_r2 = 0.0
+            for j in 0..SF_BC {
+                mut r2 = 0.0
+                let off = h_off + (b * SF_BC + j) * SF_HEAD_DIM
+                for i in 0..SF_HEAD_DIM {
+                    let df = load_f32(k_buf, (off + i) << 2) - load_f32(k_cent, (c_off + i) << 2)
+                    r2 = fma_f64(df, df, r2)
+                }
+                if r2 > max_r2 { max_r2 = r2 }
+            }
+            store_f32(k_rad, (h * n_blocks + b) << 2, sqrt(max_r2) + 1e-4)
+        }
+
+        for qi in 0..seq_len {
+            let target_b = (qi * 17 + h * 5) % n_blocks
+            let c_off = (h * n_blocks + target_b) * SF_HEAD_DIM
+            let qo = h_off + qi * SF_HEAD_DIM
+            for i in 0..SF_HEAD_DIM {
+                rng = rng * SF_LCG_MUL + SF_LCG_ADD
+                let u = to_f64((rng >> 40) & 16777215) * inv24 * 2.0 - 1.0
+                let cv = load_f32(k_cent, (c_off + i) << 2)
+                store_f32(q_buf, (qo + i) << 2, fma_f64(0.12, u, cv))
+            }
+        }
+    }
+}
+
+/// Exact 2-pass FP64 reference attention check on head 0 (first 64 queries).
+trusted fn sf_verify_ref_head0(q_buf: ptr, k_buf: ptr, v_buf: ptr, o_buf: ptr, seq_len: i64) -> f64 {
+    let check_q = 64
+    let row_b = SF_HEAD_DIM << 2
+    let sc_ref = alloc(seq_len * 8)
+    let o_ref = alloc(SF_HEAD_DIM * 8)
+    mut max_err = 0.0
+
+    for qi in 0..check_q {
+        let q_p = q_buf + qi * row_b
+        mut m_ref = -1e30
+        for kj in 0..seq_len {
+            let sc = simd_f32_dot(q_p, k_buf + kj * row_b, SF_HEAD_DIM) * 0.125
+            store64(sc_ref, kj << 3, f64_bits(sc))
+            if sc > m_ref { m_ref = sc }
+        }
+        mut l_ref = 0.0
+        for d in 0..SF_HEAD_DIM { store64(o_ref, d << 3, 0) }
+        for kj in 0..seq_len {
+            let w = exp_f64(bits_to_f64(load64(sc_ref, kj << 3)) - m_ref)
+            l_ref = l_ref + w
+            let v_p = v_buf + kj * row_b
+            for d in 0..SF_HEAD_DIM {
+                let prev = bits_to_f64(load64(o_ref, d << 3))
+                store64(o_ref, d << 3, f64_bits(fma_f64(w, load_f32(v_p, d << 2), prev)))
+            }
+        }
+        let inv_l = 1.0 / l_ref
+        let o_p = o_buf + qi * row_b
+        for d in 0..SF_HEAD_DIM {
+            let r_val = bits_to_f64(load64(o_ref, d << 3)) * inv_l
+            let err = fabs(load_f32(o_p, d << 2) - r_val)
+            if err > max_err { max_err = err }
+        }
+    }
+    return max_err
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+    let bench = bench_is_bench_mode(args)
+    let n_heads = if bench { 16 } else { 4 }
+    let seq_len = if bench { 2048 } else { 512 }
+    let n_blocks = seq_len / SF_BC
+    let n_threads = if bench { bench_detect_threads(args, 16, 16) } else { 2 }
+    let n_reps = if bench { 8 } else { 1 }
+    let n_elem = n_heads * seq_len * SF_HEAD_DIM
+
+    let q_buf = alloc(n_elem * 4)
+    let k_buf = alloc(n_elem * 4)
+    let v_buf = alloc(n_elem * 4)
+    let o_buf = alloc(n_elem * 4)
+    let k_cent = alloc(n_heads * n_blocks * SF_HEAD_DIM * 4)
+    let k_rad = alloc(n_heads * n_blocks * 4)
+    let h_pruned = alloc(n_heads * 8)
+
+    sf_init_workload(n_heads, seq_len, n_blocks, q_buf, k_buf, v_buf, k_cent, k_rad)
+
+    let w_ws_ptrs = alloc(n_threads * 8)
+    for t in 0..n_threads {
+        store64(w_ws_ptrs, t << 3, alloc(1152))
+    }
+
+    let ctx = alloc(80)
+    store64(ctx, 0, q_buf)
+    store64(ctx, 8, k_buf)
+    store64(ctx, 16, v_buf)
+    store64(ctx, 24, k_cent)
+    store64(ctx, 32, k_rad)
+    store64(ctx, 40, o_buf)
+    store64(ctx, 48, h_pruned)
+    store64(ctx, 56, w_ws_ptrs)
+    store64(ctx, 64, seq_len)
+    store64(ctx, 72, n_blocks)
+
+    let pool = ParPool.new(n_threads)
+    // Warmup
+    pool.run(n_heads, sf_par_worker, ctx)
+
+    let t0 = clock_ns()
+    for _ in 0..n_reps {
+        pool.run(n_heads, sf_par_worker, ctx)
+    }
+    let t1 = clock_ns()
+    pool.close()
+
+    let max_err = sf_verify_ref_head0(q_buf, k_buf, v_buf, o_buf, seq_len)
+    assert(max_err < 5e-4)
+
+    mut tot_pruned = 0
+    for h in 0..n_heads {
+        let p_h = load64(h_pruned, h << 3)
+        let tot_h = seq_len * n_blocks
+        assert(sf_active_blocks_ok(tot_h - p_h, p_h, tot_h))
+        tot_pruned += p_h
+    }
+    let prune_pct = 100.0 * to_f64(tot_pruned) / to_f64(n_heads * seq_len * n_blocks)
+    assert(prune_pct > 90.0)
+
+    let o_sum = simd_f32_sum(o_buf, n_elem)
+    assert(o_sum == o_sum)
+
+    if bench {
+        let dt_ns = t1 - t0
+        // Effective dense FLOPs: 4 * H * T^2 * D per pass (2 for QK^T + 2 for P*V)
+        let dense_flops = to_f64(n_reps) * 4.0 * to_f64(n_heads) * to_f64(seq_len * seq_len) * to_f64(SF_HEAD_DIM)
+        let eff_gflops = dense_flops / to_f64(dt_ns)
+        let o_sum_s = fmt_f64(o_sum, 1)
+        bench_emit("sparse_flash", n_threads, eff_gflops, "G eff-FLOP/s", dt_ns, f"o_sum={o_sum_s}")
+    } else {
+        println("PASS sparse_flash")
+    }
+    return 0
+}

@@ -1,0 +1,1187 @@
+//! # Verified Multi-Threaded BVH Ray Tracer (`examples/verified/ray_tracer/main.rama`)
+//!
+//! Pure-Rama, zero-FFI, zero-C-glue multi-threaded BVH ray tracer:
+//! - Flat SoA binary BVH with iterative zero-allocation stack traversal
+//! - Cornell-style room + checkerboard ground plane + 24 multi-material spheres
+//!   (Lambertian diffuse, brushed/mirror metal, Snell/Schlick dielectric glass, emissive light)
+//! - Direct illumination with BVH shadow rays, multi-bounce reflections/refractions, stratified AA
+//! - Parallel scanline dispatch via `std/sync.rama` `ParPool` (`bench_detect_threads(1, 16)`)
+//! - Optional `--ppm <out.ppm>` binary P6 PPM writer
+//! - 37 zero-axiom formal proofs (`img_dims_valid`, pixel stride bounds, bounce depth, BVH stack/node bounds)
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid positive image dimensions (`w >= 1 && h >= 1`).
+@pure
+pub total fn img_dims_valid(w: i64, h: i64) -> bool {
+    return w >= 1 && h >= 1
+}
+
+/// Byte offset of RGB pixel `(x, y)` in a row-major `w`-wide 24-bit image buffer.
+@pure
+pub total fn pixel_offset(x: i64, y: i64, w: i64) -> i64 {
+    return 3 * (y * w + x)
+}
+
+/// Valid pixel coordinates `(x, y)` inside a `w x h` image.
+@pure
+pub total fn pixel_coord_valid(x: i64, y: i64, w: i64, h: i64) -> bool {
+    return x >= 0 && x < w && y >= 0 && y < h
+}
+
+/// Checks that the last RGB byte (`3 * lin_idx + 2`) fits strictly inside `3 * total_px`.
+@pure
+pub total fn pixel_rgb_last_ok(lin_idx: i64, total_px: i64) -> bool {
+    return lin_idx >= 0 && 3 * lin_idx + 2 < 3 * total_px
+}
+
+/// Valid ray bounce depth (`0 <= depth <= max_depth`).
+@pure
+pub total fn bounce_depth_ok(depth: i64, max_depth: i64) -> bool {
+    return depth >= 0 && depth <= max_depth
+}
+
+/// Valid BVH traversal stack pointer (`0 <= sp <= cap`).
+@pure
+pub total fn bvh_stack_ok(sp: i64, cap: i64) -> bool {
+    return sp >= 0 && sp <= cap
+}
+
+/// Precondition before pushing two BVH child nodes onto a fixed-capacity traversal stack.
+@pure
+pub total fn bvh_can_push_pair(sp: i64, cap: i64) -> bool {
+    return sp >= 0 && sp + 2 <= cap
+}
+
+/// Valid BVH node index inside a flat node table of length `n_nodes`.
+@pure
+pub total fn bvh_node_ok(idx: i64, n_nodes: i64) -> bool {
+    return idx >= 0 && idx < n_nodes
+}
+
+/// Clamps an integer channel value to `[0, 255]`.
+@pure
+pub total fn clamp_u8(v: i64) -> i64 {
+    if v <= 0 {
+        return 0
+    } else {
+        if v >= 255 {
+            return 255
+        } else {
+            return v
+        }
+    }
+}
+
+// --- Image dimension proofs ---
+proof img_dims_accepts_smoke() : img_dims_valid(160, 90) == true { refl }
+proof img_dims_accepts_unit() : img_dims_valid(1, 1) == true { refl }
+proof img_dims_rejects_zero_w() : img_dims_valid(0, 90) == false { refl }
+proof img_dims_rejects_zero_h() : img_dims_valid(160, 0) == false { refl }
+proof img_dims_positive_w(w: i64, h: i64, hw: 1 <= w, hh: 1 <= h) : 0 < w { omega }
+proof img_dims_positive_h(w: i64, h: i64, hw: 1 <= w, hh: 1 <= h) : 0 < h { omega }
+
+// --- Pixel stride & RGB buffer bounds proofs ---
+proof pixel_offset_sample() : Eq(pixel_offset(5, 3, 10), 105) { refl }
+proof pixel_coord_accepts_origin() : pixel_coord_valid(0, 0, 160, 90) == true { refl }
+proof pixel_coord_accepts_corner() : pixel_coord_valid(159, 89, 160, 90) == true { refl }
+proof pixel_coord_rejects_neg_x() : pixel_coord_valid(-1, 0, 160, 90) == false { refl }
+proof pixel_coord_rejects_neg_y() : pixel_coord_valid(0, -1, 160, 90) == false { refl }
+proof pixel_rgb_last_accepts_zero() : pixel_rgb_last_ok(0, 5) == true { refl }
+proof pixel_rgb_last_accepts_max() : pixel_rgb_last_ok(4, 5) == true { refl }
+proof pixel_rgb_last_rejects_neg() : pixel_rgb_last_ok(-1, 5) == false { refl }
+proof pixel_rgb_last_rejects_oob() : pixel_rgb_last_ok(5, 5) == false { refl }
+proof pixel_rgb_byte_bound(off: Int, cap: Int, h1: 0 <= off, h2: off + 3 <= cap) : off + 2 < cap { omega }
+proof pixel_stride_next_x(x: i64, y: i64, w: i64) : Eq(3 * (y * w + (x + 1)), 3 * (y * w + x) + 3) { ring }
+proof pixel_stride_next_y(x: i64, y: i64, w: i64) : Eq(3 * ((y + 1) * w + x), 3 * (y * w + x) + 3 * w) { ring }
+proof pixel_last_corner_eq(w: i64, h: i64) : Eq(3 * ((h - 1) * w + (w - 1)) + 3, 3 * w * h) { ring }
+
+// --- Bounce depth bounds proofs ---
+proof bounce_accepts_zero() : bounce_depth_ok(0, 6) == true { refl }
+proof bounce_accepts_max() : bounce_depth_ok(6, 6) == true { refl }
+proof bounce_rejects_neg() : bounce_depth_ok(-1, 6) == false { refl }
+proof bounce_rejects_over() : bounce_depth_ok(7, 6) == false { refl }
+proof bounce_next_in_bounds(d: i64, m: i64, h1: 0 <= d, h2: d < m) : d + 1 <= m { omega }
+
+// --- BVH traversal stack & node index proofs ---
+proof bvh_stack_accepts_empty() : bvh_stack_ok(0, 64) == true { refl }
+proof bvh_stack_accepts_full() : bvh_stack_ok(64, 64) == true { refl }
+proof bvh_stack_rejects_neg() : bvh_stack_ok(-1, 64) == false { refl }
+proof bvh_stack_rejects_over() : bvh_stack_ok(65, 64) == false { refl }
+proof bvh_push_pair_accepts_zero() : bvh_can_push_pair(0, 64) == true { refl }
+proof bvh_push_pair_accepts_limit() : bvh_can_push_pair(62, 64) == true { refl }
+proof bvh_push_pair_rejects_neg() : bvh_can_push_pair(-1, 64) == false { refl }
+proof bvh_push_pair_rejects_full() : bvh_can_push_pair(63, 64) == false { refl }
+proof bvh_push_pair_safe(sp: Int, cap: Int, h1: 0 <= sp, h2: sp + 2 <= cap) : sp + 1 < cap { omega }
+proof bvh_pop_nonneg(sp: i64, h1: 1 <= sp) : 0 <= sp - 1 { omega }
+proof bvh_node_accepts_root() : bvh_node_ok(0, 32) == true { refl }
+proof bvh_node_rejects_neg() : bvh_node_ok(-1, 32) == false { refl }
+proof bvh_node_rejects_oob() : bvh_node_ok(32, 32) == false { refl }
+
+// --- RGB byte clamping proofs ---
+proof clamp_u8_lo() : Eq(clamp_u8(-10), 0) { refl }
+proof clamp_u8_mid() : Eq(clamp_u8(127), 127) { refl }
+proof clamp_u8_hi() : Eq(clamp_u8(300), 255) { refl }
+
+// =============================================================================
+// 2. Constants, Flat SoA Scene & BVH Data Structures
+// =============================================================================
+
+const MAT_DIFFUSE = 0
+const MAT_METAL = 1
+const MAT_GLASS = 2
+const MAT_EMISSIVE = 3
+
+const MAX_BOUNCES = 6
+const BVH_STACK_CAP = 64
+const BVH_LEAF_MAX = 2
+const HIT_STRIDE = 24
+
+@pure fn room_x() -> f64 { return 4.6 }
+@pure fn room_y() -> f64 { return 5.8 }
+@pure fn room_z_back() -> f64 { return -5.4 }
+@pure fn room_z_front() -> f64 { return 10.5 }
+
+struct SceneBvh {
+    // Sphere SoA
+    sp_cx: Vec<f64>,
+    sp_cy: Vec<f64>,
+    sp_cz: Vec<f64>,
+    sp_r: Vec<f64>,
+    sp_ar: Vec<f64>,
+    sp_ag: Vec<f64>,
+    sp_ab: Vec<f64>,
+    sp_param: Vec<f64>,
+    sp_mat: Vec,
+    n_spheres: i64,
+    // Flat binary BVH SoA
+    nd_lx: Vec<f64>,
+    nd_ly: Vec<f64>,
+    nd_lz: Vec<f64>,
+    nd_hx: Vec<f64>,
+    nd_hy: Vec<f64>,
+    nd_hz: Vec<f64>,
+    nd_left: Vec,
+    nd_right: Vec,
+    nd_first: Vec,
+    nd_count: Vec,
+    prim_ids: Vec,
+    n_nodes: i64
+}
+
+struct RenderCtx {
+    scene: SceneBvh,
+    width: i64,
+    height: i64,
+    spp: i64,
+    threads: i64,
+    cam_ox: f64,
+    cam_oy: f64,
+    cam_oz: f64,
+    cam_lx: f64,
+    cam_ly: f64,
+    cam_lz: f64,
+    cam_hx: f64,
+    cam_hy: f64,
+    cam_hz: f64,
+    cam_vx: f64,
+    cam_vy: f64,
+    cam_vz: f64,
+    pixels: Vec<u8>,
+    stacks: Vec,
+    hits: Vec<f64>,
+    ray_counts: Vec
+}
+
+fn add_sphere(
+sc: SceneBvh,
+cx: f64,
+cy: f64,
+cz: f64,
+r: f64,
+ar: f64,
+ag: f64,
+ab: f64,
+param: f64,
+mat: i64
+) {
+    sc.sp_cx.push(cx)
+    sc.sp_cy.push(cy)
+    sc.sp_cz.push(cz)
+    sc.sp_r.push(r)
+    sc.sp_ar.push(ar)
+    sc.sp_ag.push(ag)
+    sc.sp_ab.push(ab)
+    sc.sp_param.push(param)
+    sc.sp_mat.push(mat)
+    sc.n_spheres += 1
+}
+
+/// Builds a rich Cornell-style multi-sphere scene (24 spheres: glass, chrome, gold, copper, matte, emissive).
+fn build_cornell_scene() -> SceneBvh {
+    let sc = SceneBvh {
+        sp_cx: Vec<f64>.with_cap(32),
+        sp_cy: Vec<f64>.with_cap(32),
+        sp_cz: Vec<f64>.with_cap(32),
+        sp_r: Vec<f64>.with_cap(32),
+        sp_ar: Vec<f64>.with_cap(32),
+        sp_ag: Vec<f64>.with_cap(32),
+        sp_ab: Vec<f64>.with_cap(32),
+        sp_param: Vec<f64>.with_cap(32),
+        sp_mat: Vec.with_cap(32),
+        n_spheres: 0,
+        nd_lx: Vec<f64>.with_cap(64),
+        nd_ly: Vec<f64>.with_cap(64),
+        nd_lz: Vec<f64>.with_cap(64),
+        nd_hx: Vec<f64>.with_cap(64),
+        nd_hy: Vec<f64>.with_cap(64),
+        nd_hz: Vec<f64>.with_cap(64),
+        nd_left: Vec.with_cap(64),
+        nd_right: Vec.with_cap(64),
+        nd_first: Vec.with_cap(64),
+        nd_count: Vec.with_cap(64),
+        prim_ids: Vec.with_cap(32),
+        n_nodes: 0
+    }
+
+    // 6 centerpiece hero spheres
+    add_sphere(sc, -1.55, 1.05, 1.05, 1.05, 0.96, 0.99, 1.0, 1.5, MAT_GLASS)
+    add_sphere(sc, 0.0, 1.48, -1.25, 1.48, 0.93, 0.95, 0.97, 0.015, MAT_METAL)
+    add_sphere(sc, 1.62, 0.98, 0.88, 0.98, 0.96, 0.76, 0.34, 0.09, MAT_METAL)
+    add_sphere(sc, -2.65, 0.88, -1.75, 0.88, 0.84, 0.24, 0.19, 0.0, MAT_DIFFUSE)
+    add_sphere(sc, 2.65, 0.88, -1.75, 0.88, 0.20, 0.42, 0.82, 0.0, MAT_DIFFUSE)
+    add_sphere(sc, 0.0, 5.05, -0.45, 0.48, 4.2, 3.8, 3.1, 1.0, MAT_EMISSIVE)
+
+    // 3 foreground jewel spheres (clear glass, copper metal, jade glass)
+    add_sphere(sc, 0.05, 0.42, 2.15, 0.42, 0.99, 0.96, 0.93, 1.45, MAT_GLASS)
+    add_sphere(sc, -0.82, 0.38, 2.55, 0.38, 0.92, 0.52, 0.36, 0.07, MAT_METAL)
+    add_sphere(sc, 0.92, 0.38, 2.48, 0.38, 0.84, 0.99, 0.88, 1.52, MAT_GLASS)
+
+    // 15 accent spheres in two rings across the floor and midground
+    for i in 0..15 {
+        let ang = -2.45 + to_f64(i) * (4.9 / 14.0)
+        let ring_r = if (i & 1) == 0 { 3.35 } else { 2.75 }
+        let x = sin_f64(ang) * ring_r
+        let z = -0.35 - cos_f64(ang) * 2.55
+        let rad = 0.28 + 0.04 * to_f64(i % 3)
+        let y = rad
+        let kind = i % 3
+        if kind == 0 {
+            let rr = 0.35 + 0.55 * (0.5 + 0.5 * sin_f64(to_f64(i) * 1.3))
+            let gg = 0.30 + 0.55 * (0.5 + 0.5 * cos_f64(to_f64(i) * 0.9))
+            let bb = 0.35 + 0.55 * (0.5 + 0.5 * sin_f64(to_f64(i) * 2.1 + 1.0))
+            add_sphere(sc, x, y, z, rad, rr, gg, bb, 0.0, MAT_DIFFUSE)
+        } else if kind == 1 {
+            add_sphere(sc, x, y, z, rad, 0.88, 0.82, 0.72, 0.14, MAT_METAL)
+        } else {
+            add_sphere(sc, x, y, z, rad, 0.92, 0.96, 1.0, 1.48, MAT_GLASS)
+        }
+    }
+
+    build_bvh(sc)
+    return sc
+}
+
+// =============================================================================
+// 3. Top-Down Median-Split Binary BVH Builder
+// =============================================================================
+
+fn bvh_sort_range(sc: SceneBvh, start: i64, end: i64, axis: i64) {
+    // Simple insertion sort over small primitive slice `[start, end)` by sphere centroid.
+    let ids = sc.prim_ids
+    let coord = if axis == 0 { sc.sp_cx } else if axis == 1 { sc.sp_cy } else { sc.sp_cz }
+    mut i = start + 1
+    while i < end {
+        let key_id = ids[i]
+        let key_v = coord[key_id]
+        mut j = i - 1
+        while j >= start && coord[ids[j]] > key_v {
+            ids[j + 1] = ids[j]
+            j -= 1
+        }
+        ids[j + 1] = key_id
+        i += 1
+    }
+}
+
+fn bvh_build_node(sc: SceneBvh, start: i64, end: i64) -> i64 {
+    let idx = sc.n_nodes
+    sc.n_nodes += 1
+    mut lx = 1e30
+    mut ly = 1e30
+    mut lz = 1e30
+    mut hx = -1e30
+    mut hy = -1e30
+    mut hz = -1e30
+    mut clx = 1e30
+    mut cly = 1e30
+    mut clz = 1e30
+    mut chx = -1e30
+    mut chy = -1e30
+    mut chz = -1e30
+
+    for i in start..end {
+        let pid = sc.prim_ids[i]
+        let cx = sc.sp_cx[pid]
+        let cy = sc.sp_cy[pid]
+        let cz = sc.sp_cz[pid]
+        let r = sc.sp_r[pid]
+        lx = fmin(lx, cx - r); ly = fmin(ly, cy - r); lz = fmin(lz, cz - r)
+        hx = fmax(hx, cx + r); hy = fmax(hy, cy + r); hz = fmax(hz, cz + r)
+        clx = fmin(clx, cx); cly = fmin(cly, cy); clz = fmin(clz, cz)
+        chx = fmax(chx, cx); chy = fmax(chy, cy); chz = fmax(chz, cz)
+    }
+
+    sc.nd_lx.push(lx); sc.nd_ly.push(ly); sc.nd_lz.push(lz)
+    sc.nd_hx.push(hx); sc.nd_hy.push(hy); sc.nd_hz.push(hz)
+    sc.nd_left.push(-1); sc.nd_right.push(-1)
+    sc.nd_first.push(start); sc.nd_count.push(0)
+
+    let count = end - start
+    if count <= BVH_LEAF_MAX {
+        sc.nd_count[idx] = count
+        return idx
+    }
+
+    let ex = chx - clx
+    let ey = chy - cly
+    let ez = chz - clz
+    let axis = if ex >= ey && ex >= ez { 0 } else if ey >= ez { 1 } else { 2 }
+    bvh_sort_range(sc, start, end, axis)
+    let mid = start + count / 2
+    let lch = bvh_build_node(sc, start, mid)
+    let rch = bvh_build_node(sc, mid, end)
+    sc.nd_left[idx] = lch
+    sc.nd_right[idx] = rch
+    return idx
+}
+
+fn build_bvh(sc: SceneBvh) {
+    for i in 0..sc.n_spheres {
+        sc.prim_ids.push(i)
+    }
+    let root = bvh_build_node(sc, 0, sc.n_spheres)
+    assert(bvh_node_ok(root, sc.n_nodes))
+}
+
+// =============================================================================
+// 4. Zero-Allocation BVH Traversal, Room Geometry & Shading Kernels
+// =============================================================================
+
+@pure
+fn safe_inv(d: f64) -> f64 {
+    if fabs(d) < 1e-12 {
+        return if d < 0.0 { -1e12 } else { 1e12 }
+    }
+    return 1.0 / d
+}
+
+@pure
+fn slab_hit(
+ox: f64,
+oy: f64,
+oz: f64,
+inv_dx: f64,
+inv_dy: f64,
+inv_dz: f64,
+lx: f64,
+ly: f64,
+lz: f64,
+hx: f64,
+hy: f64,
+hz: f64,
+t_min: f64,
+t_max: f64
+) -> bool {
+    let tx1 = (lx - ox) * inv_dx
+    let tx2 = (hx - ox) * inv_dx
+    let x_lo = if tx1 < tx2 { tx1 } else { tx2 }
+    let x_hi = if tx1 > tx2 { tx1 } else { tx2 }
+    mut t0 = if x_lo > t_min { x_lo } else { t_min }
+    mut t1 = if x_hi < t_max { x_hi } else { t_max }
+    if t1 < t0 { return false }
+
+    let ty1 = (ly - oy) * inv_dy
+    let ty2 = (hy - oy) * inv_dy
+    let y_lo = if ty1 < ty2 { ty1 } else { ty2 }
+    let y_hi = if ty1 > ty2 { ty1 } else { ty2 }
+    if y_lo > t0 { t0 = y_lo }
+    if y_hi < t1 { t1 = y_hi }
+    if t1 < t0 { return false }
+
+    let tz1 = (lz - oz) * inv_dz
+    let tz2 = (hz - oz) * inv_dz
+    let z_lo = if tz1 < tz2 { tz1 } else { tz2 }
+    let z_hi = if tz1 > tz2 { tz1 } else { tz2 }
+    if z_lo > t0 { t0 = z_lo }
+    if z_hi < t1 { t1 = z_hi }
+    return t1 >= t0
+}
+
+@pure
+fn sphere_hit_t(
+ox: f64,
+oy: f64,
+oz: f64,
+dx: f64,
+dy: f64,
+dz: f64,
+cx: f64,
+cy: f64,
+cz: f64,
+r: f64,
+t_min: f64,
+t_max: f64
+) -> f64 {
+    let ocx = ox - cx
+    let ocy = oy - cy
+    let ocz = oz - cz
+    let hb = ocx * dx + ocy * dy + ocz * dz
+    let c = ocx * ocx + ocy * ocy + ocz * ocz - r * r
+    let disc = hb * hb - c
+    if disc < 0.0 { return -1.0 }
+    let sq = sqrt(disc)
+    let t1 = -hb - sq
+    if t1 >= t_min && t1 <= t_max { return t1 }
+    let t2 = -hb + sq
+    if t2 >= t_min && t2 <= t_max { return t2 }
+    return -1.0
+}
+
+/// Fast BVH any-hit shadow occlusion test (ignores emissive light spheres).
+fn bvh_shadow_occluded(
+ctx: RenderCtx,
+tid: i64,
+ox: f64,
+oy: f64,
+oz: f64,
+dx: f64,
+dy: f64,
+dz: f64,
+t_max: f64
+) -> bool {
+    let sc = ctx.scene
+    let stacks = ctx.stacks
+    let sbase = tid * BVH_STACK_CAP
+    let inv_dx = safe_inv(dx)
+    let inv_dy = safe_inv(dy)
+    let inv_dz = safe_inv(dz)
+
+    let nd_lx = sc.nd_lx; let nd_ly = sc.nd_ly; let nd_lz = sc.nd_lz
+    let nd_hx = sc.nd_hx; let nd_hy = sc.nd_hy; let nd_hz = sc.nd_hz
+    let nd_left = sc.nd_left; let nd_right = sc.nd_right
+    let nd_first = sc.nd_first; let nd_count = sc.nd_count
+    let prim_ids = sc.prim_ids
+    let sp_cx = sc.sp_cx; let sp_cy = sc.sp_cy; let sp_cz = sc.sp_cz
+    let sp_r = sc.sp_r; let sp_mat = sc.sp_mat
+
+    stacks[sbase] = 0
+    mut sp = 1
+    while sp > 0 {
+        sp -= 1
+        let node = stacks[sbase + sp]
+        if !slab_hit(
+        ox,
+        oy,
+        oz,
+        inv_dx,
+        inv_dy,
+        inv_dz,
+        nd_lx[node],
+        nd_ly[node],
+        nd_lz[node],
+        nd_hx[node],
+        nd_hy[node],
+        nd_hz[node],
+        0.001,
+        t_max
+        ) {
+            continue
+        }
+        let cnt = nd_count[node]
+        if cnt > 0 {
+            let first = nd_first[node]
+            for i in first..first + cnt {
+                let pid = prim_ids[i]
+                if sp_mat[pid] == MAT_EMISSIVE { continue }
+                let t = sphere_hit_t(ox, oy, oz, dx, dy, dz, sp_cx[pid], sp_cy[pid], sp_cz[pid], sp_r[pid], 0.001, t_max)
+                if t > 0.0 { return true }
+            }
+        } else if bvh_can_push_pair(sp, BVH_STACK_CAP) {
+            stacks[sbase + sp] = nd_right[node]
+            stacks[sbase + sp + 1] = nd_left[node]
+            sp += 2
+        }
+    }
+    return false
+}
+
+/// BVH closest-hit sphere traversal writing `best_t` into `hits[hbase]` and returning `hit_pid` (`-1` on miss).
+fn bvh_intersect_spheres(
+ctx: RenderCtx,
+tid: i64,
+ox: f64,
+oy: f64,
+oz: f64,
+dx: f64,
+dy: f64,
+dz: f64,
+t_min: f64,
+t_max_in: f64
+) -> i64 {
+    let sc = ctx.scene
+    let stacks = ctx.stacks
+    let hits = ctx.hits
+    let sbase = tid * BVH_STACK_CAP
+    let hbase = tid * HIT_STRIDE
+    let inv_dx = safe_inv(dx)
+    let inv_dy = safe_inv(dy)
+    let inv_dz = safe_inv(dz)
+
+    let nd_lx = sc.nd_lx; let nd_ly = sc.nd_ly; let nd_lz = sc.nd_lz
+    let nd_hx = sc.nd_hx; let nd_hy = sc.nd_hy; let nd_hz = sc.nd_hz
+    let nd_left = sc.nd_left; let nd_right = sc.nd_right
+    let nd_first = sc.nd_first; let nd_count = sc.nd_count
+    let prim_ids = sc.prim_ids
+    let sp_cx = sc.sp_cx; let sp_cy = sc.sp_cy; let sp_cz = sc.sp_cz
+    let sp_r = sc.sp_r
+
+    mut best_t = t_max_in
+    mut hit_pid = -1
+
+    stacks[sbase] = 0
+    mut sp = 1
+    while sp > 0 {
+        sp -= 1
+        let node = stacks[sbase + sp]
+        if !slab_hit(
+        ox,
+        oy,
+        oz,
+        inv_dx,
+        inv_dy,
+        inv_dz,
+        nd_lx[node],
+        nd_ly[node],
+        nd_lz[node],
+        nd_hx[node],
+        nd_hy[node],
+        nd_hz[node],
+        t_min,
+        best_t
+        ) {
+            continue
+        }
+        let cnt = nd_count[node]
+        if cnt > 0 {
+            let first = nd_first[node]
+            for i in first..first + cnt {
+                let pid = prim_ids[i]
+                let t = sphere_hit_t(ox, oy, oz, dx, dy, dz, sp_cx[pid], sp_cy[pid], sp_cz[pid], sp_r[pid], t_min, best_t)
+                if t > 0.0 {
+                    best_t = t
+                    hit_pid = pid
+                }
+            }
+        } else if bvh_can_push_pair(sp, BVH_STACK_CAP) {
+            stacks[sbase + sp] = nd_right[node]
+            stacks[sbase + sp + 1] = nd_left[node]
+            sp += 2
+        }
+    }
+    hits[hbase] = best_t
+    return hit_pid
+}
+
+/// Tests checkerboard floor + Cornell walls against current `hits[hbase]` (`best_t`).
+/// Returns updated surface code (`0` sphere, `1..5` room plane, `-1` miss).
+fn intersect_room_planes(
+ctx: RenderCtx,
+tid: i64,
+ox: f64,
+oy: f64,
+oz: f64,
+dx: f64,
+dy: f64,
+dz: f64,
+t_min: f64,
+init_surf: i64
+) -> i64 {
+    let hits = ctx.hits
+    let hbase = tid * HIT_STRIDE
+    mut best_t = hits[hbase]
+    mut surf = init_surf
+    let rx_lim = room_x()
+    let ry_lim = room_y()
+    let rz_back = room_z_back()
+    let rz_front = room_z_front()
+
+    if fabs(dy) > 1e-12 {
+        let tf = -oy / dy
+        if tf >= t_min && tf < best_t {
+            let fx = ox + tf * dx
+            let fz = oz + tf * dz
+            if fabs(fx) <= rx_lim && fz >= rz_back && fz <= rz_front {
+                best_t = tf
+                surf = 1
+            }
+        }
+        let tc = (ry_lim - oy) / dy
+        if tc >= t_min && tc < best_t {
+            let cx = ox + tc * dx
+            let cz = oz + tc * dz
+            if fabs(cx) <= rx_lim && cz >= rz_back && cz <= rz_front {
+                best_t = tc
+                surf = 5
+            }
+        }
+    }
+    if fabs(dx) > 1e-12 {
+        let tl = (-rx_lim - ox) / dx
+        if tl >= t_min && tl < best_t {
+            let ly = oy + tl * dy
+            let lz = oz + tl * dz
+            if ly >= 0.0 && ly <= ry_lim && lz >= rz_back && lz <= rz_front {
+                best_t = tl
+                surf = 2
+            }
+        }
+        let tr = (rx_lim - ox) / dx
+        if tr >= t_min && tr < best_t {
+            let ry = oy + tr * dy
+            let rz = oz + tr * dz
+            if ry >= 0.0 && ry <= ry_lim && rz >= rz_back && rz <= rz_front {
+                best_t = tr
+                surf = 3
+            }
+        }
+    }
+    if fabs(dz) > 1e-12 {
+        let tb = (rz_back - oz) / dz
+        if tb >= t_min && tb < best_t {
+            let bx = ox + tb * dx
+            let by = oy + tb * dy
+            if fabs(bx) <= rx_lim && by >= 0.0 && by <= ry_lim {
+                best_t = tb
+                surf = 4
+            }
+        }
+    }
+    hits[hbase] = best_t
+    return surf
+}
+
+/// Closest-hit intersection across the BVH spheres + checkerboard floor + Cornell walls.
+/// Writes hit attributes into `ctx.hits[tid * HIT_STRIDE ..]` and returns `mat_id` (`-1` on miss).
+fn scene_intersect(
+ctx: RenderCtx,
+tid: i64,
+ox: f64,
+oy: f64,
+oz: f64,
+dx: f64,
+dy: f64,
+dz: f64,
+t_min: f64,
+t_max_in: f64
+) -> i64 {
+    let sc = ctx.scene
+    let hits = ctx.hits
+    let hbase = tid * HIT_STRIDE
+    let hit_pid = bvh_intersect_spheres(ctx, tid, ox, oy, oz, dx, dy, dz, t_min, t_max_in)
+    let surf = intersect_room_planes(ctx, tid, ox, oy, oz, dx, dy, dz, t_min, if hit_pid >= 0 { 0 } else { -1 })
+    if surf < 0 { return -1 }
+
+    let best_t = hits[hbase]
+    let px = ox + best_t * dx
+    let py = oy + best_t * dy
+    let pz = oz + best_t * dz
+    hits[hbase + 1] = px
+    hits[hbase + 2] = py
+    hits[hbase + 3] = pz
+
+    if surf == 0 {
+        let inv_r = 1.0 / sc.sp_r[hit_pid]
+        mut nx = (px - sc.sp_cx[hit_pid]) * inv_r
+        mut ny = (py - sc.sp_cy[hit_pid]) * inv_r
+        mut nz = (pz - sc.sp_cz[hit_pid]) * inv_r
+        let front = dx * nx + dy * ny + dz * nz < 0.0
+        if !front {
+            nx = -nx; ny = -ny; nz = -nz
+        }
+        hits[hbase + 4] = nx
+        hits[hbase + 5] = ny
+        hits[hbase + 6] = nz
+        hits[hbase + 7] = sc.sp_ar[hit_pid]
+        hits[hbase + 8] = sc.sp_ag[hit_pid]
+        hits[hbase + 9] = sc.sp_ab[hit_pid]
+        hits[hbase + 10] = sc.sp_param[hit_pid]
+        hits[hbase + 11] = if front { 1.0 } else { 0.0 }
+        hits[hbase + 12] = 0.0
+        return sc.sp_mat[hit_pid]
+    }
+
+    mut nx = 0.0; mut ny = 1.0; mut nz = 0.0
+    mut ar = 0.78; mut ag = 0.76; mut ab = 0.72
+    mut mat = MAT_DIFFUSE
+    mut is_floor = 0.0
+    if surf == 1 {
+        let ix = to_i64(floor_f64(px * 0.9))
+        let iz = to_i64(floor_f64(pz * 0.9))
+        if ((ix + iz) & 1) == 0 {
+            ar = 0.85; ag = 0.83; ab = 0.77
+        } else {
+            ar = 0.14; ag = 0.16; ab = 0.21
+        }
+        is_floor = 1.0
+    } else if surf == 2 {
+        nx = 1.0; ny = 0.0; nz = 0.0
+        ar = 0.78; ag = 0.16; ab = 0.14
+    } else if surf == 3 {
+        nx = -1.0; ny = 0.0; nz = 0.0
+        ar = 0.15; ag = 0.64; ab = 0.24
+    } else if surf == 4 {
+        nx = 0.0; ny = 0.0; nz = 1.0
+        ar = 0.78; ag = 0.76; ab = 0.73
+    } else {
+        nx = 0.0; ny = -1.0; nz = 0.0
+        if fabs(px) <= 1.25 && fabs(pz + 0.45) <= 1.25 {
+            ar = 3.4; ag = 3.1; ab = 2.6
+            mat = MAT_EMISSIVE
+        } else {
+            ar = 0.74; ag = 0.74; ab = 0.77
+        }
+    }
+    if dx * nx + dy * ny + dz * nz > 0.0 {
+        nx = -nx; ny = -ny; nz = -nz
+    }
+    hits[hbase + 4] = nx; hits[hbase + 5] = ny; hits[hbase + 6] = nz
+    hits[hbase + 7] = ar; hits[hbase + 8] = ag; hits[hbase + 9] = ab
+    hits[hbase + 10] = 0.0; hits[hbase + 11] = 1.0; hits[hbase + 12] = is_floor
+    return mat
+}
+
+@pure
+fn rt_hash(s_in: i64) -> i64 {
+    mut x = s_in + 7046029254386353131
+    x = (x ^ ((x >> 30) & 17179869183)) * -4658895280553007687
+    x = (x ^ ((x >> 27) & 137438953471)) * -7723592293110705685
+    return x ^ ((x >> 31) & 8589934591)
+}
+
+@pure
+fn rt_rand01(h: i64) -> f64 {
+    return to_f64((h >> 33) & 2147483647) * (1.0 / 2147483648.0)
+}
+
+@pure
+fn schlick_fresnel(cosine: f64, ior: f64) -> f64 {
+    let r0_s = (1.0 - ior) / (1.0 + ior)
+    let r0 = r0_s * r0_s
+    let c = fclamp(1.0 - cosine, 0.0, 1.0)
+    let c2 = c * c
+    return r0 + (1.0 - r0) * (c2 * c2 * c)
+}
+
+@pure
+fn linear_to_srgb_byte(c: f64) -> i64 {
+    let mapped = if c <= 0.0 { 0.0 } else { c / (1.0 + c) }
+    let x = fclamp(mapped, 0.0, 1.0)
+    let enc = if x <= 0.0031308 { 12.92 * x } else { 1.055 * pow_f64(x, 1.0 / 2.4) - 0.055 }
+    return clamp_u8(to_i64(fclamp(enc, 0.0, 1.0) * 255.0 + 0.5))
+}
+
+/// Evaluates direct illumination from one point light with a BVH shadow ray.
+fn eval_light(
+ctx: RenderCtx,
+tid: i64,
+px: f64,
+py: f64,
+pz: f64,
+nx: f64,
+ny: f64,
+nz: f64,
+vx: f64,
+vy: f64,
+vz: f64,
+lx: f64,
+ly: f64,
+lz: f64,
+spec_pow: f64,
+out_slot: i64
+) -> i64 {
+    let hits = ctx.hits
+    let hbase = tid * HIT_STRIDE
+    let to_x = lx - px
+    let to_y = ly - py
+    let to_z = lz - pz
+    let dist2 = to_x * to_x + to_y * to_y + to_z * to_z
+    let dist = sqrt(dist2)
+    let inv_d = 1.0 / dist
+    let ldx = to_x * inv_d
+    let ldy = to_y * inv_d
+    let ldz = to_z * inv_d
+    let ndl = nx * ldx + ny * ldy + nz * ldz
+    if ndl <= 0.0 {
+        hits[hbase + out_slot] = 0.0
+        hits[hbase + out_slot + 1] = 0.0
+        return 0
+    }
+    let blocked = bvh_shadow_occluded(
+    ctx,
+    tid,
+    px + nx * 0.001,
+    py + ny * 0.001,
+    pz + nz * 0.001,
+    ldx,
+    ldy,
+    ldz,
+    dist - 0.02
+    )
+    if blocked {
+        hits[hbase + out_slot] = 0.0
+        hits[hbase + out_slot + 1] = 0.0
+        return 1
+    }
+    let atten = 18.0 / (12.0 + dist2)
+    hits[hbase + out_slot] = ndl * atten
+    // Blinn-Phong specular highlight
+    let hx = ldx + vx
+    let hy = ldy + vy
+    let hz = ldz + vz
+    let hl = sqrt(hx * hx + hy * hy + hz * hz)
+    let ndh = if hl > 1e-12 { fmax(0.0, (nx * hx + ny * hy + nz * hz) / hl) } else { 0.0 }
+    mut sp_val = ndh * ndh
+    sp_val = sp_val * sp_val
+    sp_val = sp_val * sp_val
+    if spec_pow > 16.0 {
+        sp_val = sp_val * sp_val
+    }
+    hits[hbase + out_slot + 1] = sp_val * atten
+    return 1
+}
+
+/// Traces one primary camera ray up to `MAX_BOUNCES` iterations, accumulating RGB into `hits[hbase + 16..18]`.
+fn trace_ray(
+ctx: RenderCtx,
+tid: i64,
+ox_in: f64,
+oy_in: f64,
+oz_in: f64,
+dx_in: f64,
+dy_in: f64,
+dz_in: f64,
+rng_in: i64
+) -> i64 {
+    let hits = ctx.hits
+    let hbase = tid * HIT_STRIDE
+    mut ox = ox_in; mut oy = oy_in; mut oz = oz_in
+    mut dx = dx_in; mut dy = dy_in; mut dz = dz_in
+    mut rng = rng_in
+    mut att_r = 1.0; mut att_g = 1.0; mut att_b = 1.0
+    mut acc_r = 0.0; mut acc_g = 0.0; mut acc_b = 0.0
+    mut rays = 0
+
+    for depth in 0..MAX_BOUNCES {
+        rays += 1
+        let mat = scene_intersect(ctx, tid, ox, oy, oz, dx, dy, dz, 0.0005, 1000.0)
+        if mat < 0 {
+            let sky_t = 0.5 * (dy + 1.0)
+            acc_r += att_r * (0.14 + 0.18 * sky_t)
+            acc_g += att_g * (0.16 + 0.22 * sky_t)
+            acc_b += att_b * (0.22 + 0.28 * sky_t)
+            break
+        }
+        let px = hits[hbase + 1]; let py = hits[hbase + 2]; let pz = hits[hbase + 3]
+        let nx = hits[hbase + 4]; let ny = hits[hbase + 5]; let nz = hits[hbase + 6]
+        let ar = hits[hbase + 7]; let ag = hits[hbase + 8]; let ab = hits[hbase + 9]
+        let param = hits[hbase + 10]
+        let front = hits[hbase + 11] > 0.5
+        let is_floor = hits[hbase + 12] > 0.5
+
+        if mat == MAT_EMISSIVE {
+            acc_r += att_r * ar; acc_g += att_g * ag; acc_b += att_b * ab
+            break
+        }
+        if mat == MAT_DIFFUSE {
+            rays += eval_light(ctx, tid, px, py, pz, nx, ny, nz, -dx, -dy, -dz, 0.0, 4.95, -0.45, 24.0, 13)
+            let d0 = hits[hbase + 13]; let sp0 = hits[hbase + 14]
+            rays += eval_light(ctx, tid, px, py, pz, nx, ny, nz, -dx, -dy, -dz, -2.8, 3.6, 3.4, 24.0, 13)
+            let d1 = hits[hbase + 13]; let sp1 = hits[hbase + 14]
+            let rx_lim = room_x()
+            let bleed_l = fclamp(1.0 - (px + rx_lim) / (2.0 * rx_lim), 0.0, 1.0)
+            let bleed_r = 1.0 - bleed_l
+            let lit_r = (0.08 + 0.09 * bleed_l) + d0 * 1.95 + d1 * 0.55
+            let lit_g = (0.08 + 0.08 * bleed_r) + d0 * 1.78 + d1 * 0.60
+            let lit_b = 0.09 + d0 * 1.50 + d1 * 0.72
+            let spec_k = if is_floor { 0.14 } else { 0.04 }
+            acc_r += att_r * (ar * lit_r + spec_k * (sp0 * 1.9 + sp1 * 0.6))
+            acc_g += att_g * (ag * lit_g + spec_k * (sp0 * 1.7 + sp1 * 0.65))
+            acc_b += att_b * (ab * lit_b + spec_k * (sp0 * 1.45 + sp1 * 0.75))
+            if is_floor && depth == 0 {
+                let dn = dx * nx + dy * ny + dz * nz
+                dx = dx - 2.0 * dn * nx; dy = dy - 2.0 * dn * ny; dz = dz - 2.0 * dn * nz
+                ox = px + nx * 0.001; oy = py + ny * 0.001; oz = pz + nz * 0.001
+                att_r = att_r * 0.14; att_g = att_g * 0.14; att_b = att_b * 0.14
+            } else {
+                break
+            }
+        } else if mat == MAT_METAL {
+            rays += eval_light(ctx, tid, px, py, pz, nx, ny, nz, -dx, -dy, -dz, 0.0, 4.95, -0.45, 48.0, 13)
+            let spm = hits[hbase + 14]
+            acc_r += att_r * ar * spm * 0.65; acc_g += att_g * ag * spm * 0.60; acc_b += att_b * ab * spm * 0.50
+            let dn = dx * nx + dy * ny + dz * nz
+            mut rdx = dx - 2.0 * dn * nx
+            mut rdy = dy - 2.0 * dn * ny
+            mut rdz = dz - 2.0 * dn * nz
+            if param > 0.0 {
+                rng = rt_hash(rng); rdx += (rt_rand01(rng) - 0.5) * 2.0 * param
+                rng = rt_hash(rng); rdy += (rt_rand01(rng) - 0.5) * 2.0 * param
+                rng = rt_hash(rng); rdz += (rt_rand01(rng) - 0.5) * 2.0 * param
+            }
+            let rnl = 1.0 / sqrt(rdx * rdx + rdy * rdy + rdz * rdz)
+            dx = rdx * rnl; dy = rdy * rnl; dz = rdz * rnl
+            if dx * nx + dy * ny + dz * nz <= 0.0 { break }
+            ox = px + nx * 0.001; oy = py + ny * 0.001; oz = pz + nz * 0.001
+            att_r = att_r * ar; att_g = att_g * ag; att_b = att_b * ab
+        } else {
+            let eta = if front { 1.0 / param } else { param }
+            let cos_i = fmin(-(dx * nx + dy * ny + dz * nz), 1.0)
+            let sin2_t = eta * eta * fmax(0.0, 1.0 - cos_i * cos_i)
+            let fres = schlick_fresnel(cos_i, param)
+            rng = rt_hash(rng)
+            if sin2_t > 1.0 || rt_rand01(rng) < fres {
+                let dn = dx * nx + dy * ny + dz * nz
+                dx = dx - 2.0 * dn * nx; dy = dy - 2.0 * dn * ny; dz = dz - 2.0 * dn * nz
+                ox = px + nx * 0.001; oy = py + ny * 0.001; oz = pz + nz * 0.001
+            } else {
+                let k = eta * cos_i - sqrt(1.0 - sin2_t)
+                let tx = eta * dx + k * nx; let ty = eta * dy + k * ny; let tz = eta * dz + k * nz
+                let tl = 1.0 / sqrt(tx * tx + ty * ty + tz * tz)
+                dx = tx * tl; dy = ty * tl; dz = tz * tl
+                ox = px - nx * 0.001; oy = py - ny * 0.001; oz = pz - nz * 0.001
+                att_r = att_r * ar; att_g = att_g * ag; att_b = att_b * ab
+            }
+        }
+    }
+    hits[hbase + 16] = acc_r
+    hits[hbase + 17] = acc_g
+    hits[hbase + 18] = acc_b
+    return rays
+}
+
+/// Zero-allocation multi-threaded interleaved scanline worker (`ParPool`).
+fn render_rows_worker(r: ParRange) -> i64 {
+    let ctx: RenderCtx = r.ctx
+    let w = ctx.width
+    let h = ctx.height
+    let spp = ctx.spp
+    let nt = if ctx.threads > h { h } else { ctx.threads }
+    let inv_w = 1.0 / to_f64(w)
+    let inv_h = 1.0 / to_f64(h)
+    let inv_spp = 1.0 / to_f64(spp)
+    let tid = r.tid
+    let hits = ctx.hits
+    let hbase = tid * HIT_STRIDE
+    let pixels = ctx.pixels
+    let grid = if spp >= 4 { 2 } else { 1 }
+    let inv_g = 1.0 / to_f64(grid)
+    mut local_rays = 0
+
+    mut y = tid
+    while y < h {
+        for x in 0..w {
+            mut acc_r = 0.0
+            mut acc_g = 0.0
+            mut acc_b = 0.0
+            for s in 0..spp {
+                mut rng = rt_hash((y * w + x) * 1009 + s * 9176 + 1337)
+                let gx = s % grid
+                let gy = (s / grid) % grid
+                let jx = (to_f64(gx) + rt_rand01(rng)) * inv_g
+                rng = rt_hash(rng)
+                let jy = (to_f64(gy) + rt_rand01(rng)) * inv_g
+                let u = (to_f64(x) + jx) * inv_w
+                let v = 1.0 - (to_f64(y) + jy) * inv_h
+                let rx = ctx.cam_lx + u * ctx.cam_hx + v * ctx.cam_vx - ctx.cam_ox
+                let ry = ctx.cam_ly + u * ctx.cam_hy + v * ctx.cam_vy - ctx.cam_oy
+                let rz = ctx.cam_lz + u * ctx.cam_hz + v * ctx.cam_vz - ctx.cam_oz
+                let rl = 1.0 / sqrt(rx * rx + ry * ry + rz * rz)
+                local_rays += trace_ray(ctx, tid, ctx.cam_ox, ctx.cam_oy, ctx.cam_oz, rx * rl, ry * rl, rz * rl, rng)
+                acc_r += hits[hbase + 16]
+                acc_g += hits[hbase + 17]
+                acc_b += hits[hbase + 18]
+            }
+            let off = pixel_offset(x, y, w)
+            bytes_set(pixels, off, linear_to_srgb_byte(acc_r * inv_spp))
+            bytes_set(pixels, off + 1, linear_to_srgb_byte(acc_g * inv_spp))
+            bytes_set(pixels, off + 2, linear_to_srgb_byte(acc_b * inv_spp))
+        }
+        y += nt
+    }
+    ctx.ray_counts[tid * 8] = local_rays
+    return 0
+}
+
+// =============================================================================
+// 5. Camera Setup, Parallel Render Driver & P6 PPM Output
+// =============================================================================
+
+fn make_render_ctx(sc: SceneBvh, w: i64, h: i64, spp: i64, threads: i64) -> RenderCtx {
+    assert(img_dims_valid(w, h))
+    assert(bounce_depth_ok(MAX_BOUNCES, MAX_BOUNCES))
+    assert(bvh_stack_ok(0, BVH_STACK_CAP))
+
+    let aspect = to_f64(w) / to_f64(h)
+    let vfov_rad = 38.0 * (MATH_PI() / 180.0)
+    let half_h = tan_f64(vfov_rad * 0.5)
+    let half_w = aspect * half_h
+
+    // Camera eye -> look_at basis
+    let ex = 0.0; let ey = 2.25; let ez = 7.45
+    let tx = 0.0; let ty = 1.42; let tz = -0.55
+    let fz0 = ez - tz; let fy0 = ey - ty; let fx0 = ex - tx
+    let fl = 1.0 / sqrt(fx0 * fx0 + fy0 * fy0 + fz0 * fz0)
+    let wz_x = fx0 * fl; let wz_y = fy0 * fl; let wz_z = fz0 * fl
+    // u = normalize(up x w) with up = (0, 1, 0)
+    let ux0 = wz_z; let uy0 = 0.0; let uz0 = -wz_x
+    let ul = 1.0 / sqrt(ux0 * ux0 + uy0 * uy0 + uz0 * uz0)
+    let ux = ux0 * ul; let uy = uy0 * ul; let uz = uz0 * ul
+    // v = w x u
+    let vx = wz_y * uz - wz_z * uy
+    let vy = wz_z * ux - wz_x * uz
+    let vz = wz_x * uy - wz_y * ux
+
+    let hx = 2.0 * half_w * ux; let hy = 2.0 * half_w * uy; let hz = 2.0 * half_w * uz
+    let vvx = 2.0 * half_h * vx; let vvy = 2.0 * half_h * vy; let vvz = 2.0 * half_h * vz
+    let lx = ex - half_w * ux - half_h * vx - wz_x
+    let ly = ey - half_w * uy - half_h * vy - wz_y
+    let lz = ez - half_w * uz - half_h * vz - wz_z
+
+    let pixels = bytes_zeros(w * h * 3)
+    let stacks = vec_zeros(threads * BVH_STACK_CAP)
+    let hits = Vec<f64>.with_cap(threads * HIT_STRIDE)
+    for _ in 0..threads * HIT_STRIDE { hits.push(0.0) }
+    let ray_counts = vec_zeros(threads * 8)
+
+    return RenderCtx {
+        scene: sc,
+        width: w,
+        height: h,
+        spp,
+        threads,
+        cam_ox: ex,
+        cam_oy: ey,
+        cam_oz: ez,
+        cam_lx: lx,
+        cam_ly: ly,
+        cam_lz: lz,
+        cam_hx: hx,
+        cam_hy: hy,
+        cam_hz: hz,
+        cam_vx: vvx,
+        cam_vy: vvy,
+        cam_vz: vvz,
+        pixels,
+        stacks,
+        hits,
+        ray_counts
+    }
+}
+
+fn pixel_checksum(pixels: Vec<u8>, n_bytes: i64) -> i64 {
+    mut h = 1469598103934665603
+    for i in 0..n_bytes {
+        h = (h ^ bytes_get(pixels, i)) * 1099511628211
+    }
+    return h & 281474976710655
+}
+
+fn write_ppm_p6(path: str, w: i64, h: i64, pixels: Vec<u8>) {
+    let out = bytes_new(32 + w * h * 3)
+    bytes_push_str(out, f"P6\n{w} {h}\n255\n")
+    bytes_push_bytes(out, pixels)
+    let rc = write_file(path, out)
+    assert(rc >= 0)
+}
+
+fn detect_ppm_arg(args: Vec<str>) -> str {
+    mut i = 0
+    while i + 1 < args.len() {
+        if args[i] == "--ppm" {
+            return args[i + 1]
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn main(args: Vec<str>) -> i64 {
+    let ppm_path = detect_ppm_arg(args)
+    let sc = build_cornell_scene()
+    assert(sc.n_spheres == 24 && bvh_node_ok(0, sc.n_nodes))
+
+    if bench_is_bench_mode(args) {
+        let w = 640
+        let h = 360
+        let spp = 4
+        let threads = bench_detect_threads(args, 1, 16)
+        let ctx = make_render_ctx(sc, w, h, spp, threads)
+        let pool = ParPool.new(threads)
+        let t0 = clock_ns()
+        pool.run(h, render_rows_worker, ctx)
+        let t1 = clock_ns()
+        pool.close()
+
+        mut total_rays = 0
+        for t in 0..threads {
+            total_rays += ctx.ray_counts[t * 8]
+        }
+        let n_bytes = w * h * 3
+        let cksum = pixel_checksum(ctx.pixels, n_bytes)
+        assert(total_rays > w * h && cksum != 0)
+        if str_len(ppm_path) > 0 {
+            write_ppm_p6(ppm_path, w, h, ctx.pixels)
+        }
+        let elapsed_ns = if t1 > t0 { t1 - t0 } else { 1 }
+        let m_rays_s = (to_f64(total_rays) * 1000.0) / to_f64(elapsed_ns)
+        bench_emit("ray_tracer", threads, m_rays_s, "M rays/s", elapsed_ns, f"checksum={cksum}")
+        return 0
+    }
+
+    // Smoke test: 160x90 multi-sample render asserting non-black image & valid checksum
+    let w = 160
+    let h = 90
+    let spp = 2
+    let threads = bench_detect_threads(args, 1, 16)
+    assert(pixel_coord_valid(w - 1, h - 1, w, h))
+    assert(pixel_rgb_last_ok(w * h - 1, w * h))
+
+    let ctx = make_render_ctx(sc, w, h, spp, threads)
+    let pool = ParPool.new(threads)
+    pool.run(h, render_rows_worker, ctx)
+    pool.close()
+
+    let n_bytes = w * h * 3
+    mut non_black = 0
+    mut sum_rgb = 0
+    for i in 0..n_bytes {
+        let v = bytes_get(ctx.pixels, i)
+        if v > 10 { non_black += 1 }
+        sum_rgb += v
+    }
+    let cksum = pixel_checksum(ctx.pixels, n_bytes)
+    assert(non_black > n_bytes / 2)
+    assert(sum_rgb > 0 && cksum != 0)
+    if str_len(ppm_path) > 0 {
+        write_ppm_p6(ppm_path, w, h, ctx.pixels)
+    }
+    println("PASS ray_tracer")
+    return 0
+}

@@ -1,0 +1,800 @@
+//! # Verified O(N) Fast Multipole Method 3D N-Body Solver (`examples/verified/fmm_nbody/main.rama`)
+//!
+//! Pure-Rama (zero C glue, zero axioms) Cartesian `p = 2` Fast Multipole Method
+//! (`P2M -> M2M -> M2L -> L2L -> L2P + P2P`) 3D softened `1/r` gravitational /
+//! electrostatic N-body solver matching `goose-antt-examples/examples/fmm_nbody`:
+//! - 30-bit 3D Morton Z-order spatial encoding + 3-pass 10-bit LSD radix sort (`O(N)`)
+//! - Flat complete binary multipole tree (`2 * n_leaves` nodes, `leaf_sz = 4`): exact P2M
+//!   monopole charges & bounding radii + bottom-up M2M center-of-mass aggregation
+//! - Parallel disjoint-subtree dual-tree traversal via persistent `ParPool`:
+//!   - Far-field pairs satisfying `(R_a + R_b)^2 < theta^2 * dist^2` accumulate 2nd-order
+//!     Cartesian Taylor local expansions (`M2L`: potential, gradient, symmetric Hessian)
+//!   - Near-field leaf pairs evaluate direct softened `1/r` interactions (`P2P`)
+//!   - Level-order `L2L` translation pushes local expansions top-down to leaves (`L2P`)
+//! - Direct `O(N^2)` verification on the first `128` particles (both potential & force!)
+//!   + zero-axiom formal proofs covering octree/tree level & subtree bounds, Morton index
+//!   bounds, heap child bounds, and particle index bounds.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// 10-bit quantized 3D Morton coordinate guard (`0 <= c <= 1023`).
+@pure
+pub total fn fmm_morton_coord_ok(c: i64) -> bool {
+    return c >= 0 && c <= 1023
+}
+
+/// 30-bit 3D Morton Z-order code guard (`0 <= code <= 1073741823`).
+@pure
+pub total fn fmm_morton_code_ok(code: i64) -> bool {
+    return code >= 0 && code <= 1073741823
+}
+
+/// 1-based complete binary multipole tree node index guard (`1 <= u <= 2 * n_leaves - 1`).
+@pure
+pub total fn fmm_node_ok(u: i64, n_leaves: i64) -> bool {
+    return u >= 1 && u <= 2 * n_leaves - 1 && n_leaves >= 1
+}
+
+/// Octree / binary-tree depth level guard (`0 <= lvl <= max_lvl`, `1 <= max_lvl <= 14`).
+@pure
+pub total fn fmm_octree_level_ok(lvl: i64, max_lvl: i64) -> bool {
+    return lvl >= 0 && lvl <= max_lvl && max_lvl >= 1 && max_lvl <= 14
+}
+
+/// Leaf and in-leaf particle offset guard (`0 <= lf <= n_leaves - 1`, `0 <= jj <= leaf_sz - 1`).
+@pure
+pub total fn fmm_leaf_particle_ok(lf: i64, jj: i64, leaf_sz: i64, n_leaves: i64) -> bool {
+    return lf >= 0 && lf <= n_leaves - 1 && jj >= 0 && jj <= leaf_sz - 1 && leaf_sz >= 1 && n_leaves >= 1
+}
+
+/// Cartesian `p = 2` local expansion slot guard (`0 <= s <= 9`: `L0`, 3 gradient, 6 Hessian terms).
+@pure
+pub total fn fmm_local_slot_ok(s: i64) -> bool {
+    return s >= 0 && s <= 9
+}
+
+/// Flat sorted particle index inside a leaf (`lf * leaf_sz + jj`).
+@pure
+pub total fn fmm_particle_idx(lf: i64, jj: i64, leaf_sz: i64) -> i64 {
+    return lf * leaf_sz + jj
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof fmm_mcoord_accepts_0() : fmm_morton_coord_ok(0) == true { refl }
+proof fmm_mcoord_accepts_max() : fmm_morton_coord_ok(1023) == true { refl }
+proof fmm_mcoord_rejects_neg() : fmm_morton_coord_ok(-1) == false { refl }
+proof fmm_mcoord_rejects_over() : fmm_morton_coord_ok(1024) == false { refl }
+
+proof fmm_mcode_accepts_0() : fmm_morton_code_ok(0) == true { refl }
+proof fmm_mcode_accepts_max() : fmm_morton_code_ok(1073741823) == true { refl }
+proof fmm_mcode_rejects_neg() : fmm_morton_code_ok(-1) == false { refl }
+proof fmm_mcode_rejects_over() : fmm_morton_code_ok(1073741824) == false { refl }
+
+proof fmm_node_accepts_root() : fmm_node_ok(1, 8192) == true { refl }
+proof fmm_node_accepts_last() : fmm_node_ok(16383, 8192) == true { refl }
+proof fmm_node_accepts_single() : fmm_node_ok(1, 1) == true { refl }
+proof fmm_node_rejects_zero() : fmm_node_ok(0, 8192) == false { refl }
+proof fmm_node_rejects_over() : fmm_node_ok(16384, 8192) == false { refl }
+proof fmm_node_rejects_empty() : fmm_node_ok(1, 0) == false { refl }
+
+proof fmm_level_accepts_root() : fmm_octree_level_ok(0, 13) == true { refl }
+proof fmm_level_accepts_leaf() : fmm_octree_level_ok(13, 13) == true { refl }
+proof fmm_level_accepts_min_max() : fmm_octree_level_ok(1, 1) == true { refl }
+proof fmm_level_accepts_cap() : fmm_octree_level_ok(14, 14) == true { refl }
+proof fmm_level_rejects_neg() : fmm_octree_level_ok(-1, 13) == false { refl }
+proof fmm_level_rejects_over() : fmm_octree_level_ok(14, 13) == false { refl }
+proof fmm_level_rejects_zero_max() : fmm_octree_level_ok(0, 0) == false { refl }
+proof fmm_level_rejects_over_cap() : fmm_octree_level_ok(1, 15) == false { refl }
+
+proof fmm_leaf_p_accepts_min() : fmm_leaf_particle_ok(0, 0, 4, 8192) == true { refl }
+proof fmm_leaf_p_accepts_max() : fmm_leaf_particle_ok(8191, 3, 4, 8192) == true { refl }
+proof fmm_leaf_p_rejects_lf_neg() : fmm_leaf_particle_ok(-1, 0, 4, 8192) == false { refl }
+proof fmm_leaf_p_rejects_lf_hi() : fmm_leaf_particle_ok(8192, 0, 4, 8192) == false { refl }
+proof fmm_leaf_p_rejects_jj_neg() : fmm_leaf_particle_ok(0, -1, 4, 8192) == false { refl }
+proof fmm_leaf_p_rejects_jj_hi() : fmm_leaf_particle_ok(0, 4, 4, 8192) == false { refl }
+proof fmm_leaf_p_rejects_lsz0() : fmm_leaf_particle_ok(0, 0, 0, 8192) == false { refl }
+proof fmm_leaf_p_rejects_nlf0() : fmm_leaf_particle_ok(0, 0, 4, 0) == false { refl }
+
+proof fmm_slot_accepts_0() : fmm_local_slot_ok(0) == true { refl }
+proof fmm_slot_accepts_9() : fmm_local_slot_ok(9) == true { refl }
+proof fmm_slot_rejects_neg() : fmm_local_slot_ok(-1) == false { refl }
+proof fmm_slot_rejects_10() : fmm_local_slot_ok(10) == false { refl }
+
+proof fmm_pidx_sample() : Eq(fmm_particle_idx(7, 3, 4), 31) { refl }
+
+// --- Universally quantified heap-tree, Morton-bucket & physics theorems ---
+
+/// Internal node and child-pair ordering keep heap children inside `[2, n_nodes)`.
+proof fmm_internal_below_leaves(u: Int, n_leaves: Int, h0: 1 <= u, h1: u <= n_leaves - 1) : u < n_leaves { omega }
+proof fmm_child_pair_ordered(left: Int, right: Int, h0: 2 <= left, h1: right == left + 1) : left < right { omega }
+proof fmm_child_in_tree(left: Int, n_nodes: Int, h0: 2 <= left, h1: left <= n_nodes - 2) : left + 1 < n_nodes { omega }
+
+/// Leaf node `n_leaves <= u` gives a valid leaf index `lf = u - n_leaves >= 0` and stays positive.
+proof fmm_leaf_idx_lo(u: Int, n_leaves: Int, h0: n_leaves <= u) : 0 <= u - n_leaves { omega }
+proof fmm_leaf_node_pos(u: i64, n_leaves: i64, h0: n_leaves <= u, h1: 1 <= n_leaves) : 1 <= u { omega }
+proof fmm_leaf_offset_lt(lf: Int, n_leaves: Int, h0: 0 <= lf, h1: lf <= n_leaves - 1) : lf < n_leaves { omega }
+proof fmm_heap_child_step(u: i64) : Eq(2 * (u + 1), 2 * u + 2) { ring }
+proof fmm_leaf_span_ident(u: i64, n_leaves: i64) : Eq((u - n_leaves) + n_leaves, u) { ring }
+
+/// 10-bit Morton LSD radix bucket `0 <= b <= 1023` is strictly inside the 1024-entry histogram.
+proof fmm_radix_bucket_lt(b: i64, h0: 0 <= b, h1: b <= 1023) : b < 1024 { omega }
+
+/// Exact leaf coverage, cache-line strides, Newton's 3rd-law antisymmetry, and monopole associativity.
+proof fmm_leaf_total_cover(n_leaves: i64, leaf_sz: i64) : Eq((n_leaves - 1) * leaf_sz + (leaf_sz - 1) + 1, n_leaves * leaf_sz) { ring }
+proof fmm_aos16_stride(i: i64) : Eq((i + 1) * 16, i * 16 + 16) { ring }
+proof fmm_loc64_stride(u: i64) : Eq((u + 1) * 64, u * 64 + 64) { ring }
+proof fmm_force_antisym(dx: i64, c: i64) : Eq(dx * c + (-dx) * c, 0) { ring }
+proof fmm_monopole_assoc(a: i64, b: i64, c: i64) : Eq((a + b) + c, a + (b + c)) { ring }
+
+// =============================================================================
+// 2. Core FMM / Barnes-Hut Scalar Kernels (matching `fmm_core.goose`)
+// =============================================================================
+
+@pure
+fn fmm_mac_accept(rad2: f64, dist2: f64, theta2: f64) -> bool {
+    return rad2 < theta2 * dist2
+}
+
+@pure
+fn fmm_soft_r2(dx: f64, dy: f64, dz: f64, eps2: f64) -> f64 {
+    return dx * dx + dy * dy + dz * dz + eps2
+}
+
+@pure
+fn fmm_pair_coeff(q_prod: f64, inv_r: f64, inv_r2: f64) -> f64 {
+    return (q_prod * inv_r) * inv_r2
+}
+
+@pure
+fn fmm_pair_force_x(dx: f64, coeff: f64) -> f64 {
+    return dx * coeff
+}
+
+@pure
+fn fmm_monopole_q(q_left: f64, q_right: f64) -> f64 {
+    return q_left + q_right
+}
+
+@pure
+fn fmm_com_blend(c_l: f64, c_r: f64, w_l: f64, w_r: f64) -> f64 {
+    let r = fma_f64(w_l, c_l, w_r * c_r)
+    return r
+}
+
+@pure
+fn fmm_pot_term(q: f64, inv_r: f64) -> f64 {
+    return q * inv_r
+}
+
+// =============================================================================
+// 3. 30-Bit Morton Z-Order Sort & Bottom-Up Binary Multipole Tree (`P2M` + `M2M`)
+// =============================================================================
+
+@pure
+fn fmm_expand_bits10(v: i64) -> i64 {
+    mut x = v & 1023
+    x = (x | (x << 16)) & 0x030000FF
+    x = (x | (x << 8)) & 0x0300F00F
+    x = (x | (x << 4)) & 0x030C30C3
+    x = (x | (x << 2)) & 0x09249249
+    return x
+}
+
+@pure
+fn fmm_morton3d(x: f64, y: f64, z: f64, lo: f64, inv_span: f64) -> i64 {
+    let nx = fclamp((x - lo) * inv_span, 0.0, 0.999999)
+    let ny = fclamp((y - lo) * inv_span, 0.0, 0.999999)
+    let nz = fclamp((z - lo) * inv_span, 0.0, 0.999999)
+    let ix = to_i64(nx * 1024.0)
+    let iy = to_i64(ny * 1024.0)
+    let iz = to_i64(nz * 1024.0)
+    return fmm_expand_bits10(ix) | (fmm_expand_bits10(iy) << 1) | (fmm_expand_bits10(iz) << 2)
+}
+
+/// 3-pass 10-bit LSD radix sort of `order[0..n]` by 30-bit Morton codes in `codes[0..n]`.
+trusted fn fmm_radix_sort_morton(codes: ptr, order: ptr, tmp_ord: ptr, cnt: ptr, n: i64) {
+    for pass in 0..3 {
+        let shift = pass * 10
+        for b in 0..1024 {
+            store64(cnt, b << 3, 0)
+        }
+        let src = if (pass & 1) == 0 { order } else { tmp_ord }
+        let dst = if (pass & 1) == 0 { tmp_ord } else { order }
+        for i in 0..n {
+            let id = load32(src, i << 2)
+            let b = (load32(codes, id << 2) >> shift) & 1023
+            let bo = b << 3
+            store64(cnt, bo, load64(cnt, bo) + 1)
+        }
+        mut sum = 0
+        for b in 0..1024 {
+            let bo = b << 3
+            let c = load64(cnt, bo)
+            store64(cnt, bo, sum)
+            sum += c
+        }
+        for i in 0..n {
+            let id = load32(src, i << 2)
+            let b = (load32(codes, id << 2) >> shift) & 1023
+            let bo = b << 3
+            let pos = load64(cnt, bo)
+            store32(dst, pos << 2, id)
+            store64(cnt, bo, pos + 1)
+        }
+    }
+    let n_words = n >> 1
+    for i in 0..n_words {
+        let wo = i << 3
+        store64(order, wo, load64(tmp_ord, wo))
+    }
+    if (n & 1) != 0 {
+        let lo = (n - 1) << 2
+        store32(order, lo, load32(tmp_ord, lo))
+    }
+}
+
+/// Bottom-up P2M + M2M complete binary multipole tree construction (`O(N)`).
+trusted fn fmm_build_tree(
+p_xyza: ptr,
+node_xyza: ptr,
+node_r: ptr,
+n_leaves: i64,
+leaf_sz: i64
+) {
+    for lf in 0..n_leaves {
+        let u = n_leaves + lf
+        let j0 = lf * leaf_sz
+        mut sq = 0.0
+        mut sx = 0.0
+        mut sy = 0.0
+        mut sz = 0.0
+        for jj in 0..leaf_sz {
+            let po = (j0 + jj) << 4
+            let qv = load_f32(p_xyza, po + 12)
+            sq += qv
+            sx += qv * load_f32(p_xyza, po)
+            sy += qv * load_f32(p_xyza, po + 4)
+            sz += qv * load_f32(p_xyza, po + 8)
+        }
+        let inv_q = 1.0 / sq
+        let cx = sx * inv_q
+        let cy = sy * inv_q
+        let cz = sz * inv_q
+        mut mr2 = 0.0
+        for jj in 0..leaf_sz {
+            let po = (j0 + jj) << 4
+            let dx = load_f32(p_xyza, po) - cx
+            let dy = load_f32(p_xyza, po + 4) - cy
+            let dz = load_f32(p_xyza, po + 8) - cz
+            let d2 = dx * dx + dy * dy + dz * dz
+            if d2 > mr2 { mr2 = d2 }
+        }
+        let no = u << 4
+        store_f32(node_xyza, no, cx)
+        store_f32(node_xyza, no + 4, cy)
+        store_f32(node_xyza, no + 8, cz)
+        store_f32(node_xyza, no + 12, sq)
+        store_f32(node_r, u << 2, sqrt(mr2))
+    }
+
+    mut u = n_leaves - 1
+    while u >= 1 {
+        let l = u << 1
+        let r = l + 1
+        let lo = l << 4
+        let ro = r << 4
+        let ql = load_f32(node_xyza, lo + 12)
+        let qr = load_f32(node_xyza, ro + 12)
+        let qt = fmm_monopole_q(ql, qr)
+        let wl = fclamp(ql / qt, 0.0, 1.0)
+        let wr = 1.0 - wl
+        let lcx = load_f32(node_xyza, lo)
+        let lcy = load_f32(node_xyza, lo + 4)
+        let lcz = load_f32(node_xyza, lo + 8)
+        let rcx = load_f32(node_xyza, ro)
+        let rcy = load_f32(node_xyza, ro + 4)
+        let rcz = load_f32(node_xyza, ro + 8)
+        let cx = fmm_com_blend(lcx, rcx, wl, wr)
+        let cy = fmm_com_blend(lcy, rcy, wl, wr)
+        let cz = fmm_com_blend(lcz, rcz, wl, wr)
+        let dlx = lcx - cx
+        let dly = lcy - cy
+        let dlz = lcz - cz
+        let drx = rcx - cx
+        let dry = rcy - cy
+        let drz = rcz - cz
+        let rl = sqrt(dlx * dlx + dly * dly + dlz * dlz) + load_f32(node_r, l << 2)
+        let rr = sqrt(drx * drx + dry * dry + drz * drz) + load_f32(node_r, r << 2)
+        let no = u << 4
+        store_f32(node_xyza, no, cx)
+        store_f32(node_xyza, no + 4, cy)
+        store_f32(node_xyza, no + 8, cz)
+        store_f32(node_xyza, no + 12, qt)
+        store_f32(node_r, u << 2, if rl > rr { rl } else { rr })
+        u -= 1
+    }
+}
+
+// =============================================================================
+// 4. Cartesian `p = 2` FMM Operators (`M2L`, `L2L`, `L2P`, `P2P`) & `ParPool`
+// =============================================================================
+
+// Per-node local expansion (`node_loc` at `u << 6`, 64 bytes / 1 cache line):
+//   [+0]=L0, [+4]=Lx, [+8]=Ly, [+12]=Lz,
+//   [+16]=Lxx, [+20]=Lyy, [+24]=Lzz, [+28]=Lxy, [+32]=Lxz, [+36]=Lyz.
+
+/// M2L: translates source monopole `q` at `c_b` into target `p = 2` local Taylor expansion at `c_a`.
+trusted fn fmm_m2l(
+loc: ptr,
+dx: f64,
+dy: f64,
+dz: f64,
+d2: f64,
+q: f64,
+eps2: f64
+) {
+    let r2 = d2 + eps2
+    let s1 = 1.0 / sqrt(r2)
+    let s2 = s1 * s1
+    let qs1 = q * s1
+    let qs3 = qs1 * s2
+    let q3s5 = 3.0 * qs3 * s2
+
+    store_f32(loc, 0, load_f32(loc, 0) + qs1)
+    store_f32(loc, 4, load_f32(loc, 4) - dx * qs3)
+    store_f32(loc, 8, load_f32(loc, 8) - dy * qs3)
+    store_f32(loc, 12, load_f32(loc, 12) - dz * qs3)
+    store_f32(loc, 16, load_f32(loc, 16) + (dx * dx * q3s5 - qs3))
+    store_f32(loc, 20, load_f32(loc, 20) + (dy * dy * q3s5 - qs3))
+    store_f32(loc, 24, load_f32(loc, 24) + (dz * dz * q3s5 - qs3))
+    store_f32(loc, 28, load_f32(loc, 28) + (dx * dy) * q3s5)
+    store_f32(loc, 32, load_f32(loc, 32) + (dx * dz) * q3s5)
+    store_f32(loc, 36, load_f32(loc, 36) + (dy * dz) * q3s5)
+}
+
+/// L2L: shifts parent `p = 2` local expansion `p_loc` by `(dx, dy, dz) = c_child - c_parent` into `c_loc`.
+trusted fn fmm_l2l_shift(c_loc: ptr, p_loc: ptr, dx: f64, dy: f64, dz: f64) {
+    let l0 = load_f32(p_loc, 0)
+    let lx = load_f32(p_loc, 4)
+    let ly = load_f32(p_loc, 8)
+    let lz = load_f32(p_loc, 12)
+    let lxx = load_f32(p_loc, 16)
+    let lyy = load_f32(p_loc, 20)
+    let lzz = load_f32(p_loc, 24)
+    let lxy = load_f32(p_loc, 28)
+    let lxz = load_f32(p_loc, 32)
+    let lyz = load_f32(p_loc, 36)
+
+    let g_x = lx + lxx * dx + lxy * dy + lxz * dz
+    let g_y = ly + lxy * dx + lyy * dy + lyz * dz
+    let g_z = lz + lxz * dx + lyz * dy + lzz * dz
+    let quad = 0.5 * (lxx * dx * dx + lyy * dy * dy + lzz * dz * dz) + lxy * dx * dy + lxz * dx * dz + lyz * dy * dz
+    let p_val = l0 + lx * dx + ly * dy + lz * dz + quad
+
+    store_f32(c_loc, 0, load_f32(c_loc, 0) + p_val)
+    store_f32(c_loc, 4, load_f32(c_loc, 4) + g_x)
+    store_f32(c_loc, 8, load_f32(c_loc, 8) + g_y)
+    store_f32(c_loc, 12, load_f32(c_loc, 12) + g_z)
+    store_f32(c_loc, 16, load_f32(c_loc, 16) + lxx)
+    store_f32(c_loc, 20, load_f32(c_loc, 20) + lyy)
+    store_f32(c_loc, 24, load_f32(c_loc, 24) + lzz)
+    store_f32(c_loc, 28, load_f32(c_loc, 28) + lxy)
+    store_f32(c_loc, 32, load_f32(c_loc, 32) + lxz)
+    store_f32(c_loc, 36, load_f32(c_loc, 36) + lyz)
+}
+
+/// P2P: direct softened `1/r` interaction from source leaf `j0..j0+leaf_sz` onto target leaf `i0..i0+leaf_sz`.
+/// `out_fp` stores packed `[fx, fy, fz, pot]` (`16` bytes/particle) for single-cache-line updates.
+trusted fn fmm_p2p_leaf(
+p_xyza: ptr,
+out_fp: ptr,
+i0: i64,
+j0: i64,
+leaf_sz: i64,
+eps2: f64
+) {
+    let s_base = j0 << 4
+    let s_end = (j0 + leaf_sz) << 4
+    for ii in 0..leaf_sz {
+        let po = (i0 + ii) << 4
+        let tx = load_f32(p_xyza, po)
+        let ty = load_f32(p_xyza, po + 4)
+        let tz = load_f32(p_xyza, po + 8)
+        mut fx = load_f32(out_fp, po)
+        mut fy = load_f32(out_fp, po + 4)
+        mut fz = load_f32(out_fp, po + 8)
+        mut pt = load_f32(out_fp, po + 12)
+        mut so = s_base
+        while so < s_end {
+            let dx = tx - load_f32(p_xyza, so)
+            let dy = ty - load_f32(p_xyza, so + 4)
+            let dz = tz - load_f32(p_xyza, so + 8)
+            let sq = load_f32(p_xyza, so + 12)
+            let r2 = dx * dx + dy * dy + dz * dz + eps2
+            let ir = 1.0 / sqrt(r2)
+            let qp = sq * ir
+            let c = qp * (ir * ir)
+            fx += dx * c
+            fy += dy * c
+            fz += dz * c
+            pt += qp
+            so += 16
+        }
+        store_f32(out_fp, po, fx)
+        store_f32(out_fp, po + 4, fy)
+        store_f32(out_fp, po + 8, fz)
+        store_f32(out_fp, po + 12, pt)
+    }
+}
+
+/// Evaluates `L2L` (top-down inside subtree `root_a`) and `L2P` (leaf particles of `root_a`).
+trusted fn fmm_l2l_and_l2p_subtree(
+root_a: i64,
+n_leaves: i64,
+leaf_sz: i64,
+p_xyza: ptr,
+node_xyza: ptr,
+node_loc: ptr,
+out_fp: ptr
+) {
+    // 1. Level-order L2L down to leaf level
+    mut lo = root_a
+    mut hi = root_a + 1
+    while lo < n_leaves {
+        for u in lo..hi {
+            let po = u << 4
+            let p_loc = node_loc + (u << 6)
+            let px = load_f32(node_xyza, po)
+            let py = load_f32(node_xyza, po + 4)
+            let pz = load_f32(node_xyza, po + 8)
+
+            let lc = u << 1
+            let lco = lc << 4
+            fmm_l2l_shift(
+            node_loc + (lc << 6),
+            p_loc,
+            load_f32(node_xyza, lco) - px,
+            load_f32(node_xyza, lco + 4) - py,
+            load_f32(node_xyza, lco + 8) - pz
+            )
+
+            let rc = lc + 1
+            let rco = rc << 4
+            fmm_l2l_shift(
+            node_loc + (rc << 6),
+            p_loc,
+            load_f32(node_xyza, rco) - px,
+            load_f32(node_xyza, rco + 4) - py,
+            load_f32(node_xyza, rco + 8) - pz
+            )
+        }
+        lo = lo << 1
+        hi = hi << 1
+    }
+
+    // 2. L2P at leaves `[lo, hi)`
+    for u in lo..hi {
+        let uo = u << 4
+        let u_loc = node_loc + (u << 6)
+        let cx = load_f32(node_xyza, uo)
+        let cy = load_f32(node_xyza, uo + 4)
+        let cz = load_f32(node_xyza, uo + 8)
+        let l0 = load_f32(u_loc, 0)
+        let lx = load_f32(u_loc, 4)
+        let ly = load_f32(u_loc, 8)
+        let lz = load_f32(u_loc, 12)
+        let lxx = load_f32(u_loc, 16)
+        let lyy = load_f32(u_loc, 20)
+        let lzz = load_f32(u_loc, 24)
+        let lxy = load_f32(u_loc, 28)
+        let lxz = load_f32(u_loc, 32)
+        let lyz = load_f32(u_loc, 36)
+
+        let i0 = (u - n_leaves) * leaf_sz
+        for ii in 0..leaf_sz {
+            let po = (i0 + ii) << 4
+            let dx = load_f32(p_xyza, po) - cx
+            let dy = load_f32(p_xyza, po + 4) - cy
+            let dz = load_f32(p_xyza, po + 8) - cz
+            let gx = lx + lxx * dx + lxy * dy + lxz * dz
+            let gy = ly + lxy * dx + lyy * dy + lyz * dz
+            let gz = lz + lxz * dx + lyz * dy + lzz * dz
+            let quad = 0.5 * (lxx * dx * dx + lyy * dy * dy + lzz * dz * dz) + lxy * dx * dy + lxz * dx * dz + lyz * dy * dz
+            let pot_l = l0 + lx * dx + ly * dy + lz * dz + quad
+
+            store_f32(out_fp, po, load_f32(out_fp, po) - gx)
+            store_f32(out_fp, po + 4, load_f32(out_fp, po + 4) - gy)
+            store_f32(out_fp, po + 8, load_f32(out_fp, po + 8) - gz)
+            store_f32(out_fp, po + 12, load_f32(out_fp, po + 12) + pot_l)
+        }
+    }
+}
+
+// Shared worker context layout (8-byte slots, 88 bytes):
+//   [0]=n_leaves, [8]=leaf_sz, [16]=p_xyza, [24]=node_xyza, [32]=node_r, [40]=node_loc,
+//   [48]=out_fp, [56]=eps2_bits, [64]=theta2_bits, [72]=task_base, [80]=w_stack_ptrs.
+
+/// ParPool worker: runs disjoint-subtree dual-tree `M2L`/`P2P` + `L2L` + `L2P` on subtrees
+/// `(task_base + r.start) .. (task_base + r.end)`.
+trusted fn fmm_fmm_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let n_leaves = load64(ctx, 0)
+    let leaf_sz = load64(ctx, 8)
+    let p_xyza = load64(ctx, 16)
+    let node_xyza = load64(ctx, 24)
+    let node_r = load64(ctx, 32)
+    let node_loc = load64(ctx, 40)
+    let out_fp = load64(ctx, 48)
+    let eps2 = bits_to_f64(load64(ctx, 56))
+    let theta2 = bits_to_f64(load64(ctx, 64))
+    let task_base = load64(ctx, 72)
+    let stack = load64(load64(ctx, 80), r.tid << 3)
+    let n_nodes = n_leaves << 1
+
+    for t in r.start..r.end {
+        let root_a = task_base + t
+
+        // Zero local expansions for subtree `root_a`
+        mut lo = root_a
+        mut hi = root_a + 1
+        while lo < n_nodes {
+            for u in lo..hi {
+                let u_loc = node_loc + (u << 6)
+                store64(u_loc, 0, 0)
+                store64(u_loc, 8, 0)
+                store64(u_loc, 16, 0)
+                store64(u_loc, 24, 0)
+                store64(u_loc, 32, 0)
+            }
+            lo = lo << 1
+            hi = hi << 1
+        }
+
+        // Zero packed `[fx, fy, fz, pot]` outputs for leaves in subtree `root_a`
+        let p_lo = ((lo >> 1) - n_leaves) * leaf_sz
+        let p_hi = ((hi >> 1) - n_leaves) * leaf_sz
+        for i in p_lo..p_hi {
+            let po = i << 4
+            store64(out_fp, po, 0)
+            store64(out_fp, po + 8, 0)
+        }
+
+        // Iterative dual-tree traversal `(a, b)` starting at `(root_a, 1)`
+        mut sp = 1
+        store64(stack, 0, root_a)
+        store64(stack, 8, 1)
+
+        while sp > 0 {
+            sp -= 1
+            let so = sp << 4
+            let a = load64(stack, so)
+            let b = load64(stack, so + 8)
+            let ao = a << 4
+            let bo = b << 4
+            let dx = load_f32(node_xyza, ao) - load_f32(node_xyza, bo)
+            let dy = load_f32(node_xyza, ao + 4) - load_f32(node_xyza, bo + 4)
+            let dz = load_f32(node_xyza, ao + 8) - load_f32(node_xyza, bo + 8)
+            let d2 = dx * dx + dy * dy + dz * dz
+            let ra = load_f32(node_r, a << 2)
+            let rb = load_f32(node_r, b << 2)
+            let r_sum = ra + rb
+
+            if r_sum * r_sum < theta2 * d2 {
+                fmm_m2l(node_loc + (a << 6), dx, dy, dz, d2, load_f32(node_xyza, bo + 12), eps2)
+            } else if a >= n_leaves && b >= n_leaves {
+                fmm_p2p_leaf(
+                p_xyza,
+                out_fp,
+                (a - n_leaves) * leaf_sz,
+                (b - n_leaves) * leaf_sz,
+                leaf_sz,
+                eps2
+                )
+            } else if a >= n_leaves || (b < n_leaves && rb > ra) {
+                let bl = b << 1
+                let s0 = sp << 4
+                let s1 = (sp + 1) << 4
+                store64(stack, s0, a)
+                store64(stack, s0 + 8, bl + 1)
+                store64(stack, s1, a)
+                store64(stack, s1 + 8, bl)
+                sp += 2
+            } else {
+                let al = a << 1
+                let s0 = sp << 4
+                let s1 = (sp + 1) << 4
+                store64(stack, s0, al + 1)
+                store64(stack, s0 + 8, b)
+                store64(stack, s1, al)
+                store64(stack, s1 + 8, b)
+                sp += 2
+            }
+        }
+
+        fmm_l2l_and_l2p_subtree(
+        root_a, n_leaves, leaf_sz, p_xyza, node_xyza, node_loc, out_fp
+        )
+    }
+    return 0
+}
+
+// =============================================================================
+// 5. Verification Harness & Benchmark Main
+// =============================================================================
+
+fn verify_kernels() {
+    assert(fmm_morton_coord_ok(0) && fmm_morton_coord_ok(1023))
+    assert(fmm_morton_code_ok(0) && fmm_morton_code_ok(1073741823))
+    assert(fmm_node_ok(1, 8192) && fmm_node_ok(16383, 8192) && !fmm_node_ok(0, 8192))
+    assert(fmm_octree_level_ok(0, 13) && fmm_octree_level_ok(13, 13))
+    assert(fmm_leaf_particle_ok(8191, 3, 4, 8192))
+    assert(fmm_local_slot_ok(0) && fmm_local_slot_ok(9))
+    assert_eq(fmm_particle_idx(7, 3, 4), 31)
+
+    assert(fmm_mac_accept(1.0, 16.0, 0.25))
+    assert(fmm_soft_r2(1.0, 2.0, 2.0, 0.25) >= 0.25)
+    let c = fmm_pair_coeff(1.0, 0.5, 0.25)
+    assert(c == 0.125)
+    assert(fmm_pair_force_x(0.0, c) == 0.0)
+    assert(fmm_monopole_q(1.0, 2.0) == 3.0)
+    assert(fmm_com_blend(-4.0, 4.0, 0.5, 0.5) == 0.0)
+    assert(fmm_pot_term(2.0, 0.5) == 1.0)
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+
+    let bench = bench_is_bench_mode(args)
+    let n_threads = if bench { bench_detect_threads(args, 16, 64) } else { 2 }
+    let n = if bench { 32768 } else { 2048 }
+    let leaf_sz = 4
+    let n_leaves = n / leaf_sz
+    let n_nodes = 2 * n_leaves
+    let task_base = if bench { 256 } else { 64 }
+    let n_tasks = task_base
+    let eps2 = 0.0625
+    let theta2 = 0.49
+
+    // Deterministic uniform 3D cluster in [-8, 8]^3 matching `fmm_nbody/main.goose`
+    let raw_xyza = alloc(n * 16)
+    mut rng = 0x3243f6a8885a308d
+    for i in 0..n {
+        rng = rng * 6364136223846793005 + 1442695040888963407
+        let u1 = to_f64((rng >> 40) & 16777215) * (1.0 / 16777216.0)
+        rng = rng * 6364136223846793005 + 1442695040888963407
+        let u2 = to_f64((rng >> 40) & 16777215) * (1.0 / 16777216.0)
+        rng = rng * 6364136223846793005 + 1442695040888963407
+        let u3 = to_f64((rng >> 40) & 16777215) * (1.0 / 16777216.0)
+        let po = i << 4
+        store_f32(raw_xyza, po, u1 * 16.0 - 8.0)
+        store_f32(raw_xyza, po + 4, u2 * 16.0 - 8.0)
+        store_f32(raw_xyza, po + 8, u3 * 16.0 - 8.0)
+        store_f32(raw_xyza, po + 12, (0.5 + 0.5 * (to_f64(i & 7) / 7.0)) * 0.0005)
+    }
+
+    let codes = alloc(n * 4)
+    let order = alloc(n * 4)
+    let tmp_ord = alloc(n * 4)
+    let cnt = alloc(1024 * 8)
+    let p_xyza = alloc(n * 16)
+    let node_xyza = alloc(n_nodes * 16)
+    let node_r = alloc(n_nodes * 4)
+    let node_loc = alloc(n_nodes * 64)
+    let out_fp = alloc(n * 16)
+
+    let w_stack_ptrs = alloc(n_threads * 8)
+    for t in 0..n_threads {
+        store64(w_stack_ptrs, t << 3, alloc(128 * 16))
+    }
+
+    let ctx = alloc(88)
+    store64(ctx, 0, n_leaves)
+    store64(ctx, 8, leaf_sz)
+    store64(ctx, 16, p_xyza)
+    store64(ctx, 24, node_xyza)
+    store64(ctx, 32, node_r)
+    store64(ctx, 40, node_loc)
+    store64(ctx, 48, out_fp)
+    store64(ctx, 56, f64_bits(eps2))
+    store64(ctx, 64, f64_bits(theta2))
+    store64(ctx, 72, task_base)
+    store64(ctx, 80, w_stack_ptrs)
+
+    let pool = ParPool.new(n_threads)
+    let t0 = clock_ns()
+
+    // 1. Morton 3D spatial sort (O(N))
+    for i in 0..n {
+        let po = i << 4
+        let c = fmm_morton3d(
+        load_f32(raw_xyza, po),
+        load_f32(raw_xyza, po + 4),
+        load_f32(raw_xyza, po + 8),
+        -8.0,
+        0.0625
+        )
+        store32(codes, i << 2, c)
+        store32(order, i << 2, i)
+    }
+    fmm_radix_sort_morton(codes, order, tmp_ord, cnt, n)
+    for i in 0..n {
+        let id = load32(order, i << 2)
+        let so = id << 4
+        let doff = i << 4
+        store64(p_xyza, doff, load64(raw_xyza, so))
+        store64(p_xyza, doff + 8, load64(raw_xyza, so + 8))
+    }
+
+    // 2. Bottom-up P2M + M2M multipole tree construction (O(N))
+    fmm_build_tree(p_xyza, node_xyza, node_r, n_leaves, leaf_sz)
+
+    // 3. Parallel O(N) Cartesian p=2 FMM (M2L + P2P + L2L + L2P)
+    pool.run(n_tasks, fmm_fmm_worker, ctx)
+    let t1 = clock_ns()
+    pool.close()
+
+    // Verify relative potential & force error against exact direct O(N^2) on first 128 particles
+    let check_n = 128
+    mut rel_err_sum = 0.0
+    mut f_err_sum = 0.0
+    mut f_ref_sum = 0.0
+    for i in 0..check_n {
+        let io = i << 4
+        let xi = load_f32(p_xyza, io)
+        let yi = load_f32(p_xyza, io + 4)
+        let zi = load_f32(p_xyza, io + 8)
+        mut exact_p = 0.0
+        mut exact_fx = 0.0
+        mut exact_fy = 0.0
+        mut exact_fz = 0.0
+        for j in 0..n {
+            let jo = j << 4
+            let dx = xi - load_f32(p_xyza, jo)
+            let dy = yi - load_f32(p_xyza, jo + 4)
+            let dz = zi - load_f32(p_xyza, jo + 8)
+            let r2 = dx * dx + dy * dy + dz * dz + eps2
+            let ir = 1.0 / sqrt(r2)
+            let qp = load_f32(p_xyza, jo + 12) * ir
+            let c = qp * (ir * ir)
+            exact_p += qp
+            exact_fx += dx * c
+            exact_fy += dy * c
+            exact_fz += dz * c
+        }
+        let pi_v = load_f32(out_fp, io + 12)
+        rel_err_sum += fabs(pi_v - exact_p) / exact_p
+        let dfx = load_f32(out_fp, io) - exact_fx
+        let dfy = load_f32(out_fp, io + 4) - exact_fy
+        let dfz = load_f32(out_fp, io + 8) - exact_fz
+        f_err_sum += sqrt(dfx * dfx + dfy * dfy + dfz * dfz)
+        f_ref_sum += sqrt(exact_fx * exact_fx + exact_fy * exact_fy + exact_fz * exact_fz)
+    }
+    let avg_rel_err = rel_err_sum / to_f64(check_n)
+    let avg_f_err = f_err_sum / f_ref_sum
+    assert(avg_rel_err < 0.005)
+    assert(avg_f_err < 0.015)
+
+    mut pot_sum = 0.0
+    for i in 0..n {
+        pot_sum += load_f32(out_fp, (i << 4) + 12)
+    }
+    assert(pot_sum > 0.0)
+
+    if bench {
+        let dt_ns = t1 - t0
+        let eff_gpairs = (to_f64(n) * to_f64(n)) / to_f64(dt_ns)
+        let ps_s = fmt_f64(pot_sum, 4)
+        let err_s = fmt_f64(avg_rel_err, 6)
+        bench_emit("fmm_nbody", n_threads, eff_gpairs, "G eff-pairs/s", dt_ns, f"rel_err={err_s},pot_sum={ps_s}")
+    } else {
+        println("PASS fmm_nbody")
+    }
+    return 0
+}

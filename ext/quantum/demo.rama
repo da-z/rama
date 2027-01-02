@@ -1,0 +1,130 @@
+// =============================================================================
+// Rama Quantum Computing Demo (`ext/quantum/demo.rama`)
+//   Run:   ./stage1/rama run ext/quantum/demo.rama
+//   Prove: ./stage1/rama prove ext/quantum/quantum.rama
+//   Test:  ./stage1/rama test ext/quantum/demo.rama
+// =============================================================================
+
+use ext/quantum/quantum
+
+fn bell_pair() -> QState {
+    return QState.new(2).h(0).cnot(0, 1)
+}
+
+fn ghz3() -> QState {
+    return QState.new(3).h(0).cnot(0, 1).cnot(1, 2)
+}
+
+// Deutsch-Jozsa on 3 input qubits + 1 ancilla qubit (q[3]):
+//   is_balanced == 0 -> constant oracle f(x) = 0
+//   is_balanced == 1 -> balanced oracle f(x) = x0 XOR x1 XOR x2
+fn deutsch_jozsa(is_balanced: i64) -> f64 {
+    let qs = QState.new(4).x(3)
+    for i in 0..4 { qs.h(i) }
+    if is_balanced != 0 {
+        qs.cnot(0, 3).cnot(1, 3).cnot(2, 3)
+    }
+    for i in 0..3 { qs.h(i) }
+    // Probability that input register q[0..2] measures |000> (summing over ancilla q[3])
+    return qs.prob(0) + qs.prob(8)
+}
+
+// Grover's Search on `n` qubits (2^n items), searching for `target` in `iters` iterations
+fn grover_search(n: i64, target: i64, iters: i64) -> QState {
+    let qs = QState.new(n)
+    for i in 0..n { qs.h(i) }
+    for _ in 0..iters {
+        // 1. Oracle marks |target> with a -1 phase
+        qs.phase_oracle(target)
+        // 2. Diffusion operator: H^n -> X^n -> MCZ -> X^n -> H^n
+        for i in 0..n { qs.h(i) }
+        for i in 0..n { qs.x(i) }
+        qs.mcz_all()
+        for i in 0..n { qs.x(i) }
+        for i in 0..n { qs.h(i) }
+    }
+    return qs
+}
+
+// Coherent Quantum Teleportation (deferred-measurement form):
+// Teleports non-Clifford state |psi> = H * T * H |0> from q[0] to q[2]
+fn teleport_prob_one() -> (f64, f64) {
+    // Reference: prepare |psi> directly on a single qubit
+    let ref_q = QState.new(1).h(0).t(0).h(0)
+    let p_orig = ref_q.prob_one(0)
+
+    // Teleportation circuit on 3 qubits: q[0]=payload, (q[1], q[2])=Bell pair
+    let qs = QState.new(3)
+    .h(0).t(0).h(0) // prepare |psi> on q[0]
+    .h(1).cnot(1, 2) // create Bell pair on (q[1], q[2])
+    .cnot(0, 1).h(0) // Bell-basis rotation on (q[0], q[1])
+    .cnot(1, 2).cz(0, 2) // deferred conditional X and Z corrections on q[2]
+    let p_teleported = qs.prob_one(2)
+    return (p_orig, p_teleported)
+}
+
+fn pct(p: f64) -> i64 {
+    return to_i64(p * 10000.0 + 0.5)
+}
+
+fn main() -> i64 {
+    println("=== Rama Quantum Computing Demo ===")
+
+    // 1. Bell State
+    let bell = bell_pair()
+    println(f"1. Bell |Phi+>: P(|00>)={bell.prob(0)} P(|01>)={bell.prob(1)} P(|10>)={bell.prob(2)} P(|11>)={bell.prob(3)} norm={bell.norm_sq()}")
+
+    // 2. GHZ-3
+    let ghz = ghz3()
+    println(f"2. GHZ-3:       P(|000>)={ghz.prob(0)} P(|111>)={ghz.prob(7)} norm={ghz.norm_sq()}")
+
+    // 3. Deutsch-Jozsa
+    let dj_const = deutsch_jozsa(0)
+    let dj_bal = deutsch_jozsa(1)
+    println(f"3. Deutsch-Jozsa (1 query): constant P(|000>)={dj_const}, balanced P(|000>)={dj_bal}")
+
+    // 4. Grover's Search (3 qubits, 8 items, target |101> = 5, 2 iterations)
+    let grover = grover_search(3, 5, 2)
+    println(f"4. Grover (N=8, target=|101>, 2 iters): P(|101>)={grover.prob(5)} (norm={grover.norm_sq()})")
+
+    // 5. Quantum Teleportation
+    let (p_orig, p_tele) = teleport_prob_one()
+    println(f"5. Teleportation (H*T*H|0>): original P(1)={p_orig}, teleported P(1)={p_tele}")
+
+    // 6. Linear Qubit (No-Cloning Theorem enforced by `own`)
+    let q0 = q_alloc(0)
+    let measured_id = q_measure_linear(move q0)
+    println(f"6. Linear Qubit consumed once (id={measured_id}; reuse is a compile-time error)")
+
+    // 7. Export Bell State to OpenQASM 3.0
+    println("\n--- Generated OpenQASM 3.0 (Bell Pair) ---")
+    print(bell.to_qasm3())
+    return 0
+}
+
+test "Bell, GHZ, Deutsch-Jozsa, Grover (94.53%), Teleportation & OpenQASM 3.0" {
+    let bell = bell_pair()
+    assert_eq(pct(bell.prob(0)), 5000)
+    assert_eq(pct(bell.prob(1)), 0)
+    assert_eq(pct(bell.prob(2)), 0)
+    assert_eq(pct(bell.prob(3)), 5000)
+    assert_eq(pct(bell.norm_sq()), 10000)
+    assert(bell.to_qasm3().contains("OPENQASM 3.0;"))
+    assert(bell.to_qasm3().contains("cx q[0], q[1];"))
+
+    let ghz = ghz3()
+    assert_eq(pct(ghz.prob(0)), 5000)
+    assert_eq(pct(ghz.prob(7)), 5000)
+    assert_eq(pct(ghz.norm_sq()), 10000)
+
+    assert_eq(pct(deutsch_jozsa(0)), 10000)
+    assert_eq(pct(deutsch_jozsa(1)), 0)
+
+    let grover = grover_search(3, 5, 2)
+    assert_eq(pct(grover.prob(5)), 9453)
+    assert_eq(pct(grover.norm_sq()), 10000)
+
+    let (p_orig, p_tele) = teleport_prob_one()
+    assert_eq(pct(p_orig), pct(p_tele))
+    assert_eq(pct(p_orig), 1464)
+}

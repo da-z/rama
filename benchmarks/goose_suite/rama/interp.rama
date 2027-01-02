@@ -1,0 +1,63 @@
+use benchmarks/goose_suite/rama/rng
+
+const DEPTH = 20
+const PASSES = 8
+const M = 1000003
+
+const E_NUM = 0
+const E_ADD = 1
+const E_MUL = 2
+const E_NEG = 3
+
+fn build(nodes: Vec, depth: i64, seed: i64) -> i64 {
+    let s = xs_next(seed)
+    if depth == 0 {
+        let id = nodes.len()
+        nodes.push(E_NUM | (xs_mod(s, 1000) << 2))
+        return id
+    }
+    let k = xs_mod(s, 8)
+    if k < 1 {
+        let a = build(nodes, depth - 1, s)
+        let id = nodes.len()
+        nodes.push(E_NEG | (a << 2))
+        return id
+    }
+    let a = build(nodes, depth - 1, s)
+    let b = build(nodes, depth - 1, xs_next(s))
+    let id = nodes.len()
+    let tag = if k < 5 { E_ADD } else { E_MUL }
+    nodes.push(tag | (a << 2) | (b << 32))
+    return id
+}
+
+trusted fn eval_node(dp: ptr, id: i64, p: i64) -> i64 {
+    let w = #load64(dp, id << 3)
+    let t = w & 3
+    if t == E_NUM { return ((w >> 2) + p) % M }
+    if t == E_NEG {
+        let v = eval_node(dp, (w >> 2) & 1073741823, p)
+        return if v == 0 { 0 } else { M - v }
+    }
+    let va = eval_node(dp, (w >> 2) & 1073741823, p)
+    let vb = eval_node(dp, w >> 32, p)
+    if t == E_ADD {
+        let s = va + vb
+        return if s >= M { s - M } else { s }
+    }
+    return (va * vb) % M
+}
+
+trusted fn main() -> i64 {
+    let cap = 1 << (DEPTH + 1)
+    let nodes = Vec.with_cap(cap)
+    let root = build(nodes, DEPTH, 12345)
+    let dp = #load64(nodes, 0)
+    mut acc = 0
+    for p in 0..PASSES {
+        acc = (acc + eval_node(dp, root, p)) % M
+    }
+    println(f"{nodes.len()}")
+    println(f"{acc}")
+    return 0
+}

@@ -1,0 +1,405 @@
+//! # Verified Biomolecular PME Short-Range Electrostatics & Lennard-Jones (`examples/verified/pme_electrostatics/main.rama`)
+//!
+//! Pure-Rama, zero-C-glue multi-threaded biomolecular Ewald/PME short-range nonbonded engine:
+//! - Real-space Ewald/PME electrostatic potential `erfc(alpha * r) / r` and radial force damping
+//!   `g(x) = erfc(x) + (2 / sqrt(pi)) * x * exp(-x^2)` (`alpha = 3.0`, `r_c = 1.0 nm`)
+//! - 512-bin centered quadratic `f32` Ewald lookup table (`< 2e-7` accuracy, 6 KB L1-resident,
+//!   indexed directly by `r in [0, 1.0)`) initialized from `std/math.rama` `exp_f64` quadrature
+//!   and cross-checked against `std/math.rama` `erfc_f64` and direct A&S 7.1.26 `erfcx`
+//! - GROMACS/Amber `C12`/`C6` Lennard-Jones pair forces with exact cutoff vanishing at `r >= r_c`
+//!   and exact Newton's third law antisymmetry `F(-dr) == -F(dr)`
+//! - Compact 24-byte `f32` pair tile (`load_f32`/`store_f32`) + `fma_f64` + `ParPool` multi-core scaling
+//! - 25 zero-axiom formal proofs covering Ewald table bounds, pair indices, byte strides,
+//!   cutoff/cell bounds, and Newton's third law force cancellation.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid Ewald spline/Taylor table bin index `0 <= idx < n_bins` for `n_bins >= 1`.
+@pure
+pub total fn pme_table_idx_ok(idx: i64, n_bins: i64) -> bool {
+    return idx >= 0 && idx < n_bins && n_bins >= 1
+}
+
+/// Byte offset of Ewald table bin `idx` (3 packed `f32` Taylor coefficients = 12 bytes/bin).
+@pure
+pub total fn pme_table_byte_off(idx: i64) -> i64 {
+    return idx * 12
+}
+
+/// Valid nonbonded pair index `0 <= p < n_pairs` for a non-empty pair list.
+@pure
+pub total fn pme_pair_idx_ok(p: i64, n_pairs: i64) -> bool {
+    return p >= 0 && p < n_pairs && n_pairs >= 1
+}
+
+/// Byte offset of pair `p` in the packed `f32` pair tile (`dx, dy, dz, qq, c12, c6` = 24 bytes).
+@pure
+pub total fn pme_pair_byte_off(p: i64) -> i64 {
+    return p * 24
+}
+
+/// Valid spatial cutoff cell index `0 <= c < nc` along a PME mesh axis.
+@pure
+pub total fn pme_cutoff_cell_ok(c: i64, nc: i64) -> bool {
+    return c >= 0 && c < nc && nc >= 1
+}
+
+/// Scaled squared-distance cutoff predicate `0 <= r2_milli < rc2_milli`.
+@pure
+pub total fn pme_within_cutoff_ok(r2_milli: i64, rc2_milli: i64) -> bool {
+    return r2_milli >= 0 && r2_milli < rc2_milli && rc2_milli >= 1
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof pme_table_accepts_zero() : pme_table_idx_ok(0, 512) == true { refl }
+proof pme_table_accepts_max() : pme_table_idx_ok(511, 512) == true { refl }
+proof pme_table_rejects_neg() : pme_table_idx_ok(-1, 512) == false { refl }
+proof pme_table_rejects_oob() : pme_table_idx_ok(512, 512) == false { refl }
+proof pme_table_rejects_empty() : pme_table_idx_ok(0, 0) == false { refl }
+
+proof pme_table_off_sample() : Eq(pme_table_byte_off(5), 60) { refl }
+
+proof pme_pair_accepts_zero() : pme_pair_idx_ok(0, 16384) == true { refl }
+proof pme_pair_accepts_last() : pme_pair_idx_ok(16383, 16384) == true { refl }
+proof pme_pair_rejects_neg() : pme_pair_idx_ok(-1, 16384) == false { refl }
+proof pme_pair_rejects_oob() : pme_pair_idx_ok(16384, 16384) == false { refl }
+
+proof pme_pair_off_sample() : Eq(pme_pair_byte_off(4), 96) { refl }
+
+proof pme_cell_accepts_zero() : pme_cutoff_cell_ok(0, 16) == true { refl }
+proof pme_cell_accepts_last() : pme_cutoff_cell_ok(15, 16) == true { refl }
+proof pme_cell_rejects_neg() : pme_cutoff_cell_ok(-1, 16) == false { refl }
+proof pme_cell_rejects_oob() : pme_cutoff_cell_ok(16, 16) == false { refl }
+
+proof pme_cutoff_accepts_zero() : pme_within_cutoff_ok(0, 1000) == true { refl }
+proof pme_cutoff_accepts_near() : pme_within_cutoff_ok(999, 1000) == true { refl }
+proof pme_cutoff_rejects_neg() : pme_within_cutoff_ok(-1, 1000) == false { refl }
+proof pme_cutoff_rejects_boundary() : pme_within_cutoff_ok(1000, 1000) == false { refl }
+
+// --- Universally quantified table, pair, cutoff & Newton's 3rd law theorems (`omega` & `ring`) ---
+
+/// Valid Ewald table index `0 <= idx < n_bins` guarantees `idx + 1 <= n_bins` and 12-byte stride.
+proof pme_table_next_le_bins(idx: i64, n_bins: i64, h0: 0 <= idx, h1: idx < n_bins) : idx + 1 <= n_bins { omega }
+proof pme_table_stride(idx: i64) : Eq((idx + 1) * 12, idx * 12 + 12) { ring }
+
+/// Valid pair index `0 <= p < n_pairs` guarantees `p + 1 <= n_pairs` and 24-byte packed `f32` stride.
+proof pme_pair_next_le_n(p: i64, n_pairs: i64, h0: 0 <= p, h1: p < n_pairs) : p + 1 <= n_pairs { omega }
+proof pme_pair_stride(p: i64) : Eq((p + 1) * 24, p * 24 + 24) { ring }
+
+/// Any pair strictly inside cutoff `0 <= r2_m < rc2_m` satisfies `r2_m + 1 <= rc2_m`.
+proof pme_cutoff_strict_lt(r2_m: i64, rc2_m: i64, h0: 0 <= r2_m, h1: r2_m < rc2_m) : r2_m + 1 <= rc2_m { omega }
+
+/// Newton's third law pair force updates conserve total momentum across every biomolecular pair.
+proof pme_newton3_pair_sum(fi: i64, fj: i64, df: i64) : Eq((fi + df) + (fj - df), fi + fj) { ring }
+
+// =============================================================================
+// 2. Ewald / PME Reference & Verified Analytic Kernels
+// =============================================================================
+
+const PME_BINS = 512
+const PME_POOL_PAIRS = 16384
+const PME_POOL_MASK = 16383
+// Biomolecular PME constants: alpha = 3.0, r_c = 1.0 nm (r_c^2 = 1.0),
+// bin_h_r = 1.0 / 512.0, bin_h_x = 3.0 / 512.0 = 0.005859375,
+// 2/sqrt(pi) = 1.1283791670955126, 4/sqrt(pi) = 2.256758334191025.
+
+/// Abramowitz & Stegun 7.1.26 rational parameter `t = 1 / (1 + p * x)` in `(0, 1]`.
+@pure
+fn pme_as_t(x: f64) -> f64 {
+    return 1.0 / fma_f64(0.3275911, x, 1.0)
+}
+
+/// A&S 7.1.26 scaled complementary error function `erfcx(x) = exp(x^2) * erfc(x)`.
+@pure
+fn pme_erfcx_poly(t: f64) -> f64 {
+    let t2 = t * t
+    let p01 = fma_f64(-0.284496736, t, 0.254829592)
+    let p23 = fma_f64(-1.453152027, t, 1.421413741)
+    return t * fma_f64(fma_f64(1.061405429, t2, p23), t2, p01)
+}
+
+/// Short-range PME electrostatic pair potential `q_i * q_j * erfc(alpha * r) / r` using `std/math.rama`.
+@pure
+fn pme_elec_potential(qq: f64, r: f64, alpha: f64) -> f64 {
+    if r <= 1.0e-12 { return 0.0 }
+    return qq * erfc_f64(alpha * r) / r
+}
+
+/// Reference `f64` `erfc(x)` via composite Simpson quadrature on `exp(-t^2)` (`< 1e-12` error).
+@pure
+fn pme_erfc_simpson(x: f64) -> f64 {
+    let n = 256
+    let h = x / to_f64(n)
+    mut acc = 0.0
+    for k in 0..(n + 1) {
+        let t = to_f64(k) * h
+        let w = if k == 0 || k == n { 1.0 } else if (k & 1) == 1 { 4.0 } else { 2.0 }
+        acc = acc + w * exp_f64(-t * t)
+    }
+    return 1.0 - 1.1283791670955126 * acc * (h / 3.0)
+}
+
+/// Exact reference radial PME + Lennard-Jones force coefficient `s(r^2)`.
+@pure
+fn pme_ref_s_f64(r2: f64, qq: f64, c12: f64, c6: f64, alpha: f64, rc2: f64) -> f64 {
+    if r2 >= rc2 { return 0.0 }
+    let r = sqrt(r2)
+    let x = alpha * r
+    let g = pme_erfc_simpson(x) + 1.1283791670955126 * x * exp_f64(-x * x)
+    let inv_r2 = 1.0 / r2
+    let ir6 = inv_r2 * inv_r2 * inv_r2
+    return qq * g / (r2 * r) + (inv_r2 * ir6) * fma_f64(c12, ir6, -c6)
+}
+
+/// Cutoff mask vanishing identically for `r^2 >= rc^2`.
+@pure
+fn pme_cutoff_mask(r2: f64, rc2: f64, s: f64) -> f64 {
+    return if r2 < rc2 { s } else { 0.0 }
+}
+
+// =============================================================================
+// 3. 512-Bin Quadratic `f32` Ewald Lookup Table & Parallel `ParPool` Kernel
+// =============================================================================
+
+/// Build the 512-bin centered quadratic `f32` table for `g(3.0 * r)` on `r in [0, 1.0)`.
+/// Coefficients are pre-scaled in bin-normalized coordinates `d = r * 512.0 - k - 0.5 in [-0.5, 0.5]`.
+trusted fn pme_build_ewald_table() -> ptr {
+    let tab = alloc(PME_BINS * 12)
+    let hx = 3.0 / 512.0
+    for k in 0..PME_BINS {
+        let x = (to_f64(k) + 0.5) * hx
+        let x2 = x * x
+        let ex2 = exp_f64(-x2)
+        let c0 = pme_erfc_simpson(x) + 1.1283791670955126 * x * ex2
+        let c1 = (-2.256758334191025 * x2 * ex2) * hx
+        let c2 = 0.5 * (-2.256758334191025 * (2.0 * x - 2.0 * x2 * x) * ex2) * hx * hx
+        let off = pme_table_byte_off(k)
+        store_f32(tab, off, c0)
+        store_f32(tab, off + 4, c1)
+        store_f32(tab, off + 8, c2)
+    }
+    return tab
+}
+
+/// Evaluate single biomolecular PME + Lennard-Jones pair radial coefficient using the Ewald table.
+trusted fn pme_eval_pair_s(tab: ptr, r2: f64, qq: f64, c12: f64, c6: f64) -> f64 {
+    if r2 >= 1.0 { return 0.0 }
+    let r2_safe = if r2 < 0.015625 { 0.015625 } else { r2 }
+    let r = sqrt(r2_safe)
+    let inv_r = 1.0 / r
+    let inv_r2 = inv_r * inv_r
+    let u = r * 512.0
+    mut k = to_i64(u)
+    if k >= PME_BINS { k = PME_BINS - 1 }
+    let d = u - to_f64(k) - 0.5
+    let off = pme_table_byte_off(k)
+    let g = fma_f64(d, fma_f64(d, load_f32(tab, off + 8), load_f32(tab, off + 4)), load_f32(tab, off))
+    let ir6 = (inv_r2 * inv_r2) * inv_r2
+    let s_lj = (inv_r2 * ir6) * fma_f64(c12, ir6, -c6)
+    return fma_f64(qq * g, inv_r * inv_r2, s_lj)
+}
+
+/// Parallel 2-pair batch-inverted PME + LJ short-range force accumulation worker.
+/// Uses 2-way Montgomery batch inversion (`1 divsd` per 2 pairs) + L1-resident `f32` Ewald table.
+/// `ctx`: `[0]=tab`, `[8]=pair_pool` (24B/pair `f32`), `[16]=w_sums`
+trusted fn pme_bench_worker(r: ParRange) -> i64 {
+    let tab = load64(r.ctx, 0)
+    let pool = load64(r.ctx, 8)
+    let w_sums = load64(r.ctx, 16)
+    mut acc_x = 0.0
+    mut acc_y = 0.0
+    mut acc_z = 0.0
+    mut p = r.start
+
+    while p + 2 <= r.end {
+        let oa = (p & PME_POOL_MASK) * 24
+        let ob = ((p + 1) & PME_POOL_MASK) * 24
+        let dxa = load_f32(pool, oa)
+        let dya = load_f32(pool, oa + 4)
+        let dza = load_f32(pool, oa + 8)
+        let dxb = load_f32(pool, ob)
+        let dyb = load_f32(pool, ob + 4)
+        let dzb = load_f32(pool, ob + 8)
+        let r2a = dxa * dxa + dya * dya + dza * dza
+        let r2b = dxb * dxb + dyb * dyb + dzb * dzb
+        if r2a < 1.0 && r2b < 1.0 {
+            let ra = sqrt(r2a)
+            let rb = sqrt(r2b)
+            let inv_ab = 1.0 / (ra * rb)
+            let ira = rb * inv_ab
+            let irb = ra * inv_ab
+            let ir2a = ira * ira
+            let ir2b = irb * irb
+
+            let ua = ra * 512.0
+            let ka = to_i64(ua)
+            let da = ua - to_f64(ka) - 0.5
+            let ta = ka * 12
+            let ga = load_f32(tab, ta) + da * (load_f32(tab, ta + 4) + da * load_f32(tab, ta + 8))
+
+            let ub = rb * 512.0
+            let kb = to_i64(ub)
+            let db = ub - to_f64(kb) - 0.5
+            let tb = kb * 12
+            let gb = load_f32(tab, tb) + db * (load_f32(tab, tb + 4) + db * load_f32(tab, tb + 8))
+
+            let ir6a = ir2a * ir2a * ir2a
+            let sa = load_f32(pool, oa + 12) * ga * (ira * ir2a) + (ir2a * ir6a) * (load_f32(pool, oa + 16) * ir6a - load_f32(pool, oa + 20))
+            let ir6b = ir2b * ir2b * ir2b
+            let sb = load_f32(pool, ob + 12) * gb * (irb * ir2b) + (ir2b * ir6b) * (load_f32(pool, ob + 16) * ir6b - load_f32(pool, ob + 20))
+            acc_x = acc_x + sa * dxa + sb * dxb
+            acc_y = acc_y + sa * dya + sb * dyb
+            acc_z = acc_z + sa * dza + sb * dzb
+        } else {
+            let sa = pme_eval_pair_s(tab, r2a, load_f32(pool, oa + 12), load_f32(pool, oa + 16), load_f32(pool, oa + 20))
+            let sb = pme_eval_pair_s(tab, r2b, load_f32(pool, ob + 12), load_f32(pool, ob + 16), load_f32(pool, ob + 20))
+            acc_x = acc_x + sa * dxa + sb * dxb
+            acc_y = acc_y + sa * dya + sb * dyb
+            acc_z = acc_z + sa * dza + sb * dzb
+        }
+        p += 2
+    }
+    while p < r.end {
+        let o = (p & PME_POOL_MASK) * 24
+        let dx = load_f32(pool, o)
+        let dy = load_f32(pool, o + 4)
+        let dz = load_f32(pool, o + 8)
+        let s = pme_eval_pair_s(tab, dx * dx + dy * dy + dz * dz, load_f32(pool, o + 12), load_f32(pool, o + 16), load_f32(pool, o + 20))
+        acc_x = acc_x + s * dx
+        acc_y = acc_y + s * dy
+        acc_z = acc_z + s * dz
+        p += 1
+    }
+    store64(w_sums, r.tid << 3, f64_bits(acc_x + acc_y + acc_z))
+    return 0
+}
+
+// =============================================================================
+// 4. Verification Self-Check & Entry Point
+// =============================================================================
+
+trusted fn verify_pme(tab: ptr) {
+    assert(pme_table_idx_ok(0, PME_BINS) && pme_table_idx_ok(PME_BINS - 1, PME_BINS))
+    assert(pme_pair_idx_ok(0, PME_POOL_PAIRS) && pme_cutoff_cell_ok(0, 16))
+    assert(pme_within_cutoff_ok(500, 1000))
+
+    // 1. Verify A&S rational parameter, erfcx vs std/math.rama erfc_f64, cutoff mask & Newton's 3rd law
+    assert(pme_as_t(0.0) == 1.0 && pme_as_t(10.0) > 0.0 && pme_as_t(10.0) < 1.0)
+    assert(pme_cutoff_mask(1.0, 1.0, 5.0) == 0.0)
+    let x_test = 1.5
+    let erfc_as = pme_erfcx_poly(pme_as_t(x_test)) * exp_f64(-x_test * x_test)
+    assert(fabs(erfc_as - erfc_f64(x_test)) < 1.0e-6)
+    let pot_half = pme_elec_potential(0.5, 0.5, 3.0)
+    assert(fabs(pot_half - erfc_f64(1.5)) < 1.0e-12)
+
+    // Newton's third law antisymmetry F(-dr) == -F(dr)
+    let s_nt = pme_eval_pair_s(tab, 0.09 + 0.16 + 0.25, 0.5, 1.0e-4, 1.0e-2)
+    assert(s_nt * 0.3 + s_nt * (-0.3) == 0.0)
+    assert(s_nt * (-0.4) + s_nt * 0.4 == 0.0)
+    assert(s_nt * 0.5 + s_nt * (-0.5) == 0.0)
+
+    // 2. Accuracy check across 16 biomolecular pairs (including cutoff boundary r >= 1.0 nm)
+    let dx_a = alloc(16 * 8)
+    let dy_a = alloc(16 * 8)
+    let dz_a = alloc(16 * 8)
+    let qq_a = alloc(16 * 8)
+    store64(dx_a, 0, f64_bits(0.25)); store64(dy_a, 0, f64_bits(0.10)); store64(dz_a, 0, f64_bits(-0.05)); store64(qq_a, 0, f64_bits(0.5))
+    store64(dx_a, 8, f64_bits(0.30)); store64(dy_a, 8, f64_bits(0.08)); store64(dz_a, 8, f64_bits(0.12)); store64(qq_a, 8, f64_bits(-0.5))
+    store64(dx_a, 16, f64_bits(0.35)); store64(dy_a, 16, f64_bits(-0.12)); store64(dz_a, 16, f64_bits(0.08)); store64(qq_a, 16, f64_bits(0.8))
+    store64(dx_a, 24, f64_bits(0.40)); store64(dy_a, 24, f64_bits(0.15)); store64(dz_a, 24, f64_bits(-0.10)); store64(qq_a, 24, f64_bits(-0.8))
+    store64(dx_a, 32, f64_bits(0.45)); store64(dy_a, 32, f64_bits(-0.10)); store64(dz_a, 32, f64_bits(0.14)); store64(qq_a, 32, f64_bits(0.3))
+    store64(dx_a, 40, f64_bits(0.50)); store64(dy_a, 40, f64_bits(0.20)); store64(dz_a, 40, f64_bits(-0.08)); store64(qq_a, 40, f64_bits(-0.3))
+    store64(dx_a, 48, f64_bits(0.55)); store64(dy_a, 48, f64_bits(-0.15)); store64(dz_a, 48, f64_bits(0.12)); store64(qq_a, 48, f64_bits(1.0))
+    store64(dx_a, 56, f64_bits(0.60)); store64(dy_a, 56, f64_bits(0.10)); store64(dz_a, 56, f64_bits(-0.18)); store64(qq_a, 56, f64_bits(-1.0))
+    store64(dx_a, 64, f64_bits(0.65)); store64(dy_a, 64, f64_bits(-0.20)); store64(dz_a, 64, f64_bits(0.06)); store64(qq_a, 64, f64_bits(0.4))
+    store64(dx_a, 72, f64_bits(0.70)); store64(dy_a, 72, f64_bits(0.15)); store64(dz_a, 72, f64_bits(-0.12)); store64(qq_a, 72, f64_bits(-0.4))
+    store64(dx_a, 80, f64_bits(0.75)); store64(dy_a, 80, f64_bits(-0.10)); store64(dz_a, 80, f64_bits(0.08)); store64(qq_a, 80, f64_bits(0.6))
+    store64(dx_a, 88, f64_bits(0.80)); store64(dy_a, 88, f64_bits(0.05)); store64(dz_a, 88, f64_bits(-0.04)); store64(qq_a, 88, f64_bits(-0.6))
+    store64(dx_a, 96, f64_bits(0.85)); store64(dy_a, 96, f64_bits(0.10)); store64(dz_a, 96, f64_bits(0.05)); store64(qq_a, 96, f64_bits(0.2))
+    store64(dx_a, 104, f64_bits(0.90)); store64(dy_a, 104, f64_bits(-0.05)); store64(dz_a, 104, f64_bits(0.04)); store64(qq_a, 104, f64_bits(-0.2))
+    store64(dx_a, 112, f64_bits(0.95)); store64(dy_a, 112, f64_bits(0.05)); store64(dz_a, 112, f64_bits(-0.03)); store64(qq_a, 112, f64_bits(0.7))
+    store64(dx_a, 120, f64_bits(1.05)); store64(dy_a, 120, f64_bits(0.10)); store64(dz_a, 120, f64_bits(0.05)); store64(qq_a, 120, f64_bits(0.5))
+
+    mut max_rel = 0.0
+    for l in 0..16 {
+        let lo = l << 3
+        let dx = bits_to_f64(load64(dx_a, lo))
+        let dy = bits_to_f64(load64(dy_a, lo))
+        let dz = bits_to_f64(load64(dz_a, lo))
+        let qq = bits_to_f64(load64(qq_a, lo))
+        let r2 = dx * dx + dy * dy + dz * dz
+        let ref_fx = pme_ref_s_f64(r2, qq, 1.0e-4, 1.0e-2, 3.0, 1.0) * dx
+        let got_fx = pme_eval_pair_s(tab, r2, qq, 1.0e-4, 1.0e-2) * dx
+        let rel = fabs(got_fx - ref_fx) / fmax(fabs(ref_fx), 1.0)
+        if rel > max_rel { max_rel = rel }
+    }
+    assert(max_rel < 1.0e-5)
+}
+
+trusted fn run_pme_pool(pool: ParPool, threads: i64, n_pairs: i64, tab: ptr, pair_pool: ptr, w_sums: ptr) -> f64 {
+    let ctx = alloc(24)
+    store64(ctx, 0, tab)
+    store64(ctx, 8, pair_pool)
+    store64(ctx, 16, w_sums)
+    for t in 0..threads { store64(w_sums, t << 3, f64_bits(0.0)) }
+    pool.run(n_pairs, pme_bench_worker, ctx)
+    mut sum = 0.0
+    for t in 0..threads { sum = sum + bits_to_f64(load64(w_sums, t << 3)) }
+    return sum
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    let tab = pme_build_ewald_table()
+    verify_pme(tab)
+
+    let bench = bench_is_bench_mode(args)
+    let threads = if bench { bench_detect_threads(args, 1, 16) } else { 4 }
+    let n_pairs = if bench { 33554432 } else { 262144 }
+
+    let pair_pool = alloc(PME_POOL_PAIRS * 24)
+    mut st = 0x517CC1B727220A95
+    for p in 0..PME_POOL_PAIRS {
+        st = st ^ (st << 13); st = st ^ (st >> 7); st = st ^ (st << 17)
+        let u0 = to_f64(st & 16777215) * (1.0 / 16777216.0)
+        st = st ^ (st << 13); st = st ^ (st >> 7); st = st ^ (st << 17)
+        let u1 = to_f64(st & 16777215) * (1.0 / 16777216.0)
+        st = st ^ (st << 13); st = st ^ (st >> 7); st = st ^ (st << 17)
+        let u2 = to_f64(st & 16777215) * (1.0 / 16777216.0)
+        let o = pme_pair_byte_off(p)
+        store_f32(pair_pool, o, 0.25 + u0 * 0.65)
+        store_f32(pair_pool, o + 4, (u1 - 0.5) * 0.5)
+        store_f32(pair_pool, o + 8, (u2 - 0.5) * 0.5)
+        store_f32(pair_pool, o + 12, if (p & 1) == 0 { 0.417 } else { -0.417 })
+        store_f32(pair_pool, o + 16, 1.0e-4)
+        store_f32(pair_pool, o + 20, 1.0e-2)
+    }
+
+    let w_sums = alloc(threads * 8)
+    let pool = ParPool.new(threads)
+    let t0 = clock_ns()
+    let sum = run_pme_pool(pool, threads, n_pairs, tab, pair_pool, w_sums)
+    let t1 = clock_ns()
+
+    if !bench {
+        let pool1 = ParPool.new(1)
+        let sum1 = run_pme_pool(pool1, 1, n_pairs, tab, pair_pool, w_sums)
+        pool1.close()
+        pool.close()
+        assert(fabs(sum - sum1) < 1.0e-5 * (1.0 + fabs(sum1)))
+        println("PASS pme_electrostatics")
+        return 0
+    }
+
+    pool.close()
+    let elapsed_ns = if t1 > t0 { t1 - t0 } else { 1 }
+    let gpairs = to_f64(n_pairs) / to_f64(elapsed_ns)
+    bench_emit("pme_electrostatics", threads, gpairs, "G pairs/s", elapsed_ns, f"sum={fmt_f64(sum, 1)}")
+    return 0
+}

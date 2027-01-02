@@ -1,0 +1,558 @@
+//! # rama-web Pure-Rama MiniJinja Template Engine (`apps/web/minijinja.rama`)
+//!
+//! Features:
+//! - `{{ var }}` and `{{ var | filter1 | filter2 }}` chained filters:
+//!   `upper`, `lower`, `trim`, `title`, `capitalize`, `length`, `reverse`, `default("...")`, `safe`, `escape`
+//! - Proved HTML XSS auto-escaping by default (`html_raw_safe`)
+//! - `{% if cond %} ... {% elif cond %} ... {% else %} ... {% endif %}`
+//!   with `not`, `==`, `!=`, `and`, `or`, string literals, and truthiness
+//! - `{% for item in items %} ... {% else %} ... {% endfor %}`
+//!   with `loop.index`, `loop.index0`, `loop.first`, `loop.last`, `loop.length`
+//! - `{% set key = "val" %}`
+//! - `{% extends "base.html" %}` + `{% block name %} ... {% endblock %}` inheritance
+//! - `{% include "partial.html" %}` guarded by `validate_static_rel`
+//! - `{# comments #}` and `{%- ... -%}` whitespace control
+
+use apps/web/core
+use apps/web/static_fs
+
+pub struct MjCtx {
+    data: Map
+}
+
+impl MjCtx {
+    pub fn new() -> MjCtx = MjCtx { data: Map.new() }
+    pub fn set(self, key: str, val: str) -> MjCtx { self.data.set(key, val); return self }
+    pub fn set_int(self, key: str, val: i64) -> MjCtx = self.set(key, int_to_str(val))
+    pub fn get(self, key: str) -> str = self.data.get(key)
+    pub fn has(self, key: str) -> bool = self.data.has(key)
+    pub fn clone_ctx(self) -> MjCtx = MjCtx { data: self.data.clone() }
+}
+
+pub struct MjEnv {
+    names: Vec,
+    srcs: Vec
+}
+
+impl MjEnv {
+    pub fn new() -> MjEnv {
+        return MjEnv { names: [], srcs: [] }
+    }
+
+    pub fn add_template(self, name: str, src: str) -> MjEnv {
+        if !validate_static_rel(name) { return self }
+        for i in 0..self.names.len() {
+            let nm: str = self.names[i]
+            if nm == name {
+                self.srcs[i] = src
+                return self
+            }
+        }
+        self.names.push(name)
+        self.srcs.push(src)
+        return self
+    }
+
+    pub fn get_template(self, name: str) -> str {
+        for i in 0..self.names.len() {
+            let nm: str = self.names[i]
+            if nm == name {
+                let s: str = self.srcs[i]
+                return s
+            }
+        }
+        return ""
+    }
+
+    pub fn has_template(self, name: str) -> bool {
+        for i in 0..self.names.len() {
+            let nm: str = self.names[i]
+            if nm == name { return true }
+        }
+        return false
+    }
+
+    pub fn render(self, name: str, ctx: MjCtx) -> str {
+        if !validate_static_rel(name) || !self.has_template(name) { return "" }
+        let src = self.get_template(name)
+        let resolved = mj_resolve_extends(self, src, 0)
+        let out = Vec<u8>.with_cap(256)
+        mj_render_str(self, resolved, ctx.clone_ctx(), out, 0)
+        return out.to_str()
+    }
+
+    pub fn render_str(self, src: str, ctx: MjCtx) -> str {
+        let resolved = mj_resolve_extends(self, src, 0)
+        let out = Vec<u8>.with_cap(256)
+        mj_render_str(self, resolved, ctx.clone_ctx(), out, 0)
+        return out.to_str()
+    }
+}
+
+fn mj_trim_str(s: str) -> str = s.trim()
+
+fn mj_trim_trailing_bytes(out: Vec<u8>) -> i64 {
+    mut n = out.len()
+    while n > 0 {
+        let c = out[n - 1]
+        if c == ' ' || c == '\t' || c == '\n' || c == '\r' { n -= 1 } else { break }
+    }
+    out.truncate(n)
+    return 0
+}
+
+fn mj_is_quoted(s: str) -> bool {
+    let t = s.trim()
+    let n = t.len()
+    return n >= 2 && ((t[0] == '"' && t[n - 1] == '"') || (t[0] == '\'' && t[n - 1] == '\''))
+}
+
+fn mj_unquote(s: str) -> str {
+    let t = s.trim()
+    return if mj_is_quoted(t) { t[1..-1] } else { t }
+}
+
+struct MjFilterVal {
+    val: str,
+    is_safe: bool
+}
+
+fn mj_apply_filter(fv: MjFilterVal, flt: str) -> MjFilterVal {
+    let val = fv.val
+    let f = flt.trim()
+    if f == "safe" { return MjFilterVal { val, is_safe: true } }
+    if f == "escape" || f == "e" { return MjFilterVal { val: html_escape(val), is_safe: true } }
+    if f == "trim" { return MjFilterVal { val: val.trim(), is_safe: fv.is_safe } }
+    if f == "length" { return MjFilterVal { val: int_to_str(val.len()), is_safe: fv.is_safe } }
+    if f == "upper" {
+        let b = Vec<u8>.with_cap(val.len() + 1)
+        for c in val { b.push(if c >= 'a' && c <= 'z' { c - 32 } else { c }) }
+        return MjFilterVal { val: b.to_str(), is_safe: false }
+    }
+    if f == "lower" {
+        let b = Vec<u8>.with_cap(val.len() + 1)
+        for c in val { b.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c }) }
+        return MjFilterVal { val: b.to_str(), is_safe: false }
+    }
+    if f == "capitalize" {
+        if val.is_empty() { return MjFilterVal { val: "", is_safe: false } }
+        let b = Vec<u8>.with_cap(val.len() + 1)
+        let c0 = val[0]
+        b.push(if c0 >= 'a' && c0 <= 'z' { c0 - 32 } else { c0 })
+        for i in 1..val.len() {
+            let c = val[i]
+            b.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+        }
+        return MjFilterVal { val: b.to_str(), is_safe: false }
+    }
+    if f == "title" {
+        let b = Vec<u8>.with_cap(val.len() + 1)
+        mut new_w = true
+        for c in val {
+            if c == ' ' || c == '\t' || c == '\n' || c == '-' || c == '_' {
+                new_w = true
+                b.push(c)
+            } else if new_w {
+                new_w = false
+                b.push(if c >= 'a' && c <= 'z' { c - 32 } else { c })
+            } else {
+                b.push(if c >= 'A' && c <= 'Z' { c + 32 } else { c })
+            }
+        }
+        return MjFilterVal { val: b.to_str(), is_safe: false }
+    }
+    if f == "reverse" {
+        let b = Vec<u8>.with_cap(val.len() + 1)
+        mut i = val.len() - 1
+        while i >= 0 { b.push(val[i]); i -= 1 }
+        return MjFilterVal { val: b.to_str(), is_safe: false }
+    }
+    if f.starts_with("default(") && f.ends_with(")") {
+        if val.is_empty() {
+            return MjFilterVal { val: mj_unquote(f.slice(8, f.len() - 9)), is_safe: false }
+        }
+        return fv
+    }
+    return fv
+}
+
+fn mj_eval_expr(expr: str, ctx: MjCtx, out: Vec<u8>) -> i64 {
+    let t = expr.trim()
+    let n = t.len()
+    let segs: Vec = []
+    mut i = 0
+    mut st = 0
+    mut in_q = 0
+    while i < n {
+        let c = t[i]
+        if in_q != 0 {
+            if c == in_q { in_q = 0 }
+        } else if c == '"' || c == '\'' {
+            in_q = c
+        } else if c == '|' {
+            segs.push(t.slice(st, i - st))
+            st = i + 1
+        }
+        i += 1
+    }
+    segs.push(t.slice(st, n - st))
+    let base_raw: str = segs[0]
+    let base_t = base_raw.trim()
+    let init_val = if mj_is_quoted(base_t) { mj_unquote(base_t) } else { ctx.get(base_t) }
+    mut fv = MjFilterVal { val: init_val, is_safe: false }
+    for k in 1..segs.len() {
+        fv = mj_apply_filter(fv, segs[k])
+    }
+    out.append(if fv.is_safe { fv.val } else { html_escape(fv.val) })
+    return 0
+}
+
+fn mj_eval_atom_val(s: str, ctx: MjCtx) -> str {
+    let t = mj_trim_str(s)
+    if mj_is_quoted(t) { return mj_unquote(t) }
+    return ctx.get(t)
+}
+
+fn mj_strip_tag_dashes(raw: str) -> str {
+    mut s = raw
+    if !s.is_empty() && s[0] == '-' { s = s[1..] }
+    if !s.is_empty() && s[s.len() - 1] == '-' { s = s[..-1] }
+    return s.trim()
+}
+
+fn mj_find_unquoted_op(s: str, op: str) -> i64 {
+    let n = s.len()
+    let ol = op.len()
+    mut q = 0
+    mut i = 0
+    while i + ol <= n {
+        let c = s[i]
+        if q != 0 {
+            if c == '\\' && i + 1 < n { i += 2; continue }
+            if c == q { q = 0 }
+        } else if c == '"' || c == '\'' {
+            q = c
+        } else if s.slice(i, ol) == op {
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn mj_eval_cond(cond: str, ctx: MjCtx, depth: i64) -> bool {
+    if depth > 16 { return false }
+    let t = cond.trim()
+    let n = t.len()
+    if n == 0 { return false }
+    let or_pos = mj_find_unquoted_op(t, " or ")
+    if or_pos >= 0 {
+        return mj_eval_cond(t.slice(0, or_pos), ctx, depth + 1) || mj_eval_cond(t.slice(or_pos + 4, n - or_pos - 4), ctx, depth + 1)
+    }
+    let and_pos = mj_find_unquoted_op(t, " and ")
+    if and_pos >= 0 {
+        return mj_eval_cond(t.slice(0, and_pos), ctx, depth + 1) && mj_eval_cond(t.slice(and_pos + 5, n - and_pos - 5), ctx, depth + 1)
+    }
+    if t.starts_with("not ") {
+        return !mj_eval_cond(t.slice(4, n - 4), ctx, depth + 1)
+    }
+    let ne_pos = mj_find_unquoted_op(t, "!=")
+    if ne_pos >= 0 {
+        return mj_eval_atom_val(t.slice(0, ne_pos), ctx) != mj_eval_atom_val(t.slice(ne_pos + 2, n - ne_pos - 2), ctx)
+    }
+    let eq_pos = mj_find_unquoted_op(t, "==")
+    if eq_pos >= 0 {
+        return mj_eval_atom_val(t.slice(0, eq_pos), ctx) == mj_eval_atom_val(t.slice(eq_pos + 2, n - eq_pos - 2), ctx)
+    }
+    let v = mj_eval_atom_val(t, ctx)
+    return !v.is_empty() && v != "false" && v != "0"
+}
+
+fn mj_find_matching_end(src: str, start: i64, open_kw: str, end_kw: str) -> i64 {
+    let n = src.len()
+    mut i = start
+    mut depth = 1
+    while i < n {
+        let p = src.find_from(i, "{%")
+        if p < 0 { return n }
+        let cl = src.find_from(p + 2, "%}")
+        if cl < 0 { return n }
+        let tag = mj_strip_tag_dashes(src.slice(p + 2, cl - p - 2))
+        if tag.starts_with(open_kw) {
+            depth += 1
+        } else if tag == end_kw {
+            depth -= 1
+            if depth == 0 { return p }
+        }
+        i = cl + 2
+    }
+    return n
+}
+
+fn mj_extract_blocks(src: str, names: ptr, bodies: ptr) -> i64 {
+    let n = src.len()
+    mut i = 0
+    while i < n {
+        let p = src.find_from(i, "{%")
+        if p < 0 { break }
+        let cl = src.find_from(p + 2, "%}")
+        if cl < 0 { break }
+        let tag = mj_strip_tag_dashes(src.slice(p + 2, cl - p - 2))
+        if tag.starts_with("block ") {
+            let bname = tag.slice(6, tag.len() - 6).trim()
+            let end_p = mj_find_matching_end(src, cl + 2, "block ", "endblock")
+            vec_push(names, bname)
+            vec_push(bodies, src.slice(cl + 2, end_p - (cl + 2)))
+            let end_cl = src.find_from(end_p, "%}")
+            i = if end_cl >= 0 { end_cl + 2 } else { n }
+            continue
+        }
+        i = cl + 2
+    }
+    return 0
+}
+
+fn mj_resolve_extends(env: MjEnv, src: str, depth: i64) -> str {
+    if depth > 8 { return src }
+    let p = src.find("{%")
+    if p < 0 { return src }
+    let cl = src.find_from(p + 2, "%}")
+    if cl < 0 { return src }
+    let tag = mj_strip_tag_dashes(src.slice(p + 2, cl - p - 2))
+    if !tag.starts_with("extends ") { return src }
+    let parent_name = mj_unquote(tag.slice(8, tag.len() - 8))
+    if !validate_static_rel(parent_name) || !env.has_template(parent_name) { return src }
+    let parent_src = mj_resolve_extends(env, env.get_template(parent_name), depth + 1)
+
+    let bnames: Vec = []
+    let bbodies: Vec = []
+    mj_extract_blocks(src, bnames, bbodies)
+
+    let out = Vec<u8>.with_cap(parent_src.len() + 128)
+    let pn = parent_src.len()
+    mut i = 0
+    while i < pn {
+        let bp = parent_src.find_from(i, "{%")
+        if bp < 0 { out.append(parent_src.slice(i, pn - i)); break }
+        let bcl = parent_src.find_from(bp + 2, "%}")
+        if bcl < 0 { out.append(parent_src.slice(i, pn - i)); break }
+        let btag = mj_strip_tag_dashes(parent_src.slice(bp + 2, bcl - bp - 2))
+        if btag.starts_with("block ") {
+            out.append(parent_src.slice(i, bp - i))
+            let bname = btag.slice(6, btag.len() - 6).trim()
+            let end_p = mj_find_matching_end(parent_src, bcl + 2, "block ", "endblock")
+            mut body = parent_src.slice(bcl + 2, end_p - (bcl + 2))
+            for k in 0..bnames.len() {
+                let cn: str = bnames[k]
+                if cn == bname { body = bbodies[k]; break }
+            }
+            out.append(body)
+            let end_cl = parent_src.find_from(end_p, "%}")
+            i = if end_cl >= 0 { end_cl + 2 } else { pn }
+        } else {
+            out.append(parent_src.slice(i, bcl + 2 - i))
+            i = bcl + 2
+        }
+    }
+    return out.to_str()
+}
+
+fn mj_render_if(env: MjEnv, src: str, after_open: i64, open_cond: str, ctx: MjCtx, out: Vec<u8>, depth: i64) -> i64 {
+    let n = src.len()
+    let conds: Vec = []
+    let bodies: Vec = []
+    conds.push(open_cond)
+    mut seg_st = after_open
+    mut i = after_open
+    mut if_nest = 1
+    mut for_nest = 0
+    mut end_after = n
+    while i < n {
+        let p = src.find_from(i, "{%")
+        if p < 0 { break }
+        let cl = src.find_from(p + 2, "%}")
+        if cl < 0 { break }
+        let tag = mj_strip_tag_dashes(src.slice(p + 2, cl - p - 2))
+        if tag.starts_with("if ") {
+            if_nest += 1
+        } else if tag == "endif" {
+            if_nest -= 1
+            if if_nest == 0 {
+                bodies.push(src.slice(seg_st, p - seg_st))
+                end_after = cl + 2
+                break
+            }
+        } else if tag.starts_with("for ") {
+            for_nest += 1
+        } else if tag == "endfor" {
+            if for_nest > 0 { for_nest -= 1 }
+        } else if if_nest == 1 && for_nest == 0 && tag.starts_with("elif ") {
+            bodies.push(src.slice(seg_st, p - seg_st))
+            conds.push(tag.slice(5, tag.len() - 5).trim())
+            seg_st = cl + 2
+        } else if if_nest == 1 && for_nest == 0 && tag == "else" {
+            bodies.push(src.slice(seg_st, p - seg_st))
+            conds.push("__else__")
+            seg_st = cl + 2
+        }
+        i = cl + 2
+    }
+    for k in 0..bodies.len() {
+        let c: str = conds[k]
+        if c == "__else__" || mj_eval_cond(c, ctx, 0) {
+            mj_render_str(env, bodies[k], ctx, out, depth + 1)
+            break
+        }
+    }
+    return end_after
+}
+
+fn mj_render_for(env: MjEnv, src: str, after_open: i64, header: str, ctx: MjCtx, out: Vec<u8>, depth: i64) -> i64 {
+    let n = src.len()
+    let in_pos = header.find(" in ")
+    let var_name = if in_pos >= 0 { header.slice(0, in_pos).trim() } else { "" }
+    let list_key = if in_pos >= 0 { header.slice(in_pos + 4, header.len() - in_pos - 4).trim() } else { "" }
+    mut body_str = ""
+    mut else_str = ""
+    mut seg_st = after_open
+    mut has_else = false
+    mut i = after_open
+    mut for_nest = 1
+    mut if_nest = 0
+    mut end_after = n
+    while i < n {
+        let p = src.find_from(i, "{%")
+        if p < 0 { break }
+        let cl = src.find_from(p + 2, "%}")
+        if cl < 0 { break }
+        let tag = mj_strip_tag_dashes(src.slice(p + 2, cl - p - 2))
+        if tag.starts_with("for ") {
+            for_nest += 1
+        } else if tag == "endfor" {
+            for_nest -= 1
+            if for_nest == 0 {
+                if has_else { else_str = src.slice(seg_st, p - seg_st) }
+                else { body_str = src.slice(seg_st, p - seg_st) }
+                end_after = cl + 2
+                break
+            }
+        } else if tag.starts_with("if ") {
+            if_nest += 1
+        } else if tag == "endif" {
+            if if_nest > 0 { if_nest -= 1 }
+        } else if for_nest == 1 && if_nest == 0 && tag == "else" {
+            body_str = src.slice(seg_st, p - seg_st)
+            has_else = true
+            seg_st = cl + 2
+        }
+        i = cl + 2
+    }
+
+    let raw_list = ctx.get(list_key).trim()
+    let items: Vec = []
+    if !raw_list.is_empty() {
+        for part in raw_list.split(',') {
+            let ps: str = part
+            let it = ps.trim()
+            if !it.is_empty() && items.len() < 4_096 { items.push(it) }
+        }
+    }
+    let cnt = items.len()
+    if cnt == 0 {
+        if has_else { mj_render_str(env, else_str, ctx, out, depth + 1) }
+        return end_after
+    }
+    for k in 0..cnt {
+        if out.len() >= 262_144 { break }
+        let lctx = ctx.clone_ctx()
+        lctx.set(var_name, items[k])
+        lctx.set_int("loop.index", k + 1)
+        lctx.set_int("loop.index0", k)
+        lctx.set_int("loop.length", cnt)
+        lctx.set("loop.first", if k == 0 { "true" } else { "false" })
+        lctx.set("loop.last", if k + 1 == cnt { "true" } else { "false" })
+        mj_render_str(env, body_str, lctx, out, depth + 1)
+    }
+    return end_after
+}
+
+fn mj_render_str(env: MjEnv, src: str, ctx: MjCtx, out: Vec<u8>, depth: i64) -> i64 {
+    if depth > 16 || out.len() >= 262_144 { return 0 }
+    let n = src.len()
+    mut i = 0
+    mut strip_next_ws = false
+    while i < n {
+        if strip_next_ws {
+            while i < n {
+                let c = src[i]
+                if c == ' ' || c == '\t' || c == '\n' || c == '\r' { i += 1 } else { break }
+            }
+            strip_next_ws = false
+            if i >= n { break }
+        }
+        let c = src[i]
+        if c == '{' && i + 1 < n {
+            let c1 = src[i + 1]
+            if c1 == '#' {
+                let cl = src.find_from(i + 2, "#}")
+                i = if cl >= 0 { cl + 2 } else { n }
+                continue
+            }
+            if c1 == '{' {
+                let cl = src.find_from(i + 2, "}}")
+                if cl >= 0 {
+                    mj_eval_expr(src.slice(i + 2, cl - i - 2), ctx, out)
+                    i = cl + 2
+                    continue
+                }
+            }
+            if c1 == '%' {
+                let cl = src.find_from(i + 2, "%}")
+                if cl >= 0 {
+                    mut inner = src.slice(i + 2, cl - i - 2)
+                    if !inner.is_empty() && inner[0] == '-' {
+                        mj_trim_trailing_bytes(out)
+                        inner = inner.slice(1, inner.len() - 1)
+                    }
+                    if !inner.is_empty() && inner[inner.len() - 1] == '-' {
+                        strip_next_ws = true
+                        inner = inner.slice(0, inner.len() - 1)
+                    }
+                    let tag = inner.trim()
+                    if tag.starts_with("if ") {
+                        i = mj_render_if(env, src, cl + 2, tag.slice(3, tag.len() - 3).trim(), ctx, out, depth)
+                        continue
+                    }
+                    if tag.starts_with("for ") {
+                        i = mj_render_for(env, src, cl + 2, tag.slice(4, tag.len() - 4).trim(), ctx, out, depth)
+                        continue
+                    }
+                    if tag.starts_with("set ") {
+                        let rest = tag.slice(4, tag.len() - 4)
+                        let eq = rest.find_byte('=')
+                        if eq > 0 {
+                            let sk = rest.slice(0, eq).trim()
+                            let sv = mj_eval_atom_val(rest.slice(eq + 1, rest.len() - eq - 1), ctx)
+                            ctx.set(sk, sv)
+                        }
+                        i = cl + 2
+                        continue
+                    }
+                    if tag.starts_with("include ") {
+                        let inc_name = mj_unquote(tag.slice(8, tag.len() - 8))
+                        if validate_static_rel(inc_name) && env.has_template(inc_name) {
+                            mj_render_str(env, env.get_template(inc_name), ctx, out, depth + 1)
+                        }
+                        i = cl + 2
+                        continue
+                    }
+                    i = cl + 2
+                    continue
+                }
+            }
+        }
+        out.push(c)
+        i += 1
+    }
+    return 0
+}

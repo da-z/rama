@@ -1,0 +1,173 @@
+//! # Rama CLI, Environment & Validation Toolkit (`std/cli.rama`)
+//!
+//! Zero-dependency flag/positional arg parsing, `.env` loading, env vars, and
+//! `Result`-based input validation (`?`-compatible).
+
+pub struct Cli {
+    flags: Map,
+    pos: Vec<str>
+}
+
+pub fn cli_parse_int_strict(s: str) -> Result {
+    let n = s.len()
+    if n == 0 { return Err("expected integer, got empty string") }
+    mut i = 0
+    mut neg = false
+    if s[0] == '-' {
+        neg = true
+        i = 1
+        if n == 1 { return Err(f"invalid integer: '{s}'") }
+    } else if s[0] == '+' {
+        i = 1
+        if n == 1 { return Err(f"invalid integer: '{s}'") }
+    }
+    mut v = 0
+    while i < n {
+        let c = s[i]
+        if c < '0' || c > '9' { return Err(f"invalid integer: '{s}'") }
+        v = v * 10 + (c - '0')
+        i += 1
+    }
+    return Ok(if neg { -v } else { v })
+}
+
+impl Cli {
+    /// Takes the words of the command line, which `fn main(args: Vec<str>)` gets
+    pub fn parse(args: Vec<str>) -> Cli {
+        let flags = Map.new()
+        let pos: Vec<str> = []
+        let n = args.len()
+        mut i = 0
+        mut raw_pos = false
+        while i < n {
+            let a = args[i]
+            if !raw_pos && a == "--" {
+                raw_pos = true
+                i += 1
+                continue
+            }
+            if !raw_pos && a.starts_with("--") && a.len() > 2 {
+                let body = a[2..]
+                let eq = body.find_byte('=')
+                if eq >= 0 {
+                    flags.set(body[..eq], body[eq + 1..])
+                } else if i + 1 < n && !args[i + 1].starts_with("-") {
+                    flags.set(body, args[i + 1])
+                    i += 1
+                } else {
+                    flags.set(body, "true")
+                }
+            } else if !raw_pos && a.starts_with("-") && a.len() == 2 {
+                let k = a[1..]
+                if i + 1 < n && !args[i + 1].starts_with("-") {
+                    flags.set(k, args[i + 1])
+                    i += 1
+                } else {
+                    flags.set(k, "true")
+                }
+            } else {
+                pos.push(a)
+            }
+            i += 1
+        }
+        return Cli { flags, pos }
+    }
+
+    pub fn has(self, name: str) -> bool = self.flags.has(name)
+
+    pub fn str(self, name: str, def: str) -> str {
+        if !self.flags.has(name) { return def }
+        return self.flags.get(name)
+    }
+
+    pub fn req(self, name: str) -> Result {
+        if !self.flags.has(name) { return Err(f"missing required flag --{name}") }
+        let v = self.flags.get(name)
+        if v.is_empty() { return Err(f"flag --{name} cannot be empty") }
+        return Ok(v)
+    }
+
+    pub fn int(self, name: str, def: i64) -> Result {
+        if !self.flags.has(name) { return Ok(def) }
+        return cli_parse_int_strict(self.flags.get(name))
+    }
+
+    pub fn int_range(self, name: str, def: i64, lo: i64, hi: i64) -> Result {
+        let v = self.int(name, def)?
+        if v < lo || v > hi {
+            return Err(f"flag --{name} must be in [{lo}, {hi}], got {v}")
+        }
+        return Ok(v)
+    }
+
+    pub fn pos_len(self) -> i64 = self.pos.len()
+
+    pub fn pos(self, idx: i64) -> str {
+        if idx < 0 || idx >= self.pos.len() { return "" }
+        return self.pos[idx]
+    }
+}
+
+pub struct Env {
+    vars: Map
+}
+
+fn env_trim(s: str) -> str {
+    let n = s.len()
+    mut lo = 0
+    while lo < n && (s[lo] == ' ' || s[lo] == '\t' || s[lo] == '\r') { lo += 1 }
+    mut hi = n
+    while hi > lo && (s[hi - 1] == ' ' || s[hi - 1] == '\t' || s[hi - 1] == '\r') { hi -= 1 }
+    return s[lo..hi]
+}
+
+impl Env {
+    pub fn parse_dotenv(text: str) -> Env {
+        let m = Map.new()
+        let n = text.len()
+        mut i = 0
+        while i < n {
+            mut eol = i
+            while eol < n && text[eol] != '\n' { eol += 1 }
+            let line = env_trim(text[i..eol])
+            i = eol + 1
+            if line.is_empty() || line[0] == '#' { continue }
+            let body = if line.starts_with("export ") { env_trim(line[7..]) } else { line }
+            let eq = body.find_byte('=')
+            if eq <= 0 { continue }
+            let key = env_trim(body[..eq])
+            mut val = env_trim(body[eq + 1..])
+            let vl = val.len()
+            if vl >= 2 && ((val[0] == '"' && val[vl - 1] == '"') || (val[0] == '\'' && val[vl - 1] == '\'')) {
+                val = val[1..vl - 1]
+            }
+            m.set(key, val)
+        }
+        return Env { vars: m }
+    }
+
+    pub fn load(path: str) -> Env {
+        let raw: Vec<u8> = read_file(path)
+        if #same(raw, 0) { return Env { vars: Map.new() } }
+        return Env.parse_dotenv(raw.to_str())
+    }
+
+    pub fn get(self, key: str, def: str) -> str {
+        let os_v = env_get(key)
+        if !os_v.is_empty() { return os_v }
+        if self.vars.has(key) { return self.vars.get(key) }
+        return def
+    }
+
+    pub fn req(self, key: str) -> Result {
+        let v = self.get(key, "")
+        if v.is_empty() { return Err(f"missing required env var {key}") }
+        return Ok(v)
+    }
+
+    pub fn int(self, key: str, def: i64) -> Result {
+        let v = self.get(key, "")
+        if v.is_empty() { return Ok(def) }
+        return cli_parse_int_strict(v)
+    }
+}

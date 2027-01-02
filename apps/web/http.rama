@@ -1,0 +1,850 @@
+//! # rama-web HTTP/1.1 Parser, Smuggling Guards, Response Builder & Fluent `Cx` (`apps/web/http.rama`)
+//!
+//! Zero-libc HTTP/1.1 wire parsing and response serialization backed by the formally
+//! proved framing predicates in `apps/web/core.rama`:
+//! - Parses directly from `(ptr, len)` byte buffers (rejects NUL in headers, preserves binary bodies)
+//! - RFC 9112 §6.3 smuggling rejection (`http_frame_ok`, `cl_step_ok`, no TE/dual-CL)
+//! - RFC 9112 §2.2/§5.1/§3.2 bare CR/LF rejection (before OWS trim), token names, obs-fold & `Host`
+//! - CRLF & framing-header injection rejection on response headers, `Content-Type`, cookies, and SSE
+//! - Fluent `Cx` with automatic `404`/`405`/`OPTIONS` handling, nested `scope`, MiniJinja,
+//!   static-fs, Inertia v3, SSE, CORS, security headers, and `Clock`-aware HS256/HS384 Bearer JWT.
+
+use apps/web/core
+use apps/web/radix
+use apps/web/static_fs
+use apps/web/minijinja
+use apps/web/inertia
+use apps/web/jwt
+use ext/html@0.1.0
+use ext/json@0.1.0 as json
+
+pub const PARSE_NEED_MORE = 0
+pub const PARSE_OK = 1
+pub const PARSE_ERR = -1
+pub const MAX_HEADERS = 64
+pub const MAX_HEADER_BYTES = 16_384
+pub const MAX_BODY_BYTES = 1_048_576
+
+pub struct HttpReq {
+    method: str,
+    raw_target: str,
+    path: str,
+    raw_query: str,
+    version: str,
+    body: str,
+    body_bytes: Vec<u8>,
+    hdr_keys: Vec,
+    hdr_vals: Vec,
+    content_len: i64,
+    keep_alive: bool,
+    total_consumed: i64,
+    status: i64
+}
+
+fn http_empty_req(st: i64) -> HttpReq {
+    return HttpReq {
+        method: "",
+        raw_target: "",
+        path: "",
+        raw_query: "",
+        version: "",
+        body: "",
+        body_bytes: 0,
+        hdr_keys: vec_new(),
+        hdr_vals: vec_new(),
+        content_len: 0,
+        keep_alive: false,
+        total_consumed: 0,
+        status: st
+    }
+}
+
+@pure
+fn http_is_tchar(c: i64) -> bool {
+    if (c >= '0' && c <= '9') || (c >= 'A' && c <= 'Z') || (c >= 'a' && c <= 'z') { return true }
+    return c == '!' || c == '#' || c == '$' || c == '%' || c == '&' || c == '\'' || c == '*'
+    || c == '+' || c == '-' || c == '.' || c == '^' || c == '_' || c == '`' || c == '|' || c == '~'
+}
+
+@pure
+fn http_valid_hdr_name(s: str) -> bool {
+    if s.is_empty() { return false }
+    for b in s {
+        if !http_is_tchar(b) { return false }
+    }
+    return true
+}
+
+@pure
+fn http_valid_target(s: str) -> bool {
+    if s.is_empty() || s.len() > 4_096 { return false }
+    for c in s {
+        if c <= ' ' || c >= 127 { return false }
+    }
+    return true
+}
+
+/// Trims ONLY RFC 9110 OWS (`SP` and `HTAB`) — never strips CR or LF!
+@pure
+fn http_trim_ows(s: str) -> str {
+    let n = s.len()
+    mut a = 0
+    mut b = n
+    while a < b && (s[a] == ' ' || s[a] == '\t') { a += 1 }
+    while b > a && (s[b - 1] == ' ' || s[b - 1] == '\t') { b -= 1 }
+    return s[a..b]
+}
+
+@pure
+fn http_conn_has_token(hdr: str, tok: str) -> bool {
+    for part in hdr.split(',') {
+        let p: str = part
+        if http_trim_ows(p).eq_ci(tok) { return true }
+    }
+    return false
+}
+
+/// Scans `Vec<u8>` buffer `[0..limit)` for `\r\n\r\n`, returning offset or `-1`.
+/// Returns `-2` immediately if any NUL byte (`0x00`) is encountered before `\r\n\r\n`.
+pub fn find_hdr_end_bytes(buf: Vec<u8>, limit: i64) -> i64 {
+    let raw_len = buf.len()
+    let end = if raw_len < limit { raw_len } else { limit }
+    for i in 0..end {
+        let b = buf[i]
+        if b == 0 { return 0 - 2 }
+        if b == '\r' && i + 3 < end && buf[i + 1] == '\n' && buf[i + 2] == '\r' && buf[i + 3] == '\n' {
+            return i
+        }
+    }
+    return -1
+}
+
+fn http_find_crlf_bytes(buf: Vec<u8>, from: i64, end: i64) -> i64 {
+    for i in from..end - 1 {
+        if buf[i] == '\r' && buf[i + 1] == '\n' { return i }
+    }
+    return -1
+}
+
+fn http_parse_cl(val: str, max_body: i64) -> i64 {
+    if val.is_empty() || max_body < 0 { return -1 }
+    mut acc = 0
+    for c in val {
+        if c < '0' || c > '9' { return -1 }
+        let d = c - '0'
+        if !cl_step_ok(acc, d, max_body) || acc > (max_body - d) / 10 { return -1 }
+        acc = acc * 10 + d
+    }
+    return acc
+}
+
+/// Parses an HTTP/1.x request directly from `Vec<u8>` with full RFC 9112 smuggling protection.
+/// Rejects NUL bytes in headers immediately while preserving arbitrary binary bodies of `Content-Length`.
+pub fn parse_http_bytes(buf: Vec<u8>, max_body: i64) -> HttpReq {
+    if buf == 0 { return http_empty_req(PARSE_ERR) }
+    let raw_len = buf.len()
+    let hdr_end = find_hdr_end_bytes(buf, MAX_HEADER_BYTES + 4)
+    if hdr_end == -2 { return http_empty_req(PARSE_ERR) }
+    if hdr_end < 0 {
+        if raw_len > MAX_HEADER_BYTES { return http_empty_req(PARSE_ERR) }
+        return http_empty_req(PARSE_NEED_MORE)
+    }
+    let rl_end = http_find_crlf_bytes(buf, 0, hdr_end + 2)
+    if rl_end <= 0 { return http_empty_req(PARSE_ERR) }
+    let rline = buf.slice_str(0, rl_end)
+    if !header_value_safe(rline) { return http_empty_req(PARSE_ERR) }
+    let sp1 = rline.find_byte(' ')
+    let sp2 = if sp1 > 0 { str_find_byte(rline, sp1 + 1, ' ') } else { -1 }
+    if sp1 <= 0 || sp2 <= sp1 + 1 || sp2 + 1 >= rl_end { return http_empty_req(PARSE_ERR) }
+    let method = rline[..sp1]
+    if !http_valid_hdr_name(method) { return http_empty_req(PARSE_ERR) }
+    let target = rline[sp1 + 1..sp2]
+    if !http_valid_target(target) { return http_empty_req(PARSE_ERR) }
+    let ver = rline[sp2 + 1..rl_end]
+    if ver != "HTTP/1.1" && ver != "HTTP/1.0" { return http_empty_req(PARSE_ERR) }
+
+    let qpos = target.find_byte('?')
+    let path = if qpos >= 0 { target[..qpos] } else { target }
+    let raw_query = if qpos >= 0 { target[qpos + 1..] } else { "" }
+
+    let keys: Vec = []
+    let vals: Vec = []
+    mut pos = rl_end + 2
+    mut cl_cnt = 0
+    mut has_te = 0
+    mut host_cnt = 0
+    mut cl_val = 0
+    mut conn_close = false
+    mut conn_ka = false
+    mut hcnt = 0
+
+    while pos < hdr_end {
+        mut lend = http_find_crlf_bytes(buf, pos, hdr_end + 2)
+        if lend < 0 { lend = hdr_end }
+        if lend == pos { break }
+        // Reject obs-fold (RFC 9112 §5.2)
+        let first_b = buf[pos]
+        if first_b == ' ' || first_b == '\t' { return http_empty_req(PARSE_ERR) }
+        hcnt += 1
+        if hcnt > MAX_HEADERS { return http_empty_req(PARSE_ERR) }
+        let line = buf.slice_str(pos, lend - pos)
+        // Validate bare CR/LF BEFORE trimming OWS (RFC 9112 §2.2)
+        if !header_value_safe(line) { return http_empty_req(PARSE_ERR) }
+        let col = line.find_byte(':')
+        if col <= 0 { return http_empty_req(PARSE_ERR) }
+        let hk = line[..col]
+        if !http_valid_hdr_name(hk) { return http_empty_req(PARSE_ERR) }
+        let hv = http_trim_ows(line[col + 1..])
+        if hk.eq_ci("content-length") {
+            cl_cnt += 1
+            cl_val = http_parse_cl(hv, max_body)
+            if cl_val < 0 { return http_empty_req(PARSE_ERR) }
+        } else if hk.eq_ci("transfer-encoding") {
+            has_te = 1
+        } else if hk.eq_ci("host") {
+            host_cnt += 1
+            if hv.is_empty() { return http_empty_req(PARSE_ERR) }
+        } else if hk.eq_ci("connection") {
+            if http_conn_has_token(hv, "close") { conn_close = true }
+            if http_conn_has_token(hv, "keep-alive") { conn_ka = true }
+        }
+        keys.push(hk)
+        vals.push(hv)
+        pos = lend + 2
+    }
+
+    // RFC 9112 §3.2 (Host required in HTTP/1.1) + §6.3 (no TE, no dual CL)
+    if (ver == "HTTP/1.1" && host_cnt != 1) || has_te != 0 || cl_cnt > 1 {
+        return http_empty_req(PARSE_ERR)
+    }
+    let body_start = hdr_end + 4
+    let frame_len = body_start + cl_val
+    let max_frame = MAX_HEADER_BYTES + max_body + 64
+    if !http_frame_ok(body_start, cl_val, frame_len, max_frame) {
+        return http_empty_req(PARSE_ERR)
+    }
+    if raw_len < frame_len {
+        let need_req = http_empty_req(PARSE_NEED_MORE)
+        need_req.total_consumed = frame_len
+        return need_req
+    }
+
+    let bbytes = buf.slice(body_start, cl_val)
+    let body = if cl_val > 0 { bbytes.to_str() } else { "" }
+    mut ka = ver == "HTTP/1.1"
+    if conn_close { ka = false }
+    else if conn_ka { ka = true }
+
+    return HttpReq {
+        method,
+        raw_target: target,
+        path,
+        raw_query,
+        version: ver,
+        body,
+        body_bytes: bbytes,
+        hdr_keys: keys,
+        hdr_vals: vals,
+        content_len: cl_val,
+        keep_alive: ka,
+        total_consumed: frame_len,
+        status: PARSE_OK
+    }
+}
+
+/// Convenience wrapper parsing an HTTP/1.x request from a Rama `str`.
+pub fn parse_http_req(raw: str, max_body: i64) -> HttpReq {
+    return parse_http_bytes(Vec<u8>.from_str(raw), max_body)
+}
+
+@pure
+pub fn reason_phrase(code: i64) -> str {
+    match code {
+        200 => "OK",
+        201 => "Created",
+        204 => "No Content",
+        301 => "Moved Permanently",
+        302 => "Found",
+        303 => "See Other",
+        304 => "Not Modified",
+        400 => "Bad Request",
+        401 => "Unauthorized",
+        403 => "Forbidden",
+        404 => "Not Found",
+        405 => "Method Not Allowed",
+        409 => "Conflict",
+        413 => "Payload Too Large",
+        422 => "Unprocessable Entity",
+        429 => "Too Many Requests",
+        500 => "Internal Server Error",
+        503 => "Service Unavailable",
+        _ => "OK"
+    }
+}
+
+fn http_hex_val(c: i64) -> i64 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'A' && c <= 'F' { return c - 'A' + 10 }
+    if c >= 'a' && c <= 'f' { return c - 'a' + 10 }
+    return -1
+}
+
+/// Percent-decodes a URL query component (`+` -> space, `%XX` -> byte).
+pub fn url_decode(s: str) -> str {
+    let n = s.len()
+    let out = bytes_new(n + 1)
+    mut i = 0
+    while i < n {
+        let c = s[i]
+        if c == '+' {
+            bytes_push(out, ' ')
+            i += 1
+        } else if c == '%' && i + 2 < n {
+            let hi = http_hex_val(s[i + 1])
+            let lo = http_hex_val(s[i + 2])
+            if hi >= 0 && lo >= 0 {
+                bytes_push(out, (hi << 4) | lo)
+                i += 3
+            } else {
+                bytes_push(out, c)
+                i += 1
+            }
+        } else {
+            bytes_push(out, c)
+            i += 1
+        }
+    }
+    return bytes_to_str(out)
+}
+
+fn http_parse_i64_def(s: str, def: i64) -> i64 {
+    let n = s.len()
+    if n == 0 { return def }
+    mut i = 0
+    mut neg = 0
+    if s[0] == '-' { neg = 1; i = 1 }
+    if i >= n || n - i > 18 { return def }
+    mut acc = 0
+    while i < n {
+        let c = s[i]
+        if c < '0' || c > '9' { return def }
+        acc = acc * 10 + (c - '0')
+        i += 1
+    }
+    return if neg != 0 { 0 - acc } else { acc }
+}
+
+fn http_match_pattern(path: str, pat: str, out_k: ptr, out_v: ptr) -> bool {
+    let pn = path.len()
+    let tn = pat.len()
+    mut pi = 0
+    mut ti = 0
+    while pi < pn && path[pi] == '/' { pi += 1 }
+    while ti < tn && pat[ti] == '/' { ti += 1 }
+    while ti < tn {
+        mut te = ti
+        while te < tn && pat[te] != '/' { te += 1 }
+        let pseg = pat.slice(ti, te - ti)
+        if !pseg.is_empty() && pseg[0] == '*' {
+            vec_push(out_k, pseg.slice(1, pseg.len() - 1))
+            vec_push(out_v, path.slice(pi, pn - pi))
+            return true
+        }
+        if pi >= pn { return false }
+        mut pe = pi
+        while pe < pn && path[pe] != '/' { pe += 1 }
+        let seg = path.slice(pi, pe - pi)
+        if !pseg.is_empty() && pseg[0] == ':' {
+            vec_push(out_k, pseg.slice(1, pseg.len() - 1))
+            vec_push(out_v, seg)
+        } else if seg != pseg {
+            return false
+        }
+        pi = pe
+        ti = te
+        if pi < pn && path[pi] == '/' { pi += 1 }
+        if ti < tn && pat[ti] == '/' { ti += 1 }
+    }
+    while pi < pn && path[pi] == '/' { pi += 1 }
+    return pi == pn
+}
+
+fn http_method_bit(m: str) -> i64 {
+    if m == "*" { return 127 }
+    let id = method_id(m)
+    return if id >= 0 { 1 << id } else { 0 }
+}
+
+fn http_allow_header(mask: i64) -> str {
+    let full = mask | (1 << M_OPTIONS)
+    let out = bytes_new(64)
+    let names = vec_new()
+    vec_push(names, "GET"); vec_push(names, "POST"); vec_push(names, "PUT")
+    vec_push(names, "DELETE"); vec_push(names, "PATCH"); vec_push(names, "HEAD"); vec_push(names, "OPTIONS")
+    mut first = true
+    for i in 0..7 {
+        if (full & (1 << i)) != 0 {
+            if !first { bytes_push_str(out, ", ") }
+            let nm: str = vec_get(names, i)
+            bytes_push_str(out, nm)
+            first = false
+        }
+    }
+    return bytes_to_str(out)
+}
+
+fn http_cookie_token_safe(s: str, allow_eq: bool) -> bool {
+    if s.is_empty() { return false }
+    for b in s {
+        if b <= 32 || b >= 127 || b == ';' || (!allow_eq && b == '=') { return false }
+    }
+    return true
+}
+
+/// The body of a response that `cx.stream` started. `close` ends it.
+pub struct Stream { fd: i64, chunked: bool }
+
+impl Stream {
+    /// Sends `text` and waits when the client reads slowly. It is false once the client is gone.
+    pub fn send(self, text: str) -> bool {
+        if self.fd < 0 || text.len() == 0 { return self.fd >= 0 }
+        return sys_send_all_str(self.fd, if self.chunked { f"{hex_size(text.len())}\r\n{text}\r\n" } else { text })
+    }
+
+    /// Sends one server-sent event. Every line of `data` gets its own `data:`, so that it cannot start another event.
+    pub fn event(self, data: str) -> bool {
+        let out = Vec<u8>.with_cap(data.len() + 16)
+        out.append("data: ")
+        for b in data {
+            if b == '\r' { continue }
+            out.push(b)
+            if b == '\n' { out.append("data: ") }
+        }
+        out.append("\n\n")
+        return self.send(out.to_str())
+    }
+
+    pub fn close(self) {
+        if self.fd < 0 { return }
+        if self.chunked { sys_send_all_str(self.fd, "0\r\n\r\n") }
+        sys_close(self.fd)
+        self.fd = -1
+    }
+}
+
+/// A size in hexadecimal digits, as it stands before every piece of a response
+fn hex_size(n: i64) -> str {
+    let out = Vec<u8>.with_cap(16)
+    mut shift = 60
+    while shift >= 0 {
+        if shift == 0 || (n >> shift) > 0 { out.push("0123456789abcdef"[(n >> shift) & 15]) }
+        shift -= 4
+    }
+    return out.to_str()
+}
+
+/// Fluent per-request HTTP context inspired by Express, Crystal Kemal, and Goose Honk.
+pub struct Cx {
+    req: HttpReq,
+    prefix: str,
+    scope_stack: Vec,
+    param_keys: Vec,
+    param_vals: Vec,
+    res_status: i64,
+    res_ctype: str,
+    res_body: Vec<u8>,
+    res_hdr_k: Vec,
+    res_hdr_v: Vec,
+    handled: bool,
+    path_matched: bool,
+    allow_mask: i64,
+    source: i64, // after `later`, the server reads the answer here, and another task writes it to `sink`; else -1
+    sink: i64,
+    streams: bool,
+    force_close: bool,
+    user: json.Value // what the token of `require_jwt_..` says
+}
+
+impl Cx {
+    pub fn new(req: HttpReq) -> Cx {
+        return Cx {
+            req,
+            prefix: "",
+            scope_stack: vec_new(),
+            param_keys: vec_new(),
+            param_vals: vec_new(),
+            res_status: 200,
+            res_ctype: "text/plain; charset=utf-8",
+            res_body: bytes_new(64),
+            res_hdr_k: vec_new(),
+            res_hdr_v: vec_new(),
+            handled: false,
+            path_matched: false,
+            allow_mask: 0,
+            source: -1,
+            sink: -1,
+            streams: false,
+            force_close: false,
+            user: json.Null
+        }
+    }
+
+    pub fn method(self) -> str = self.req.method
+    pub fn path(self) -> str = self.req.path
+    pub fn body(self) -> str = self.req.body
+    pub fn body_bytes(self) -> ptr = self.req.body_bytes
+
+    /// Scopes subsequent route matches under `pre` (supports nesting via `end_scope()`).
+    pub fn scope(self, pre: str) -> bool {
+        if self.handled { return false }
+        let clean = if pre == "/" { "" } else { pre }
+        let full = str_concat(self.prefix, clean)
+        let fl = full.len()
+        let pl = self.req.path.len()
+        if fl > 0 {
+            if pl < fl || !self.req.path.starts_with(full) { return false }
+            if pl > fl && self.req.path[fl] != '/' { return false }
+        }
+        vec_push(self.scope_stack, self.prefix)
+        self.prefix = full
+        return true
+    }
+
+    pub fn end_scope(self) -> Cx {
+        if !self.scope_stack.is_empty() {
+            let prev: str = self.scope_stack.pop()
+            self.prefix = prev
+        } else {
+            self.prefix = ""
+        }
+        return self
+    }
+
+    /// Matches HTTP method + route pattern (with `:param` and `*wild`) and tracks `Allow` mask for 405/OPTIONS.
+    pub fn route(self, meth: str, pat: str) -> bool {
+        if self.handled { return false }
+        let full_pat = if !self.prefix.is_empty() { str_concat(self.prefix, pat) } else { pat }
+        let tk = vec_new()
+        let tv = vec_new()
+        if !http_match_pattern(self.req.path, full_pat, tk, tv) { return false }
+        self.path_matched = true
+        self.allow_mask = self.allow_mask | http_method_bit(meth)
+        if meth != "*" && self.req.method != meth { return false }
+        self.param_keys = tk
+        self.param_vals = tv
+        return true
+    }
+
+    pub fn get(self, pat: str) -> bool = self.route("GET", pat)
+    pub fn post(self, pat: str) -> bool = self.route("POST", pat)
+    pub fn put(self, pat: str) -> bool = self.route("PUT", pat)
+    pub fn delete(self, pat: str) -> bool = self.route("DELETE", pat)
+    pub fn patch(self, pat: str) -> bool = self.route("PATCH", pat)
+    pub fn any(self, pat: str) -> bool = self.route("*", pat)
+
+    /// Loads captured parameters from a precompiled Radix Trie `RouteMatch`.
+    pub fn load_match(self, rt: Router, rm: RouteMatch) -> Cx {
+        self.param_keys = []
+        self.param_vals = []
+        for i in 0..rm.param_count {
+            let base = i * 4
+            vec_push(self.param_keys, rt.edges.slice_str(rm.spans[base], rm.spans[base + 1]))
+            vec_push(self.param_vals, self.req.path.slice(rm.spans[base + 2], rm.spans[base + 3]))
+        }
+        return self
+    }
+
+    pub fn param(self, name: str) -> str {
+        for i in 0..self.param_keys.len() {
+            let k: str = self.param_keys[i]
+            if k == name {
+                let v: str = self.param_vals[i]
+                return v
+            }
+        }
+        return ""
+    }
+
+    pub fn param_i64(self, name: str, def: i64) -> i64 {
+        return http_parse_i64_def(self.param(name), def)
+    }
+
+    pub fn query_param(self, name: str) -> str {
+        let q = self.req.raw_query
+        if q.is_empty() { return "" }
+        for part in q.split('&') {
+            let pair: str = part
+            let eq = pair.find_byte('=')
+            let k = if eq >= 0 { pair[..eq] } else { pair }
+            if url_decode(k) == name {
+                if eq < 0 { return "" }
+                return url_decode(pair[eq + 1..])
+            }
+        }
+        return ""
+    }
+
+    pub fn query_i64(self, name: str, def: i64) -> i64 = http_parse_i64_def(self.query_param(name), def)
+
+    pub fn header(self, name: str) -> str {
+        for i in 0..self.req.hdr_keys.len() {
+            let k: str = self.req.hdr_keys[i]
+            if k.eq_ci(name) {
+                let v: str = self.req.hdr_vals[i]
+                return v
+            }
+        }
+        return ""
+    }
+
+    pub fn cookie(self, name: str) -> str {
+        let raw = self.header("Cookie")
+        if raw.is_empty() { return "" }
+        for part in raw.split(';') {
+            let pair: str = part
+            let p = http_trim_ows(pair)
+            let eq = p.find_byte('=')
+            if eq > 0 && http_trim_ows(p[..eq]) == name {
+                return http_trim_ows(p[eq + 1..])
+            }
+        }
+        return ""
+    }
+
+    pub fn bearer_token(self) -> str {
+        let h = self.header("Authorization")
+        if h.len() > 7 && h[..7].eq_ci("Bearer ") {
+            return http_trim_ows(h[7..])
+        }
+        return ""
+    }
+
+    /// Appends a response header after rejecting CR/LF injection and reserved framing headers.
+    pub fn set_header(self, key: str, val: str) -> Cx {
+        if !http_valid_hdr_name(key) || !header_value_safe(val) { return self }
+        if key.eq_ci("content-length") || key.eq_ci("transfer-encoding") || key.eq_ci("connection") {
+            return self
+        }
+        vec_push(self.res_hdr_k, key)
+        vec_push(self.res_hdr_v, val)
+        return self
+    }
+
+    pub fn set_cookie(self, name: str, val: str, attrs: str) -> Cx {
+        if !http_cookie_token_safe(name, false) || !http_cookie_token_safe(val, true) { return self }
+        let full = if !attrs.is_empty() { rf#"{name}={val}; {attrs}"# } else { rf#"{name}={val}; HttpOnly; SameSite=Lax; Path=/"# }
+        return self.set_header("Set-Cookie", full)
+    }
+
+    pub fn status(self, code: i64) -> Cx {
+        self.res_status = code
+        return self
+    }
+
+    pub fn send_bytes(self, ctype: str, b: ptr) -> Cx {
+        self.res_ctype = if header_value_safe(ctype) && !ctype.is_empty() { ctype } else { "application/octet-stream" }
+        self.res_body = b
+        self.handled = true
+        return self
+    }
+
+    pub fn text(self, s: str) -> Cx {
+        let b = bytes_new(s.len() + 1)
+        bytes_push_str(b, s)
+        return self.send_bytes("text/plain; charset=utf-8", b)
+    }
+
+    /// Answers with anything that has `Data`: `cx.json(hut)`, `cx.json(huts)`, or `cx.json(json! { "id": id })`.
+    pub fn json<T: json.Data>(self, x: T) -> Cx {
+        return self.send_bytes("application/json; charset=utf-8", json.write(x).to_bytes())
+    }
+
+    pub fn html(self, s: str) -> Cx {
+        let b = bytes_new(s.len() + 1)
+        bytes_push_str(b, s)
+        return self.send_bytes("text/html; charset=utf-8", b)
+    }
+
+    pub fn render(self, env: MjEnv, tpl_name: str, ctx: MjCtx) -> Cx {
+        return self.html(env.render(tpl_name, ctx))
+    }
+
+    pub fn send_static(self, root_dir: str, rel: str, max_bytes: i64) -> Cx {
+        let data = read_static(root_dir, rel, max_bytes)
+        if data == 0 { return self.not_found() }
+        return self.send_bytes(mime_type(rel), data)
+    }
+
+    pub fn created<T: json.Data>(self, x: T) -> Cx = self.status(201).json(x)
+
+    pub fn no_content(self) -> Cx {
+        self.res_status = 204
+        self.res_body = bytes_new(1)
+        self.handled = true
+        return self
+    }
+
+    pub fn redirect(self, loc: str) -> Cx {
+        self.set_header("Location", Inertia.safe_url(loc))
+        return self.status(302).text("")
+    }
+
+    pub fn redirect_303(self, loc: str) -> Cx {
+        self.set_header("Location", Inertia.safe_url(loc))
+        return self.status(303).text("")
+    }
+
+    pub fn bad_request(self, msg: str) -> Cx {
+        return self.status(400).json(json! { "error": msg })
+    }
+
+    pub fn unauthorized(self, msg: str) -> Cx {
+        return self.status(401).json(json! { "error": msg })
+    }
+
+    pub fn forbidden(self, msg: str) -> Cx {
+        return self.status(403).json(json! { "error": msg })
+    }
+
+    pub fn not_found(self) -> Cx {
+        return self.status(404).json(json! { "error": "not found" })
+    }
+
+    pub fn security_headers(self) -> Cx {
+        self.set_header("X-Content-Type-Options", "nosniff")
+        self.set_header("X-Frame-Options", "DENY")
+        self.set_header("Referrer-Policy", "no-referrer")
+        self.set_header("Permissions-Policy", "geolocation=(), microphone=(), camera=()")
+        return self
+    }
+
+    pub fn cors(self, origin: str) -> Cx {
+        self.set_header("Access-Control-Allow-Origin", origin)
+        self.set_header("Access-Control-Allow-Methods", "GET, POST, PUT, PATCH, DELETE, OPTIONS")
+        self.set_header("Access-Control-Allow-Headers", "Content-Type, Authorization, X-Inertia, X-Inertia-Version")
+        return self
+    }
+
+    pub fn require_jwt_hs256(self, secret: str) -> bool {
+        let tok = self.bearer_token()
+        if tok.is_empty() { self.unauthorized("missing bearer token"); return false }
+        let pay = Jwt.verify_hs256(tok, secret)
+        if pay.is_empty() { self.unauthorized("invalid or expired token"); return false }
+        self.user = json.parse(pay) else { self.unauthorized("invalid or expired token"); return false }
+        return true
+    }
+
+    pub fn require_jwt_hs384(self, secret: str) -> bool {
+        let tok = self.bearer_token()
+        if tok.is_empty() { self.unauthorized("missing bearer token"); return false }
+        let pay = Jwt.verify_hs384(tok, secret)
+        if pay.is_empty() { self.unauthorized("invalid or expired token"); return false }
+        self.user = json.parse(pay) else { self.unauthorized("invalid or expired token"); return false }
+        return true
+    }
+
+    pub fn inertia_check_version(self, version: str) -> bool {
+        if self.req.method == "GET" && self.header("X-Inertia").eq_ci("true") {
+            let cli_ver = self.header("X-Inertia-Version")
+            if !cli_ver.is_empty() && cli_ver != version {
+                self.set_header("X-Inertia-Location", Inertia.safe_url(self.req.raw_target))
+                self.status(409).text("")
+                return true
+            }
+        }
+        return false
+    }
+
+    pub fn inertia(self, component: str, props_json: str, version: str, opts: InertiaOpts) -> Cx {
+        let page = Inertia.page_json_v3(component, props_json, self.req.raw_target, version, opts)
+        self.set_header("Vary", "X-Inertia")
+        if self.header("X-Inertia").eq_ci("true") {
+            self.set_header("X-Inertia", "true")
+            return self.send_bytes("application/json; charset=utf-8", page.to_bytes())
+        }
+        let tag = Inertia.script_tag(page, "app")
+        return self.html(html! {
+            <!doctype html>
+            <html>
+                <head><meta charset="utf-8">{!tag}</head>
+                <body><div id="app"></div></body>
+            </html>
+        })
+    }
+
+    /// Another task answers this request, while the server answers others: give it `cx`, and it fills in the answer and
+    /// calls `send`, or opens a `stream`.
+    ///
+    ///     cx.later()
+    ///     Task.spawn(slow_answer, cx)
+    pub fn later(self) -> Cx {
+        let (read_end, write_end) = sys_socket_pair()
+        if read_end < 0 { return self.status(503).json(json! { "error": "too many open connections" }) }
+        self.source = read_end
+        self.sink = write_end
+        self.handled = true
+        return self
+    }
+
+    /// False once the client is gone, so that a long job for it can stop early. Only after `later`.
+    pub fn waits(self) -> bool = self.sink >= 0 && sys_peer_open(self.sink)
+
+    /// Sends the answer after `later`.
+    pub fn send(self) {
+        sys_send_all_str(self.sink, self.to_http_bytes().to_str())
+        sys_close(self.sink)
+        self.sink = -1
+    }
+
+    /// Sends the head of the response now, and its body piece by piece. Use it in another task, after `later`.
+    pub fn stream(self, ctype: str) -> Stream {
+        if self.sink < 0 { self.later() }
+        self.res_ctype = if header_value_safe(ctype) { ctype } else { "application/octet-stream" }
+        self.set_header("Cache-Control", "no-cache")
+        self.streams = true
+        let out = Stream { fd: self.sink, chunked: self.req.version == "HTTP/1.1" }
+        sys_send_all_str(self.sink, self.to_http_bytes().to_str())
+        if self.req.method == "HEAD" { out.chunked = false; out.close() }
+        return out
+    }
+
+    pub fn finish(self) -> Cx {
+        if self.handled { return self }
+        if self.path_matched {
+            self.set_header("Allow", http_allow_header(self.allow_mask))
+            if self.req.method == "OPTIONS" { return self.no_content() }
+            return self.status(405).json(json! { "error": "method not allowed" })
+        }
+        return self.not_found()
+    }
+
+    /// Serializes the response into an RFC 9112 HTTP/1.1 wire buffer (`Vec<u8>`).
+    pub fn to_http_bytes(self) -> Vec<u8> {
+        let no_body = self.res_status == 204 || self.res_status == 304 || (self.res_status >= 100 && self.res_status < 200)
+        let blen = if !no_body && self.res_body != 0 { self.res_body.len() } else { 0 }
+        let out = Vec<u8>.with_cap(blen + 256)
+        let reason = reason_phrase(self.res_status)
+        let code = self.res_status
+        out.append(rf#"HTTP/1.1 {code} {reason}"#).push('\r').push('\n')
+        if !no_body {
+            if !self.res_ctype.is_empty() {
+                let ct = self.res_ctype
+                out.append(rf#"Content-Type: {ct}"#).push('\r').push('\n')
+            }
+            if !self.streams { out.append(rf#"Content-Length: {blen}"#).push('\r').push('\n') }
+            else if self.req.version == "HTTP/1.1" { out.append("Transfer-Encoding: chunked\r\n") }
+        }
+        let conn = if self.req.keep_alive && !self.force_close && !(self.streams && self.req.version != "HTTP/1.1") { "keep-alive" } else { "close" }
+        out.append(rf#"Connection: {conn}"#).push('\r').push('\n')
+        for i in 0..self.res_hdr_k.len() {
+            let hk: str = self.res_hdr_k[i]
+            let hv: str = self.res_hdr_v[i]
+            out.append(rf#"{hk}: {hv}"#).push('\r').push('\n')
+        }
+        out.push('\r').push('\n')
+        if !no_body && self.req.method != "HEAD" && blen > 0 {
+            out.append(self.res_body)
+        }
+        return out
+    }
+}

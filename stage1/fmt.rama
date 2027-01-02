@@ -1,0 +1,597 @@
+// =============================================================================
+// Rama Stage-1 Self-Hosted Canonical Formatter (`rama fmt`)
+// Mirrors stage0/fmt.c in pure Rama:
+//   - LF line endings, 4-space indentation, no trailing spaces, single trailing LF
+//   - Preserves `#!` shebangs, `///`/`//!` Markdown comments, and `<dsl>! { ... }` blocks
+//   - Deterministic and strictly idempotent: fmt(fmt(s)) == fmt(s)
+// =============================================================================
+
+use stage1/lex
+use std/source
+
+fn s1_fmt_is_id(c: i64) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
+}
+
+fn s1_fmt_indent(out: ptr, lvl: i64) -> i64 {
+    mut k = 0
+    while k < lvl * 4 {
+        bytes_push(out, 32)
+        k += 1
+    }
+    return 0
+}
+
+// The place after the text or character at `i` of a line, or `i`. A text that goes on in the next line ends with this
+// one, and `ml_box` gets how to find its end.
+trusted fn s1_fmt_literal_on_line(s: ptr, st: i64, ln_len: i64, i: i64, ml_box: ptr) -> i64 {
+    let end = literal_end(s + st, ln_len, i)
+    if end >= 0 { return end }
+    mut k = i
+    while load8(s, st + k) == 'r' || load8(s, st + k) == 'f' { k += 1 }
+    let hash = k
+    while load8(s, st + k) == '#' { k += 1 }
+    if ml_box != 0 {
+        let is_multi = k + 2 < ln_len && load8(s, st + k + 1) == '"' && load8(s, st + k + 2) == '"'
+        store64(ml_box, 0, 1)
+        store64(ml_box, 8, k - hash)
+        store64(ml_box, 16, if is_multi { 3 } else { 1 })
+        store64(ml_box, 24, if load8(s, st + i) == 'r' { 1 } else { 0 })
+    }
+    return ln_len
+}
+
+trusted fn s1_fmt_analyze_line(s: ptr, st: i64, ln_len: i64, res: ptr) -> i64 {
+    // res[0]=delta, res[1]=opens_dsl, res[2]=dsl_depth, res[3]=opens_ml, res[4]=ml_hashes, res[5]=ml_qcount, res[6]=ml_is_raw
+    mut delta = 0
+    mut opens = 0
+    mut ddep = 0
+    let ml_box = alloc(32)
+    store64(ml_box, 0, 0)
+    store64(ml_box, 8, 0)
+    store64(ml_box, 16, 3)
+    store64(ml_box, 24, 0)
+    mut i = 0
+    while i < ln_len {
+        mut c = load8(s, st + i)
+        if c == '/' && i + 1 < ln_len && load8(s, st + i + 1) == '/' { break }
+        let end = s1_fmt_literal_on_line(s, st, ln_len, i, ml_box)
+        if end > i { i = end; continue }
+        if c == '!' && i > 0 && s1_fmt_is_id(load8(s, st + i - 1)) {
+            let j = dsl_brace_pos(s + st, ln_len, i + 1)
+            if j >= 0 {
+                opens = 1
+                ddep = 0
+                i = j
+                c = '{'
+            }
+        }
+        if c == '{' {
+            delta += 1
+            if opens != 0 { ddep += 1 }
+        } else if c == '}' {
+            delta -= 1
+            if opens != 0 {
+                ddep -= 1
+                if ddep <= 0 { opens = 0 }
+            }
+        }
+        i += 1
+    }
+    store64(res, 0, delta)
+    store64(res, 8, opens)
+    store64(res, 16, ddep)
+    store64(res, 24, load64(ml_box, 0))
+    store64(res, 32, load64(ml_box, 8))
+    store64(res, 40, load64(ml_box, 16))
+    store64(res, 48, load64(ml_box, 24))
+    return 0
+}
+
+trusted fn s1_fmt_body(out: ptr, s: ptr, st: i64, raw_len: i64) -> i64 {
+    let body_start = bytes_len(out)
+    mut ln_len = raw_len
+    while ln_len > 0 {
+        let tc = load8(s, st + ln_len - 1)
+        if tc != 32 && tc != 9 && tc != 13 { break }
+        ln_len -= 1
+    }
+    // Preserve `use <spec>` and `pub use <spec>` verbatim
+    let is_use = (ln_len >= 4 && load8(s, st) == 'u' && load8(s, st + 1) == 's' && load8(s, st + 2) == 'e' &&
+    (load8(s, st + 3) == ' ' || load8(s, st + 3) == '\t')) ||
+    (ln_len >= 8 && str_starts_with(str_slice(s, st, ln_len), "pub use") &&
+    (load8(s, st + 7) == ' ' || load8(s, st + 7) == '\t'))
+    if is_use {
+        mut prev_sp = 0
+        mut i = 0
+        while i < ln_len {
+            mut c = load8(s, st + i)
+            if c == 9 { c = 32 }
+            if c == 32 {
+                if prev_sp == 0 { bytes_push(out, 32) }
+                prev_sp = 1
+            } else {
+                bytes_push(out, c)
+                prev_sp = 0
+            }
+            i += 1
+        }
+        return 0
+    }
+    mut i = 0
+    while i < ln_len {
+        let c = load8(s, st + i)
+        if c == 47 && i + 1 < ln_len && load8(s, st + i + 1) == 47 {
+            let ol = bytes_len(out)
+            if ol > 0 {
+                let lc = bytes_get(out, ol - 1)
+                if lc != 10 && lc != 32 { bytes_push(out, 32) }
+            }
+            mut cl = ln_len - i
+            while cl > 0 {
+                let tc = load8(s, st + i + cl - 1)
+                if tc != 32 && tc != 9 && tc != 13 { break }
+                cl -= 1
+            }
+            mut k = 0
+            while k < cl { bytes_push(out, load8(s, st + i + k)); k += 1 }
+            return 0
+        }
+        let end = s1_fmt_literal_on_line(s, st, ln_len, i, 0)
+        if end > i {
+            for k in i..end { bytes_push(out, load8(s, st + k)) }
+            i = end
+            continue
+        }
+        if c == 32 || c == 9 {
+            while i < ln_len && (load8(s, st + i) == 32 || load8(s, st + i) == 9) { i += 1 }
+            if i >= ln_len { break }
+            let nxt = load8(s, st + i)
+            if nxt == 44 || nxt == 41 || nxt == 93 || nxt == 59 { continue }
+            let ol = bytes_len(out)
+            if ol > 0 {
+                let lc = bytes_get(out, ol - 1)
+                if lc != 32 && lc != 40 && lc != 91 && lc != 10 { bytes_push(out, 32) }
+            }
+            continue
+        }
+        if c == 44 || c == 41 || c == 93 || c == 59 {
+            let ol = bytes_len(out)
+            if ol > body_start && bytes_get(out, ol - 1) == 32 { store64(out, 8, ol - 1) }
+        }
+        bytes_push(out, c)
+        i += 1
+        if c == 44 && i < ln_len {
+            let nc = load8(s, st + i)
+            if nc != 32 && nc != 9 && nc != 41 && nc != 93 { bytes_push(out, 32) }
+        }
+    }
+    return 0
+}
+
+fn s1_fmt_is_ident_ch(c: i64) -> bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+
+fn s1_fmt_is_rhs_end(s: str, pos_in: i64, n: i64) -> bool {
+    mut pos = pos_in
+    while pos < n && (s[pos] == ' ' || s[pos] == '\t') { pos += 1 }
+    if pos >= n { return true }
+    if s[pos] == ';' || s[pos] == '}' { return true }
+    if s[pos] == '/' && pos + 1 < n && s[pos + 1] == '/' { return true }
+    return false
+}
+
+fn s1_fmt_extract_impl_type(s: str) -> str {
+    let n = s.len()
+    if n < 7 || !s.starts_with("impl ") { return "" }
+    mut brace = n
+    mut i = 5
+    while i < n {
+        if s[i] == '/' && i + 1 < n && s[i + 1] == '/' { break }
+        if s[i] == '{' { brace = i; break }
+        i += 1
+    }
+    if brace == n { return "" }
+    mut e = brace
+    while e > 5 && (s[e - 1] == ' ' || s[e - 1] == '\t') { e -= 1 }
+    mut st = e
+    while st > 5 && s1_fmt_is_ident_ch(s[st - 1]) { st -= 1 }
+    if e <= st { return "" }
+    return s[st..e]
+}
+
+fn s1_fmt_strip_inferred_type(s: str, impl_ty: str, in_impl_body: bool) -> str {
+    let n = s.len()
+    if in_impl_body && !impl_ty.is_empty() {
+        mut fn_pos = n
+        mut i = 0
+        while i + 3 <= n {
+            if s[i] == '/' && i + 1 < n && s[i + 1] == '/' { break }
+            if s[i] == '"' || s[i] == '\'' { break }
+            if s[i..i + 3] == "fn " && (i == 0 || !s1_fmt_is_ident_ch(s[i - 1])) { fn_pos = i; break }
+            i += 1
+        }
+        if fn_pos < n {
+            mut lp = fn_pos + 3
+            while lp < n && s[lp] != '(' && s[lp] != '{' && s[lp] != '=' { lp += 1 }
+            if lp < n && s[lp] == '(' {
+                mut p = lp + 1
+                while p < n && s[p] == ' ' { p += 1 }
+                if p + 5 <= n && s[p..p + 5] == "self:" {
+                    mut ts = p + 5
+                    while ts < n && s[ts] == ' ' { ts += 1 }
+                    mut te = ts
+                    while te < n && s1_fmt_is_ident_ch(s[te]) { te += 1 }
+                    if te > ts && s[ts..te] == impl_ty && te < n && (s[te] == ',' || s[te] == ')') {
+                        return str_concat(s[..p + 4], s[te..])
+                    }
+                }
+            }
+        }
+    }
+
+    if n > 8 && (s.starts_with("let ") || s.starts_with("mut ")) {
+        mut p = 4
+        if p + 4 < n && s[p..p + 4] == "own " { p += 4 }
+        let id_st = p
+        while p < n && s1_fmt_is_ident_ch(s[p]) { p += 1 }
+        let id_end = p
+        if id_end > id_st && p < n && s[p] == ':' {
+            p += 1
+            while p < n && s[p] == ' ' { p += 1 }
+            let ty_st = p
+            while p < n && s1_fmt_is_ident_ch(s[p]) { p += 1 }
+            let ty_end = p
+            while p < n && s[p] == ' ' { p += 1 }
+            if ty_end > ty_st && p < n && s[p] == '=' && (p + 1 >= n || s[p + 1] != '=') {
+                let ty = s[ty_st..ty_end]
+                let eq_pos = p
+                p += 1
+                while p < n && s[p] == ' ' { p += 1 }
+                mut strip = false
+                if ty == "str" {
+                    mut q = p
+                    if q < n && (s[q] == 'r' || s[q] == 'f') {
+                        if q + 1 < n && s[q] == 'r' && s[q + 1] == 'f' { q += 2 }
+                        else { q += 1 }
+                        while q < n && s[q] == '#' { q += 1 }
+                    }
+                    if q < n && s[q] == '"' { strip = true }
+                } else if ty == "bool" {
+                    if p + 4 <= n && s[p..p + 4] == "true" && s1_fmt_is_rhs_end(s, p + 4, n) { strip = true }
+                    else if p + 5 <= n && s[p..p + 5] == "false" && s1_fmt_is_rhs_end(s, p + 5, n) { strip = true }
+                } else if ty == "i64" {
+                    mut q = p
+                    if q < n && s[q] == '-' { q += 1 }
+                    if q + 2 < n && s[q] == '0' && (s[q + 1] == 'x' || s[q + 1] == 'X') {
+                        q += 2
+                        let ds = q
+                        while q < n && ((s[q] >= '0' && s[q] <= '9') || (s[q] >= 'a' && s[q] <= 'f') || (s[q] >= 'A' && s[q] <= 'F') || s[q] == '_') { q += 1 }
+                        if q > ds && s1_fmt_is_rhs_end(s, q, n) { strip = true }
+                    } else if q < n && s[q] >= '0' && s[q] <= '9' {
+                        while q < n && ((s[q] >= '0' && s[q] <= '9') || s[q] == '_') { q += 1 }
+                        if s1_fmt_is_rhs_end(s, q, n) { strip = true }
+                    }
+                } else if ty[0] >= 'A' && ty[0] <= 'Z' {
+                    let tl = ty.len()
+                    if p + tl < n && s[p..p + tl] == ty {
+                        let after = p + tl
+                        if after + 2 <= n && s[after] == ' ' && s[after + 1] == '{' { strip = true }
+                        else if after + 5 <= n && s[after..after + 5] == ".new(" { strip = true }
+                        else if after + 7 <= n && s[after..after + 7] == ".zeros(" { strip = true }
+                        else if after + 6 <= n && s[after..after + 6] == ".fill(" { strip = true }
+                        else if after + 10 <= n && s[after..after + 10] == ".from_str(" { strip = true }
+                    }
+                }
+                if strip {
+                    return str_concat3(s[..id_end], " ", s[eq_pos..])
+                }
+            }
+        }
+    }
+    return s
+}
+
+// Shortens `Point { x: x }` to `Point { x }` in one line of code. `literals` says for every open brace whether it
+// belongs to a struct literal, which can span several lines.
+fn s1_fmt_short_fields(s: str, literals: Vec<bool>) -> str {
+    let n = s.len()
+    let out = Vec<u8>.with_cap(n)
+    mut from = 0 // the text before this position is in `out`
+    mut i = 0
+    mut at_field = true // at the start of a line, or after `{` or `,`
+    while i < n {
+        let c = s[i]
+        if c == ' ' || c == '\t' { i += 1; continue }
+        if c == '/' && i + 1 < n && s[i + 1] == '/' { break }
+        if c == '!' && i > 0 && s1_fmt_is_id(s[i - 1]) && dsl_brace_pos(s, n, i + 1) >= 0 { break }
+        let starts_field = at_field
+        at_field = c == '{' || c == ','
+        let literal = literal_end(s, n, i)
+        if literal < 0 { break }
+        if literal > i { i = literal; continue }
+        if c == '{' { literals.push(s1_fmt_opens_literal(s, i)) }
+        if c == '}' && literals.len() > 0 { literals.pop() }
+        if !s1_fmt_is_id(c) { i += 1; continue }
+        let start = i
+        while i < n && s1_fmt_is_id(s[i]) { i += 1 }
+        if !starts_field || literals.len() == 0 || !literals[literals.len() - 1] || i >= n || s[i] != ':' { continue }
+        let value = str_skip_ws(s, i + 1)
+        let end = value + i - start
+        if end > n || s[value..end] != s[start..i] { continue }
+        let next = str_skip_ws(s, end)
+        if next < n && s[next] != ',' && s[next] != '}' { continue }
+        out.append(s[from..i])
+        from = end
+        i = end
+    }
+    return if from == 0 { s } else { out.append(s[from..]).to_str() }
+}
+
+// Does the brace at `at` follow the name of a type, as in `Point {` but not in `struct Point {`?
+fn s1_fmt_opens_literal(s: str, at: i64) -> bool {
+    mut end = at
+    while end > 0 && s[end - 1] == ' ' { end -= 1 }
+    mut start = end
+    while start > 0 && s1_fmt_is_id(s[start - 1]) { start -= 1 }
+    return start < end && s[start] >= 'A' && s[start] <= 'Z' && !s[..start].trim().ends_with("struct")
+}
+
+pub trusted fn s1_format_source(src: ptr, n: i64) -> ptr {
+    let literals: Vec<bool> = []
+    let out = bytes_new(n + 256)
+    mut indent = 0
+    mut impl_depth = 0
+    mut impl_ty = ""
+    mut blank_run = 0
+    mut in_blk_c = 0
+    mut in_dsl = 0
+    mut dsl_depth = 0
+    mut in_mlstr = 0
+    mut ml_hashes = 0
+    mut ml_qcount = 3
+    mut ml_is_raw = 0
+    mut started = 0
+    let ares = alloc(56)
+
+    mut pos = 0
+    mut line_no = 0
+    while pos < n {
+        line_no += 1
+        let lstart = pos
+        while pos < n && load8(src, pos) != 10 { pos += 1 }
+        mut lend = pos
+        if pos < n && load8(src, pos) == 10 { pos += 1 }
+        if lend > lstart && load8(src, lend - 1) == 13 { lend -= 1 }
+
+        // Shebang on line 1
+        if line_no == 1 && lend - lstart >= 2 && load8(src, lstart) == 35 && load8(src, lstart + 1) == 33 {
+            mut k = lstart
+            while k < lend { bytes_push(out, load8(src, k)); k += 1 }
+            bytes_push(out, 10)
+            started = 1
+            continue
+        }
+
+        // Preserve multiline string interior verbatim until matching closing delimiter
+        if in_mlstr != 0 {
+            mut m = lstart
+            while m < lend { bytes_push(out, load8(src, m)); m += 1 }
+            bytes_push(out, '\n')
+            mut k = lstart
+            while k < lend {
+                if k + ml_qcount + ml_hashes <= lend {
+                    mut ok = 1
+                    mut q = 0
+                    while q < ml_qcount {
+                        if load8(src, k + q) != '"' { ok = 0; break }
+                        q += 1
+                    }
+                    if ok != 0 {
+                        mut h = 0
+                        while h < ml_hashes {
+                            if load8(src, k + ml_qcount + h) != '#' { ok = 0; break }
+                            h += 1
+                        }
+                    }
+                    if ok != 0 {
+                        in_mlstr = 0
+                        let after = k + ml_qcount + ml_hashes
+                        if after < lend {
+                            s1_fmt_analyze_line(src, after, lend - after, ares)
+                            indent += load64(ares, 0)
+                            if indent < 0 { indent = 0 }
+                            if load64(ares, 24) != 0 {
+                                in_mlstr = 1
+                                ml_hashes = load64(ares, 32)
+                                ml_qcount = load64(ares, 40)
+                                ml_is_raw = load64(ares, 48)
+                            }
+                        }
+                        break
+                    }
+                }
+                if ml_is_raw == 0 && load8(src, k) == '\\' && k + 1 < lend { k += 2 }
+                else { k += 1 }
+            }
+            blank_run = 0
+            continue
+        }
+
+        // Raw DSL block interior preserved verbatim
+        if in_dsl != 0 {
+            mut tend = lend
+            while tend > lstart && (load8(src, tend - 1) == 32 || load8(src, tend - 1) == 9) { tend -= 1 }
+            mut d = 0
+            mut k = lstart
+            while k < tend {
+                let ch = load8(src, k)
+                if ch == 47 && k + 1 < tend && load8(src, k + 1) == 47 { break }
+                let end = literal_end(src, tend, k)
+                if end != k { k = if end < 0 { tend } else { end }; continue }
+                if ch == 123 { d += 1 } else if ch == 125 { d -= 1 }
+                k += 1
+            }
+            dsl_depth += d
+            if dsl_depth <= 0 {
+                in_dsl = 0
+                mut ts = lstart
+                while ts < tend && (load8(src, ts) == 32 || load8(src, ts) == 9) { ts += 1 }
+                indent -= 1
+                if indent < 0 { indent = 0 }
+                s1_fmt_indent(out, indent)
+                s1_fmt_body(out, src, ts, tend - ts)
+                bytes_push(out, 10)
+            } else {
+                mut m = lstart
+                while m < tend { bytes_push(out, load8(src, m)); m += 1 }
+                bytes_push(out, 10)
+            }
+            blank_run = 0
+            continue
+        }
+
+        mut ts = lstart
+        while ts < lend && (load8(src, ts) == 32 || load8(src, ts) == 9) { ts += 1 }
+        mut te = lend
+        while te > ts && (load8(src, te - 1) == 32 || load8(src, te - 1) == 9) { te -= 1 }
+
+        if ts == te {
+            if started != 0 && blank_run == 0 {
+                bytes_push(out, 10)
+                blank_run = 1
+            }
+            continue
+        }
+        started = 1
+        blank_run = 0
+
+        let tlen = te - ts
+        if in_blk_c != 0 {
+            s1_fmt_indent(out, indent)
+            mut k = ts
+            while k < te { bytes_push(out, load8(src, k)); k += 1 }
+            bytes_push(out, 10)
+            mut k2 = ts
+            while k2 + 1 < te {
+                if load8(src, k2) == 42 && load8(src, k2 + 1) == 47 { in_blk_c = 0; break }
+                k2 += 1
+            }
+            continue
+        }
+
+        if tlen >= 2 && load8(src, ts) == 47 && load8(src, ts + 1) == 47 {
+            s1_fmt_indent(out, indent)
+            mut k = ts
+            while k < te { bytes_push(out, load8(src, k)); k += 1 }
+            bytes_push(out, 10)
+            continue
+        }
+
+        if tlen >= 2 && load8(src, ts) == 47 && load8(src, ts + 1) == 42 {
+            s1_fmt_indent(out, indent)
+            mut k = ts
+            while k < te { bytes_push(out, load8(src, k)); k += 1 }
+            bytes_push(out, 10)
+            mut closed = 0
+            mut k2 = ts + 2
+            while k2 + 1 < te {
+                if load8(src, k2) == 42 && load8(src, k2 + 1) == 47 { closed = 1; break }
+                k2 += 1
+            }
+            if closed == 0 { in_blk_c = 1 }
+            continue
+        }
+
+        mut leading_close = 0
+        while leading_close < tlen && load8(src, ts + leading_close) == 125 { leading_close += 1 }
+        mut line_indent = indent - leading_close
+        if line_indent < 0 { line_indent = 0 }
+
+        s1_fmt_indent(out, line_indent)
+        let line_str = str_slice(src, ts, tlen)
+        let clean_str = s1_fmt_strip_inferred_type(line_str, impl_ty, impl_depth > 0 && line_indent == impl_depth)
+        while literals.len() > indent { literals.pop() }
+        while literals.len() < indent { literals.push(false) }
+        let short_str = s1_fmt_short_fields(clean_str, literals)
+        s1_fmt_body(out, short_str, 0, short_str.len())
+        bytes_push(out, 10)
+
+        s1_fmt_analyze_line(src, ts, tlen, ares)
+        let delta = load64(ares, 0)
+        let opens_dsl = load64(ares, 8)
+        let ddep = load64(ares, 16)
+        let opens_ml = load64(ares, 24)
+        let ml_h = load64(ares, 32)
+        let ml_q = load64(ares, 40)
+        let ml_r = load64(ares, 48)
+        if line_indent == 0 && delta > 0 {
+            let it = s1_fmt_extract_impl_type(line_str)
+            if !it.is_empty() { impl_ty = it; impl_depth = line_indent + 1 }
+        }
+        indent += delta
+        if indent < 0 { indent = 0 }
+        if impl_depth > 0 && indent < impl_depth { impl_depth = 0; impl_ty = "" }
+        if opens_ml != 0 {
+            in_mlstr = 1
+            ml_hashes = ml_h
+            ml_qcount = ml_q
+            ml_is_raw = ml_r
+        } else if opens_dsl != 0 && ddep > 0 {
+            in_dsl = 1
+            dsl_depth = ddep
+        }
+    }
+
+    // Single trailing newline
+    while bytes_len(out) > 1 && bytes_get(out, bytes_len(out) - 1) == 10 && bytes_get(out, bytes_len(out) - 2) == 10 {
+        store64(out, 8, bytes_len(out) - 1)
+    }
+    if bytes_len(out) > 0 && bytes_get(out, bytes_len(out) - 1) != 10 {
+        bytes_push(out, 10)
+    }
+    return out
+}
+
+trusted fn s1_fmt_bytes_eq(a: ptr, b: ptr) -> bool {
+    let la = bytes_len(a)
+    let lb = bytes_len(b)
+    if la != lb { return false }
+    let pa = bytes_ptr(a)
+    let pb = bytes_ptr(b)
+    mut i = 0
+    while i < la {
+        if load8(pa, i) != load8(pb, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+pub fn s1_check_formatted(path: str, src_bytes: ptr) -> bool {
+    let formatted = s1_format_source(bytes_ptr(src_bytes), bytes_len(src_bytes))
+    if !s1_fmt_bytes_eq(src_bytes, formatted) {
+        eprint(path)
+        eprintln(":1: error[unformatted]: file is not in canonical Rama format (run `rama fmt` or pass --allow-unformatted)")
+        return false
+    }
+    return true
+}
+
+pub trusted fn s1_fmt_file(path: str, check_only: i64, unfmt_cnt: ptr) -> i64 {
+    let pl = str_len(path)
+    if pl <= 5 || !str_eq(str_slice(path, pl - 5, 5), ".rama") { return 0 }
+    let fb = read_file(path)
+    if fb == 0 { return 0 }
+    let formatted = s1_format_source(bytes_ptr(fb), bytes_len(fb))
+    if !s1_fmt_bytes_eq(fb, formatted) {
+        if check_only != 0 {
+            eprint("unformatted: ")
+            eprintln(path)
+            store64(unfmt_cnt, 0, load64(unfmt_cnt, 0) + 1)
+        } else {
+            write_file(path, formatted)
+            print("formatted: ")
+            println(path)
+        }
+    }
+    return 0
+}

@@ -1,0 +1,653 @@
+//! # ext/postgres@0.1.0: PostgreSQL
+//!
+//! `sql!(db) { .. }` with the dialect of PostgreSQL, and a driver that speaks its network protocol directly. It needs no
+//! library on the system. See `ext/sql` for how to write SQL in Rama; this page shows what belongs to PostgreSQL.
+//!
+//! - **Opening:** `postgres_open("postgres://user:password@localhost:5432/huts")`. After a failure, `db.error()` is not
+//!   empty. A password is sent only as proof that both sides know it (SCRAM-SHA-256).
+//! - **All or nothing:** a block travels to the server in one message and runs completely or changes nothing.
+//!   `with db.begin() as tx { .. }` does the same for several blocks.
+//! - **Results:** `db.exec` returns how many rows changed; `RETURNING id` gives the ID of a new row. A truth value
+//!   reads as `1` or `0`, as with other databases.
+//! - **Failures:** `db.error()` is the message for people, and `db.code` is the code of PostgreSQL for programs, such as
+//!   `23505` for a value that exists already.
+//! - **Only in PostgreSQL:** `ILIKE`, `x::INT`, `DISTINCT ON`, `FILTER`, the JSON operators `->`, `->>`, and `@>`,
+//!   `generate_series(..)` in `FROM`, and functions such as `DATE_TRUNC`, `STRING_AGG`, and `TO_CHAR`.
+//!
+//! The connection is not encrypted yet. Use it on the same machine, in a private network, or through a tunnel. An address
+//! that asks for encryption, as with `?sslmode=require`, is refused.
+//!
+//! ## Examples
+//!
+//! ### Open, Add a Row, and Read It
+//!
+//! ```rama
+//! use ext/postgres@0.1.0
+//!
+//! fn add_hut(db: PostgresDb, name: str, price: f64) -> i64 {
+//!     let rows = sql!(db) {
+//!         CREATE TABLE IF NOT EXISTS hut (id SERIAL PRIMARY KEY, name TEXT NOT NULL, price NUMERIC);
+//!         INSERT INTO hut (name, price) VALUES ($name, $price) RETURNING id;
+//!     }
+//!     if db.error() != "" { return -1 }
+//!     return rows[0].col(0).to_int()
+//! }
+//!
+//! fn main() {
+//!     with postgres_open("postgres://guide:secret@localhost/huts") as db {
+//!         let id = add_hut(db, "Falcon Hut", 34.5)
+//!         println(if db.error() != "" { db.error() } else { f"The new hut has the number {id}" })
+//!     }
+//! }
+//! ```
+//!
+//! ### Several Blocks in One Transaction
+//!
+//! Without `tx.commit()`, everything in the `with` block is undone, also after an early `return`.
+//!
+//! ```rama
+//! use ext/postgres@0.1.0
+//!
+//! fn move_guests(db: PostgresDb, from: i64, to: i64, count: i64) -> i64 {
+//!     with db.begin() as tx {
+//!         let free = sql!(tx) {
+//!             schema hut (id INT, beds INT);
+//!             UPDATE hut SET beds = beds - $count WHERE id = $to AND beds >= $count;
+//!         }
+//!         if free != 1 { return -1 }
+//!         sql!(tx) { schema hut (id INT, beds INT); UPDATE hut SET beds = beds + $count WHERE id = $from; }
+//!         return tx.commit()
+//!     }
+//! }
+//! ```
+//!
+//! ### JSON and Groups
+//!
+//! ```rama
+//! use ext/postgres@0.1.0
+//!
+//! fn by_color(db: PostgresDb, since: str) -> Vec<SqlRow> {
+//!     return sql!(db) {
+//!         schema hut (name TEXT, details JSONB, opened DATE);
+//!         SELECT details ->> 'color' AS color, COUNT(*) AS huts, STRING_AGG(name, ', ' ORDER BY name) AS names
+//!         FROM hut
+//!         WHERE opened >= $since
+//!         GROUP BY details ->> 'color'
+//!         ORDER BY huts DESC;
+//!     }
+//! }
+//! ```
+
+use std/encoding
+use std/hash
+use std/sys
+use ext/sql/0.1.0/core
+use ext/sql/0.1.0/check
+use ext/sql/0.1.0/syntax
+use ext/postgres/0.1.0/dialect
+
+pub comptime fn ext_version() -> str = "0.1.0"
+pub comptime fn ext_dsl_name() -> str = "sql"
+pub comptime fn ext_highlight(body: str) -> str = sql_dialect_syntax(postgres_dialect()).highlight(body)
+pub comptime fn ext_dsl(_name: str, body: str) -> str = sql_compile(postgres_dialect(), "postgres", body)
+
+/// Marks the types that understand the SQL of PostgreSQL. `sql!` of this extension runs only on them.
+pub proto PostgresSql { }
+
+pub fn postgres_exec<D: SqlDb + PostgresSql>(db: D, q: SqlQuery) -> i64 = db.exec(q)
+pub fn postgres_query<D: SqlDb + PostgresSql>(db: D, q: SqlQuery) -> Vec<SqlRow> = db.query(q)
+
+//! ## The Driver
+
+/// An open connection to PostgreSQL. `fd` is `-1` when opening failed, after `close()`, and when the connection is lost.
+pub struct PostgresDb {
+    pub fd: i64,
+    pub message: str = "",
+    pub code: str = "", // of the last failure, such as `23505`; empty when the server did not send one
+    state: i64 = 'I', // `I` idle, `T` in a transaction, `E` in one that failed
+    to_send: Vec<u8> = [],
+    input: Vec<u8> = [],
+    pos: i64 = 0, // of the next message in `input`
+    changed: i64 = 0, // rows that the last statement changed
+    plans: Map, // the texts sent before: 0 after the first time, then the number that the server knows them by
+    plan_count: i64 = 0,
+    fresh: Vec<Plan> = [] // plans that count when all statements sent with them worked
+}
+
+// A statement that the server keeps ready under the name `rama_3`, when its number is 3
+struct Plan { text: str, number: i64 }
+
+/// An open transaction. Closing it undoes everything unless `commit()` succeeded.
+pub struct PostgresTx { pub db: PostgresDb, pub active: bool }
+
+// --- Messages ---
+//
+// A message is its kind, one byte, then its length as 4 bytes, which count themselves, and the content.
+
+struct Message { kind: i64, from: i64, to: i64 } // the content is `input[from..to]`
+
+const MAX_MESSAGE = 1_073_741_824
+const CHUNK = 65_536
+
+fn push_u32_be(out: Vec<u8>, v: i64) { out.push(v >> 24 & 255).push(v >> 16 & 255).push(v >> 8 & 255).push(v & 255) }
+
+fn push_text(out: Vec<u8>, s: str) { out.append(s).push(0) }
+
+// Starts a message and returns the place of its length.
+fn start(db: PostgresDb, kind: i64) -> i64 {
+    db.to_send.push(kind)
+    let at = db.to_send.len()
+    push_u32_be(db.to_send, 0)
+    return at
+}
+
+fn finish(db: PostgresDb, at: i64) { db.to_send.write_u32_be(at, db.to_send.len() - at) }
+
+// The connection cannot be used after this.
+fn lose(db: PostgresDb, why: str) -> bool {
+    if db.fd >= 0 { sys_close(db.fd) }
+    db.fd = -1
+    db.message = why
+    db.code = ""
+    return false
+}
+
+fn flush(db: PostgresDb) -> bool {
+    mut at = 0
+    while at < db.to_send.len() {
+        let n = sys_send_slice(db.fd, db.to_send, at, db.to_send.len() - at)
+        if n <= 0 { db.to_send.clear(); return lose(db, "the connection to PostgreSQL is lost") }
+        at += n
+    }
+    db.to_send.clear()
+    return true
+}
+
+// Reads until `input` holds `n` bytes from `pos` on.
+fn need(db: PostgresDb, n: i64) -> bool {
+    if db.input.len() - db.pos >= n { return true }
+    if db.pos > 0 { // move the start of an unfinished message to the front
+        let rest = db.input.len() - db.pos
+        for i in 0..rest { db.input[i] = db.input[db.pos + i] }
+        db.input.truncate(rest)
+        db.pos = 0
+    }
+    while db.input.len() < n {
+        let missing = n - db.input.len()
+        let got = sys_fd_read_into(db.fd, db.input, if missing > CHUNK { missing } else { CHUNK })
+        if got == SYS_EAGAIN { return lose(db, "PostgreSQL does not answer") }
+        if got <= 0 { return lose(db, "the connection to PostgreSQL is lost") }
+    }
+    return true
+}
+
+// The next message, or one of kind 0 when the connection is lost
+fn next(db: PostgresDb) -> Message {
+    let none = Message { kind: 0, from: 0, to: 0 }
+    if !need(db, 5) { return none }
+    let size = db.input.read_u32_be(db.pos + 1)
+    if size < 4 || size > MAX_MESSAGE { lose(db, "the answer is not from a PostgreSQL server"); return none }
+    if !need(db, size + 1) { return none }
+    let from = db.pos + 5
+    db.pos += size + 1
+    return Message { kind: db.input[from - 5], from, to: db.pos }
+}
+
+// The text at `from` up to the next zero byte
+fn text_at(b: Vec<u8>, from: i64, to: i64) -> str {
+    mut end = from
+    while end < to && b[end] != 0 { end += 1 }
+    return b.slice_str(from, end - from)
+}
+
+// Keeps the message and the code of an error. Each of its fields is a letter and a text.
+fn keep_error(db: PostgresDb, m: Message) {
+    mut at = m.from
+    mut detail = ""
+    while at < m.to && db.input[at] != 0 {
+        let field = db.input[at]
+        let text = text_at(db.input, at + 1, m.to)
+        if field == 'M' { db.message = text } else if field == 'C' { db.code = text } else if field == 'D' { detail = text }
+        at += text.len() + 2
+    }
+    if detail != "" { db.message = f"{db.message}: {detail}" }
+}
+
+// --- Opening ---
+
+struct Address { user: str, password: str, host: str, port: i64, database: str, problem: str }
+
+// Reads `postgres://user:password@host:port/database`.
+fn read_address(url: str) -> Address {
+    let a = Address { user: "postgres", password: "", host: "localhost", port: 5432, database: "", problem: "" }
+    let scheme = url.find("://")
+    if !url.starts_with("postgres://") && !url.starts_with("postgresql://") {
+        a.problem = "an address looks like `postgres://user:password@localhost:5432/database`"
+        return a
+    }
+    let (place, options) = url[scheme + 3..].split_once('?')
+    for option in options.split('&') {
+        let (key, value) = option.split_once('=')
+        if option == "" || (key == "sslmode" && (value == "disable" || value == "prefer" || value == "allow")) { continue }
+        a.problem = if key == "sslmode" { "encrypted connections are not supported yet" } else { f"the option `{key}` is not supported" }
+        return a
+    }
+    let (server, database) = place.split_once('/')
+    mut at = -1 // the last `@`, since a password can hold one
+    for i in 0..server.len() { if server[i] == '@' { at = i } }
+    if at >= 0 {
+        let (user, password) = server[..at].split_once(':')
+        a.user = pct_decode(user)
+        a.password = pct_decode(password)
+    }
+    let (host, port) = server[at + 1..].split_once(':')
+    if host != "" { a.host = host }
+    if port != "" {
+        a.port = if port.is_uint() && port.len() < 6 { port.to_int() } else { 0 }
+        if a.port < 1 || a.port > 65_535 { a.problem = f"`{port}` is not a port" }
+    }
+    a.database = if database == "" { a.user } else { pct_decode(database) }
+    return a
+}
+
+// The four numbers of an IPv4 address, or an empty list
+fn ipv4(host: str) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for part in host.split('.') {
+        if !part.is_uint() || part.len() > 3 || part.to_int() > 255 { return [] }
+        out.push(part.to_int())
+    }
+    return if out.len() == 4 { out } else { [] }
+}
+
+// Finds a host: an IPv4 address, `localhost`, or a name in `/etc/hosts`.
+fn find_host(host: str) -> Vec<i64> {
+    if host.eq_ci("localhost") { return [127, 0, 0, 1] }
+    let direct = ipv4(host)
+    if direct.len() == 4 || !file_exists("/etc/hosts") { return direct }
+    let hosts: Vec<u8> = read_file("/etc/hosts")
+    let lines: Vec<str> = hosts.to_str().split('\n')
+    for line in lines {
+        let (entry, _) = line.replace("\t", " ").split_once('#')
+        let words = entry.split(' ')
+        let found = ipv4(words[0])
+        if found.len() != 4 { continue }
+        for w in words { if w.eq_ci(host) { return found } }
+    }
+    return []
+}
+
+fn no_connection(why: str) -> PostgresDb = PostgresDb { fd: -1, message: why, plans: Map.new() }
+
+/// Connects to the server at `url`, as in `postgres://user:password@localhost:5432/database`.
+pub fn postgres_open(url: str) -> PostgresDb {
+    let a = read_address(url)
+    if a.problem != "" { return no_connection(a.problem) }
+    let ip = find_host(a.host)
+    if ip.len() != 4 { return no_connection(f"the host `{a.host}` is not known; names are looked up only in `/etc/hosts` so far") }
+    let fd = sys_tcp_connect(ip[0], ip[1], ip[2], ip[3], a.port, 10)
+    if fd < 0 { return no_connection(f"no PostgreSQL server answers at {a.host}:{a.port}") }
+    sys_tcp_set_nodelay(fd)
+    sys_tcp_set_keepalive(fd)
+    let db = PostgresDb { fd, plans: Map.new() }
+    push_u32_be(db.to_send, 0)
+    push_u32_be(db.to_send, 196_608) // version 3.0 of the protocol
+    for s in ["user", a.user, "database", a.database, "client_encoding", "UTF8", "application_name", "rama"] { push_text(db.to_send, s) }
+    db.to_send.push(0)
+    finish(db, 0)
+    if flush(db) && log_in(db, a, ip[0] == 127) { sys_tcp_set_timeout(fd, 0) }
+    return db
+}
+
+// Answers what the server asks until it is ready.
+fn log_in(db: PostgresDb, a: Address, is_local: bool) -> bool {
+    let scram = Scram { nonce: base64_encode(sys_random(18)) }
+    loop {
+        let m = next(db)
+        if m.kind == 0 { return false }
+        if m.kind == 'E' { keep_error(db, m); let code = db.code; lose(db, db.message); db.code = code; return false }
+        if m.kind == 'Z' { return true }
+        if m.kind != 'R' { continue } // settings of the server, and the key to cancel a query
+        if m.to - m.from < 4 { return lose(db, "the answer is not from a PostgreSQL server") }
+        let ask = db.input.read_u32_be(m.from)
+        let text = db.input.slice_str(m.from + 4, m.to - m.from - 4)
+        if ask == 0 {
+            if scram.step > 0 && scram.step < 3 { return lose(db, "the server did not prove that it knows the password") }
+            continue
+        }
+        if ask == 3 { // the password itself
+            if !is_local { return lose(db, "the server wants the password without encryption, so it was not sent; use `scram-sha-256` in `pg_hba.conf`") }
+            let at = start(db, 'p')
+            push_text(db.to_send, a.password)
+            finish(db, at)
+        } else if ask == 10 {
+            if scram.nonce.len() < 24 { return lose(db, "the system gives no random numbers") }
+            if !offers(db.input, m, "SCRAM-SHA-256") { return lose(db, "the server knows no login that this driver knows") }
+            let at = start(db, 'p')
+            push_text(db.to_send, "SCRAM-SHA-256")
+            let first = f"n,,{scram.first()}"
+            push_u32_be(db.to_send, first.len())
+            db.to_send.append(first)
+            finish(db, at)
+            scram.step = 1
+        } else if ask == 11 && scram.step == 1 {
+            let proof = scram.prove(a.password, text)
+            if proof == "" { return lose(db, "the login of the server is not valid") }
+            let at = start(db, 'p')
+            db.to_send.append(proof)
+            finish(db, at)
+            scram.step = 2
+        } else if ask == 12 && scram.step == 2 {
+            if text != scram.expected { return lose(db, "the server did not prove that it knows the password") }
+            scram.step = 3
+        } else {
+            return lose(db, if ask == 5 { "the server stores the password with MD5, which is not safe; set it again with `scram-sha-256`" } else { "the server wants a login that this driver does not know" })
+        }
+        if db.to_send.len() > 0 && !flush(db) { return false }
+    }
+    return false
+}
+
+// Is `name` one of the logins in the message?
+fn offers(b: Vec<u8>, m: Message, name: str) -> bool {
+    mut at = m.from + 4
+    while at < m.to && b[at] != 0 {
+        let text = text_at(b, at, m.to)
+        if text == name { return true }
+        at += text.len() + 1
+    }
+    return false
+}
+
+// SCRAM-SHA-256 (RFC 5802): both sides prove that they know the password, and nobody who listens learns it.
+struct Scram {
+    nonce: str,
+    step: i64 = 0, // 1 after the first message, 2 after the proof, 3 when the server has proved it too
+    expected: str = "" // the proof of the server
+}
+
+impl Scram {
+    fn first(self) -> str = f"n=,r={self.nonce}"
+
+    // The answer to the challenge `r=..,s=..,i=..`, or "" when it is not valid
+    fn prove(self, password: str, challenge: str) -> str {
+        mut nonce = ""
+        mut salt: Vec<u8> = []
+        mut rounds = 0
+        for part in challenge.split(',') {
+            if part.starts_with("r=") { nonce = part[2..] }
+            if part.starts_with("s=") { salt = base64_decode(part[2..]) }
+            if part.starts_with("i=") && part[2..].is_uint() && part.len() < 11 { rounds = part[2..].to_int() }
+        }
+        if !nonce.starts_with(self.nonce) || nonce.len() == self.nonce.len() || salt.len() == 0 || rounds < 1 { return "" }
+        let key = pbkdf2_sha256(password.to_bytes(), salt, rounds)
+        let client = hmac_sha256(key, "Client Key".to_bytes())
+        let last = f"c=biws,r={nonce}"
+        let all = f"{self.first()},{challenge},{last}".to_bytes()
+        let signature = hmac_sha256(sha256(client), all)
+        for i in 0..32 { client[i] = client[i] ^ signature[i] }
+        let server = hmac_sha256(key, "Server Key".to_bytes())
+        self.expected = f"v={base64_encode(hmac_sha256(server, all))}"
+        return f"{last},p={base64_encode(client)}"
+    }
+}
+
+// --- Running ---
+
+// The type that the server gets for a value. 0 lets its place decide, as for a date that is written as text.
+fn type_id(tag: i64) -> i64 = if tag == 1 { 20 } else if tag == 3 { 1700 } else if tag == 4 { 16 } else { 0 }
+
+fn value_text(ps: SqlParams, i: i64) -> str {
+    let tag = ps.tags[i]
+    if tag == 2 { return ps.texts[i] }
+    if tag == 3 { return f"{ps.reals[i]}" }
+    return f"{ps.ints[i]}"
+}
+
+const MAX_PLANS = 256
+
+// Adds the messages that run one statement. The server reads and plans a text again and again unless it has a name, so
+// one that comes back gets a name.
+fn send_statement(db: PostgresDb, text: str, ps: SqlParams, has_rows: bool) {
+    let out = db.to_send
+    let number = db.plans.get_i64(text, -1)
+    mut name = if number > 0 { f"rama_{number}" } else { "" }
+    if number < 0 && db.plans.len() < MAX_PLANS { db.plans.set_i64(text, 0) }
+    if number == 0 {
+        db.plan_count += 1
+        name = f"rama_{db.plan_count}"
+        db.fresh.push(Plan { text, number: db.plan_count })
+    }
+    mut at = 0
+    if number <= 0 {
+        at = start(db, 'P') // parse
+        push_text(out, name)
+        push_text(out, text)
+        out.push(ps.len() >> 8).push(ps.len() & 255)
+        for tag in ps.tags { push_u32_be(out, type_id(tag)) }
+        finish(db, at)
+    }
+    at = start(db, 'B') // bind the values
+    out.push(0)
+    push_text(out, name)
+    out.push(0).push(0)
+    out.push(ps.len() >> 8).push(ps.len() & 255)
+    for i in 0..ps.len() {
+        let v = value_text(ps, i)
+        push_u32_be(out, v.len())
+        out.append(v)
+    }
+    out.push(0).push(0)
+    finish(db, at)
+    if has_rows { // describe the columns
+        at = start(db, 'D')
+        out.push('P').push(0)
+        finish(db, at)
+    }
+    at = start(db, 'E') // execute
+    out.push(0)
+    push_u32_be(out, 0)
+    finish(db, at)
+}
+
+// The server runs everything up to this message in one transaction, unless one is open already.
+fn send_sync(db: PostgresDb) { finish(db, start(db, 'S')) }
+
+// Runs what was added. Returns whether all of it worked. Statement number `last` decides what `changed` is.
+fn run_all(db: PostgresDb, rows: Vec<SqlRow>, last: i64) -> bool {
+    send_sync(db)
+    let fresh = db.fresh
+    db.fresh = []
+    if !flush(db) { return false }
+    mut works = true
+    mut done = 0
+    let is_bool: Vec<bool> = []
+    loop {
+        let m = next(db)
+        let b = db.input
+        if m.kind == 0 { return false }
+        if m.kind == 'D' { rows.push(read_row(b, m, is_bool)) }
+        else if m.kind == 'T' { // the columns: a name, and 18 bytes with the type
+            is_bool.clear()
+            mut at = m.from + 2
+            while at < m.to {
+                at += text_at(b, at, m.to).len() + 1
+                is_bool.push(b.read_u32_be(at + 6) == 16)
+                at += 18
+            }
+        } else if m.kind == 'C' {
+            if done == last {
+                let words = text_at(b, m.from, m.to).split(' ') // such as `INSERT 0 3`
+                let count = words[words.len() - 1]
+                db.changed = if count.is_uint() { count.to_int() } else { 0 }
+            }
+            done += 1
+        } else if m.kind == 'E' {
+            if works { keep_error(db, m) }
+            works = false
+        } else if m.kind == 'Z' {
+            db.state = b[m.from]
+            if works { for p in fresh { db.plans.set_i64(p.text, p.number) } }
+            return works
+        }
+    }
+    return false
+}
+
+fn read_row(b: Vec<u8>, m: Message, is_bool: Vec<bool>) -> SqlRow {
+    let n = b.read_u16_be(m.from)
+    let row = SqlRow { cells: Vec<str>.with_cap(n) }
+    mut at = m.from + 2
+    for i in 0..n {
+        let size = b.read_u32_be(at)
+        at += 4
+        let is_null = size == 0xFFFFFFFF
+        if is_null { // `nulls` stays empty until the first one
+            while row.nulls.len() < i { row.nulls.push(false) }
+            row.nulls.push(true)
+            row.cells.push("")
+            continue
+        }
+        if row.nulls.len() > 0 { row.nulls.push(false) }
+        row.cells.push(if i < is_bool.len() && is_bool[i] { if b[at] == 't' { "1" } else { "0" } } else { b.slice_str(at, size) })
+        at += size
+    }
+    return row
+}
+
+fn control(db: PostgresDb, words: str) { send_statement(db, words, SqlParams { }, false) }
+
+// Runs a script completely or not at all.
+fn run_script(db: PostgresDb, q: SqlQuery, rows: Vec<SqlRow>) -> i64 {
+    if db.fd < 0 { if db.message == "" { db.message = "the connection is closed" }; return -1 }
+    if !q.fits(postgres_dialect()) { return refuse(db, f"this query is for {q.dialect}, and the database is PostgreSQL") }
+    if q.stmts.len() == 0 { return 0 }
+    let result = try_script(db, q, rows)
+    if db.code != "0A000" && db.code != "26000" { return result }
+    // A table has changed, or `DISCARD ALL` ran, since the server made its plans. Nothing was saved, so try without them
+    db.plans = Map.new()
+    rows.clear()
+    return try_script(db, q, rows)
+}
+
+fn refuse(db: PostgresDb, why: str) -> i64 {
+    db.message = why
+    db.code = ""
+    return -1
+}
+
+fn try_script(db: PostgresDb, q: SqlQuery, rows: Vec<SqlRow>) -> i64 {
+    db.message = ""
+    db.code = ""
+    db.changed = 0
+    let n = q.stmts.len()
+    // In an open transaction, a failure would end all of it, so the script gets a point to return to
+    let in_tx = db.state == 'T'
+    if in_tx { control(db, "SAVEPOINT rama_block") }
+    for i in 0..n {
+        let (text, params) = q.statement(i, postgres_dialect())
+        send_statement(db, text, params, i == n - 1)
+    }
+    if in_tx { control(db, "RELEASE SAVEPOINT rama_block") }
+    if run_all(db, rows, if in_tx { n } else { n - 1 }) { return db.changed }
+    if in_tx && db.fd >= 0 {
+        let (message, code) = (db.message, db.code)
+        control(db, "ROLLBACK TO SAVEPOINT rama_block")
+        control(db, "RELEASE SAVEPOINT rama_block")
+        if run_all(db, [], 0) { db.message = message; db.code = code }
+    }
+    return -1
+}
+
+impl PostgresSql for PostgresDb { }
+
+impl SqlDb for PostgresDb {
+    /// Runs a script completely or not at all. Returns how many rows its last statement changed, or a negative number.
+    fn exec(self, q: SqlQuery) -> i64 = run_script(self, q, [])
+
+    /// Runs a script completely or not at all and returns the rows of its `SELECT`. On failure the result is empty and
+    /// `error()` is not.
+    fn query(self, q: SqlQuery) -> Vec<SqlRow> {
+        let rows: Vec<SqlRow> = []
+        if run_script(self, q, rows) < 0 { return [] }
+        return rows
+    }
+
+    /// Returns the message of the last failed operation, or `""` after a success.
+    fn error(self) -> str {
+        if self.fd < 0 && self.message == "" { return "the connection is closed" }
+        return self.message
+    }
+}
+
+impl PostgresDb {
+    /// Starts a transaction for use with `with db.begin() as tx { ... }`. Transactions do not nest: a second `begin()`
+    /// returns an inactive transaction whose operations all fail.
+    pub fn begin(self) -> PostgresTx {
+        if self.fd < 0 || self.state != 'I' { return PostgresTx { db: self, active: false } }
+        self.message = ""
+        self.code = ""
+        control(self, "BEGIN")
+        return PostgresTx { db: self, active: run_all(self, [], 0) }
+    }
+
+    /// Closes the connection, undoing any open transaction. Closing twice is harmless.
+    pub fn close(self) -> i64 {
+        if self.fd < 0 { return 0 }
+        finish(self, start(self, 'X'))
+        flush(self)
+        if self.fd >= 0 { sys_close(self.fd) }
+        self.fd = -1
+        return 0
+    }
+}
+
+impl PostgresSql for PostgresTx { }
+
+impl SqlDb for PostgresTx {
+    /// Runs a script inside this transaction. A failed script is undone; earlier ones are kept.
+    fn exec(self, q: SqlQuery) -> i64 {
+        if !self.is_live() { return self.refuse() }
+        return self.db.exec(q)
+    }
+
+    /// Runs a script inside this transaction and returns the rows of its `SELECT`.
+    fn query(self, q: SqlQuery) -> Vec<SqlRow> {
+        if !self.is_live() { self.refuse(); return [] }
+        return self.db.query(q)
+    }
+
+    /// Returns the message of the last failed operation.
+    fn error(self) -> str = self.db.error()
+}
+
+impl PostgresTx {
+    fn is_live(self) -> bool = self.active && self.db.fd >= 0 && self.db.state == 'T'
+
+    fn refuse(self) -> i64 {
+        if self.db.message == "" { self.db.message = "transaction is not active" }
+        return -1
+    }
+
+    /// Saves the transaction. Returns `0`, or a negative number when nothing was saved.
+    pub fn commit(self) -> i64 {
+        if !self.is_live() { return self.refuse() }
+        self.active = false
+        self.db.message = ""
+        self.db.code = ""
+        control(self.db, "COMMIT")
+        return if run_all(self.db, [], 0) { 0 } else { -1 }
+    }
+
+    /// Undoes everything unless `commit()` succeeded. `with` calls this on every exit.
+    pub fn close(self) -> i64 {
+        if !self.active || self.db.fd < 0 || self.db.state == 'I' { return 0 }
+        self.active = false
+        let (message, code) = (self.db.message, self.db.code)
+        control(self.db, "ROLLBACK")
+        if !run_all(self.db, [], 0) { return -1 }
+        self.db.message = message
+        self.db.code = code
+        return 0
+    }
+}

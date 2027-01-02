@@ -1,0 +1,386 @@
+//! # rama-web Pure-Rama FIPS 180-4 SHA-256 / SHA-384, HMAC, & RFC 7519 JWT (`apps/web/jwt.rama`)
+//!
+//! Zero OpenSSL, zero libc, zero C crypto FFI, zero raw `load*`/`store*`:
+//! - SHA-256 and HMAC-SHA256 (32-byte `Vec<u8>` MAC)
+//! - SHA-384 and HMAC-SHA384 (48-byte CNSA 2.0 `Vec<u8>` MAC)
+//! - Constant-time MAC verification (`Vec<u8>.xor_diff` + `ct_eq_ok`)
+//! - Strict header pinning (rejects `alg: none` and algorithm confusion attacks)
+//! - Canonical Base64URL (rejects non-zero trailing padding bits)
+//! - Top-level structural JSON `exp` / `nbf` validation against `Clock`
+
+use std/clock
+use std/hash
+use apps/web/core
+
+// =============================================================================
+// 2. Pure-Rama SHA-384 (FIPS 180-4 / CNSA 2.0)
+// =============================================================================
+
+@pure
+fn s384_rotr(x: i64, n: i64) -> i64 {
+    return (x >> n) | (x << (64 - n))
+}
+
+fn s384_k_table() -> Vec {
+    let k: Vec = []
+    k.push(0x428a2f98d728ae22).push(0x7137449123ef65cd)
+    k.push(0xb5c0fbcfec4d3b2f).push(0xe9b5dba58189dbbc)
+    k.push(0x3956c25bf348b538).push(0x59f111f1b605d019)
+    k.push(0x923f82a4af194f9b).push(0xab1c5ed5da6d8118)
+    k.push(0xd807aa98a3030242).push(0x12835b0145706fbe)
+    k.push(0x243185be4ee4b28c).push(0x550c7dc3d5ffb4e2)
+    k.push(0x72be5d74f27b896f).push(0x80deb1fe3b1696b1)
+    k.push(0x9bdc06a725c71235).push(0xc19bf174cf692694)
+    k.push(0xe49b69c19ef14ad2).push(0xefbe4786384f25e3)
+    k.push(0x0fc19dc68b8cd5b5).push(0x240ca1cc77ac9c65)
+    k.push(0x2de92c6f592b0275).push(0x4a7484aa6ea6e483)
+    k.push(0x5cb0a9dcbd41fbd4).push(0x76f988da831153b5)
+    k.push(0x983e5152ee66dfab).push(0xa831c66d2db43210)
+    k.push(0xb00327c898fb213f).push(0xbf597fc7beef0ee4)
+    k.push(0xc6e00bf33da88fc2).push(0xd5a79147930aa725)
+    k.push(0x06ca6351e003826f).push(0x142929670a0e6e70)
+    k.push(0x27b70a8546d22ffc).push(0x2e1b21385c26c926)
+    k.push(0x4d2c6dfc5ac42aed).push(0x53380d139d95b3df)
+    k.push(0x650a73548baf63de).push(0x766a0abb3c77b2a8)
+    k.push(0x81c2c92e47edaee6).push(0x92722c851482353b)
+    k.push(0xa2bfe8a14cf10364).push(0xa81a664bbc423001)
+    k.push(0xc24b8b70d0f89791).push(0xc76c51a30654be30)
+    k.push(0xd192e819d6ef5218).push(0xd69906245565a910)
+    k.push(0xf40e35855771202a).push(0x106aa07032bbd1b8)
+    k.push(0x19a4c116b8d2d0c8).push(0x1e376c085141ab53)
+    k.push(0x2748774cdf8eeb99).push(0x34b0bcb5e19b48a8)
+    k.push(0x391c0cb3c5c95a63).push(0x4ed8aa4ae3418acb)
+    k.push(0x5b9cca4f7763e373).push(0x682e6ff3d6b2b8a3)
+    k.push(0x748f82ee5defb2fc).push(0x78a5636f43172f60)
+    k.push(0x84c87814a1f0ab72).push(0x8cc702081a6439ec)
+    k.push(0x90befffa23631e28).push(0xa4506cebde82bde9)
+    k.push(0xbef9a3f7b2c67915).push(0xc67178f2e372532b)
+    k.push(0xca273eceea26619c).push(0xd186b8c721c0c207)
+    k.push(0xeada7dd6cde0eb1e).push(0xf57d4f7fee6ed178)
+    k.push(0x06f067aa72176fba).push(0x0a637dc5a2c898a6)
+    k.push(0x113f9804bef90dae).push(0x1b710b35131c471b)
+    k.push(0x28db77f523047d84).push(0x32caab7b40c72493)
+    k.push(0x3c9ebe0a15c9bebc).push(0x431d67c49c100d4c)
+    k.push(0x4cc5d4becb3e42b6).push(0x597f299cfc657e2a)
+    k.push(0x5fcb6fab3ad6faec).push(0x6c44198c4a475817)
+    return k
+}
+
+pub fn sha384(data: Vec<u8>) -> Vec<u8> {
+    let len = data.len()
+    let kt = s384_k_table()
+    mut h0 = 0xcbbb9d5dc1059ed8; mut h1 = 0x629a292a367cd507
+    mut h2 = 0x9159015a3070dd17; mut h3 = 0x152fecd8f70e5939
+    mut h4 = 0x67332667ffc00b31; mut h5 = 0x8eb44a8768581511
+    mut h6 = 0xdb0c2e0d64f98fa7; mut h7 = 0x47b5481dbefa4fa4
+    let pad_len = ((len + 17 + 127) / 128) * 128
+    let msg = Vec<u8>.zeros(pad_len)
+    for i in 0..len { msg[i] = data[i] }
+    msg[len] = 0x80
+    msg.write_u64_be(pad_len - 8, len * 8)
+
+    let w = Vec.zeros(80)
+    mut off = 0
+    while off < pad_len {
+        for t in 0..16 { w[t] = msg.read_u64_be(off + t * 8) }
+        for t in 16..80 {
+            let w15 = w[t - 15]
+            let w2 = w[t - 2]
+            let s0 = s384_rotr(w15, 1) ^ s384_rotr(w15, 8) ^ (w15 >> 7)
+            let s1 = s384_rotr(w2, 19) ^ s384_rotr(w2, 61) ^ (w2 >> 6)
+            w[t] = w[t - 16] + s0 + w[t - 7] + s1
+        }
+        mut a = h0; mut b = h1; mut c = h2; mut d = h3
+        mut e = h4; mut f = h5; mut g = h6; mut h = h7
+        for t in 0..80 {
+            let S1 = s384_rotr(e, 14) ^ s384_rotr(e, 18) ^ s384_rotr(e, 41)
+            let ch = (e & f) ^ (((-1) ^ e) & g)
+            let t1 = h + S1 + ch + kt[t] + w[t]
+            let S0 = s384_rotr(a, 28) ^ s384_rotr(a, 34) ^ s384_rotr(a, 39)
+            let maj = (a & b) ^ (a & c) ^ (b & c)
+            let t2 = S0 + maj
+            h = g; g = f; f = e; e = d + t1
+            d = c; c = b; b = a; a = t1 + t2
+        }
+        h0 += a; h1 += b; h2 += c; h3 += d
+        h4 += e; h5 += f; h6 += g; h7 += h
+        off += 128
+    }
+    let out = Vec<u8>.zeros(48)
+    out.write_u64_be(0, h0).write_u64_be(8, h1).write_u64_be(16, h2)
+    out.write_u64_be(24, h3).write_u64_be(32, h4).write_u64_be(40, h5)
+    return out
+}
+
+pub fn hmac_sha384(key: Vec<u8>, msg: Vec<u8>) -> Vec<u8> {
+    let kb = Vec<u8>.zeros(128)
+    if key.len() > 128 {
+        let kh = sha384(key)
+        for i in 0..48 { kb[i] = kh[i] }
+    } else {
+        for i in 0..key.len() { kb[i] = key[i] }
+    }
+    let inner = Vec<u8>.with_cap(128 + msg.len())
+    for i in 0..128 { inner.push(kb[i] ^ 0x36) }
+    inner.append(msg)
+    let ih = sha384(inner)
+    let outer = Vec<u8>.with_cap(176)
+    for i in 0..128 { outer.push(kb[i] ^ 0x5c) }
+    outer.append(ih)
+    return sha384(outer)
+}
+
+// =============================================================================
+// 3. Base64URL & Constant-Time RFC 7519 JWT (HS256 & HS384)
+// =============================================================================
+
+@pure
+fn jwt_b64u_char(v: i64) -> i64 {
+    if v < 26 { return 'A' + v }
+    if v < 52 { return 'a' + (v - 26) }
+    if v < 62 { return '0' + (v - 52) }
+    if v == 62 { return '-' }
+    return '_'
+}
+
+@pure
+fn jwt_b64u_val(c: i64) -> i64 {
+    if c >= 'A' && c <= 'Z' { return c - 'A' }
+    if c >= 'a' && c <= 'z' { return c - 'a' + 26 }
+    if c >= '0' && c <= '9' { return c - '0' + 52 }
+    if c == '-' { return 62 }
+    if c == '_' { return 63 }
+    return -1
+}
+
+pub fn b64u_encode(inp: Vec<u8>) -> str {
+    let len = inp.len()
+    let out = Vec<u8>.with_cap((len * 4) / 3 + 4)
+    mut i = 0
+    while i + 3 <= len {
+        let v = (inp[i] << 16) | (inp[i + 1] << 8) | inp[i + 2]
+        out.push(jwt_b64u_char((v >> 18) & 63))
+        out.push(jwt_b64u_char((v >> 12) & 63))
+        out.push(jwt_b64u_char((v >> 6) & 63))
+        out.push(jwt_b64u_char(v & 63))
+        i += 3
+    }
+    let rem = len - i
+    if rem == 1 {
+        let v = inp[i] << 16
+        out.push(jwt_b64u_char((v >> 18) & 63))
+        out.push(jwt_b64u_char((v >> 12) & 63))
+    } else if rem == 2 {
+        let v = (inp[i] << 16) | (inp[i + 1] << 8)
+        out.push(jwt_b64u_char((v >> 18) & 63))
+        out.push(jwt_b64u_char((v >> 12) & 63))
+        out.push(jwt_b64u_char((v >> 6) & 63))
+    }
+    return out.to_str()
+}
+
+pub fn b64u_encode_str(s: str) -> str {
+    return b64u_encode(Vec<u8>.from_str(s))
+}
+
+pub fn b64u_decode(s: str) -> Vec<u8> {
+    let n = s.len()
+    if (n & 3) == 1 { return 0 }
+    let out = Vec<u8>.with_cap((n * 3) / 4 + 4)
+    mut acc = 0
+    mut bits = 0
+    for c in s {
+        let v = jwt_b64u_val(c)
+        if v < 0 { return 0 }
+        acc = (acc << 6) | v
+        bits += 6
+        if bits >= 8 {
+            bits -= 8
+            out.push((acc >> bits) & 255)
+        }
+    }
+    // Reject non-canonical non-zero trailing padding bits (blocks signature malleability)
+    if bits > 0 && (acc & ((1 << bits) - 1)) != 0 { return 0 }
+    return out
+}
+
+fn jwt_skip_json_ws(s: str, pos: i64) -> i64 {
+    let n = s.len()
+    mut i = pos
+    while i < n && (s[i] == ' ' || s[i] == '\t' || s[i] == '\n' || s[i] == '\r') { i += 1 }
+    return i
+}
+
+fn jwt_skip_json_str(s: str, pos: i64) -> i64 {
+    let n = s.len()
+    mut i = pos + 1
+    while i < n {
+        if s[i] == '\\' && i + 1 < n { i += 2; continue }
+        if s[i] == '"' { return i + 1 }
+        i += 1
+    }
+    return -1
+}
+
+/// Skips one JSON value (string, object, array, or primitive) starting at `pos`.
+fn jwt_skip_json_val(s: str, pos: i64) -> i64 {
+    let n = s.len()
+    mut i = jwt_skip_json_ws(s, pos)
+    if i >= n { return -1 }
+    let c = s[i]
+    if c == '"' { return jwt_skip_json_str(s, i) }
+    if c == '{' || c == '[' {
+        mut depth = 0
+        while i < n {
+            let ch = s[i]
+            if ch == '"' {
+                i = jwt_skip_json_str(s, i)
+                if i < 0 { return -1 }
+                continue
+            }
+            if ch == '{' || ch == '[' { depth += 1 }
+            else if ch == '}' || ch == ']' {
+                depth -= 1
+                if depth == 0 { return i + 1 }
+            }
+            i += 1
+        }
+        return -1
+    }
+    while i < n {
+        let ch = s[i]
+        if ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\n' || ch == '\r' { break }
+        i += 1
+    }
+    return i
+}
+
+/// Walks the top-level JSON object structurally and validates `exp` and `nbf` against `Clock`.
+/// Fails closed on malformed JSON, non-integer/overflowing `exp`/`nbf`, or duplicate `exp`/`nbf`.
+fn jwt_check_time_claims(payload: str) -> bool {
+    let now_s = Clock.now_ns() / 1_000_000_000
+    let n = payload.len()
+    mut i = jwt_skip_json_ws(payload, 0)
+    if i >= n || payload[i] != '{' { return false }
+    i = jwt_skip_json_ws(payload, i + 1)
+    if i < n && payload[i] == '}' { return true }
+    mut seen_exp = 0
+    mut seen_nbf = 0
+    while i < n {
+        i = jwt_skip_json_ws(payload, i)
+        if i >= n || payload[i] != '"' { return false }
+        let k_end = jwt_skip_json_str(payload, i)
+        if k_end < 0 { return false }
+        let key = payload[i + 1..k_end - 1]
+        i = jwt_skip_json_ws(payload, k_end)
+        if i >= n || payload[i] != ':' { return false }
+        i = jwt_skip_json_ws(payload, i + 1)
+        if i >= n { return false }
+        if key == "exp" || key == "nbf" {
+            if (key == "exp" && seen_exp != 0) || (key == "nbf" && seen_nbf != 0) { return false }
+            mut neg = 0
+            if payload[i] == '-' { neg = 1; i += 1 }
+            let d_st = i
+            mut acc = 0
+            while i < n && payload[i] >= '0' && payload[i] <= '9' {
+                acc = acc * 10 + (payload[i] - '0')
+                i += 1
+                if i - d_st > 18 { return false }
+            }
+            if i == d_st { return false }
+            if i < n && payload[i] != ',' && payload[i] != '}' && payload[i] != ' ' && payload[i] != '\t' && payload[i] != '\n' && payload[i] != '\r' {
+                return false
+            }
+            let val = if neg != 0 { 0 - acc } else { acc }
+            if key == "exp" {
+                seen_exp = 1
+                if now_s >= val { return false }
+            } else {
+                seen_nbf = 1
+                if now_s < val { return false }
+            }
+        } else {
+            i = jwt_skip_json_val(payload, i)
+            if i < 0 { return false }
+        }
+        i = jwt_skip_json_ws(payload, i)
+        if i >= n { return false }
+        if payload[i] == '}' { return true }
+        if payload[i] != ',' { return false }
+        i += 1
+    }
+    return false
+}
+
+fn jwt_verify_raw(token: str, secret: str, alg_hdr: str, mac_len: i64) -> str {
+    let n = token.len()
+    mut d1 = -1
+    mut d2 = -1
+    for i in 0..n {
+        if token[i] == '.' {
+            if d1 < 0 { d1 = i }
+            else if d2 < 0 { d2 = i }
+            else { return "" }
+        }
+    }
+    if d1 <= 0 || d2 <= d1 + 1 || d2 + 1 >= n { return "" }
+    if token[..d1] != b64u_encode_str(alg_hdr) { return "" }
+    let sig_dec = b64u_decode(token[d2 + 1..])
+    if sig_dec == 0 || sig_dec.len() != mac_len { return "" }
+    let signing = Vec<u8>.from_str(token[..d2])
+    let skey = Vec<u8>.from_str(secret)
+    let mac = if mac_len == 48 { hmac_sha384(skey, signing) } else { hmac_sha256(skey, signing) }
+    if !ct_eq_ok(mac.xor_diff(sig_dec, mac_len)) { return "" }
+    let pay_b = b64u_decode(token[d1 + 1..d2])
+    if pay_b == 0 { return "" }
+    let pay = pay_b.to_str()
+    // Reject embedded NUL bytes in JWT payload
+    if pay.len() != pay_b.len() { return "" }
+    return pay
+}
+
+pub struct Jwt {
+    _tag: i64
+}
+
+impl Jwt {
+    /// Signs `payload_json` with HMAC-SHA256 (`{"alg":"HS256","typ":"JWT"}`).
+    pub fn sign_hs256(payload_json: str, secret: str) -> str {
+        let hdr = r#"{"alg":"HS256","typ":"JWT"}"#
+        let si = str_concat3(b64u_encode_str(hdr), ".", b64u_encode_str(payload_json))
+        let mac = hmac_sha256(Vec<u8>.from_str(secret), Vec<u8>.from_str(si))
+        return str_concat3(si, ".", b64u_encode(mac))
+    }
+
+    /// Signs `payload_json` with HMAC-SHA384 (CNSA 2.0: `{"alg":"HS384","typ":"JWT"}`).
+    pub fn sign_hs384(payload_json: str, secret: str) -> str {
+        let hdr = r#"{"alg":"HS384","typ":"JWT"}"#
+        let si = str_concat3(b64u_encode_str(hdr), ".", b64u_encode_str(payload_json))
+        let mac = hmac_sha384(Vec<u8>.from_str(secret), Vec<u8>.from_str(si))
+        return str_concat3(si, ".", b64u_encode(mac))
+    }
+
+    /// Verifies HS256 signature (constant-time) without checking time claims.
+    pub fn verify_hs256_sig(token: str, secret: str) -> str {
+        return jwt_verify_raw(token, secret, r#"{"alg":"HS256","typ":"JWT"}"#, 32)
+    }
+
+    /// Verifies HS384 signature (constant-time) without checking time claims.
+    pub fn verify_hs384_sig(token: str, secret: str) -> str {
+        return jwt_verify_raw(token, secret, r#"{"alg":"HS384","typ":"JWT"}"#, 48)
+    }
+
+    /// Verifies HS256 signature AND `exp`/`nbf` claims against inferred `Clock`.
+    pub fn verify_hs256(token: str, secret: str) -> str {
+        let pay = Jwt.verify_hs256_sig(token, secret)
+        if pay.is_empty() { return "" }
+        return if jwt_check_time_claims(pay) { pay } else { "" }
+    }
+
+    /// Verifies HS384 signature AND `exp`/`nbf` claims against inferred `Clock`.
+    pub fn verify_hs384(token: str, secret: str) -> str {
+        let pay = Jwt.verify_hs384_sig(token, secret)
+        if pay.is_empty() { return "" }
+        return if jwt_check_time_claims(pay) { pay } else { "" }
+    }
+}

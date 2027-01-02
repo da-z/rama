@@ -1,0 +1,45 @@
+namespace bench_push
+
+fn xs_next(x: u64) -> u64 {
+    let v: u64 = x
+    v = v ^ (v << 13)
+    v = v ^ (v >> 7)
+    v = v ^ (v << 17)
+    return v
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let n: u64 = 4000000
+    let keys = Vec<i32>.with_capacity(n)
+    let vals = Vec<i32>.with_capacity(n)
+    let marks = Vec<u64>.with_capacity(n / 64 + 1)
+    let r: u64 = 12345
+    let i: u64 = 0
+    while i < n {
+        r = xs_next(r)
+        keys.push((r % 1000000).to_i32())
+        vals.push((i % 97).to_i32())
+        if (i & 63) == 0 { marks.push(i) }
+        i = i + 1
+    }
+    let total: i64 = 0
+    let j: u64 = 0
+    while j < n {
+        total = total + keys[j].to_i64()
+        j = j + 1
+    }
+    let mt: i64 = 0
+    let nm: u64 = marks.len()
+    let k: u64 = 0
+    while k < nm {
+        mt = mt + vals[marks[k]].to_i64()
+        k = k + 1
+    }
+    let msg = "${keys.len()}\n${nm}\n${total}\n${mt}\n"
+    try {
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())?
+    } catch {
+        std.sys.IoError { .. } => { return 1 },
+    }
+    return 0
+}

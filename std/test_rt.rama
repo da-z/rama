@@ -1,0 +1,187 @@
+//! # Rama First-Class Test & Fuzz Runtime (`std/test_rt.rama`)
+//!
+//! Loaded automatically by `rama test` (never linked into `rama build` binaries).
+//! Provides deterministic boundary-first fuzz generators, xorshift64* PRNG,
+//! fork-isolated execution, shared-memory crash iteration tracking, and shrinking helpers.
+
+pub trusted fn __rama_test_shm_new() -> ptr {
+    // mmap(NULL, 4096, PROT_READ|PROT_WRITE=3, MAP_SHARED|MAP_ANONYMOUS=33, -1, 0)
+    let p = syscall6(9, 0, 4096, 3, 33, 0 - 1, 0)
+    if p <= 0 { return 0 }
+    return p
+}
+
+pub trusted fn __rama_test_shm_free(p: ptr) -> i64 {
+    if p != 0 {
+        syscall2(11, p, 4096) // SYS_munmap
+    }
+    return 0
+}
+
+pub trusted fn __rama_test_reset_mocks() -> i64 {
+    bss_set(63, 0)
+    return 0
+}
+
+pub trusted fn __rama_test_silence_stderr() -> i64 {
+    let dn = syscall3(2, "/dev/null", 2, 0)
+    if dn >= 0 {
+        syscall2(33, dn, 2)
+        syscall1(3, dn)
+    }
+    return 0
+}
+
+pub trusted fn __rama_test_wait_status(pid: i64) -> i64 {
+    if pid <= 0 { return 254 << 8 }
+    if ds_mark() == 0 { ds_alloc(0) }
+    let m = ds_mark()
+    let st = ds_alloc(8)
+    store64(st, 0, 0)
+    mut r = 0
+    loop {
+        r = syscall4(61, pid, st, 0, 0) // SYS_wait4
+        if r == 0 - 4 { continue } // -EINTR
+        break
+    }
+    let res = if r < 0 { 254 << 8 } else { load32(st, 0) }
+    ds_reset(m)
+    return res
+}
+
+pub fn __rama_test_status_label(ws: i64) -> str {
+    let sig = ws & 127
+    if sig != 0 { return f"signal {sig}" }
+    let code = (ws >> 8) & 255
+    if code == 101 { return "requires violation (exit 101)" }
+    if code == 102 { return "ensures violation (exit 102)" }
+    if code == 103 { return "assert failed (exit 103)" }
+    if code == 254 { return "fork/wait failed" }
+    return f"exit {code}"
+}
+
+pub fn __rama_fuzz_seed_state(seed: i64, iter: i64) -> i64 {
+    mut x = (seed ^ ((iter + 1) * 7046029254386353131)) + 1442695040888963407
+    if x == 0 { x = 88172645463325252 }
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    return x * 2685821657736338717
+}
+
+pub trusted fn __rama_fuzz_next(st_box: ptr) -> i64 {
+    mut x = load64(st_box, 0)
+    if x == 0 { x = 88172645463325252 }
+    x = x ^ (x >> 12)
+    x = x ^ (x << 25)
+    x = x ^ (x >> 27)
+    store64(st_box, 0, x)
+    return x * 2685821657736338717
+}
+
+pub fn __rama_fuzz_i64(st_box: ptr, iter: i64, param_idx: i64) -> i64 {
+    let r = __rama_fuzz_next(st_box)
+    if iter < 16 {
+        let sel = (iter + param_idx * 3) & 15
+        if sel == 0 { return 0 }
+        if sel == 1 { return 1 }
+        if sel == 2 { return 0 - 1 }
+        if sel == 3 { return 2 }
+        if sel == 4 { return 0 - 2 }
+        if sel == 5 { return 7 }
+        if sel == 6 { return 16 }
+        if sel == 7 { return 127 }
+        if sel == 8 { return 0 - 128 }
+        if sel == 9 { return 255 }
+        if sel == 10 { return 1024 }
+        if sel == 11 { return 2147483647 }
+        if sel == 12 { return 0 - 2147483648 }
+        if sel == 13 { return 9223372036854775807 }
+        if sel == 14 { return (0 - 9223372036854775807) - 1 }
+        return 42
+    }
+    let bucket = r & 3
+    let v = __rama_fuzz_next(st_box)
+    if bucket == 0 { return (v & 127) - 64 }
+    if bucket == 1 { return (v & 16383) - 8192 }
+    if bucket == 2 { return (v & 1048575) - 524288 }
+    return v
+}
+
+pub fn __rama_fuzz_bool(st_box: ptr, iter: i64, param_idx: i64) -> bool {
+    let r = __rama_fuzz_next(st_box)
+    if iter == 0 { return false }
+    if iter == 1 { return true }
+    return ((r + param_idx) & 1) != 0
+}
+
+pub fn __rama_fuzz_str(st_box: ptr, iter: i64, param_idx: i64) -> str {
+    let r = __rama_fuzz_next(st_box)
+    if iter < 8 {
+        let sel = (iter + param_idx) & 7
+        if sel == 0 { return "" }
+        if sel == 1 { return "a" }
+        if sel == 2 { return "0" }
+        if sel == 3 { return " " }
+        if sel == 4 { return "\n" }
+        if sel == 5 { return "hello" }
+        if sel == 6 { return "café" }
+        return "0123456789abcdefghijklmnopqrstuvwxyzABCDEFGHIJKLMNOPQRSTUVWXYZ"
+    }
+    let n = (r >> 3) & 31
+    let b = bytes_new(n + 1)
+    mut i = 0
+    while i < n {
+        let ch = 32 + ((__rama_fuzz_next(st_box) & 127) % 95)
+        bytes_push(b, ch)
+        i += 1
+    }
+    return bytes_to_str(b)
+}
+
+pub trusted fn __rama_utf8_safe_prefix(s: str, max_len: i64) -> str {
+    let n = str_len(s)
+    mut cut = if max_len < n { max_len } else { n }
+    while cut > 0 && (load8(s, cut) & 192) == 128 {
+        cut -= 1
+    }
+    return str_slice(s, 0, cut)
+}
+
+fn __rama_hex_digit(v: i64) -> i64 {
+    if v < 10 { return 48 + v }
+    return 87 + v
+}
+
+pub trusted fn __rama_json_escape(s: str) -> str {
+    let n = str_len(s)
+    let b = bytes_new(n + 16)
+    mut i = 0
+    while i < n {
+        let c = load8(s, i)
+        if c == 34 {
+            bytes_push(b, 92); bytes_push(b, 34)
+        } else if c == 92 {
+            bytes_push(b, 92); bytes_push(b, 92)
+        } else if c == 8 {
+            bytes_push(b, 92); bytes_push(b, 98)
+        } else if c == 12 {
+            bytes_push(b, 92); bytes_push(b, 102)
+        } else if c == 10 {
+            bytes_push(b, 92); bytes_push(b, 110)
+        } else if c == 13 {
+            bytes_push(b, 92); bytes_push(b, 114)
+        } else if c == 9 {
+            bytes_push(b, 92); bytes_push(b, 116)
+        } else if c < 32 {
+            bytes_push(b, 92); bytes_push(b, 117)
+            bytes_push(b, 48); bytes_push(b, 48)
+            bytes_push(b, __rama_hex_digit((c >> 4) & 15))
+            bytes_push(b, __rama_hex_digit(c & 15))
+        } else {
+            bytes_push(b, c)
+        }
+        i += 1
+    }
+    return bytes_to_str(b)
+}

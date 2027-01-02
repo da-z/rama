@@ -1,0 +1,38 @@
+namespace bench_sum
+
+fn xs_next(x: u64) -> u64 {
+    let v: u64 = x
+    v = v ^ (v << 13)
+    v = v ^ (v >> 7)
+    v = v ^ (v << 17)
+    return v
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let n: u64 = 4000000
+    let data = Vec<i32>.with_capacity(n)
+    let r: u64 = 12345
+    let i: u64 = 0
+    while i < n {
+        r = xs_next(r)
+        data.push((r % 1000).to_i32())
+        i = i + 1
+    }
+    let total: i64 = 0
+    let p: i64 = 0
+    while p < 8 {
+        let j: u64 = 0
+        while j < n {
+            total = total + (data[j].to_i64() ^ p)
+            j = j + 1
+        }
+        p = p + 1
+    }
+    let msg = "${data.len()}\n${total}\n"
+    try {
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())?
+    } catch {
+        std.sys.IoError { .. } => { return 1 },
+    }
+    return 0
+}

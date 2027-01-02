@@ -1,0 +1,64 @@
+namespace bench_bintrees
+
+fn make(mut lefts: Vec<i32>, mut rights: Vec<i32>, depth: i64) -> i32 {
+    if depth == 0 {
+        let id = lefts.len().to_i32()
+        lefts.push(-1)
+        rights.push(-1)
+        return id
+    }
+    let l = make(mut lefts, mut rights, depth - 1)
+    let r = make(mut lefts, mut rights, depth - 1)
+    let id = lefts.len().to_i32()
+    lefts.push(l)
+    rights.push(r)
+    return id
+}
+
+fn check(lefts: Vec<i32>, rights: Vec<i32>, id: i32) -> i64 {
+    let u = id.to_u64()
+    let l = lefts[u]
+    if l < 0 { return 1 }
+    let r = rights[u]
+    if r < 0 { return 1 }
+    return 1 + check(lefts, rights, l) + check(lefts, rights, r)
+}
+
+fn tree_check(depth: i64) -> i64 {
+    let one: u64 = 1
+    let cap: u64 = one << (depth + 1).to_u64()
+    let lefts = Vec<i32>.with_capacity(cap)
+    let rights = Vec<i32>.with_capacity(cap)
+    let root = make(mut lefts, mut rights, depth)
+    return check(lefts, rights, root)
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let maxd: i64 = 17
+    let mind: i64 = 4
+    let one: u64 = 1
+    let out = "${tree_check(maxd + 1)}\n"
+    let lcap: u64 = one << (maxd + 1).to_u64()
+    let lleft = Vec<i32>.with_capacity(lcap)
+    let lright = Vec<i32>.with_capacity(lcap)
+    let lroot = make(mut lleft, mut lright, maxd)
+    let d: i64 = mind
+    while d <= maxd {
+        let iters: i64 = 1 << (maxd - d + mind)
+        let sum: i64 = 0
+        let i: i64 = 0
+        while i < iters {
+            sum = sum + tree_check(d)
+            i = i + 1
+        }
+        out = "${out}${iters}\n${d}\n${sum}\n"
+        d = d + 2
+    }
+    out = "${out}${check(lleft, lright, lroot)}\n"
+    try {
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str(out).view_of())?
+    } catch {
+        std.sys.IoError { .. } => { return 1 },
+    }
+    return 0
+}

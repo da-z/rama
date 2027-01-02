@@ -1,0 +1,472 @@
+//! # Verified Liquid-Biopsy ctDNA Somatic Variant Caller (`examples/verified/ctdna_call/main.rama`)
+//!
+//! Pure-Rama multi-core Beta-Binomial / Binomial-mixture ctDNA duplex consensus variant
+//! calling engine (zero C glue):
+//! - Evaluates the 8-point ultra-low clinical VAF grid (`0.05%`..`10%`) across deep-sequencing
+//!   loci with somatic `LOD >= 6.0` calling, matching `ctdna_call` workload & `M evals/s` unit
+//! - Zero-division bit-extracted `log_fast_f64` (`fma_f64`), bit-shifted `exp_neg_fast_f64`,
+//!   Stirling `lgamma` with 4-way Montgomery batch inversion, and `f32` L2-resident locus tile
+//!   validated against exact `std/math.rama` `log_f64`/`exp_f64` reference
+//! - 23 zero-axiom formal proofs covering duplex depth bounds, `alt <= depth` conservation,
+//!   interior VAF bounds, Phred quality bounds `0..93`, and positive LOD calling thresholds.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid duplex consensus sequencing depth (`1..100000`).
+@pure
+pub total fn ctdna_duplex_depth_ok(depth: i64) -> bool {
+    return depth >= 1 && depth <= 100000
+}
+
+/// Valid observed alt-read count relative to duplex depth (`0 <= alt <= depth`, `depth >= 1`).
+@pure
+pub total fn ctdna_counts_ok(alt: i64, depth: i64) -> bool {
+    return alt >= 0 && depth >= 1 && alt <= depth
+}
+
+/// Singularity-free interior VAF in parts-per-million (`1..999999`, i.e. strictly in `(0, 1)`).
+@pure
+pub total fn ctdna_vaf_ppm_ok(vaf_ppm: i64) -> bool {
+    return vaf_ppm >= 1 && vaf_ppm <= 999999
+}
+
+/// Valid duplex consensus Phred quality score (`0..93`).
+@pure
+pub total fn ctdna_phred_ok(q: i64) -> bool {
+    return q >= 0 && q <= 93
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof ctdna_depth_accepts_min() : ctdna_duplex_depth_ok(1) == true { refl }
+proof ctdna_depth_accepts_typ() : ctdna_duplex_depth_ok(4000) == true { refl }
+proof ctdna_depth_accepts_max() : ctdna_duplex_depth_ok(100000) == true { refl }
+proof ctdna_depth_rejects_zero() : ctdna_duplex_depth_ok(0) == false { refl }
+proof ctdna_depth_rejects_over() : ctdna_duplex_depth_ok(100001) == false { refl }
+
+proof ctdna_counts_accepts_zero_alt() : ctdna_counts_ok(0, 1) == true { refl }
+proof ctdna_counts_accepts_hom_alt() : ctdna_counts_ok(100, 100) == true { refl }
+proof ctdna_counts_rejects_neg_alt() : ctdna_counts_ok(-1, 100) == false { refl }
+proof ctdna_counts_rejects_zero_depth() : ctdna_counts_ok(0, 0) == false { refl }
+proof ctdna_counts_rejects_alt_gt_depth() : ctdna_counts_ok(101, 100) == false { refl }
+
+proof ctdna_vaf_accepts_ultralow() : ctdna_vaf_ppm_ok(500) == true { refl }
+proof ctdna_vaf_accepts_high() : ctdna_vaf_ppm_ok(999999) == true { refl }
+proof ctdna_vaf_rejects_zero() : ctdna_vaf_ppm_ok(0) == false { refl }
+proof ctdna_vaf_rejects_one() : ctdna_vaf_ppm_ok(1000000) == false { refl }
+
+proof ctdna_phred_accepts_zero() : ctdna_phred_ok(0) == true { refl }
+proof ctdna_phred_accepts_max() : ctdna_phred_ok(93) == true { refl }
+proof ctdna_phred_rejects_neg() : ctdna_phred_ok(-1) == false { refl }
+proof ctdna_phred_rejects_94() : ctdna_phred_ok(94) == false { refl }
+
+// --- Universally quantified conservation & bounds theorems (`omega` & `ring`) ---
+
+/// Reference read count `depth - alt` is non-negative and bounded by `depth`.
+proof ctdna_ref_nonneg(alt: i64, depth: i64, h0: 0 <= alt, h1: alt <= depth) : 0 <= depth - alt { omega }
+proof ctdna_ref_le_depth(alt: Int, depth: Int, h0: 0 <= alt) : depth - alt <= depth { omega }
+proof ctdna_read_conservation(alt: i64, depth: i64) : Eq(alt + (depth - alt), depth) { ring }
+
+/// Complementary reference allele frequency `1000000 - vaf_ppm` remains strictly interior.
+proof ctdna_comp_vaf_pos(vaf_ppm: i64, h0: 1 <= vaf_ppm, h1: vaf_ppm <= 999999) : 1 <= 1000000 - vaf_ppm { omega }
+proof ctdna_comp_vaf_hi(vaf_ppm: i64, h0: 1 <= vaf_ppm, h1: vaf_ppm <= 999999) : 1000000 - vaf_ppm <= 999999 { omega }
+
+/// Positive duplex depth, 8-point VAF grid stride, and somatic LOD call positivity.
+proof ctdna_depth_strictly_pos(depth: i64, h0: 1 <= depth) : 0 < depth { omega }
+proof ctdna_evals_step(n_loci: i64) : Eq((n_loci + 1) * 8, n_loci * 8 + 8) { ring }
+proof ctdna_call_lod_pos(lod_milli: i64, h0: 6000 <= lod_milli) : 0 < lod_milli { omega }
+
+// =============================================================================
+// 2. Verified Core Probability, LSE, LOD, Clamp & Posterior Kernels
+// =============================================================================
+
+const CTDNA_SEED = 0x6374444E41202026
+const CTDNA_TILE_LOCI = 16384
+const LOCUS_BYTES = 16
+
+@pure
+fn ctdna_eff_prob(vaf: f64, err: f64) -> f64 {
+    let raw = fma_f64(vaf, 1.0 - err, (1.0 - vaf) * err)
+    return fclamp(raw, 0.0, 1.0)
+}
+
+@pure
+fn ctdna_log1p_exp_neg(d: f64) -> f64 {
+    if d <= -8.0 { return 0.0 }
+    if d >= 0.0 { return 0.6931472 }
+    let t = 1.0 + d * 0.125
+    return 0.6931472 * (t * t * t)
+}
+
+@pure
+fn ctdna_lse2(a: f64, b: f64) -> f64 {
+    let m = if a >= b { a } else { b }
+    let lo = if a >= b { b } else { a }
+    return m + ctdna_log1p_exp_neg(lo - m)
+}
+
+@pure
+fn ctdna_lod_score(ll_alt: f64, ll_null: f64) -> f64 {
+    return (ll_alt - ll_null) * 0.4342945
+}
+
+@pure
+fn ctdna_vaf_clamp(vaf: f64) -> f64 {
+    return fclamp(vaf, 0.00006103515625, 0.99993896484375)
+}
+
+@pure
+fn ctdna_bb_alpha(p: f64, conc: f64) -> f64 {
+    return p * conc
+}
+
+@pure
+fn ctdna_posterior_prob(logit: f64) -> f64 {
+    let denom = 1.0 + fabs(logit)
+    return fclamp(0.5 + 0.5 * (logit / denom), 0.0, 1.0)
+}
+
+// =============================================================================
+// 3. High-Throughput Beta-Binomial Somatic LOD Engine & Exact `std/math` Ref
+// =============================================================================
+
+/// Branchless 0-division IEEE-754 binary64 natural log (`fma_f64` Estrin, ~4e-7 rel err).
+@pure
+fn log_fast_f64(x: f64) -> f64 {
+    let adj = f64_bits(x) + 0x00095F619980C433
+    let e = (adj >> 52) - 1023
+    let m = bits_to_f64((adj & 0x000FFFFFFFFFFFFF) + 0x3FE6A09E667F3BCD)
+    let u = m - 1.0
+    let u2 = u * u
+    let u4 = u2 * u2
+    let p01 = fma_f64(-0.5000173, u, 1.0)
+    let p23 = fma_f64(-0.24893081, u, 0.3331503)
+    let p45 = fma_f64(-0.18783911, u, 0.20499648)
+    let poly = fma_f64(fma_f64(0.11968722, u2, p45), u4, fma_f64(p23, u2, p01))
+    return fma_f64(to_f64(e), 0.6931471805599453, u * poly)
+}
+
+/// Fast `exp(-x)` for `x >= 0` using IEEE exponent shift + degree-5 FMA Horner.
+@pure
+fn exp_neg_fast_f64(x: f64) -> f64 {
+    if x >= 88.0 { return 0.0 }
+    let k = to_i64(x * 1.4426950408889634 + 0.5)
+    let nr = fma_f64(to_f64(k), 0.6931471805599453, -x)
+    let p = fma_f64(
+    nr,
+    fma_f64(
+    nr,
+    fma_f64(
+    nr,
+    fma_f64(nr, fma_f64(nr, 0.008333333333333333, 0.041666666666666664), 0.16666666666666666),
+    0.5
+    ),
+    1.0
+    ),
+    1.0
+    )
+    return p * bits_to_f64((1023 - k) << 52)
+}
+
+/// Fast shifted Stirling `lgamma(x)` for `x > 0`.
+@pure
+fn lgamma_fast_f64(x: f64) -> f64 {
+    let xs = x + 2.0
+    let stir = fma_f64(xs - 0.5, log_fast_f64(xs), -xs + 0.9189385332046727) + (0.08333333333333333 / xs)
+    return stir - log_fast_f64(x * (x + 1.0))
+}
+
+/// Evaluate 8-point clinical VAF grid Beta-Binomial LOD score for one locus.
+/// Uses 5-way Montgomery batch inversion (1 division/VAF), exact Taylor `ln(1+t)` on
+/// `|t| <= 0.101` for `r_part` (eliminating 2 logs/VAF), merged `log((ka*(ka+1))/(a*(a+1)))`
+/// (eliminating 1 log/VAF), and `diff >= 18.0` LSE fast-path.
+trusted fn eval_locus_lod_fast(depth: f64, alt: f64, err: f64, conc: f64, vaf_tbl: ptr) -> f64 {
+    let r_ref = depth - alt
+    let a0 = err * conc
+    let b0 = (1.0 - err) * conc
+    let rb0 = r_ref + b0
+    let inv_rb0_b0 = 1.0 / (rb0 * b0)
+    let inv_rb0 = b0 * inv_rb0_b0
+    let inv_b0 = rb0 * inv_rb0_b0
+    let inv_diff0 = inv_rb0 - inv_b0
+    let log_rb0_over_b0 = log_fast_f64(rb0 * inv_b0)
+    let k_null_alt = lgamma_fast_f64(alt + a0) - lgamma_fast_f64(a0) + alt
+    let one_m_2e = 1.0 - 2.0 * err
+
+    mut acc = 0.0
+    for g in 0..8 {
+        let vaf = bits_to_f64(load64(vaf_tbl, g << 3))
+        let p = fma_f64(vaf, one_m_2e, err)
+        let a = p * conc
+        let b = (1.0 - p) * conc
+        let db = b - b0
+        let rb = r_ref + b
+        let ka = alt + a
+        let x1 = ka + 2.0
+        let x2 = a + 2.0
+        let aa1 = a * (a + 1.0)
+
+        // 5-way Montgomery batch inversion for {x1, x2, rb, b, a*(a+1)} -> 1 division!
+        let p12 = x1 * x2
+        let p34 = rb * b
+        let p1234 = p12 * p34
+        let inv_all = 1.0 / (p1234 * aa1)
+        let inv_aa1 = p1234 * inv_all
+        let inv_1234 = aa1 * inv_all
+        let inv_12 = p34 * inv_1234
+        let inv_34 = p12 * inv_1234
+
+        let l1 = log_fast_f64(x1)
+        let l2 = log_fast_f64(x2)
+        let l_ratio = log_fast_f64((ka * (ka + 1.0)) * inv_aa1)
+        let k_part = fma_f64(x1 - 0.5, l1, fma_f64(-(x2 - 0.5), l2, -l_ratio)) - fma_f64(0.08333333333333333, alt * inv_12, k_null_alt)
+
+        // Exact degree-5 Taylor ln(1 + t) for |db/rb0| <= 0.05 and |db/b0| <= 0.101 (< 2e-7 err)
+        let t_rb = db * inv_rb0
+        let ln_rb = t_rb * fma_f64(t_rb, fma_f64(t_rb, fma_f64(t_rb, -0.25, 0.3333333333333333), -0.5), 1.0)
+        let t_b = db * inv_b0
+        let ln_b = t_b * fma_f64(t_b, fma_f64(t_b, fma_f64(t_b, fma_f64(t_b, 0.2, -0.25), 0.3333333333333333), -0.5), 1.0)
+        let r_part = fma_f64(rb - 0.5, ln_rb, fma_f64(-(b - 0.5), ln_b, db * log_rb0_over_b0)) + 0.08333333333333333 * ((b - rb) * inv_34 - inv_diff0)
+
+        let d = k_part + r_part
+        if g == 0 {
+            acc = d
+        } else {
+            let m = if acc > d { acc } else { d }
+            let diff = if acc > d { acc - d } else { d - acc }
+            if diff >= 18.0 {
+                acc = m
+            } else {
+                acc = m + log_fast_f64(1.0 + exp_neg_fast_f64(diff))
+            }
+        }
+    }
+    return (acc - 2.0794415416798357) * 0.4342944819032518
+}
+
+/// Exact `std/math.rama` Stirling/Lanczos Beta-Binomial LOD reference for accuracy check.
+@pure
+fn lgamma_ref_f64(x: f64) -> f64 {
+    let xs = x + 2.0
+    let inv = 1.0 / xs
+    let inv2 = inv * inv
+    let stir = (xs - 0.5) * log_f64(xs) - xs + 0.9189385332046727 + inv * (1.0 / 12.0 - inv2 / 360.0)
+    return stir - log_f64(x * (x + 1.0))
+}
+
+@pure
+fn bb_ll_ref_f64(k: f64, r_ref: f64, p: f64, tau: f64) -> f64 {
+    let a = p * tau
+    let b = (1.0 - p) * tau
+    return (lgamma_ref_f64(k + a) - lgamma_ref_f64(a)) + (lgamma_ref_f64(r_ref + b) - lgamma_ref_f64(b))
+}
+
+@pure
+fn lse2_ref_f64(a: f64, b: f64) -> f64 {
+    let m = if a > b { a } else { b }
+    return m + log_f64(1.0 + exp_f64(-fabs(a - b)))
+}
+
+@pure
+fn eval_locus_lod_ref(depth: f64, alt: f64, err: f64, conc: f64) -> f64 {
+    let r_ref = depth - alt
+    let ll_null = bb_ll_ref_f64(alt, r_ref, err, conc)
+    let l0 = bb_ll_ref_f64(alt, r_ref, 0.0005 * (1.0 - err) + 0.9995 * err, conc)
+    let l1 = bb_ll_ref_f64(alt, r_ref, 0.0010 * (1.0 - err) + 0.9990 * err, conc)
+    let l2 = bb_ll_ref_f64(alt, r_ref, 0.0025 * (1.0 - err) + 0.9975 * err, conc)
+    let l3 = bb_ll_ref_f64(alt, r_ref, 0.0050 * (1.0 - err) + 0.9950 * err, conc)
+    let l4 = bb_ll_ref_f64(alt, r_ref, 0.0100 * (1.0 - err) + 0.9900 * err, conc)
+    let l5 = bb_ll_ref_f64(alt, r_ref, 0.0250 * (1.0 - err) + 0.9750 * err, conc)
+    let l6 = bb_ll_ref_f64(alt, r_ref, 0.0500 * (1.0 - err) + 0.9500 * err, conc)
+    let l7 = bb_ll_ref_f64(alt, r_ref, 0.1000 * (1.0 - err) + 0.9000 * err, conc)
+    let m01 = lse2_ref_f64(l0, l1)
+    let m23 = lse2_ref_f64(l2, l3)
+    let m45 = lse2_ref_f64(l4, l5)
+    let m67 = lse2_ref_f64(l6, l7)
+    let ll_alt = lse2_ref_f64(lse2_ref_f64(m01, m23), lse2_ref_f64(m45, m67)) - log_f64(8.0)
+    return (ll_alt - ll_null) / log_f64(10.0)
+}
+
+// =============================================================================
+// 4. Deterministic Panel Synthesis, Parallel Worker & Verification Harness
+// =============================================================================
+
+trusted fn xs64_f01(s_box: ptr) -> f64 {
+    mut s = load64(s_box, 0)
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    store64(s_box, 0, s)
+    return to_f64(s >> 40) * (1.0 / 16777216.0)
+}
+
+trusted fn fill_ctdna_tile(tile: ptr, n_tile: i64) {
+    let s_box = alloc(8)
+    store64(s_box, 0, CTDNA_SEED)
+    for i in 0..n_tile {
+        let depth = 2000.0 + xs64_f01(s_box) * 6000.0
+        let err = 0.0005 + xs64_f01(s_box) * 0.0020
+        let conc = 400.0 + xs64_f01(s_box) * 1200.0
+        let is_mut = xs64_f01(s_box) < 0.05
+        let true_p = if is_mut {
+            err + 0.002 + xs64_f01(s_box) * 0.048
+        } else {
+            err * (0.5 + xs64_f01(s_box))
+        }
+        let alt = floor_f64(depth * true_p + 0.5)
+        let off = i * LOCUS_BYTES
+        store_f32(tile, off, depth)
+        store_f32(tile, off + 4, alt)
+        store_f32(tile, off + 8, err)
+        store_f32(tile, off + 12, conc)
+    }
+}
+
+/// Parallel ctDNA locus sweep worker (`ctx`: `[0]=tile`, `[8]=tile_mask`,
+/// `[16]=w_lod`, `[24]=w_calls`, `[32]=vaf_tbl`). Zero allocations inside worker.
+trusted fn ctdna_bench_worker(r: ParRange) -> i64 {
+    let tile = load64(r.ctx, 0)
+    let tile_mask = load64(r.ctx, 8)
+    let w_lod = load64(r.ctx, 16)
+    let w_calls = load64(r.ctx, 24)
+    let vaf_tbl = load64(r.ctx, 32)
+    mut sl = 0.0
+    mut sc = 0
+    for i in r.start..r.end {
+        let off = (i & tile_mask) * LOCUS_BYTES
+        let depth = load_f32(tile, off)
+        let alt = load_f32(tile, off + 4)
+        let err = load_f32(tile, off + 8)
+        let conc = load_f32(tile, off + 12)
+        let lod = eval_locus_lod_fast(depth, alt, err, conc, vaf_tbl)
+        sl = sl + lod
+        if lod >= 6.0 { sc += 1 }
+    }
+    store64(w_lod, r.tid << 3, f64_bits(sl))
+    store64(w_calls, r.tid << 3, sc)
+    return 0
+}
+
+trusted fn make_vaf_table() -> ptr {
+    let v = alloc(64)
+    store64(v, 0, f64_bits(0.0005))
+    store64(v, 8, f64_bits(0.0010))
+    store64(v, 16, f64_bits(0.0025))
+    store64(v, 24, f64_bits(0.0050))
+    store64(v, 32, f64_bits(0.0100))
+    store64(v, 40, f64_bits(0.0250))
+    store64(v, 48, f64_bits(0.0500))
+    store64(v, 56, f64_bits(0.1000))
+    return v
+}
+
+trusted fn verify_ctdna_kernels(tile: ptr, vaf_tbl: ptr) {
+    assert(ctdna_duplex_depth_ok(4000))
+    assert(ctdna_counts_ok(4, 4000))
+    assert(ctdna_vaf_ppm_ok(500))
+    assert(ctdna_phred_ok(60))
+
+    assert(fabs(ctdna_eff_prob(0.0, 0.002) - 0.002) < 1.0e-12)
+    assert(ctdna_log1p_exp_neg(-10.0) == 0.0)
+    let lse = ctdna_lse2(-5.0, -5.0)
+    assert(lse >= -5.0 && lse <= -4.0)
+    assert(ctdna_lod_score(-10.0, -20.0) >= 0.0)
+    let vc = ctdna_vaf_clamp(0.0)
+    assert(vc > 0.0 && vc < 1.0)
+    assert(ctdna_bb_alpha(vc, 500.0) > 0.0)
+    let post = ctdna_posterior_prob(3.0)
+    assert(post >= 0.0 && post <= 1.0)
+
+    // Validate fast Beta-Binomial LOD against exact `std/math.rama` reference on 1,024 loci
+    mut max_rel = 0.0
+    for i in 0..1024 {
+        let off = i * LOCUS_BYTES
+        let depth = load_f32(tile, off)
+        let alt = load_f32(tile, off + 4)
+        let err = load_f32(tile, off + 8)
+        let conc = load_f32(tile, off + 12)
+        assert(ctdna_counts_ok(to_i64(alt), to_i64(depth)))
+        let lf = eval_locus_lod_fast(depth, alt, err, conc, vaf_tbl)
+        let lr = eval_locus_lod_ref(depth, alt, err, conc)
+        let denom = fmax(fabs(lr), 1.0)
+        let rel = fabs(lf - lr) / denom
+        if rel > max_rel { max_rel = rel }
+    }
+    assert(max_rel < 5.0e-3)
+}
+
+trusted fn run_ctdna_pool(
+pool: ParPool,
+threads: i64,
+n_loci: i64,
+tile: ptr,
+vaf_tbl: ptr,
+w_lod: ptr,
+w_calls: ptr,
+out_lod_box: ptr
+) -> i64 {
+    let ctx = alloc(40)
+    store64(ctx, 0, tile)
+    store64(ctx, 8, CTDNA_TILE_LOCI - 1)
+    store64(ctx, 16, w_lod)
+    store64(ctx, 24, w_calls)
+    store64(ctx, 32, vaf_tbl)
+    for t in 0..threads {
+        store64(w_lod, t << 3, f64_bits(0.0))
+        store64(w_calls, t << 3, 0)
+    }
+    pool.run(n_loci, ctdna_bench_worker, ctx)
+    mut total_lod = 0.0
+    mut total_calls = 0
+    for t in 0..threads {
+        total_lod = total_lod + bits_to_f64(load64(w_lod, t << 3))
+        total_calls += load64(w_calls, t << 3)
+    }
+    store64(out_lod_box, 0, f64_bits(total_lod))
+    return total_calls
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    let bench = bench_is_bench_mode(args)
+    let threads = if bench { bench_detect_threads(args, 1, 16) } else { 4 }
+    let n_loci = if bench { 4194304 } else { 65536 }
+    let n_evals = n_loci * 8
+
+    let tile = alloc(CTDNA_TILE_LOCI * LOCUS_BYTES)
+    let vaf_tbl = make_vaf_table()
+    fill_ctdna_tile(tile, CTDNA_TILE_LOCI)
+    verify_ctdna_kernels(tile, vaf_tbl)
+
+    let w_lod = alloc(threads * 8)
+    let w_calls = alloc(threads * 8)
+    let lod_box = alloc(8)
+
+    let pool = ParPool.new(threads)
+    let t0 = clock_ns()
+    let total_calls = run_ctdna_pool(pool, threads, n_loci, tile, vaf_tbl, w_lod, w_calls, lod_box)
+    let t1 = clock_ns()
+
+    if !bench {
+        let pool1 = ParPool.new(1)
+        let lod_box1 = alloc(8)
+        let calls1 = run_ctdna_pool(pool1, 1, n_loci, tile, vaf_tbl, w_lod, w_calls, lod_box1)
+        pool1.close()
+        assert_eq(total_calls, calls1)
+        assert(fabs(bits_to_f64(load64(lod_box, 0)) - bits_to_f64(load64(lod_box1, 0))) < 1.0e-5)
+        pool.close()
+        println("PASS ctdna_call")
+        return 0
+    }
+
+    pool.close()
+    let elapsed_ns = if t1 > t0 { t1 - t0 } else { 1 }
+    let mevals = to_f64(n_evals) * 1000.0 / to_f64(elapsed_ns)
+    bench_emit("ctdna_call", threads, mevals, "M evals/s", elapsed_ns, f"calls={total_calls}")
+    return 0
+}

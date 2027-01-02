@@ -1,0 +1,88 @@
+//! # ext/pug@0.1.0 — HTML as an outline, in the style of Pug
+//!
+//! Templates compile to the same code as `html!`:
+//!
+//! - Values are escaped. URLs in `href`, `src`, `action`, and `formaction` are checked, so `javascript:` links cannot get in.
+//! - Values are errors where escaping does not make them safe: inside of `script` and `style`, and in attributes such as `onclick`.
+//! - Tags cannot stay open, because the indentation is the structure. Void elements such as `br` cannot have content, and no attribute can be given twice. Mistakes are compile errors with the number of the line.
+//! - HTML tags inside of text are errors. Trusted HTML is printed with `!=`.
+//! - Components are plain functions that return `str`, and code is plain Rama. There is no second language for loops, includes, or macros.
+//!
+//! The block returns a `str`. `pug_into!(out) { .. }` appends to a `Vec<u8>` instead.
+//!
+//! ## Grammar summary
+//!
+//! | Construct | Syntax |
+//! | --- | --- |
+//! | Tag, class, id | `p`, `a.big.red#top`, and `.card` or `#menu` for a `div` |
+//! | Attributes | `a(href=url, title="Home" hidden)`; lists may span lines |
+//! | Attribute only under a condition | `class={?active => "on"}` |
+//! | Text | `p Hello #{name}`, or lines that start with `\| ` |
+//! | Tag inside of text | `p This is #[b important].` |
+//! | Escaped value, trusted HTML | `= title`, `h1= title`, `!= body`, `!{body}` |
+//! | Nested tags on one line | `li: a(href="/") Home` |
+//! | Loops and conditions | `each x in xs`, `while a`, `if a`, `else if b`, `else`, `unless a` |
+//! | Choice | `case s` with `when Some(x)` and `default` |
+//! | Code | `- let n = 3` |
+//! | Component with content | `+card("Title")` with lines below it, which become the last argument |
+//! | Doctype, comment in the output, silent comment | `doctype html`, `// text`, `//- text` |
+//! | Plain block | `script.`, `style.`, `p.`; `!{json}` prints a value there |
+//!
+//! ## Examples
+//!
+//! ### Example 1: A list with a condition
+//!
+//! ```rama
+//! use ext/pug@0.1.0
+//!
+//! fn menu(items: Vec<str>, current: str) -> str {
+//!     return pug! {
+//!         nav.menu
+//!           ul
+//!             each it in items
+//!               li(class={?it == current => "active"}): a(href="/#{it}")= it
+//!           if items.len() == 0
+//!             p Nothing here #[b yet].
+//!     }
+//! }
+//! ```
+//!
+//! ### Example 2: Components are functions
+//!
+//! `+card(..)` prints what the function returns. The lines below are passed to it as the last argument.
+//!
+//! ```rama
+//! use ext/pug@0.1.0
+//!
+//! fn card(title: str, content: str) -> str {
+//!     return pug! {
+//!         .card
+//!           h2= title
+//!           != content
+//!     }
+//! }
+//!
+//! fn page(user: str) -> str {
+//!     return pug! {
+//!         doctype html
+//!         html(lang="en")
+//!           body
+//!             +card("Welcome")
+//!               p Hello #{user}!
+//!     }
+//! }
+//! ```
+
+use ext/html/0.1.0/outline
+
+/// Returns `"0.1.0"`, which `use ext/pug@0.1.0` verifies.
+pub comptime fn ext_version() -> str { return "0.1.0" }
+
+/// Names the blocks `pug! { .. }` and `pug_into!(buffer) { .. }`.
+pub comptime fn ext_dsl_name() -> str { return "pug,pug_into" }
+
+/// Colors a template in editors and on the website.
+pub comptime fn ext_highlight(body: str) -> str { return outline_highlight(body, true) }
+
+/// Compiles a template to Rama code.
+pub comptime fn ext_dsl(name: str, body: str) -> str { return outline_dsl(name, body, true) }

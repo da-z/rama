@@ -1,0 +1,87 @@
+name: Build and Publish Static Rama Website
+
+on:
+  push:
+    branches: [main]
+    paths:
+      - "apps/site/**"
+      - "apps/web/**"
+      - "std/**"
+      - "ext/**"
+      - "spec/**"
+      - "art/**"
+      - "stage0/**"
+      - "stage1/**"
+      - ".github/workflows/site.yml"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: site-gh-pages
+  cancel-in-progress: false
+
+jobs:
+  build:
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          persist-credentials: false
+
+      - name: Build Stage 0 and Stage 1 compilers
+        run: |
+          make -B -C stage0
+          ./stage0/rama build -O2 stage1/compiler.rama -o stage1/rama
+
+      - name: Build and export static Rama website
+        run: |
+          REPO_NAME="${GITHUB_REPOSITORY#*/}"
+          ./stage1/rama build -O2 apps/site/site.rama -o /tmp/rama-site
+          /tmp/rama-site --export _site --base-path "/${REPO_NAME}"
+
+      - name: Upload static site artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: rama-static-site
+          path: _site
+          include-hidden-files: true
+          retention-days: 1
+
+  deploy:
+    needs: build
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: write
+    steps:
+      - name: Download static site artifact
+        uses: actions/download-artifact@v4
+        with:
+          name: rama-static-site
+          path: /tmp/rama-site-dist
+
+      - name: Publish static bundle to gh-pages branch
+        run: |
+          AUTH_HEADER="AUTHORIZATION: basic $(printf 'x-access-token:%s' "${GITHUB_TOKEN}" | base64 -w0)"
+          git init -b gh-pages /tmp/rama-site-push
+          cd /tmp/rama-site-push
+          git config user.name "github-actions[bot]"
+          git config user.email "41898282+github-actions[bot]@users.noreply.github.com"
+          if git -c http.https://github.com/.extraheader="${AUTH_HEADER}" fetch --depth=1 "https://github.com/${GITHUB_REPOSITORY}.git" gh-pages 2>/dev/null; then
+            git checkout -B gh-pages FETCH_HEAD
+            if [ -f CNAME ]; then cp CNAME /tmp/rama-site-dist/CNAME; fi
+          fi
+          git rm -rf --ignore-unmatch . >/dev/null 2>&1 || true
+          cp -a /tmp/rama-site-dist/. .
+          git add -A
+          if ! git diff --cached --quiet; then
+            git commit -m "Update static Rama website from ${GITHUB_SHA::7}"
+            git -c http.https://github.com/.extraheader="${AUTH_HEADER}" push "https://github.com/${GITHUB_REPOSITORY}.git" HEAD:gh-pages
+          fi
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

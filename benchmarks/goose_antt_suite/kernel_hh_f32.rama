@@ -1,0 +1,53 @@
+//! # Blackwell `f32` Rush-Larsen Hodgkin-Huxley GPU Kernel (`kernel_hh_f32.rama`)
+//!
+//! 16-step Rush-Larsen Hodgkin-Huxley (1952) biophysical exponential integrator
+//! compiled directly to NVIDIA Blackwell PTX 8.7 (`--target ptx-f32-sm120`).
+//! Processes 16,777,216 independent neurons × 16 steps = 268.4M neuron-steps per launch.
+
+@gpu
+fn kernel(a: f64, b: f64) -> f64 {
+    mut v = fma_f64(a, 20.0, -75.0)
+    let i_ext = fma_f64(b, 20.0, 5.0)
+    mut m = 0.0529
+    mut h = 0.5961
+    mut n = 0.3177
+    for _ in 0..16 {
+        let um = fma_f64(v, 0.1, 4.0)
+        let am_a = fmax(fabs(um), 0.01)
+        let am_e = exp_approx(-am_a)
+        let alpha_m = fma_f64(0.5, um, (0.5 * am_a * (1.0 + am_e)) / (1.0 - am_e))
+        let beta_m = 4.0 * exp_approx(fma_f64(v, -0.055555556, -3.6111111))
+        let tau_m_inv = alpha_m + beta_m
+        let m_inf = alpha_m / tau_m_inv
+        let dm = exp_approx(-0.025 * tau_m_inv)
+        m = fma_f64(m - m_inf, dm, m_inf)
+
+        let alpha_h = 0.07 * exp_approx(fma_f64(v, -0.05, -3.25))
+        let beta_h = 1.0 / (1.0 + exp_approx(fma_f64(v, -0.1, -3.5)))
+        let tau_h_inv = alpha_h + beta_h
+        let h_inf = alpha_h / tau_h_inv
+        let dh = exp_approx(-0.025 * tau_h_inv)
+        h = fma_f64(h - h_inf, dh, h_inf)
+
+        let un = fma_f64(v, 0.1, 5.5)
+        let an_a = fmax(fabs(un), 0.01)
+        let an_e = exp_approx(-an_a)
+        let alpha_n = 0.1 * fma_f64(0.5, un, (0.5 * an_a * (1.0 + an_e)) / (1.0 - an_e))
+        let beta_n = 0.125 * exp_approx(fma_f64(v, -0.0125, -0.8125))
+        let tau_n_inv = alpha_n + beta_n
+        let n_inf = alpha_n / tau_n_inv
+        let dn = exp_approx(-0.025 * tau_n_inv)
+        n = fma_f64(n - n_inf, dn, n_inf)
+
+        let m3 = (m * m) * m
+        let n2 = n * n
+        let g_na = (120.0 * m3) * h
+        let g_k = (36.0 * n2) * n2
+        let g_tot = g_na + g_k + 0.3
+        let i_num = fma_f64(g_na, 50.0, fma_f64(g_k, -77.0, fma_f64(0.3, -54.387, i_ext)))
+        let v_inf = fmin(fmax(i_num / g_tot, -77.0), 50.0)
+        let dv = exp_approx(-0.025 * g_tot)
+        v = fmin(fmax(fma_f64(v - v_inf, dv, v_inf), -77.0), 50.0)
+    }
+    return v
+}

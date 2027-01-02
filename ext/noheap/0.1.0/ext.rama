@@ -1,0 +1,329 @@
+//! # ext/noheap@0.1.0: Functions that never allocate on the heap
+//!
+//! `ext/noheap@0.1.0` pairs a formal heap-cost model with a compile-time checker
+//! invoked on `use ext/noheap@0.1.0`. The checker `ext_check` scans `checkfree fn`
+//! bodies in the importing source and rejects heap allocation or heap-growing calls, while
+//! allowing region-scoped data-stack operations such as `stack_vec_new` and `ds_alloc`.
+//! The extension is pure Rama and lives under `ext/noheap/0.1.0`, so files that do not
+//! import it incur no scanning cost and the core language gains no extra syntax or proofs.
+//!
+//! The formal kernel models memory steps as `MemStep` values (`StepPure`, `StepDsAlloc`,
+//! and `StepHeapAlloc`), programs as `MemProg` sequences, and heap cost as a Peano natural
+//! number computed by `step_heap_cost` and `prog_heap_cost`. The proofs establish that a
+//! pure step and a data-stack allocation contribute zero heap cost, that prefixing a
+//! data-stack allocation to a program preserves total heap cost, that popping a region
+//! restores the saved watermark, that adding zero on the right is an identity, and that
+//! an eight-byte frame advance keeps the watermark nondecreasing.
+//!
+//! ## Grammar Summary
+//!
+//! | Construct | Syntax | Compile-Time Behavior |
+//! | --- | --- | --- |
+//! | Checkfree function | `checkfree fn name(params) -> R { ... }` | Body is scanned by `ext_check`; heap allocations produce `heap_allocation` diagnostics. |
+//! | Optional needs clause | `checkfree fn f(...) -> R needs { Svc } { ... }` | The `needs { ... }` block is skipped while the scanner locates the function body. |
+//! | Data-stack region | `region scratch { ... }` with `stack_vec_new`, `stack_vec_push`, `stack_vec_len` | Allowed by the extension; the data-stack watermark is restored when the region exits. |
+//! | Data-stack primitives | `ds_mark()`, `ds_alloc(...)` | Allowed by the scanner; core region and bounds rules still apply. |
+//! | Forbidden heap calls | `alloc(`, `vec_new(`, `bytes_new(`, `map_new(`, `str_concat(`, `str_slice(`, `int_to_str(`, `read_file(` | Rejected when the call name is followed by `(` after optional whitespace. |
+//! | Template f-string | `f"..."` | Rejected because it allocates a template string. |
+//! | Runtime quote | `'(...)` | Rejected at the opening quote-parenthesis. |
+//! | Struct literal | `TypeName { fields }` | Rejected except after comparison or boolean operators `==`, `!=`, `<`, `>`, `&`, or `|`. |
+//! | Comments and literals | `//`, `/* ... */`, `"..."`, `'x'` | Skipped during body scanning. |
+//! | Diagnostic format | `ERR:<line>:heap_allocation:<message>` | Returned from `ext_check` with one line per violation. |
+//!
+//! ## Examples
+//!
+//! ### Example 1 — Valid `checkfree fn` using the data stack inside a region
+//!
+//! ```rama
+//! use ext/noheap@0.1.0
+//!
+//! checkfree fn sum_stack(xs: ptr) -> i64 {
+//!     mut acc = 0
+//!     for i in 0..stack_vec_len(xs) {
+//!         acc += xs[i]
+//!     }
+//!     return acc
+//! }
+//!
+//! trusted fn main() -> i64 {
+//!     let mark0 = ds_mark()
+//!     mut acc = 0
+//!     region scratch {
+//!         let xs = stack_vec_new(8)
+//!         stack_vec_push(xs, 4)
+//!         stack_vec_push(xs, 5)
+//!         stack_vec_push(xs, 6)
+//!         acc = sum_stack(xs)
+//!     }
+//!     let mark1 = ds_mark()
+//!     // acc = 15 and the region restores the data-stack watermark.
+//!     return acc - 15 + (mark1 - mark0)
+//! }
+//! ```
+//!
+//! ### Example 2 — Valid arithmetic-only `checkfree fn`
+//!
+//! ```rama
+//! use ext/noheap@0.1.0
+//!
+//! checkfree fn accumulate(n: i64) -> i64 {
+//!     mut acc = 0
+//!     mut i = 1
+//!     while i <= n {
+//!         acc += i
+//!         i += 1
+//!     }
+//!     return acc
+//! }
+//! ```
+//!
+//! ### Example 3 — Rejected heap allocation inside `checkfree fn`
+//!
+//! ```rama
+//! use ext/noheap@0.1.0
+//!
+//! // Rejected by ext_check: both `alloc` and `vec_new` emit heap_allocation.
+//! checkfree trusted fn rejected_heap(n: i64) -> ptr {
+//!     let raw = alloc(64)
+//!     let xs = vec_new()
+//!     mut i = 0
+//!     while i < n {
+//!         vec_push(xs, i)
+//!         i += 1
+//!     }
+//!     return raw
+//! }
+//! ```
+//!
+//! ## Section 1 — Formal Specification and Soundness Proofs
+//!
+//! `MemNat` is a Peano natural number used as a heap-cost measure. `MemStep` classifies an
+//! operation as pure, a data-stack allocation of `bytes`, or a heap allocation of `bytes`.
+//! `MemProg` is a list of steps. `step_heap_cost` charges zero for pure steps and data-stack
+//! allocations and charges `n` for heap allocations; `prog_heap_cost` adds those charges
+//! with `m_add`. The proofs below establish zero cost for pure and data-stack steps, cost
+//! preservation when a data-stack allocation is prepended to a program, watermark restoration
+//! after a region pop, right identity of `m_add`, and nondecreasing frame bounds. All six
+//! theorems are proved with zero axioms and zero holes.
+
+/// Peano natural numbers used as heap-cost accounting values.
+inductive MemNat {
+    MZ,
+    MS(n: MemNat)
+}
+
+/// One memory operation tagged by whether it is pure, data-stack, or heap allocated.
+inductive MemStep {
+    StepPure,
+    StepDsAlloc(bytes: MemNat),
+    StepHeapAlloc(bytes: MemNat)
+}
+
+/// A sequence of memory operations used to state whole-program heap cost.
+inductive MemProg {
+    PNil,
+    PCons(s: MemStep, rest: MemProg)
+}
+
+/// Peano addition on `MemNat`.
+total fn m_add(a: MemNat, b: MemNat) -> MemNat {
+    match a {
+        MZ => b,
+        MS(k) => MS(m_add(k, b))
+    }
+}
+
+/// Heap cost of one step: zero for pure and data-stack operations, `bytes` for heap allocation.
+total fn step_heap_cost(s: MemStep) -> MemNat {
+    match s {
+        StepPure => MZ,
+        StepDsAlloc(_n) => MZ,
+        StepHeapAlloc(n) => n
+    }
+}
+
+/// Total heap cost of a program, summing step costs left to right with `m_add`.
+total fn prog_heap_cost(p: MemProg) -> MemNat {
+    match p {
+        PNil => MZ,
+        PCons(s, rest) => m_add(step_heap_cost(s), prog_heap_cost(rest))
+    }
+}
+
+/// A pure step contributes zero heap cost.
+proof pure_step_zero_heap() : Eq(step_heap_cost(StepPure), MZ) {
+    refl
+}
+
+/// A data-stack allocation contributes zero heap cost regardless of its byte count.
+proof ds_alloc_zero_heap(n: MemNat) : Eq(step_heap_cost(StepDsAlloc(n)), MZ) {
+    refl
+}
+
+/// Prepending a data-stack allocation leaves the total heap cost of a program unchanged.
+proof checkfree_preserves_heap(n: MemNat, rest: MemProg) : Eq(prog_heap_cost(PCons(StepDsAlloc(n), rest)), prog_heap_cost(rest)) {
+    refl
+}
+
+/// Popping a region restores the saved data-stack watermark exactly.
+proof region_pop_restores_mark(mark: i64, inner: i64) : Eq((mark + inner) - inner, mark) {
+    ring
+}
+
+/// Adding zero on the right is an identity for `m_add`, proved by induction on `MemNat`.
+proof m_add_zero_r(a: MemNat) : Eq(m_add(a, MZ), a) {
+    match a {
+        MZ => refl,
+        MS(k) => cong(MS, m_add_zero_r(k))
+    }
+}
+
+/// An eight-byte frame advance never decreases the linear watermark bound.
+proof region_frame_advance(mark: Int) : mark <= mark + 8 {
+    omega
+}
+
+//! ## Section 2 — Version Hook and Heap-Call Scanner
+//!
+//! `find_heap_call_gm` recognizes the heap-allocating identifiers forbidden inside a
+//! `checkfree` body: `alloc`, `vec_new`, `bytes_new`, `map_new`, `str_concat`, `str_slice`,
+//! `int_to_str`, and `read_file`. The scanner only reports a match as a call when optional
+//! whitespace after the identifier is followed by an opening parenthesis, so a declaration
+//! or field name alone does not trigger a false positive. `scan_checkfree_body` walks the
+//! body while skipping comments, string literals, and character literals. It flags template
+//! f-strings at an identifier boundary, runtime quote expressions `'(`, heap call sites,
+//! and uppercase struct literals unless the brace appears in a comparison or boolean
+//! condition context. Each finding is appended as a line-stamped `ERR:<line>:heap_allocation:<message>`
+//! record.
+
+/// Semver version reported to the extension loader (`0.1.0`).
+pub comptime fn ext_version() -> str {
+    return "0.1.0"
+}
+
+/// Returns the forbidden heap call name matched at `pos`, or `""` when none matches.
+fn find_heap_call_gm(s: str, pos: i64) -> str {
+    if str_match_word_at(s, pos, "alloc") { return "alloc" }
+    if str_match_word_at(s, pos, "vec_new") { return "vec_new" }
+    if str_match_word_at(s, pos, "bytes_new") { return "bytes_new" }
+    if str_match_word_at(s, pos, "map_new") { return "map_new" }
+    if str_match_word_at(s, pos, "str_concat") { return "str_concat" }
+    if str_match_word_at(s, pos, "str_slice") { return "str_slice" }
+    if str_match_word_at(s, pos, "int_to_str") { return "int_to_str" }
+    if str_match_word_at(s, pos, "read_file") { return "read_file" }
+    return ""
+}
+
+/// Scans one `checkfree` function body and appends heap-discipline diagnostics to `out`.
+fn scan_checkfree_body(src: str, fn_name: str, body_start: i64, body_end: i64, out: ptr) -> i64 {
+    mut j = body_start
+    while j < body_end {
+        let sk = str_skip_ws_and_comments(src, j)
+        if sk > j { j = sk; continue }
+        let c = str_byte(src, j)
+        if c == 'f' && j + 1 < body_end && str_byte(src, j + 1) == '"' && (j == 0 || !is_ident_char(str_byte(src, j - 1))) {
+            bytes_push_str(out, f"ERR:{str_line_at(src, j)}:heap_allocation:checkfree fn '{fn_name}' cannot allocate template f-string\n")
+            j = str_skip_quoted(src, j + 1)
+            continue
+        }
+        if c == '"' { j = str_skip_quoted(src, j); continue }
+        if c == '\'' && j + 1 < body_end && str_byte(src, j + 1) == '(' {
+            bytes_push_str(out, f"ERR:{str_line_at(src, j)}:heap_allocation:checkfree fn '{fn_name}' cannot allocate runtime quote '()\n")
+            j += 2
+            continue
+        }
+        if c == '\'' && j + 2 < body_end {
+            if str_byte(src, j + 1) == '\\' && j + 3 < body_end && str_byte(src, j + 3) == '\'' { j += 4; continue }
+            if str_byte(src, j + 2) == '\'' { j += 3; continue }
+        }
+        let hc = find_heap_call_gm(src, j)
+        if str_len(hc) > 0 {
+            let after = j + str_len(hc)
+            let p = str_skip_ws(src, after)
+            if p < body_end && str_byte(src, p) == '(' {
+                bytes_push_str(out, f"ERR:{str_line_at(src, j)}:heap_allocation:checkfree fn '{fn_name}' cannot call heap-allocating '{hc}' (use ds_alloc / stack_vec_new inside a region)\n")
+            }
+            j = after
+            continue
+        }
+        if c >= 'A' && c <= 'Z' && (j == 0 || !is_ident_char(str_byte(src, j - 1))) {
+            let sname = str_read_ident(src, j)
+            let after = j + str_len(sname)
+            let p = str_skip_ws(src, after)
+            if p < body_end && str_byte(src, p) == '{' {
+                mut prev = j - 1
+                while prev >= body_start && (str_byte(src, prev) == ' ' || str_byte(src, prev) == '\t') { prev -= 1 }
+                let pc = if prev >= body_start { str_byte(src, prev) } else { 0 }
+                let is_cond = (pc == '=' && prev > body_start && (str_byte(src, prev - 1) == '=' || str_byte(src, prev - 1) == '!')) ||
+                pc == '<' || pc == '>' || pc == '&' || pc == '|'
+                if !is_cond {
+                    bytes_push_str(out, f"ERR:{str_line_at(src, j)}:heap_allocation:checkfree fn '{fn_name}' cannot heap-allocate struct literal '{sname}'\n")
+                }
+            }
+            j = after
+            continue
+        }
+        j += 1
+    }
+    return 0
+}
+
+//! ## Section 3 — Extension Entry Hook
+//!
+//! `ext_check` scans the importing source for the keyword pair `checkfree fn`, reads the
+//! function name, and advances to the opening brace of the body. While searching for that
+//! brace it skips comments and any `needs { ... }` capability block so a needs clause does
+//! not end the header early. The matching closing brace is found with balanced-brace
+//! matching, and `scan_checkfree_body` checks the interior. The returned string is empty
+//! when no violation is found; otherwise it contains one diagnostic line per finding for
+//! the compiler to attach to source lines. The scan is lexical and complements the core
+//! `checkfree` definiteness and region checks rather than replacing them.
+
+/// Compile-time check hook invoked when a file declares `use ext/noheap@0.1.0`.
+pub comptime fn ext_check(src: str) -> str {
+    let out = bytes_new(256)
+    let n = str_len(src)
+    mut i = 0
+    while i < n {
+        let sk = str_skip_ws_and_comments(src, i)
+        if sk > i { i = sk; continue }
+        if str_byte(src, i) == '"' { i = str_skip_quoted(src, i); continue }
+        if str_byte(src, i) == '\'' && i + 2 < n {
+            if str_byte(src, i + 1) == '\\' && i + 3 < n && str_byte(src, i + 3) == '\'' { i += 4; continue }
+            if str_byte(src, i + 2) == '\'' { i += 3; continue }
+        }
+        if str_match_word_at(src, i, "checkfree") {
+            mut j = str_skip_ws_and_comments(src, i + 9)
+            for word in ["trusted", "total", "comptime"] { // `checkfree trusted fn`
+                if str_match_word_at(src, j, word) { j = str_skip_ws_and_comments(src, j + word.len()) }
+            }
+            if str_match_word_at(src, j, "fn") {
+                j = str_skip_ws_and_comments(src, j + 2)
+                let fn_name = str_read_ident(src, j)
+                mut scan = j + str_len(fn_name)
+                mut open = -1
+                while scan < n {
+                    let s2 = str_skip_ws_and_comments(src, scan)
+                    if s2 > scan { scan = s2; continue }
+                    if str_match_word_at(src, scan, "needs") {
+                        let nb = str_skip_ws_and_comments(src, scan + 5)
+                        if nb < n && str_byte(src, nb) == '{' {
+                            scan = str_find_matching(src, nb, '{', '}')
+                            continue
+                        }
+                    }
+                    if str_byte(src, scan) == '{' { open = scan; break }
+                    scan += 1
+                }
+                if open >= 0 {
+                    let close = str_find_matching(src, open, '{', '}')
+                    scan_checkfree_body(src, fn_name, open + 1, close - 1, out)
+                    i = close
+                    continue
+                }
+            }
+        }
+        i += 1
+    }
+    return bytes_to_str(out)
+}

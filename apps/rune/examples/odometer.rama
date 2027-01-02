@@ -1,0 +1,198 @@
+//! # Rama-Rune `odometer` Example (`apps/rune/examples/odometer.rama`)
+//!
+//! Direct pure-Rama port of `anomalyco/rune/examples/odometer` (`420x360`):
+//! rolling numeric readout, right-aligned seconds column, and three session header rows
+//! whose usage groups slide smoothly on springs when token/cost width grows.
+
+use apps/rune/rune
+
+const ACT_UP = 1
+const ACT_DOWN = 2
+const ACT_STEP = 3
+const ACT_BIG = 4
+
+struct OdoState {
+    n: i64,
+    cents: i64,
+    tokens: i64
+}
+
+fn odo_default() -> OdoState {
+    return OdoState { n: 9, cents: 42, tokens: 12345 }
+}
+
+fn odo_apply(s: OdoState, act: i64) -> bool {
+    if act == ACT_UP { s.n += 1; return true }
+    if act == ACT_DOWN { s.n -= 1; return true }
+    if act == ACT_STEP { s.cents += 7; s.tokens += 1400; return true }
+    if act == ACT_BIG { s.cents += 996; s.tokens += 98000; return true }
+    return false
+}
+
+fn fmt_tokens(tok: i64) -> str {
+    if tok >= 1000 {
+        let tenths = (tok + 50) / 100
+        return f"{tenths / 10}.{tenths % 10}K"
+    }
+    return int_to_str(tok)
+}
+
+fn fmt_cost(cents: i64) -> str {
+    let c = if cents < 0 { 0 } else { cents }
+    let d = c / 100
+    let rem = c % 100
+    let pad = if rem < 10 { "0" } else { "" }
+    return f"${d}.{pad}{rem}"
+}
+
+fn odo_header(k: Kit, s: OdoState, name: str, mot: Motion) -> El {
+    let ring_el = el_stroke(el_radius(el_size(el(), 14, 14), 7), k.border_strong)
+    let ctx_el = el_color(el_font(text(fmt_tokens(s.tokens)), 12, false), k.text_muted)
+    let cost_el = el_color(el_font(text(fmt_cost(s.cents)), 12, false), k.text_muted)
+    let usage = el_child(
+    el_child(
+    el_child(el_motion(el_align_center(el_gap(el_key(row(), f"{name}-usage"), 6)), mot), ring_el),
+    ctx_el
+    ),
+    cost_el
+    )
+    let crumb = el_color(el_font(text("Refactor session list..."), 12, true), k.text_base)
+    return el_child(
+    el_child(
+    el_stroke(
+    el_fill(el_radius(el_align_center(el_justify_between(el_pad_xy(el_size(el_key(row(), name), 372, 32), 10, 0))), 6), k.layer_01),
+    k.border_base
+    ),
+    crumb
+    ),
+    usage
+    )
+}
+
+fn odo_view(s: OdoState) -> El {
+    let k = kit_neutral(true)
+    let btns = el_child(
+    el_child(
+    el_child(
+    el_child(el_gap(row(), 8), kit_button(k, "up", "Up", false, ACT_UP)),
+    kit_button(k, "down", "Down", false, ACT_DOWN)
+    ),
+    kit_button(k, "step", "Step", false, ACT_STEP)
+    ),
+    kit_button(k, "big", "Big step", true, ACT_BIG)
+    )
+    let big_n = el_color(el_font(el_key(text(int_to_str(s.n)), "count"), 28, true), k.text_base)
+    let secs = el_color(el_font(el_key(text(f"{s.n}s"), "secs"), 14, false), k.text_muted)
+    let secs_row = el_child(el_motion(el_justify_between(el_w(row(), 160)), motion_snappy()), el_child(el_w(row(), 80), text("Elapsed")))
+    let secs_full = el_child(secs_row, secs)
+    return el_child(
+    el_child(
+    el_child(
+    el_child(
+    el_child(
+    el_child(el_fill(el_gap(el_pad(el_h_full(el_w_full(col())), 24), 16), k.page), btns),
+    big_n
+    ),
+    secs_full
+    ),
+    odo_header(k, s, "head", motion_snappy())
+    ),
+    odo_header(k, s, "head-lead", motion_gentle())
+    ),
+    odo_header(k, s, "head-plain", motion_bouncy())
+    )
+}
+
+fn run_test() -> i64 {
+    let s = odo_default()
+    let rt = rt_new(420, 360, 2)
+    rt_commit(rt, odo_view(s))
+    let ux0 = rt_presented_x10(rt, "head-usage")
+
+    let ux = rt_find_x(rt, "up"); let uy = rt_find_y(rt, "up")
+    if ux < 0 || !odo_apply(s, rt_hit_action(rt, ux, uy)) { eprintln("FAIL: up hit"); return 1 }
+    rt_commit(rt, odo_view(s))
+    let bx = rt_find_x(rt, "big"); let by = rt_find_y(rt, "big")
+    if bx < 0 || !odo_apply(s, rt_hit_action(rt, bx, by)) { eprintln("FAIL: big hit"); return 1 }
+    rt_commit(rt, odo_view(s))
+    mut f = 0
+    while f < 5 { rt_frame(rt, 16); f += 1 }
+    let ux_mid = rt_presented_x10(rt, "head-usage")
+    rt_settle(rt, 120)
+    let ux1 = rt_presented_x10(rt, "head-usage")
+    if s.n != 10 || s.cents != 1038 || !(ux1 < ux_mid && ux_mid < ux0) || !rt_is_idle(rt) {
+        eprintln(f"FAIL: odometer n={s.n} cents={s.cents} ux0={ux0} mid={ux_mid} ux1={ux1}")
+        return 1
+    }
+    println(f"[odometer] PASS n={s.n}, cost={fmt_cost(s.cents)}, tokens={fmt_tokens(s.tokens)}, usage slide {ux0}->{ux_mid}->{ux1}, idle=true")
+    return 0
+}
+
+fn run_gpu_ipc() -> i64 {
+    let s = odo_default()
+    let rt = rt_new(420, 360, 2)
+    let k = kit_neutral(true)
+    rt_commit(rt, odo_view(s))
+    loop {
+        let line = str_trim(rune_read_stdin_line())
+        if str_len(line) == 0 || line == "QUIT" { break }
+        if str_starts_with(line, "CLICK ") {
+            let p = str_split_byte(line, ' ')
+            if vec_len(p) >= 3 && odo_apply(s, rt_hit_action(rt, str_to_int(vec_get(p, 1)), str_to_int(vec_get(p, 2)))) {
+                rt_commit(rt, odo_view(s))
+            }
+        } else if str_starts_with(line, "FRAME ") {
+            rt_frame(rt, str_to_int(str_slice(line, 6, str_len(line) - 6)))
+        } else if str_starts_with(line, "SCENE ") {
+            let sc = str_trim(str_slice(line, 6, str_len(line) - 6))
+            match sc {
+                "stepped" => { s.n = 10; s.cents = 1038; s.tokens = 110345 }
+                "default" => { s.n = 9; s.cents = 42; s.tokens = 12345 }
+                _ => { eprintln(f"[odometer] unknown scene '{sc}'"); return 2 }
+            }
+            rt_commit(rt, odo_view(s))
+        }
+        if rune_write_bytes_stdout(rt_emit_paint_frame(rt, k.page)) < 0 { break }
+    }
+    return 0
+}
+
+fn main(args: Vec<str>) -> i64 {
+    mut snap = ""; mut tree = ""; mut scene = "default"
+    mut do_test = false; mut do_gpu = false
+    mut i = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--test" => do_test = true
+            "--gpu-ipc" => do_gpu = true
+            "--snap" => {
+                if i + 1 >= args.len() { eprintln("[odometer] missing path after --snap"); return 2 }
+                i += 1; snap = args[i]
+            }
+            "--tree" => {
+                if i + 1 >= args.len() { eprintln("[odometer] missing path after --tree"); return 2 }
+                i += 1; tree = args[i]
+            }
+            "--scene" => {
+                if i + 1 >= args.len() { eprintln("[odometer] missing value after --scene"); return 2 }
+                i += 1; scene = args[i]
+            }
+            _ => { eprintln(f"[odometer] unknown arg: {a}"); return 2 }
+        }
+        i += 1
+    }
+    if do_gpu { return run_gpu_ipc() }
+    if do_test || (str_len(snap) == 0 && str_len(tree) == 0) { return run_test() }
+    if scene != "default" && scene != "stepped" {
+        eprintln(f"[odometer] unknown scene '{scene}' (expected 'default' or 'stepped')")
+        return 2
+    }
+    let s = odo_default()
+    if scene == "stepped" { s.n = 10; s.cents = 1038; s.tokens = 110345 }
+    let rt = rt_new(420, 360, 2)
+    rt_commit(rt, odo_view(s))
+    if str_len(snap) > 0 && !rune_write_checked("odometer", snap, str_to_bytes(rt_render_svg(rt))) { return 1 }
+    if str_len(tree) > 0 && !rune_write_checked("odometer", tree, str_to_bytes(rt_dump_tree_json(rt))) { return 1 }
+    return 0
+}

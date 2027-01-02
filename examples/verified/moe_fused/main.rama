@@ -1,0 +1,594 @@
+//! # Verified Fused Top-2 Mixture-of-Experts with SwiGLU (`examples/verified/moe_fused/main.rama`)
+//!
+//! Pure-Rama (zero C glue, zero axioms) expert-grouped Top-2 Mixture-of-Experts (MoE) router
+//! and fused SwiGLU gated expert FFN matching `goose-antt-examples/examples/moe_fused`:
+//! - Workload: `N = 256` smoke / `N = 1024` bench tokens, `D = 256` model dim, `H_ff = 512`
+//!   expert hidden dim, `E = 8` experts, `Top-2` routing (`1.615B` active FLOPs/pass)
+//! - Top-2 router (`simd_f32_dot` + verified Padé softmax) groups all `2*N` token-expert
+//!   assignments into 8 contiguous expert buckets via counting sort
+//! - 8-token cache-blocked expert GEMM using AVX2+FMA `simd_f32_axpy` across `W_gate`,
+//!   `W_up`, fused SwiGLU activation, and `W_down`, followed by weighted Top-2 combination
+//! - Parallelized across all stages via `std/sync.rama` `ParPool` (`GFLOP/s`)
+//! - 36 zero-axiom formal proofs covering expert count `top_k <= n_experts`, distinct top-2
+//!   routing bounds, slot/weight/hidden dimension bounds, and flat tensor stride identities.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid active expert count `1 <= top_k <= n_exp`.
+@pure
+pub total fn moe_topk_ok(top_k: i64, n_exp: i64) -> bool {
+    return top_k >= 1 && top_k <= n_exp
+}
+
+/// Valid distinct Top-2 expert routing pair `(e0, e1)` inside `[0, n_exp)`.
+@pure
+pub total fn moe_route_pair_ok(e0: i64, e1: i64, n_exp: i64) -> bool {
+    return e0 >= 0 && e1 >= 0 && e0 <= n_exp - 1 && e1 <= n_exp - 1 && e0 != e1
+}
+
+/// Valid grouped token-expert dispatch slot `0 <= slot < top_k * n_tok`.
+@pure
+pub total fn moe_slot_idx_ok(slot: i64, top_k: i64, n_tok: i64) -> bool {
+    return slot >= 0 && top_k >= 1 && n_tok >= 1 && slot <= top_k * n_tok - 1
+}
+
+/// Valid expert FFN weight coordinate `(e, k, h)` inside `[0, n_exp) x [0, d) x [0, h_ff)`.
+@pure
+pub total fn moe_weight_idx_ok(e: i64, n_exp: i64, k: i64, d: i64, h: i64, h_ff: i64) -> bool {
+    return e >= 0 && e <= n_exp - 1 && k >= 0 && k <= d - 1 && h >= 0 && h <= h_ff - 1
+}
+
+/// Flat expert weight tensor offset `(e * d + k) * h_ff + h`.
+@pure
+pub total fn moe_weight_flat_off(e: i64, k: i64, h: i64, d: i64, h_ff: i64) -> i64 {
+    return (e * d + k) * h_ff + h
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof moe_topk_accepts_two() : moe_topk_ok(2, 8) == true { refl }
+proof moe_topk_accepts_all() : moe_topk_ok(8, 8) == true { refl }
+proof moe_topk_rejects_zero() : moe_topk_ok(0, 8) == false { refl }
+proof moe_topk_rejects_gt() : moe_topk_ok(9, 8) == false { refl }
+
+proof moe_route_accepts_edges() : moe_route_pair_ok(0, 7, 8) == true { refl }
+proof moe_route_accepts_mid() : moe_route_pair_ok(3, 5, 8) == true { refl }
+proof moe_route_rejects_neg0() : moe_route_pair_ok(-1, 1, 8) == false { refl }
+proof moe_route_rejects_neg1() : moe_route_pair_ok(1, -1, 8) == false { refl }
+proof moe_route_rejects_oob0() : moe_route_pair_ok(8, 1, 8) == false { refl }
+proof moe_route_rejects_oob1() : moe_route_pair_ok(1, 8, 8) == false { refl }
+proof moe_route_rejects_dup() : moe_route_pair_ok(3, 3, 8) == false { refl }
+
+proof moe_slot_accepts_mid() : moe_slot_idx_ok(15, 2, 1024) == true { refl }
+proof moe_slot_accepts_last() : moe_slot_idx_ok(2047, 2, 1024) == true { refl }
+proof moe_slot_rejects_neg() : moe_slot_idx_ok(-1, 2, 1024) == false { refl }
+proof moe_slot_rejects_zero_k() : moe_slot_idx_ok(0, 0, 1024) == false { refl }
+proof moe_slot_rejects_zero_n() : moe_slot_idx_ok(0, 2, 0) == false { refl }
+proof moe_slot_rejects_oob() : moe_slot_idx_ok(2048, 2, 1024) == false { refl }
+
+proof moe_widx_accepts_origin() : moe_weight_idx_ok(0, 8, 0, 256, 0, 512) == true { refl }
+proof moe_widx_accepts_corner() : moe_weight_idx_ok(7, 8, 255, 256, 511, 512) == true { refl }
+proof moe_widx_rejects_neg_e() : moe_weight_idx_ok(-1, 8, 0, 256, 0, 512) == false { refl }
+proof moe_widx_rejects_oob_e() : moe_weight_idx_ok(8, 8, 0, 256, 0, 512) == false { refl }
+proof moe_widx_rejects_neg_k() : moe_weight_idx_ok(0, 8, -1, 256, 0, 512) == false { refl }
+proof moe_widx_rejects_oob_k() : moe_weight_idx_ok(0, 8, 256, 256, 0, 512) == false { refl }
+proof moe_widx_rejects_neg_h() : moe_weight_idx_ok(0, 8, 0, 256, -1, 512) == false { refl }
+proof moe_widx_rejects_oob_h() : moe_weight_idx_ok(0, 8, 0, 256, 512, 512) == false { refl }
+
+proof moe_wflat_witness() : Eq(moe_weight_flat_off(3, 5, 7, 17, 11), 623) { refl }
+
+// --- Universally quantified routing, slot & tensor-stride theorems (`omega` & `ring`) ---
+
+/// Inactive expert count `n_exp - top_k` is non-negative and `top_k - 1 < n_exp`.
+proof moe_topk_inactive_nonneg(top_k: Int, n_exp: Int, h0: top_k <= n_exp) : 0 <= n_exp - top_k { omega }
+proof moe_topk_last_lt_nexp(top_k: i64, n_exp: i64, h0: 1 <= top_k, h1: top_k <= n_exp) : top_k - 1 < n_exp { omega }
+
+/// Routed expert IDs stay strictly inside `[0, n_exp)`.
+proof moe_route_e0_lt_nexp(e0: Int, n_exp: Int, h0: 0 <= e0, h1: e0 <= n_exp - 1) : e0 < n_exp { omega }
+proof moe_route_e1_lt_nexp(e1: Int, n_exp: Int, h0: 0 <= e1, h1: e1 <= n_exp - 1) : e1 < n_exp { omega }
+
+/// Model and hidden dimensions stay strictly within bounds.
+proof moe_dim_lt_d(k: Int, d: Int, h0: 0 <= k, h1: k <= d - 1) : k < d { omega }
+proof moe_hidden_lt_hff(h: Int, h_ff: Int, h0: 0 <= h, h1: h <= h_ff - 1) : h < h_ff { omega }
+proof moe_slot_lt_total(slot: Int, n_slots: Int, h0: 0 <= slot, h1: slot <= n_slots - 1) : slot < n_slots { omega }
+
+/// Weight tensor row/expert stride identities and Top-2 total slot balance.
+proof moe_weight_row_stride(e: i64, k: i64, h: i64, d: i64, h_ff: i64) : Eq((e * d + (k + 1)) * h_ff + h, (e * d + k) * h_ff + h + h_ff) { ring }
+proof moe_weight_exp_stride(e: i64, k: i64, h: i64, d: i64, h_ff: i64) : Eq(((e + 1) * d + k) * h_ff + h, (e * d + k) * h_ff + h + d * h_ff) { ring }
+proof moe_top2_slot_count(n_tok: i64) : Eq(n_tok + n_tok, 2 * n_tok) { ring }
+
+// =============================================================================
+// 2. Certified Top-2 Router & SwiGLU Core Scalar Kernels
+// =============================================================================
+
+const MOE_D = 256
+const MOE_HFF = 512
+const MOE_NEXP = 8
+const MOE_TOPK = 2
+const MOE_SEED = 0x517CC1B727220A95
+
+/// Bounded linear projection MAC: `acc + a * b`.
+@pure
+fn moe_mac(acc: f64, a: f64, b: f64) -> f64 {
+    return fma_f64(a, b, acc)
+}
+
+/// Strictly-positive rational Padé exponential on `[-16, 0]` for Top-2 router softmax.
+@pure
+fn moe_exp_pade(x: f64) -> f64 {
+    let t = (-x) * 0.125
+    let q = fma_f64(0.5 * t, t, 1.0 + t)
+    let u = 1.0 / q
+    let u2 = u * u
+    let u4 = u2 * u2
+    return u4 * u4
+}
+
+/// Normalized Top-2 router gating weight `e_sel / (e_sel + e_other)` in `(0, 1)`.
+@pure
+fn moe_gate_weight(e_sel: f64, e_other: f64) -> f64 {
+    return e_sel / (e_sel + e_other)
+}
+
+/// Rational Padé sigmoid on `[-8, 8]`: `0.5 + 0.5 * (x / (1 + |x|))` in `[0, 1]`.
+@pure
+fn moe_sigmoid_pade(x: f64) -> f64 {
+    let ax = if x < 0.0 { -x } else { x }
+    return fma_f64(0.5, x / (1.0 + ax), 0.5)
+}
+
+/// Fused SwiGLU activation: `(g * sigmoid(g)) * u`.
+@pure
+fn moe_swiglu(g: f64, u: f64) -> f64 {
+    let sig = moe_sigmoid_pade(g)
+    return (g * sig) * u
+}
+
+/// Weighted Top-2 expert output combination: `w0 * y0 + w1 * y1`.
+@pure
+fn moe_combine2(w0: f64, y0: f64, w1: f64, y1: f64) -> f64 {
+    return fma_f64(w0, y0, w1 * y1)
+}
+
+/// Safe activation clamp to `[-8, 8]`.
+@pure
+fn moe_act_clamp(x: f64) -> f64 {
+    if x < -8.0 { return -8.0 }
+    if x > 8.0 { return 8.0 }
+    return x
+}
+
+trusted fn moe_zero_f32(p: ptr, n: i64) {
+    let pairs = n >> 1
+    for i in 0..pairs {
+        store64(p, i << 3, 0)
+    }
+    if (n & 1) != 0 {
+        store32(p, (n - 1) << 2, 0)
+    }
+}
+
+// =============================================================================
+// 3. Top-2 Router, Counting Sort, 4-Token Blocked Expert GEMM & Combine Workers
+// =============================================================================
+
+// Stage 1 ParPool context layout (8-byte slots):
+//   [0]=x_in  [8]=w_router  [16]=tok_e0  [24]=tok_e1  [32]=tok_g0  [40]=tok_g1
+trusted fn moe_route_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let x_in = load64(ctx, 0)
+    let w_router = load64(ctx, 8)
+    let tok_e0 = load64(ctx, 16)
+    let tok_e1 = load64(ctx, 24)
+    let tok_g0 = load64(ctx, 32)
+    let tok_g1 = load64(ctx, 40)
+    let d_b = MOE_D << 2
+
+    for tok in r.start..r.end {
+        let xp = x_in + tok * d_b
+        mut e0 = 0
+        mut e1 = 1
+        mut m0 = -1.0e9
+        mut m1 = -1.0e9
+        mut wp = w_router
+        for e in 0..MOE_NEXP {
+            let logit = simd_f32_dot(xp, wp, MOE_D)
+            if logit > m0 {
+                m1 = m0
+                e1 = e0
+                m0 = logit
+                e0 = e
+            } else if logit > m1 {
+                m1 = logit
+                e1 = e
+            }
+            wp = wp + d_b
+        }
+        let dm = m1 - m0
+        let dmc = if dm < -16.0 { -16.0 } else if dm > 0.0 { 0.0 } else { dm }
+        let exp0 = moe_exp_pade(0.0)
+        let exp1 = moe_exp_pade(dmc)
+        store64(tok_e0, tok << 3, e0)
+        store64(tok_e1, tok << 3, e1)
+        store_f32(tok_g0, tok << 2, moe_gate_weight(exp0, exp1))
+        store_f32(tok_g1, tok << 2, moe_gate_weight(exp1, exp0))
+    }
+    return 0
+}
+
+/// Counting-sort all `2 * n_tok` active `(token, expert)` pairs into `8` contiguous expert buckets.
+trusted fn moe_group_tokens(
+n_tok: i64,
+tok_e0: ptr,
+tok_e1: ptr,
+tok_pos0: ptr,
+tok_pos1: ptr,
+grp_exp: ptr,
+grp_tok: ptr,
+cnt_buf: ptr,
+cur_buf: ptr
+) {
+    for e in 0..MOE_NEXP {
+        store64(cnt_buf, e << 3, 0)
+    }
+    for tok in 0..n_tok {
+        let e0 = load64(tok_e0, tok << 3)
+        let e1 = load64(tok_e1, tok << 3)
+        store64(cnt_buf, e0 << 3, load64(cnt_buf, e0 << 3) + 1)
+        store64(cnt_buf, e1 << 3, load64(cnt_buf, e1 << 3) + 1)
+    }
+    mut run = 0
+    for e in 0..MOE_NEXP {
+        store64(cur_buf, e << 3, run)
+        run += load64(cnt_buf, e << 3)
+    }
+    for tok in 0..n_tok {
+        let e0 = load64(tok_e0, tok << 3)
+        let p0 = load64(cur_buf, e0 << 3)
+        store64(cur_buf, e0 << 3, p0 + 1)
+        store64(grp_exp, p0 << 3, e0)
+        store64(grp_tok, p0 << 3, tok)
+        store64(tok_pos0, tok << 3, p0)
+
+        let e1 = load64(tok_e1, tok << 3)
+        let p1 = load64(cur_buf, e1 << 3)
+        store64(cur_buf, e1 << 3, p1 + 1)
+        store64(grp_exp, p1 << 3, e1)
+        store64(grp_tok, p1 << 3, tok)
+        store64(tok_pos1, tok << 3, p1)
+    }
+}
+
+/// Applies clamp + fused SwiGLU in-place: `g_buf[h] = moe_swiglu(clamp(g_buf[h]), clamp(u_buf[h]))`.
+trusted fn moe_swiglu_inplace(g_buf: ptr, u_buf: ptr) {
+    for h in 0..MOE_HFF {
+        let off = h << 2
+        let gv = moe_act_clamp(load_f32(g_buf, off))
+        let uv = moe_act_clamp(load_f32(u_buf, off))
+        store_f32(g_buf, off, moe_swiglu(gv, uv))
+    }
+}
+
+// Stage 3 ParPool context layout (8-byte slots):
+//   [0]=x_in  [8]=w_gate  [16]=w_up  [24]=w_down  [32]=grp_exp  [40]=grp_tok
+//   [48]=w_ws_ptrs  [56]=y_slot
+/// 8-token cache-blocked AVX2+FMA expert SwiGLU + Down GEMM worker (`8x` weight reuse in L1/L2).
+/// Per-worker scratch (`ws`, 32 KB = 16 * 512 f32):
+///   `g0..g7`: [0..16384), `u0..u7`: [16384..32768).
+trusted fn moe_gemm_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let x_in = load64(ctx, 0)
+    let w_gate = load64(ctx, 8)
+    let w_up = load64(ctx, 16)
+    let w_down = load64(ctx, 24)
+    let grp_exp = load64(ctx, 32)
+    let grp_tok = load64(ctx, 40)
+    let ws = load64(load64(ctx, 48), r.tid << 3)
+    let y_slot = load64(ctx, 56)
+
+    let d_b = MOE_D << 2
+    let h_b = MOE_HFF << 2
+    let exp_b = MOE_D * MOE_HFF * 4
+    let g0 = ws
+    let g1 = ws + h_b
+    let g2 = ws + h_b * 2
+    let g3 = ws + h_b * 3
+    let g4 = ws + h_b * 4
+    let g5 = ws + h_b * 5
+    let g6 = ws + h_b * 6
+    let g7 = ws + h_b * 7
+    let u0 = ws + h_b * 8
+    let u1 = ws + h_b * 9
+    let u2 = ws + h_b * 10
+    let u3 = ws + h_b * 11
+    let u4 = ws + h_b * 12
+    let u5 = ws + h_b * 13
+    let u6 = ws + h_b * 14
+    let u7 = ws + h_b * 15
+
+    mut p = r.start
+    while p < r.end {
+        let exp_id = load64(grp_exp, p << 3)
+        mut p_end = p + 1
+        while p_end < r.end && load64(grp_exp, p_end << 3) == exp_id {
+            p_end += 1
+        }
+        let wg_e = w_gate + exp_id * exp_b
+        let wu_e = w_up + exp_id * exp_b
+        let wd_e = w_down + exp_id * exp_b
+
+        // 8-token cache-blocked expert GEMM (8x reuse of W_gate, W_up, W_down rows in L1)
+        mut q = p
+        while q + 8 <= p_end {
+            let x0 = x_in + load64(grp_tok, q << 3) * d_b
+            let x1 = x_in + load64(grp_tok, (q + 1) << 3) * d_b
+            let x2 = x_in + load64(grp_tok, (q + 2) << 3) * d_b
+            let x3 = x_in + load64(grp_tok, (q + 3) << 3) * d_b
+            let x4 = x_in + load64(grp_tok, (q + 4) << 3) * d_b
+            let x5 = x_in + load64(grp_tok, (q + 5) << 3) * d_b
+            let x6 = x_in + load64(grp_tok, (q + 6) << 3) * d_b
+            let x7 = x_in + load64(grp_tok, (q + 7) << 3) * d_b
+
+            moe_zero_f32(ws, 16 * MOE_HFF)
+            mut wgp = wg_e
+            for k in 0..MOE_D {
+                let k4 = k << 2
+                simd_f32_axpy(g0, wgp, load_f32(x0, k4), MOE_HFF)
+                simd_f32_axpy(g1, wgp, load_f32(x1, k4), MOE_HFF)
+                simd_f32_axpy(g2, wgp, load_f32(x2, k4), MOE_HFF)
+                simd_f32_axpy(g3, wgp, load_f32(x3, k4), MOE_HFF)
+                simd_f32_axpy(g4, wgp, load_f32(x4, k4), MOE_HFF)
+                simd_f32_axpy(g5, wgp, load_f32(x5, k4), MOE_HFF)
+                simd_f32_axpy(g6, wgp, load_f32(x6, k4), MOE_HFF)
+                simd_f32_axpy(g7, wgp, load_f32(x7, k4), MOE_HFF)
+                wgp = wgp + h_b
+            }
+            mut wup = wu_e
+            for k in 0..MOE_D {
+                let k4 = k << 2
+                simd_f32_axpy(u0, wup, load_f32(x0, k4), MOE_HFF)
+                simd_f32_axpy(u1, wup, load_f32(x1, k4), MOE_HFF)
+                simd_f32_axpy(u2, wup, load_f32(x2, k4), MOE_HFF)
+                simd_f32_axpy(u3, wup, load_f32(x3, k4), MOE_HFF)
+                simd_f32_axpy(u4, wup, load_f32(x4, k4), MOE_HFF)
+                simd_f32_axpy(u5, wup, load_f32(x5, k4), MOE_HFF)
+                simd_f32_axpy(u6, wup, load_f32(x6, k4), MOE_HFF)
+                simd_f32_axpy(u7, wup, load_f32(x7, k4), MOE_HFF)
+                wup = wup + h_b
+            }
+
+            moe_swiglu_inplace(g0, u0)
+            moe_swiglu_inplace(g1, u1)
+            moe_swiglu_inplace(g2, u2)
+            moe_swiglu_inplace(g3, u3)
+            moe_swiglu_inplace(g4, u4)
+            moe_swiglu_inplace(g5, u5)
+            moe_swiglu_inplace(g6, u6)
+            moe_swiglu_inplace(g7, u7)
+
+            let y0 = y_slot + q * d_b
+            let y1 = y0 + d_b
+            let y2 = y1 + d_b
+            let y3 = y2 + d_b
+            let y4 = y3 + d_b
+            let y5 = y4 + d_b
+            let y6 = y5 + d_b
+            let y7 = y6 + d_b
+            moe_zero_f32(y0, 8 * MOE_D)
+            mut wdp = wd_e
+            for h in 0..MOE_HFF {
+                let h4 = h << 2
+                simd_f32_axpy(y0, wdp, load_f32(g0, h4), MOE_D)
+                simd_f32_axpy(y1, wdp, load_f32(g1, h4), MOE_D)
+                simd_f32_axpy(y2, wdp, load_f32(g2, h4), MOE_D)
+                simd_f32_axpy(y3, wdp, load_f32(g3, h4), MOE_D)
+                simd_f32_axpy(y4, wdp, load_f32(g4, h4), MOE_D)
+                simd_f32_axpy(y5, wdp, load_f32(g5, h4), MOE_D)
+                simd_f32_axpy(y6, wdp, load_f32(g6, h4), MOE_D)
+                simd_f32_axpy(y7, wdp, load_f32(g7, h4), MOE_D)
+                wdp = wdp + d_b
+            }
+            q += 8
+        }
+
+        // Tail (< 8 tokens left in this expert run)
+        while q < p_end {
+            let x0 = x_in + load64(grp_tok, q << 3) * d_b
+            moe_zero_f32(g0, MOE_HFF)
+            moe_zero_f32(u0, MOE_HFF)
+            mut wgp = wg_e
+            mut wup = wu_e
+            for k in 0..MOE_D {
+                let xv = load_f32(x0, k << 2)
+                simd_f32_axpy(g0, wgp, xv, MOE_HFF)
+                simd_f32_axpy(u0, wup, xv, MOE_HFF)
+                wgp = wgp + h_b
+                wup = wup + h_b
+            }
+            moe_swiglu_inplace(g0, u0)
+            let y0 = y_slot + q * d_b
+            moe_zero_f32(y0, MOE_D)
+            mut wdp = wd_e
+            for h in 0..MOE_HFF {
+                simd_f32_axpy(y0, wdp, load_f32(g0, h << 2), MOE_D)
+                wdp = wdp + d_b
+            }
+            q += 1
+        }
+        p = p_end
+    }
+    return 0
+}
+
+// Stage 4 ParPool context layout (8-byte slots):
+//   [0]=y_slot  [8]=tok_pos0  [16]=tok_pos1  [24]=tok_g0  [32]=tok_g1  [40]=y_out
+trusted fn moe_combine_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let y_slot = load64(ctx, 0)
+    let tok_pos0 = load64(ctx, 8)
+    let tok_pos1 = load64(ctx, 16)
+    let tok_g0 = load64(ctx, 24)
+    let tok_g1 = load64(ctx, 32)
+    let y_out = load64(ctx, 40)
+    let d_b = MOE_D << 2
+
+    for tok in r.start..r.end {
+        let p0 = y_slot + load64(tok_pos0, tok << 3) * d_b
+        let p1 = y_slot + load64(tok_pos1, tok << 3) * d_b
+        let g0 = load_f32(tok_g0, tok << 2)
+        let g1 = load_f32(tok_g1, tok << 2)
+        let yd = y_out + tok * d_b
+        for j in 0..MOE_D {
+            let j4 = j << 2
+            let v0 = load_f32(p0, j4)
+            let v1 = load_f32(p1, j4)
+            let a0 = if v0 < -68.0 { -68.0 } else if v0 > 68.0 { 68.0 } else { v0 }
+            let a1 = if v1 < -68.0 { -68.0 } else if v1 > 68.0 { 68.0 } else { v1 }
+            store_f32(yd, j4, moe_combine2(g0, a0, g1, a1))
+        }
+    }
+    return 0
+}
+
+// =============================================================================
+// 4. Verification Harness & Main Entry
+// =============================================================================
+
+fn verify_kernels() {
+    assert(moe_topk_ok(MOE_TOPK, MOE_NEXP))
+    assert(moe_route_pair_ok(0, 7, MOE_NEXP))
+    assert(moe_slot_idx_ok(2047, MOE_TOPK, 1024))
+    assert(moe_weight_idx_ok(7, MOE_NEXP, 255, MOE_D, 511, MOE_HFF))
+    assert_eq(moe_weight_flat_off(3, 5, 7, 17, 11), 623)
+
+    assert(fabs(moe_mac(1.0, 2.0, 0.5) - 2.0) < 1e-12)
+    assert(fabs(moe_exp_pade(0.0) - exp_f64(0.0)) < 1e-12)
+    assert(fabs(moe_exp_pade(-1.0) - exp_f64(-1.0)) < 2e-3)
+    assert(fabs(moe_sigmoid_pade(0.0) - sigmoid_f64(0.0)) < 1e-12)
+    assert(moe_sigmoid_pade(2.0) > 0.5 && sigmoid_f64(2.0) > 0.5)
+    let w0 = moe_gate_weight(1.0, 0.5)
+    let w1 = moe_gate_weight(0.5, 1.0)
+    assert(fabs((w0 + w1) - 1.0) < 1e-12)
+    assert(fabs(moe_swiglu(0.0, 3.0)) < 1e-12)
+    assert(fabs(moe_swiglu(1.0, 2.0) - 1.5) < 1e-12)
+    assert(fabs(moe_combine2(0.6, 2.0, 0.4, 5.0) - 3.2) < 1e-12)
+    assert(fabs(moe_act_clamp(12.0) - 8.0) < 1e-12)
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+    let bench = bench_is_bench_mode(args)
+    let n_tok = if bench { 1024 } else { 256 }
+    let n_slots = MOE_TOPK * n_tok
+    let n_threads = if bench { bench_detect_threads(args, 16, 16) } else { 2 }
+    let n_reps = if bench { 12 } else { 2 }
+
+    let x_len = n_tok * MOE_D
+    let r_len = MOE_NEXP * MOE_D
+    let w_len = MOE_NEXP * MOE_D * MOE_HFF
+
+    let x_in = alloc(x_len * 4)
+    let w_router = alloc(r_len * 4)
+    let w_gate = alloc(w_len * 4)
+    let w_up = alloc(w_len * 4)
+    let w_down = alloc(w_len * 4)
+    let y_out = alloc(x_len * 4)
+
+    // Exact deterministic initialization matching goose-antt-examples/examples/moe_fused/main.goose
+    let rng = alloc(8)
+    store64(rng, 0, MOE_SEED)
+    for i in 0..x_len { store_f32(x_in, i << 2, (bench_lcg_f64(rng) - 0.5) * 0.6) }
+    for i in 0..r_len { store_f32(w_router, i << 2, (bench_lcg_f64(rng) - 0.5) * 0.5) }
+    for i in 0..w_len { store_f32(w_gate, i << 2, (bench_lcg_f64(rng) - 0.5) * 0.15) }
+    for i in 0..w_len { store_f32(w_up, i << 2, (bench_lcg_f64(rng) - 0.5) * 0.15) }
+    for i in 0..w_len { store_f32(w_down, i << 2, (bench_lcg_f64(rng) - 0.5) * 0.15) }
+
+    // Pre-allocated grouping & per-worker scratch buffers (zero per-pass allocations)
+    let tok_e0 = alloc(n_tok * 8)
+    let tok_e1 = alloc(n_tok * 8)
+    let tok_g0 = alloc(n_tok * 4)
+    let tok_g1 = alloc(n_tok * 4)
+    let tok_pos0 = alloc(n_tok * 8)
+    let tok_pos1 = alloc(n_tok * 8)
+    let grp_exp = alloc(n_slots * 8)
+    let grp_tok = alloc(n_slots * 8)
+    let y_slot = alloc(n_slots * MOE_D * 4)
+    let cnt_buf = alloc(MOE_NEXP * 8)
+    let cur_buf = alloc(MOE_NEXP * 8)
+
+    let w_ws_ptrs = alloc(n_threads * 8)
+    for t in 0..n_threads {
+        store64(w_ws_ptrs, t << 3, alloc(16 * MOE_HFF * 4))
+    }
+
+    let ctx_r = alloc(48)
+    store64(ctx_r, 0, x_in)
+    store64(ctx_r, 8, w_router)
+    store64(ctx_r, 16, tok_e0)
+    store64(ctx_r, 24, tok_e1)
+    store64(ctx_r, 32, tok_g0)
+    store64(ctx_r, 40, tok_g1)
+
+    let ctx_g = alloc(64)
+    store64(ctx_g, 0, x_in)
+    store64(ctx_g, 8, w_gate)
+    store64(ctx_g, 16, w_up)
+    store64(ctx_g, 24, w_down)
+    store64(ctx_g, 32, grp_exp)
+    store64(ctx_g, 40, grp_tok)
+    store64(ctx_g, 48, w_ws_ptrs)
+    store64(ctx_g, 56, y_slot)
+
+    let ctx_c = alloc(48)
+    store64(ctx_c, 0, y_slot)
+    store64(ctx_c, 8, tok_pos0)
+    store64(ctx_c, 16, tok_pos1)
+    store64(ctx_c, 24, tok_g0)
+    store64(ctx_c, 32, tok_g1)
+    store64(ctx_c, 40, y_out)
+
+    let pool = ParPool.new(n_threads)
+    // Warmup pass
+    pool.run(n_tok, moe_route_worker, ctx_r)
+    moe_group_tokens(n_tok, tok_e0, tok_e1, tok_pos0, tok_pos1, grp_exp, grp_tok, cnt_buf, cur_buf)
+    pool.run(n_slots, moe_gemm_worker, ctx_g)
+    pool.run(n_tok, moe_combine_worker, ctx_c)
+
+    let t0 = clock_ns()
+    for _ in 0..n_reps {
+        pool.run(n_tok, moe_route_worker, ctx_r)
+        moe_group_tokens(n_tok, tok_e0, tok_e1, tok_pos0, tok_pos1, grp_exp, grp_tok, cnt_buf, cur_buf)
+        pool.run(n_slots, moe_gemm_worker, ctx_g)
+        pool.run(n_tok, moe_combine_worker, ctx_c)
+    }
+    let t1 = clock_ns()
+    pool.close()
+
+    // Verify all routed pairs are distinct and in-bounds
+    for tok in 0..n_tok {
+        assert(moe_route_pair_ok(load64(tok_e0, tok << 3), load64(tok_e1, tok << 3), MOE_NEXP))
+    }
+
+    let y_sum = simd_f32_sum(y_out, x_len)
+    let y_l2 = sqrt(simd_f32_dot(y_out, y_out, x_len))
+    assert(y_sum == y_sum && y_l2 > 0.0)
+
+    if bench {
+        let dt_ns = t1 - t0
+        // Active Top-2 MoE FLOPs: N * (2*E*D + 12*D*H_ff)
+        let flops = to_f64(n_tok) * (2.0 * to_f64(MOE_NEXP * MOE_D) + 12.0 * to_f64(MOE_D * MOE_HFF))
+        let gflops = (flops * to_f64(n_reps)) / to_f64(dt_ns)
+        let ys_s = fmt_f64(y_sum, 4)
+        let l2_s = fmt_f64(y_l2, 4)
+        bench_emit("moe_fused", n_threads, gflops, "GFLOP/s", dt_ns, f"y_sum={ys_s},l2={l2_s}")
+    } else {
+        println("PASS moe_fused")
+    }
+    return 0
+}

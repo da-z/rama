@@ -1,0 +1,98 @@
+//! # `rama-pkg` — Content-Addressed SHA-256 Package Registry (`apps/pkg/pkg.rama`)
+//!
+//! Pure-Rama, zero-libc content-addressed package store and lockfile verifier
+//! using SHA-256 (`apps/web/jwt.rama`'s pure-Rama FIPS 180-4 SHA-256):
+//!   - `pack <name> <version> <file.rama> <store_dir>`: Hashes package bytes,
+//!     stores immutable blob at `<store_dir>/<sha256>.rama`, emits lock entry.
+//!   - `verify <lock_line> <store_dir>`: Re-hashes stored blob and asserts exact
+//!     content-addressed SHA-256 match (tamper-proof!).
+//!
+//! Usage:
+//!   ./stage1/rama run apps/pkg/pkg.rama -- --self-test
+
+use apps/web/jwt as jwt
+
+// =============================================================================
+// 1. Content-Addressed Integrity Proofs (`rama prove apps/pkg/pkg.rama`)
+// =============================================================================
+
+/// Content-addressed verification predicate: stored blob digest must equal lockfile digest.
+@pure
+pub total fn pkg_digest_ok(hash_match: i64, size_bytes: i64) -> bool {
+    return hash_match == 1 && size_bytes > 0
+}
+
+proof pkg_accepts_valid() : pkg_digest_ok(1, 128) == true { refl }
+proof pkg_rejects_mismatch() : pkg_digest_ok(0, 128) == false { refl }
+proof pkg_rejects_empty() : pkg_digest_ok(1, 0) == false { refl }
+
+// =============================================================================
+// 2. Pure-Rama SHA-256 Hex Digest & Content-Addressed Store
+// =============================================================================
+
+fn pkg_hex_char(nib: i64) -> i64 {
+    return if nib < 10 { '0' + nib } else { 'a' + (nib - 10) }
+}
+
+pub fn pkg_sha256_hex(data: Vec<u8>) -> str {
+    let dig = jwt.sha256(data)
+    let out = bytes_new(64)
+    for i in 0..32 {
+        let b = dig[i]
+        bytes_push(out, pkg_hex_char((b >> 4) & 15))
+        bytes_push(out, pkg_hex_char(b & 15))
+    }
+    return bytes_to_str(out)
+}
+
+pub fn pkg_pack(name: str, ver: str, src_path: str, store_dir: str) -> str {
+    let raw = read_file(src_path)
+    let sz = bytes_len(raw)
+    assert(sz > 0)
+    let digest = pkg_sha256_hex(raw)
+    let blob_path = f"{store_dir}/{digest}.rama"
+    write_file(blob_path, raw)
+    return f"{name}@{ver} sha256:{digest} {sz}"
+}
+
+pub fn pkg_verify(digest: str, store_dir: str) -> bool {
+    let blob_path = f"{store_dir}/{digest}.rama"
+    if !file_exists(blob_path) { return false }
+    let raw = read_file(blob_path)
+    let got = pkg_sha256_hex(raw)
+    let hm = if str_eq(got, digest) { 1 } else { 0 }
+    return pkg_digest_ok(hm, bytes_len(raw))
+}
+
+trusted fn pkg_self_test() -> i64 {
+    let base = "/tmp"
+    let sdir = f"{base}/rama_pkg_test_{clock_ns() & 65535}"
+    syscall2(83, sdir, 493)
+    pkg_pack("linalg", "0.52.0", "std/linalg.rama", sdir)
+    let dig = pkg_sha256_hex(read_file("std/linalg.rama"))
+    assert_eq(str_len(dig), 64)
+    assert(pkg_verify(dig, sdir))
+    // Tamper test: overwrite stored blob -> verify MUST reject!
+    let blob_path = f"{sdir}/{dig}.rama"
+    write_file(blob_path, str_to_bytes("// tampered"))
+    assert(!pkg_verify(dig, sdir))
+    println(f"PKG_OK|{str_slice(dig, 0, 16)}|tamper_rejected")
+    return 0
+}
+
+fn main(args: Vec<str>) -> i64 {
+    if args.len() >= 1 && args[0] == "--self-test" {
+        return pkg_self_test()
+    }
+    if args.len() >= 5 && args[0] == "pack" {
+        println(pkg_pack(args[1], args[2], args[3], args[4]))
+        return 0
+    }
+    if args.len() >= 3 && args[0] == "verify" {
+        let ok = pkg_verify(args[1], args[2])
+        println(if ok { "OK" } else { "MISMATCH" })
+        return if ok { 0 } else { 1 }
+    }
+    eprintln("usage: rama-pkg --self-test | pack <name> <ver> <file> <store> | verify <sha256> <store>")
+    return 1
+}

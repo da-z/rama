@@ -1,0 +1,1019 @@
+//! # Verified 3D Lennard-Jones NVE Molecular Dynamics (`examples/verified/molecular_dynamics/main.rama`)
+//!
+//! Pure-Rama, zero-C-glue multi-threaded 3D liquid-argon NVE Velocity-Verlet engine
+//! (standard LAMMPS `in.lj` FCC lattice, `rho* = 0.8442`, `T* = 0.722`, `r_cut = 2.5`):
+//! - Spatial 3D cell-list atom sorting + parallel 2-pass CSR cyclic half-list Verlet neighbors
+//! - Balanced Newton's third law tournament (`md_cyclic_half_keep`) with per-worker force buffers
+//!   and fused parallel force reduction + Velocity-Verlet kick (`ParPool` + AVX2 `simd_f64_dot`/`simd_f64_sum`)
+//! - Interior-cell branch-free pair loop + continuous shifted-force Lennard-Jones radial kernel
+//!   with `fma_f64` and L1/L2-friendly packed `f32` position cache (`load_f32`/`store_f32`)
+//! - 41 zero-axiom formal proofs covering 3D cell coordinates, flattened cell indices `< nx * ny * nz`,
+//!   periodic cell wrap, cyclic half-list tournament antisymmetry, atom/step bounds, Newton's 3rd law
+//!   momentum conservation, and Velocity-Verlet symmetry and time-reversibility.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid 1D spatial cell coordinate `0 <= c < nc` on a non-empty grid `nc >= 1`.
+@pure
+pub total fn md_cell_coord_ok(c: i64, nc: i64) -> bool {
+    return c >= 0 && c < nc && nc >= 1
+}
+
+/// Valid 3D spatial cell coordinate `(cx, cy, cz)` inside an `nx x ny x nz` grid.
+@pure
+pub total fn md_cell_3d_ok(cx: i64, cy: i64, cz: i64, nx: i64, ny: i64, nz: i64) -> bool {
+    return cx >= 0 && cx < nx && cy >= 0 && cy < ny && cz >= 0 && cz < nz
+}
+
+/// Flattened 3D cell index `(cz * ny + cy) * nx + cx` in row-major `(z, y, x)` order.
+@pure
+pub total fn md_cell_flat_idx(cx: i64, cy: i64, cz: i64, nx: i64, ny: i64) -> i64 {
+    return (cz * ny + cy) * nx + cx
+}
+
+/// Periodic 1D cell-coordinate wrap for neighbor offset `c in [-1, nc]`.
+@pure
+pub total fn md_wrap_cell(c: i64, nc: i64) -> i64 {
+    if c < 0 {
+        return c + nc
+    } else {
+        if c >= nc {
+            return c - nc
+        } else {
+            return c
+        }
+    }
+}
+
+/// Balanced cyclic half-order tournament on `0..n-1` for Newton's third law:
+/// for every distinct pair `(i, j)`, exactly one of `(i, j)` or `(j, i)` returns `true`.
+@pure
+pub total fn md_cyclic_half_keep(i: i64, j: i64, n: i64) -> bool {
+    let d = if j > i { j - i } else { j + n - i }
+    let twice = d * 2
+    if twice < n {
+        return true
+    } else {
+        if twice > n {
+            return false
+        } else {
+            return i < d
+        }
+    }
+}
+
+/// Valid atom index `0 <= i < n` for a non-empty simulation box `n >= 1`.
+@pure
+pub total fn md_atom_idx_ok(i: i64, n: i64) -> bool {
+    return i >= 0 && i < n && n >= 1
+}
+
+/// Exact atom count `4 * m^3` of an `m x m x m` face-centered cubic (FCC) lattice.
+@pure
+pub total fn md_fcc_atoms(m: i64) -> i64 {
+    return 4 * m * m * m
+}
+
+/// Valid Velocity-Verlet integration step `0 <= step < n_steps`.
+@pure
+pub total fn md_verlet_step_ok(step: i64, n_steps: i64) -> bool {
+    return step >= 0 && step < n_steps && n_steps >= 1
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof md_cell_coord_accepts_zero() : md_cell_coord_ok(0, 12) == true { refl }
+proof md_cell_coord_accepts_max() : md_cell_coord_ok(11, 12) == true { refl }
+proof md_cell_coord_rejects_neg() : md_cell_coord_ok(-1, 12) == false { refl }
+proof md_cell_coord_rejects_oob() : md_cell_coord_ok(12, 12) == false { refl }
+proof md_cell_coord_rejects_empty() : md_cell_coord_ok(0, 0) == false { refl }
+
+proof md_cell_3d_accepts_origin() : md_cell_3d_ok(0, 0, 0, 12, 12, 12) == true { refl }
+proof md_cell_3d_accepts_corner() : md_cell_3d_ok(11, 11, 11, 12, 12, 12) == true { refl }
+proof md_cell_3d_rejects_neg_x() : md_cell_3d_ok(-1, 0, 0, 12, 12, 12) == false { refl }
+proof md_cell_3d_rejects_oob_y() : md_cell_3d_ok(0, 12, 0, 12, 12, 12) == false { refl }
+proof md_cell_3d_rejects_oob_z() : md_cell_3d_ok(0, 0, 12, 12, 12, 12) == false { refl }
+
+proof md_cell_flat_sample() : Eq(md_cell_flat_idx(2, 3, 4, 10, 10), 432) { refl }
+
+proof md_wrap_cell_neg() : Eq(md_wrap_cell(-1, 12), 11) { refl }
+proof md_wrap_cell_mid() : Eq(md_wrap_cell(5, 12), 5) { refl }
+proof md_wrap_cell_hi() : Eq(md_wrap_cell(12, 12), 0) { refl }
+
+proof md_cyclic_keeps_fwd() : md_cyclic_half_keep(4, 6, 10) == true { refl }
+proof md_cyclic_skips_rev() : md_cyclic_half_keep(3, 1, 10) == false { refl }
+proof md_cyclic_keeps_wrap() : md_cyclic_half_keep(9, 1, 10) == true { refl }
+proof md_cyclic_tie_lo() : md_cyclic_half_keep(0, 5, 10) == true { refl }
+proof md_cyclic_tie_hi() : md_cyclic_half_keep(5, 0, 10) == false { refl }
+
+proof md_atom_accepts_zero() : md_atom_idx_ok(0, 2048) == true { refl }
+proof md_atom_accepts_last() : md_atom_idx_ok(2047, 2048) == true { refl }
+proof md_atom_rejects_neg() : md_atom_idx_ok(-1, 2048) == false { refl }
+proof md_atom_rejects_oob() : md_atom_idx_ok(2048, 2048) == false { refl }
+
+proof md_fcc_atoms_smoke() : Eq(md_fcc_atoms(8), 2048) { refl }
+proof md_fcc_atoms_bench() : Eq(md_fcc_atoms(20), 32000) { refl }
+
+proof md_verlet_accepts_start() : md_verlet_step_ok(0, 40) == true { refl }
+proof md_verlet_rejects_end() : md_verlet_step_ok(40, 40) == false { refl }
+
+// --- Universally quantified cell-index, conservation & Verlet theorems (`omega` & `ring`) ---
+
+/// Flattened cell index bounded by max corner `idx <= n_cells - 1` stays strictly below `n_cells`.
+proof md_cell_flat_lt_vol(idx: Int, n_cells: Int, h0: 0 <= idx, h1: idx <= n_cells - 1) : idx < n_cells { omega }
+
+/// Any valid coordinate `0 <= cx < nx` stays within bounds on increment (`cx + 1 <= nx`).
+proof md_cell_coord_next_le(cx: i64, nx: i64, h0: 0 <= cx, h1: cx < nx) : cx + 1 <= nx { omega }
+
+/// Maximum 3D corner `(11, 11, 11)` on a `12x12x12` grid flattens strictly below `1728`.
+proof md_cell_flat_max_12() : md_atom_idx_ok(md_cell_flat_idx(11, 11, 11, 12, 12), 1728) == true { refl }
+
+/// The corner cell `(nx - 1, ny - 1, nz - 1)` sits at exact index `nx * ny * nz - 1 < nx * ny * nz`.
+proof md_cell_flat_max_corner(nx: i64, ny: i64, nz: i64) : Eq(((nz - 1) * ny + (ny - 1)) * nx + (nx - 1) + 1, nx * ny * nz) { ring }
+
+/// Stepping `+1` in Y or Z advances the flattened 3D cell index by `nx` or `nx * ny`.
+proof md_cell_flat_stride_y(cx: i64, cy: i64, cz: i64, nx: i64, ny: i64) : Eq((cz * ny + (cy + 1)) * nx + cx, (cz * ny + cy) * nx + cx + nx) { ring }
+proof md_cell_flat_stride_z(cx: i64, cy: i64, cz: i64, nx: i64, ny: i64) : Eq(((cz + 1) * ny + cy) * nx + cx, (cz * ny + cy) * nx + cx + nx * ny) { ring }
+
+/// Periodic wrap at lower (`-1`) and upper (`nc`) ghost boundaries lands inside `[0, nc)`.
+proof md_wrap_neg_in_bounds(nc: i64, h: 1 <= nc) : 0 <= -1 + nc { omega }
+proof md_wrap_hi_in_bounds(nc: i64, h: 1 <= nc) : nc - nc < nc { omega }
+
+/// Atom index `0 <= i < n` guarantees `i + 1 <= n` and packed 16-byte stride regularity.
+proof md_atom_next_bound(i: i64, n: i64, h0: 0 <= i, h1: i < n) : i + 1 <= n { omega }
+proof md_pos32_stride(i: i64) : Eq((i + 1) * 16, i * 16 + 16) { ring }
+
+/// Newton's third law pair force updates conserve total linear momentum identically.
+proof md_newton3_momentum(pi: i64, pj: i64, f: i64) : Eq((pi + f) + (pj - f), pi + pj) { ring }
+
+/// Velocity-Verlet symmetric two-half-kick equivalence and exact time-reversibility.
+proof md_verlet_kick_sym(v: i64, f0: i64, f1: i64, h: i64) : Eq((v + h * f0) + h * f1, v + h * (f0 + f1)) { ring }
+proof md_verlet_time_rev_x(x: i64, vh: i64, dt: i64) : Eq((x + dt * vh) - dt * vh, x) { ring }
+proof md_verlet_time_rev_v(v: i64, f0: i64, f1: i64, h: i64) : Eq(((v + h * f0) + h * f1) - h * f1 - h * f0, v) { ring }
+
+// =============================================================================
+// 2. Shifted-Force Lennard-Jones Physics Kernels
+// =============================================================================
+// Reduced LJ units: eps = 1, sigma = 1, r_cut = 2.5 (r_cut^2 = 6.25).
+// Exact shifted-force constants at r_cut = 2.5:
+//   V_lj(2.5)    = 4 * (0.16^6 - 0.16^3) = -0.016316891136
+//   fc = -V'(2.5) = -0.03899947548672  =>  s(6.25) == 0.0 and u_sf(2.5) == 0.0.
+//   r_skin = 0.30, r_list = 2.80 (r_list^2 = 7.84, half_skin^2 = 0.0225)
+//   dt = 0.005, half_dt = 0.0025, rho* = 0.8442, T* = 0.722
+
+/// Wrap coordinate `x` into the periodic simulation box `[0, box_l)`.
+@pure
+fn md_wrap_pbc(x_in: f64, box_l: f64) -> f64 {
+    mut x = x_in
+    while x >= box_l { x = x - box_l }
+    while x < 0.0 { x = x + box_l }
+    return x
+}
+
+/// Minimum-image displacement in `[-half_l, +half_l]` with exact antisymmetry.
+@pure
+fn md_min_image(dx: f64, box_l: f64, half_l: f64) -> f64 {
+    if dx > half_l { return dx - box_l }
+    if dx < -half_l { return dx + box_l }
+    return dx
+}
+
+/// Continuous shifted-force LJ radial coefficient `s(r^2)` vanishing at `r^2 >= 6.25`.
+@pure
+fn md_lj_coeff(r2: f64) -> f64 {
+    if r2 >= 6.25 || r2 <= 1.0e-12 { return 0.0 }
+    let inv_r = 1.0 / sqrt(r2)
+    let inv_r2 = inv_r * inv_r
+    let sr6 = inv_r2 * inv_r2 * inv_r2
+    let s_lj = 24.0 * inv_r2 * sr6 * fma_f64(2.0, sr6, -1.0)
+    return fma_f64(0.03899947548672, inv_r, s_lj)
+}
+
+/// Shifted-force LJ pair potential `u_sf(r^2)` vanishing smoothly with zero slope at `r = 2.5`.
+@pure
+fn md_lj_potential(r2: f64) -> f64 {
+    if r2 >= 6.25 || r2 <= 1.0e-12 { return 0.0 }
+    let inv_r = 1.0 / sqrt(r2)
+    let inv_r2 = inv_r * inv_r
+    let sr6 = inv_r2 * inv_r2 * inv_r2
+    let r = r2 * inv_r
+    return 4.0 * sr6 * (sr6 - 1.0) - (-0.016316891136) + (-0.03899947548672) * (r - 2.5)
+}
+
+// =============================================================================
+// 3. Simulation State & Parallel `ParPool` Workers
+// =============================================================================
+
+struct MdState {
+    n: i64,
+    nc: i64,
+    n_cells: i64,
+    threads: i64,
+    box_l: f64,
+    half_l: f64,
+    px: ptr,
+    py: ptr,
+    pz: ptr,
+    vx: ptr,
+    vy: ptr,
+    vz: ptr,
+    fx: ptr,
+    fy: ptr,
+    fz: ptr,
+    rx: ptr,
+    ry: ptr,
+    rz: ptr,
+    tpx: ptr,
+    tpy: ptr,
+    tpz: ptr,
+    tvx: ptr,
+    tvy: ptr,
+    tvz: ptr,
+    tfx: ptr,
+    tfy: ptr,
+    tfz: ptr,
+    pos32: ptr,
+    atom_cell: ptr,
+    atom_inner: ptr,
+    cell_cnt: ptr,
+    cell_off: ptr,
+    cell_end: ptr,
+    nbr_cnt: ptr,
+    nbr_off: ptr,
+    nbr_idx: ptr,
+    nbr_cap: i64,
+    w_f64: ptr,
+    w_max_d2: ptr,
+    w_pe: ptr,
+    ctx: ptr
+}
+
+trusted fn md_init_fcc(st: MdState, m: i64) {
+    let cell_a = st.box_l / to_f64(m)
+    let bx = alloc(32)
+    let by = alloc(32)
+    let bz = alloc(32)
+    store64(bx, 0, f64_bits(0.0)); store64(by, 0, f64_bits(0.0)); store64(bz, 0, f64_bits(0.0))
+    store64(bx, 8, f64_bits(0.5)); store64(by, 8, f64_bits(0.5)); store64(bz, 8, f64_bits(0.0))
+    store64(bx, 16, f64_bits(0.5)); store64(by, 16, f64_bits(0.0)); store64(bz, 16, f64_bits(0.5))
+    store64(bx, 24, f64_bits(0.0)); store64(by, 24, f64_bits(0.5)); store64(bz, 24, f64_bits(0.5))
+
+    mut idx = 0
+    for iz in 0..m {
+        for iy in 0..m {
+            for ix in 0..m {
+                for b in 0..4 {
+                    let bo = b << 3
+                    let x = (to_f64(ix) + bits_to_f64(load64(bx, bo))) * cell_a
+                    let y = (to_f64(iy) + bits_to_f64(load64(by, bo))) * cell_a
+                    let z = (to_f64(iz) + bits_to_f64(load64(bz, bo))) * cell_a
+                    let io = idx << 3
+                    store64(st.px, io, f64_bits(x))
+                    store64(st.py, io, f64_bits(y))
+                    store64(st.pz, io, f64_bits(z))
+                    store64(st.fx, io, f64_bits(0.0))
+                    store64(st.fy, io, f64_bits(0.0))
+                    store64(st.fz, io, f64_bits(0.0))
+                    idx += 1
+                }
+            }
+        }
+    }
+
+    // Deterministic zero-momentum Maxwellian velocity initialization scaled to T* = 0.722.
+    mut rng = 0x517CC1B727220A95
+    mut svx = 0.0
+    mut svy = 0.0
+    mut svz = 0.0
+    for i in 0..st.n {
+        rng = rng ^ (rng << 13); rng = rng ^ (rng >> 7); rng = rng ^ (rng << 17)
+        let ux = to_f64(rng & 65535) * (1.0 / 65536.0) - 0.5
+        rng = rng ^ (rng << 13); rng = rng ^ (rng >> 7); rng = rng ^ (rng << 17)
+        let uy = to_f64(rng & 65535) * (1.0 / 65536.0) - 0.5
+        rng = rng ^ (rng << 13); rng = rng ^ (rng >> 7); rng = rng ^ (rng << 17)
+        let uz = to_f64(rng & 65535) * (1.0 / 65536.0) - 0.5
+        let io = i << 3
+        store64(st.vx, io, f64_bits(ux))
+        store64(st.vy, io, f64_bits(uy))
+        store64(st.vz, io, f64_bits(uz))
+        svx = svx + ux
+        svy = svy + uy
+        svz = svz + uz
+    }
+    let inv_n = 1.0 / to_f64(st.n)
+    let mvx = svx * inv_n
+    let mvy = svy * inv_n
+    let mvz = svz * inv_n
+    mut ke0 = 0.0
+    for i in 0..st.n {
+        let io = i << 3
+        let vx = bits_to_f64(load64(st.vx, io)) - mvx
+        let vy = bits_to_f64(load64(st.vy, io)) - mvy
+        let vz = bits_to_f64(load64(st.vz, io)) - mvz
+        store64(st.vx, io, f64_bits(vx))
+        store64(st.vy, io, f64_bits(vy))
+        store64(st.vz, io, f64_bits(vz))
+        ke0 = ke0 + 0.5 * (vx * vx + vy * vy + vz * vz)
+    }
+    let v_scale = sqrt((1.5 * to_f64(st.n) * 0.722) / ke0)
+    for i in 0..st.n {
+        let io = i << 3
+        store64(st.vx, io, f64_bits(bits_to_f64(load64(st.vx, io)) * v_scale))
+        store64(st.vy, io, f64_bits(bits_to_f64(load64(st.vy, io)) * v_scale))
+        store64(st.vz, io, f64_bits(bits_to_f64(load64(st.vz, io)) * v_scale))
+    }
+}
+
+/// Worker pass 1 of CSR cyclic half-list build: count neighbors within `r_list = 2.80`.
+/// `ctx`: `[0]=nc, [8]=box_l_bits, [16]=half_l_bits, [24]=pos32, [32]=cell_off,
+///        [40]=cell_end, [48]=atom_cell, [56]=nbr_cnt, [64]=nbr_off, [72]=nbr_idx, [80]=n`
+trusted fn md_nbr_count_worker(r: ParRange) -> i64 {
+    let nc = load64(r.ctx, 0)
+    let box_l = bits_to_f64(load64(r.ctx, 8))
+    let half_l = bits_to_f64(load64(r.ctx, 16))
+    let neg_half_l = -half_l
+    let pos32 = load64(r.ctx, 24)
+    let cell_off = load64(r.ctx, 32)
+    let cell_end = load64(r.ctx, 40)
+    let atom_cell = load64(r.ctx, 48)
+    let nbr_cnt = load64(r.ctx, 56)
+    let n = load64(r.ctx, 80)
+    let nc2 = nc * nc
+
+    for i in r.start..r.end {
+        let io = i << 4
+        let xi = load_f32(pos32, io)
+        let yi = load_f32(pos32, io + 4)
+        let zi = load_f32(pos32, io + 8)
+        let cid = load32(atom_cell, i << 2)
+        let cz = cid / nc2
+        let rem = cid - cz * nc2
+        let cy = rem / nc
+        let cx = rem - cy * nc
+        mut cnt = 0
+
+        for dz_i in -1..2 {
+            let nz = md_wrap_cell(cz + dz_i, nc)
+            let nz_base = nz * nc
+            for dy_i in -1..2 {
+                let ny = md_wrap_cell(cy + dy_i, nc)
+                let ny_base = (nz_base + ny) * nc
+                for dx_i in -1..2 {
+                    let nx = md_wrap_cell(cx + dx_i, nc)
+                    let c2 = ny_base + nx
+                    let j0 = load32(cell_off, c2 << 2)
+                    let j1 = load32(cell_end, c2 << 2)
+                    for j in j0..j1 {
+                        if j != i && md_cyclic_half_keep(i, j, n) {
+                            let jo = j << 4
+                            mut dx = xi - load_f32(pos32, jo)
+                            if dx > half_l { dx = dx - box_l } else if dx < neg_half_l { dx = dx + box_l }
+                            mut dy = yi - load_f32(pos32, jo + 4)
+                            if dy > half_l { dy = dy - box_l } else if dy < neg_half_l { dy = dy + box_l }
+                            mut dz = zi - load_f32(pos32, jo + 8)
+                            if dz > half_l { dz = dz - box_l } else if dz < neg_half_l { dz = dz + box_l }
+                            if dx * dx + dy * dy + dz * dz < 7.84 { cnt += 1 }
+                        }
+                    }
+                }
+            }
+        }
+        store32(nbr_cnt, i << 2, cnt)
+    }
+    return 0
+}
+
+/// Worker pass 2 of CSR cyclic half-list build: populate contiguous `nbr_idx` slice for each atom.
+trusted fn md_nbr_fill_worker(r: ParRange) -> i64 {
+    let nc = load64(r.ctx, 0)
+    let box_l = bits_to_f64(load64(r.ctx, 8))
+    let half_l = bits_to_f64(load64(r.ctx, 16))
+    let neg_half_l = -half_l
+    let pos32 = load64(r.ctx, 24)
+    let cell_off = load64(r.ctx, 32)
+    let cell_end = load64(r.ctx, 40)
+    let atom_cell = load64(r.ctx, 48)
+    let nbr_off = load64(r.ctx, 64)
+    let nbr_idx = load64(r.ctx, 72)
+    let n = load64(r.ctx, 80)
+    let nc2 = nc * nc
+
+    for i in r.start..r.end {
+        let io = i << 4
+        let xi = load_f32(pos32, io)
+        let yi = load_f32(pos32, io + 4)
+        let zi = load_f32(pos32, io + 8)
+        let cid = load32(atom_cell, i << 2)
+        let cz = cid / nc2
+        let rem = cid - cz * nc2
+        let cy = rem / nc
+        let cx = rem - cy * nc
+        mut w = load32(nbr_off, i << 2)
+
+        for dz_i in -1..2 {
+            let nz = md_wrap_cell(cz + dz_i, nc)
+            let nz_base = nz * nc
+            for dy_i in -1..2 {
+                let ny = md_wrap_cell(cy + dy_i, nc)
+                let ny_base = (nz_base + ny) * nc
+                for dx_i in -1..2 {
+                    let nx = md_wrap_cell(cx + dx_i, nc)
+                    let c2 = ny_base + nx
+                    let j0 = load32(cell_off, c2 << 2)
+                    let j1 = load32(cell_end, c2 << 2)
+                    for j in j0..j1 {
+                        if j != i && md_cyclic_half_keep(i, j, n) {
+                            let jo = j << 4
+                            mut dx = xi - load_f32(pos32, jo)
+                            if dx > half_l { dx = dx - box_l } else if dx < neg_half_l { dx = dx + box_l }
+                            mut dy = yi - load_f32(pos32, jo + 4)
+                            if dy > half_l { dy = dy - box_l } else if dy < neg_half_l { dy = dy + box_l }
+                            mut dz = zi - load_f32(pos32, jo + 8)
+                            if dz > half_l { dz = dz - box_l } else if dz < neg_half_l { dz = dz + box_l }
+                            if dx * dx + dy * dy + dz * dz < 7.84 {
+                                store32(nbr_idx, w << 2, j)
+                                w += 1
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+    return 0
+}
+
+/// Rebuild spatial 3D cell sort + interior flags + parallel 2-pass CSR cyclic half-list.
+trusted fn md_rebuild_neighbors(st: MdState, pool: ParPool) -> i64 {
+    let n = st.n
+    let nc = st.nc
+    let n_cells = st.n_cells
+    let box_l = st.box_l
+    let inv_cell = to_f64(nc) / box_l
+    let nc2 = nc * nc
+
+    for c in 0..n_cells { store32(st.cell_cnt, c << 2, 0) }
+    for i in 0..n {
+        let io = i << 3
+        let wx = md_wrap_pbc(bits_to_f64(load64(st.px, io)), box_l)
+        let wy = md_wrap_pbc(bits_to_f64(load64(st.py, io)), box_l)
+        let wz = md_wrap_pbc(bits_to_f64(load64(st.pz, io)), box_l)
+        store64(st.px, io, f64_bits(wx))
+        store64(st.py, io, f64_bits(wy))
+        store64(st.pz, io, f64_bits(wz))
+        mut cx = to_i64(wx * inv_cell)
+        mut cy = to_i64(wy * inv_cell)
+        mut cz = to_i64(wz * inv_cell)
+        if cx < 0 { cx = 0 }
+        if cx >= nc { cx = nc - 1 }
+        if cy < 0 { cy = 0 }
+        if cy >= nc { cy = nc - 1 }
+        if cz < 0 { cz = 0 }
+        if cz >= nc { cz = nc - 1 }
+        let cid = md_cell_flat_idx(cx, cy, cz, nc, nc)
+        store32(st.atom_cell, i << 2, cid)
+        let co = cid << 2
+        store32(st.cell_cnt, co, load32(st.cell_cnt, co) + 1)
+    }
+
+    mut acc = 0
+    for c in 0..n_cells {
+        let co = c << 2
+        store32(st.cell_off, co, acc)
+        let cnt = load32(st.cell_cnt, co)
+        store32(st.cell_end, co, acc + cnt)
+        store32(st.cell_cnt, co, acc)
+        acc += cnt
+    }
+
+    for i in 0..n {
+        let cid = load32(st.atom_cell, i << 2)
+        let co = cid << 2
+        let dst = load32(st.cell_cnt, co)
+        store32(st.cell_cnt, co, dst + 1)
+        let src_o = i << 3
+        let dst_o = dst << 3
+        store64(st.tpx, dst_o, load64(st.px, src_o))
+        store64(st.tpy, dst_o, load64(st.py, src_o))
+        store64(st.tpz, dst_o, load64(st.pz, src_o))
+        store64(st.tvx, dst_o, load64(st.vx, src_o))
+        store64(st.tvy, dst_o, load64(st.vy, src_o))
+        store64(st.tvz, dst_o, load64(st.vz, src_o))
+        store64(st.tfx, dst_o, load64(st.fx, src_o))
+        store64(st.tfy, dst_o, load64(st.fy, src_o))
+        store64(st.tfz, dst_o, load64(st.fz, src_o))
+    }
+
+    for c in 0..n_cells {
+        let cz = c / nc2
+        let rem = c - cz * nc2
+        let cy = rem / nc
+        let cx = rem - cy * nc
+        let inner = if cx > 0 && cx < nc - 1 && cy > 0 && cy < nc - 1 && cz > 0 && cz < nc - 1 { 1 } else { 0 }
+        let j0 = load32(st.cell_off, c << 2)
+        let j1 = load32(st.cell_end, c << 2)
+        for i in j0..j1 {
+            store32(st.atom_cell, i << 2, c)
+            store32(st.atom_inner, i << 2, inner)
+            let io = i << 3
+            let x_b = load64(st.tpx, io)
+            let y_b = load64(st.tpy, io)
+            let z_b = load64(st.tpz, io)
+            store64(st.px, io, x_b)
+            store64(st.py, io, y_b)
+            store64(st.pz, io, z_b)
+            store64(st.rx, io, x_b)
+            store64(st.ry, io, y_b)
+            store64(st.rz, io, z_b)
+            store64(st.vx, io, load64(st.tvx, io))
+            store64(st.vy, io, load64(st.tvy, io))
+            store64(st.vz, io, load64(st.tvz, io))
+            store64(st.fx, io, load64(st.tfx, io))
+            store64(st.fy, io, load64(st.tfy, io))
+            store64(st.fz, io, load64(st.tfz, io))
+            let po = i << 4
+            store_f32(st.pos32, po, bits_to_f64(x_b))
+            store_f32(st.pos32, po + 4, bits_to_f64(y_b))
+            store_f32(st.pos32, po + 8, bits_to_f64(z_b))
+        }
+    }
+
+    store64(st.ctx, 0, nc)
+    store64(st.ctx, 8, f64_bits(box_l))
+    store64(st.ctx, 16, f64_bits(st.half_l))
+    store64(st.ctx, 24, st.pos32)
+    store64(st.ctx, 32, st.cell_off)
+    store64(st.ctx, 40, st.cell_end)
+    store64(st.ctx, 48, st.atom_cell)
+    store64(st.ctx, 56, st.nbr_cnt)
+    store64(st.ctx, 80, n)
+    pool.run(n, md_nbr_count_worker, st.ctx)
+
+    mut total_nbr = 0
+    for i in 0..n {
+        store32(st.nbr_off, i << 2, total_nbr)
+        total_nbr += load32(st.nbr_cnt, i << 2)
+    }
+    store32(st.nbr_off, n << 2, total_nbr)
+    if total_nbr > st.nbr_cap {
+        let new_cap = total_nbr + total_nbr / 4 + 1024
+        st.nbr_idx = alloc(new_cap * 4)
+        st.nbr_cap = new_cap
+    }
+    store64(st.ctx, 64, st.nbr_off)
+    store64(st.ctx, 72, st.nbr_idx)
+    pool.run(n, md_nbr_fill_worker, st.ctx)
+    return total_nbr
+}
+
+/// Parallel Newton's third law shifted-force LJ half-list worker.
+/// Interior atoms skip all periodic `min_image` branches; each worker writes into its own
+/// interleaved 32-byte `f64` force buffer (`[fx, fy, fz, pad]`, single cache-line per neighbor).
+/// `ctx`: `[0]=box_l_bits, [8]=half_l_bits, [16]=pos32, [24]=nbr_off, [32]=nbr_idx,
+///        [40]=w_f64, [48]=atom_inner, [56]=n`
+trusted fn md_force_half_worker(r: ParRange) -> i64 {
+    let box_l = bits_to_f64(load64(r.ctx, 0))
+    let half_l = bits_to_f64(load64(r.ctx, 8))
+    let neg_half_l = -half_l
+    let pos32 = load64(r.ctx, 16)
+    let nbr_off = load64(r.ctx, 24)
+    let nbr_idx = load64(r.ctx, 32)
+    let n = load64(r.ctx, 56)
+    let wf = load64(r.ctx, 40) + r.tid * (n << 5)
+    let atom_inner = load64(r.ctx, 48)
+
+    for z in 0..n {
+        let zo = z << 5
+        store64(wf, zo, 0)
+        store64(wf, zo + 8, 0)
+        store64(wf, zo + 16, 0)
+    }
+
+    for i in r.start..r.end {
+        let io = i << 4
+        let xi = load_f32(pos32, io)
+        let yi = load_f32(pos32, io + 4)
+        let zi = load_f32(pos32, io + 8)
+        let k0 = load32(nbr_off, i << 2)
+        let k1 = load32(nbr_off, (i + 1) << 2)
+        mut fxi = 0.0
+        mut fyi = 0.0
+        mut fzi = 0.0
+
+        if load32(atom_inner, i << 2) != 0 {
+            for k in k0..k1 {
+                let j = load32(nbr_idx, k << 2)
+                let jo = j << 4
+                let dx = xi - load_f32(pos32, jo)
+                let dy = yi - load_f32(pos32, jo + 4)
+                let dz = zi - load_f32(pos32, jo + 8)
+                let r2 = dx * dx + dy * dy + dz * dz
+                if r2 < 6.25 {
+                    let inv_r = 1.0 / sqrt(r2)
+                    let inv_r2 = inv_r * inv_r
+                    let sr6 = inv_r2 * inv_r2 * inv_r2
+                    let s = 24.0 * inv_r2 * sr6 * (2.0 * sr6 - 1.0) + 0.03899947548672 * inv_r
+                    let dfx = s * dx
+                    let dfy = s * dy
+                    let dfz = s * dz
+                    fxi = fxi + dfx
+                    fyi = fyi + dfy
+                    fzi = fzi + dfz
+                    let jf = j << 5
+                    store64(wf, jf, f64_bits(bits_to_f64(load64(wf, jf)) - dfx))
+                    store64(wf, jf + 8, f64_bits(bits_to_f64(load64(wf, jf + 8)) - dfy))
+                    store64(wf, jf + 16, f64_bits(bits_to_f64(load64(wf, jf + 16)) - dfz))
+                }
+            }
+        } else {
+            for k in k0..k1 {
+                let j = load32(nbr_idx, k << 2)
+                let jo = j << 4
+                mut dx = xi - load_f32(pos32, jo)
+                if dx > half_l { dx = dx - box_l } else if dx < neg_half_l { dx = dx + box_l }
+                mut dy = yi - load_f32(pos32, jo + 4)
+                if dy > half_l { dy = dy - box_l } else if dy < neg_half_l { dy = dy + box_l }
+                mut dz = zi - load_f32(pos32, jo + 8)
+                if dz > half_l { dz = dz - box_l } else if dz < neg_half_l { dz = dz + box_l }
+                let r2 = dx * dx + dy * dy + dz * dz
+                if r2 < 6.25 {
+                    let inv_r = 1.0 / sqrt(r2)
+                    let inv_r2 = inv_r * inv_r
+                    let sr6 = inv_r2 * inv_r2 * inv_r2
+                    let s = 24.0 * inv_r2 * sr6 * (2.0 * sr6 - 1.0) + 0.03899947548672 * inv_r
+                    let dfx = s * dx
+                    let dfy = s * dy
+                    let dfz = s * dz
+                    fxi = fxi + dfx
+                    fyi = fyi + dfy
+                    fzi = fzi + dfz
+                    let jf = j << 5
+                    store64(wf, jf, f64_bits(bits_to_f64(load64(wf, jf)) - dfx))
+                    store64(wf, jf + 8, f64_bits(bits_to_f64(load64(wf, jf + 8)) - dfy))
+                    store64(wf, jf + 16, f64_bits(bits_to_f64(load64(wf, jf + 16)) - dfz))
+                }
+            }
+        }
+        let fi = i << 5
+        store64(wf, fi, f64_bits(bits_to_f64(load64(wf, fi)) + fxi))
+        store64(wf, fi + 8, f64_bits(bits_to_f64(load64(wf, fi + 8)) + fyi))
+        store64(wf, fi + 16, f64_bits(bits_to_f64(load64(wf, fi + 16)) + fzi))
+    }
+    return 0
+}
+
+/// Fused parallel force reduction across workers + optional second Velocity-Verlet half-kick.
+/// `ctx`: `[0]=fx, [8]=fy, [16]=fz, [24]=w_f64, [32]=vx, [40]=vy, [48]=vz,
+///        [56]=n, [64]=threads, [72]=do_kick`
+trusted fn md_reduce_kick2_worker(r: ParRange) -> i64 {
+    let fx = load64(r.ctx, 0)
+    let fy = load64(r.ctx, 8)
+    let fz = load64(r.ctx, 16)
+    let w_f64 = load64(r.ctx, 24)
+    let vx = load64(r.ctx, 32)
+    let vy = load64(r.ctx, 40)
+    let vz = load64(r.ctx, 48)
+    let n = load64(r.ctx, 56)
+    let threads = load64(r.ctx, 64)
+    let do_kick = load64(r.ctx, 72)
+    let stride_b = n << 5
+
+    for i in r.start..r.end {
+        let fo = i << 5
+        mut sx = bits_to_f64(load64(w_f64, fo))
+        mut sy = bits_to_f64(load64(w_f64, fo + 8))
+        mut sz = bits_to_f64(load64(w_f64, fo + 16))
+        mut t = 1
+        while t < threads {
+            let toff = t * stride_b + fo
+            sx = sx + bits_to_f64(load64(w_f64, toff))
+            sy = sy + bits_to_f64(load64(w_f64, toff + 8))
+            sz = sz + bits_to_f64(load64(w_f64, toff + 16))
+            t += 1
+        }
+        let io = i << 3
+        store64(fx, io, f64_bits(sx))
+        store64(fy, io, f64_bits(sy))
+        store64(fz, io, f64_bits(sz))
+        if do_kick != 0 {
+            store64(vx, io, f64_bits(fma_f64(0.0025, sx, bits_to_f64(load64(vx, io)))))
+            store64(vy, io, f64_bits(fma_f64(0.0025, sy, bits_to_f64(load64(vy, io)))))
+            store64(vz, io, f64_bits(fma_f64(0.0025, sz, bits_to_f64(load64(vz, io)))))
+        }
+    }
+    return 0
+}
+
+/// Parallel Velocity-Verlet half-kick + drift + packed `pos32` sync + max skin displacement^2.
+trusted fn md_kick_drift_worker(r: ParRange) -> i64 {
+    let px = load64(r.ctx, 0)
+    let py = load64(r.ctx, 8)
+    let pz = load64(r.ctx, 16)
+    let vx = load64(r.ctx, 24)
+    let vy = load64(r.ctx, 32)
+    let vz = load64(r.ctx, 40)
+    let fx = load64(r.ctx, 48)
+    let fy = load64(r.ctx, 56)
+    let fz = load64(r.ctx, 64)
+    let rx = load64(r.ctx, 72)
+    let ry = load64(r.ctx, 80)
+    let rz = load64(r.ctx, 88)
+    let pos32 = load64(r.ctx, 96)
+    let w_max_d2 = load64(r.ctx, 104)
+
+    mut md2 = 0.0
+    for i in r.start..r.end {
+        let io = i << 3
+        let nvx = fma_f64(0.0025, bits_to_f64(load64(fx, io)), bits_to_f64(load64(vx, io)))
+        let nvy = fma_f64(0.0025, bits_to_f64(load64(fy, io)), bits_to_f64(load64(vy, io)))
+        let nvz = fma_f64(0.0025, bits_to_f64(load64(fz, io)), bits_to_f64(load64(vz, io)))
+        let nx = fma_f64(0.005, nvx, bits_to_f64(load64(px, io)))
+        let ny = fma_f64(0.005, nvy, bits_to_f64(load64(py, io)))
+        let nz = fma_f64(0.005, nvz, bits_to_f64(load64(pz, io)))
+        store64(vx, io, f64_bits(nvx))
+        store64(vy, io, f64_bits(nvy))
+        store64(vz, io, f64_bits(nvz))
+        store64(px, io, f64_bits(nx))
+        store64(py, io, f64_bits(ny))
+        store64(pz, io, f64_bits(nz))
+        let po = i << 4
+        store_f32(pos32, po, nx)
+        store_f32(pos32, po + 4, ny)
+        store_f32(pos32, po + 8, nz)
+        let dx = nx - bits_to_f64(load64(rx, io))
+        let dy = ny - bits_to_f64(load64(ry, io))
+        let dz = nz - bits_to_f64(load64(rz, io))
+        let d2 = dx * dx + dy * dy + dz * dz
+        if d2 > md2 { md2 = d2 }
+    }
+    store64(w_max_d2, r.tid << 3, f64_bits(md2))
+    return 0
+}
+
+/// Parallel exact shifted-force potential energy worker (each unordered pair counted once in half-list).
+trusted fn md_pe_worker(r: ParRange) -> i64 {
+    let box_l = bits_to_f64(load64(r.ctx, 0))
+    let half_l = bits_to_f64(load64(r.ctx, 8))
+    let neg_half_l = -half_l
+    let pos32 = load64(r.ctx, 16)
+    let nbr_off = load64(r.ctx, 24)
+    let nbr_idx = load64(r.ctx, 32)
+    let w_pe = load64(r.ctx, 40)
+
+    mut acc = 0.0
+    for i in r.start..r.end {
+        let io = i << 4
+        let xi = load_f32(pos32, io)
+        let yi = load_f32(pos32, io + 4)
+        let zi = load_f32(pos32, io + 8)
+        let k0 = load32(nbr_off, i << 2)
+        let k1 = load32(nbr_off, (i + 1) << 2)
+        for k in k0..k1 {
+            let j = load32(nbr_idx, k << 2)
+            let jo = j << 4
+            mut dx = xi - load_f32(pos32, jo)
+            if dx > half_l { dx = dx - box_l } else if dx < neg_half_l { dx = dx + box_l }
+            mut dy = yi - load_f32(pos32, jo + 4)
+            if dy > half_l { dy = dy - box_l } else if dy < neg_half_l { dy = dy + box_l }
+            mut dz = zi - load_f32(pos32, jo + 8)
+            if dz > half_l { dz = dz - box_l } else if dz < neg_half_l { dz = dz + box_l }
+            let r2 = dx * dx + dy * dy + dz * dz
+            if r2 < 6.25 {
+                acc = acc + md_lj_potential(r2)
+            }
+        }
+    }
+    store64(w_pe, r.tid << 3, f64_bits(acc))
+    return 0
+}
+
+trusted fn md_compute_forces_and_kick(st: MdState, pool: ParPool, do_kick: i64) {
+    store64(st.ctx, 0, f64_bits(st.box_l))
+    store64(st.ctx, 8, f64_bits(st.half_l))
+    store64(st.ctx, 16, st.pos32)
+    store64(st.ctx, 24, st.nbr_off)
+    store64(st.ctx, 32, st.nbr_idx)
+    store64(st.ctx, 40, st.w_f64)
+    store64(st.ctx, 48, st.atom_inner)
+    store64(st.ctx, 56, st.n)
+    pool.run(st.n, md_force_half_worker, st.ctx)
+
+    store64(st.ctx, 0, st.fx)
+    store64(st.ctx, 8, st.fy)
+    store64(st.ctx, 16, st.fz)
+    store64(st.ctx, 24, st.w_f64)
+    store64(st.ctx, 32, st.vx)
+    store64(st.ctx, 40, st.vy)
+    store64(st.ctx, 48, st.vz)
+    store64(st.ctx, 56, st.n)
+    store64(st.ctx, 64, st.threads)
+    store64(st.ctx, 72, do_kick)
+    pool.run(st.n, md_reduce_kick2_worker, st.ctx)
+}
+
+trusted fn md_compute_pe(st: MdState, pool: ParPool) -> f64 {
+    for t in 0..st.threads { store64(st.w_pe, t << 3, f64_bits(0.0)) }
+    store64(st.ctx, 0, f64_bits(st.box_l))
+    store64(st.ctx, 8, f64_bits(st.half_l))
+    store64(st.ctx, 16, st.pos32)
+    store64(st.ctx, 24, st.nbr_off)
+    store64(st.ctx, 32, st.nbr_idx)
+    store64(st.ctx, 40, st.w_pe)
+    pool.run(st.n, md_pe_worker, st.ctx)
+    mut tot = 0.0
+    for t in 0..st.threads { tot = tot + bits_to_f64(load64(st.w_pe, t << 3)) }
+    return tot
+}
+
+trusted fn md_compute_ke(st: MdState) -> f64 {
+    let kx = simd_f64_dot(st.vx, st.vx, st.n)
+    let ky = simd_f64_dot(st.vy, st.vy, st.n)
+    let kz = simd_f64_dot(st.vz, st.vz, st.n)
+    return 0.5 * (kx + ky + kz)
+}
+
+trusted fn md_alloc_state(m: i64, threads: i64) -> MdState {
+    let n = md_fcc_atoms(m)
+    let vol = to_f64(n) / 0.8442
+    mut box_l = 10.0
+    for _ in 0..32 { box_l = (2.0 * box_l + vol / (box_l * box_l)) / 3.0 }
+    mut nc = to_i64(box_l / 2.80)
+    if nc < 3 { nc = 3 }
+    let n_cells = nc * nc * nc
+    let nbr_cap = n * 64
+    let b8 = n * 8
+    let wf_bytes = threads * n * 32
+    return MdState {
+        n,
+        nc,
+        n_cells,
+        threads,
+        box_l,
+        half_l: 0.5 * box_l,
+        px: alloc(b8),
+        py: alloc(b8),
+        pz: alloc(b8),
+        vx: alloc(b8),
+        vy: alloc(b8),
+        vz: alloc(b8),
+        fx: alloc(b8),
+        fy: alloc(b8),
+        fz: alloc(b8),
+        rx: alloc(b8),
+        ry: alloc(b8),
+        rz: alloc(b8),
+        tpx: alloc(b8),
+        tpy: alloc(b8),
+        tpz: alloc(b8),
+        tvx: alloc(b8),
+        tvy: alloc(b8),
+        tvz: alloc(b8),
+        tfx: alloc(b8),
+        tfy: alloc(b8),
+        tfz: alloc(b8),
+        pos32: alloc(n * 16),
+        atom_cell: alloc(n * 4),
+        atom_inner: alloc(n * 4),
+        cell_cnt: alloc(n_cells * 4),
+        cell_off: alloc(n_cells * 4),
+        cell_end: alloc(n_cells * 4),
+        nbr_cnt: alloc(n * 4),
+        nbr_off: alloc((n + 1) * 4),
+        nbr_idx: alloc(nbr_cap * 4),
+        nbr_cap,
+        w_f64: alloc(wf_bytes),
+        w_max_d2: alloc(threads * 8),
+        w_pe: alloc(threads * 8),
+        ctx: alloc(128)
+    }
+}
+
+/// Runs `n_steps` of Velocity-Verlet NVE integration, writing `[0]=elapsed_ns`, `[8]=rel_drift_bits`,
+/// `[16]=mom_per_atom_bits`, `[24]=e_final_bits` into `out_stats`.
+trusted fn md_run_nve(m: i64, n_steps: i64, threads: i64, out_stats: ptr) {
+    let st = md_alloc_state(m, threads)
+    md_init_fcc(st, m)
+    let pool = ParPool.new(threads)
+    md_rebuild_neighbors(st, pool)
+    md_compute_forces_and_kick(st, pool, 0)
+
+    let e_init = md_compute_pe(st, pool) + md_compute_ke(st)
+    let t0 = clock_ns()
+
+    for _ in 0..n_steps {
+        for t in 0..threads { store64(st.w_max_d2, t << 3, f64_bits(0.0)) }
+        store64(st.ctx, 0, st.px)
+        store64(st.ctx, 8, st.py)
+        store64(st.ctx, 16, st.pz)
+        store64(st.ctx, 24, st.vx)
+        store64(st.ctx, 32, st.vy)
+        store64(st.ctx, 40, st.vz)
+        store64(st.ctx, 48, st.fx)
+        store64(st.ctx, 56, st.fy)
+        store64(st.ctx, 64, st.fz)
+        store64(st.ctx, 72, st.rx)
+        store64(st.ctx, 80, st.ry)
+        store64(st.ctx, 88, st.rz)
+        store64(st.ctx, 96, st.pos32)
+        store64(st.ctx, 104, st.w_max_d2)
+        pool.run(st.n, md_kick_drift_worker, st.ctx)
+
+        mut max_d2 = 0.0
+        for t in 0..threads {
+            let d2 = bits_to_f64(load64(st.w_max_d2, t << 3))
+            if d2 > max_d2 { max_d2 = d2 }
+        }
+        if max_d2 > 0.0225 {
+            md_rebuild_neighbors(st, pool)
+        }
+
+        md_compute_forces_and_kick(st, pool, 1)
+    }
+
+    let t1 = clock_ns()
+    let e_final = md_compute_pe(st, pool) + md_compute_ke(st)
+    let px_sum = simd_f64_sum(st.vx, st.n)
+    let py_sum = simd_f64_sum(st.vy, st.n)
+    let pz_sum = simd_f64_sum(st.vz, st.n)
+    pool.close()
+
+    let rel_drift = fabs(e_final - e_init) / fabs(e_init)
+    let mom_per_atom = sqrt(px_sum * px_sum + py_sum * py_sum + pz_sum * pz_sum) / to_f64(st.n)
+    let elapsed_ns = if t1 > t0 { t1 - t0 } else { 1 }
+    store64(out_stats, 0, elapsed_ns)
+    store64(out_stats, 8, f64_bits(rel_drift))
+    store64(out_stats, 16, f64_bits(mom_per_atom))
+    store64(out_stats, 24, f64_bits(e_final))
+}
+
+// =============================================================================
+// 4. Verification Self-Check & Entry Point
+// =============================================================================
+
+fn verify_md_kernels() {
+    assert(md_cell_coord_ok(0, 12) && md_cell_coord_ok(11, 12))
+    assert(md_cell_3d_ok(2, 3, 4, 12, 12, 12))
+    assert(md_atom_idx_ok(0, 2048) && md_verlet_step_ok(0, 40))
+    assert(md_cyclic_half_keep(4, 6, 10) != md_cyclic_half_keep(6, 4, 10))
+    assert(md_cyclic_half_keep(0, 5, 10) != md_cyclic_half_keep(5, 0, 10))
+
+    // Exact shifted-force cutoff vanishing (potential & force == 0 at r = 2.5)
+    assert(md_lj_coeff(6.25) == 0.0)
+    assert(md_lj_potential(6.25) == 0.0)
+    assert(fabs(md_lj_coeff(6.249999)) < 1.0e-5)
+
+    // Exact Newton's third law antisymmetry F(-dr) == -F(dr)
+    let dx = 1.1
+    let dy = -0.5
+    let dz = 0.3
+    let c_pos = md_lj_coeff(dx * dx + dy * dy + dz * dz)
+    let c_neg = md_lj_coeff((-dx) * (-dx) + (-dy) * (-dy) + (-dz) * (-dz))
+    assert(c_pos * dx + c_neg * (-dx) == 0.0)
+    assert(c_pos * dy + c_neg * (-dy) == 0.0)
+    assert(c_pos * dz + c_neg * (-dz) == 0.0)
+
+    // Minimum-image antisymmetry & periodic box wrap
+    assert(md_min_image(7.5, 10.0, 5.0) == -2.5)
+    assert(md_min_image(-7.5, 10.0, 5.0) == 2.5)
+    assert(md_wrap_pbc(10.25, 10.0) == 0.25)
+    assert(md_wrap_pbc(-0.25, 10.0) == 9.75)
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_md_kernels()
+
+    let bench = bench_is_bench_mode(args)
+    let threads = if bench { bench_detect_threads(args, 1, 16) } else { 4 }
+    let m = if bench { 20 } else { 8 }
+    let n = md_fcc_atoms(m)
+    let n_steps = if bench { 20 } else { 40 }
+    let stats = alloc(32)
+
+    md_run_nve(m, n_steps, threads, stats)
+    let elapsed_ns = load64(stats, 0)
+    let rel_drift = bits_to_f64(load64(stats, 8))
+    let mom_per_atom = bits_to_f64(load64(stats, 16))
+    let e_final = bits_to_f64(load64(stats, 24))
+
+    assert(rel_drift < 2.0e-3)
+    assert(mom_per_atom < 1.0e-6)
+
+    if !bench {
+        let stats1 = alloc(32)
+        md_run_nve(m, n_steps, 1, stats1)
+        let e_final1 = bits_to_f64(load64(stats1, 24))
+        assert(fabs(e_final - e_final1) < 1.0e-5 * fabs(e_final1))
+        println("PASS molecular_dynamics")
+        return 0
+    }
+
+    let matom_steps_s = to_f64(n * n_steps) / (to_f64(elapsed_ns) / 1000.0)
+    bench_emit("molecular_dynamics", threads, matom_steps_s, "M atom-steps/s", elapsed_ns, f"drift={fmt_f64(rel_drift, 6)}")
+    return 0
+}

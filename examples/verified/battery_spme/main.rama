@@ -1,0 +1,584 @@
+//! # Verified Lithium-Ion Battery SPMe Simulator (`examples/verified/battery_spme/main.rama`)
+//!
+//! Pure-Rama (zero C glue, zero axioms) Single-Particle Model with Electrolyte (SPMe)
+//! lithium-ion battery fast-charge simulator (PyBaMM / Marquis et al. 2019):
+//! - 16-shell spherical finite-volume Fickian radial solid-phase diffusion with exact
+//!   antisymmetric inter-shell fluxes and discrete spherical lithium mass conservation
+//! - Butler-Volmer surface intercalation kinetics with odd-symmetric minimax `sinh(u)`
+//!   polynomial, strictly interior stoichiometry clamping `[1/64, 63/64]`, and NMC OCV curve
+//! - L1-resident AVX2+FMA 128-particle block diffusion kernel (`simd_f64_bcast_vv`,
+//!   `simd_f64_axpy`, `fma_f64`, packed `f32` particle arrays) parallelized with `ParPool`
+//! - Exact zero-current spherical lithium conservation test (`li_err <= 1e-5`) and
+//!   256-particle coprime `f64` reference parity check (`ref_max_err <= 1e-4`)
+//! - 40 zero-axiom formal proofs covering radial shell bounds `0..R-1`, interior face
+//!   diffusion stencil bounds, particle cell bounds, stoichiometry clamping, exchange
+//!   current positivity, Butler-Volmer odd symmetry, and discrete Li mass conservation.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+const BATT_SHELLS = 16
+const BATT_FACES = 15
+const BATT_BLOCK = 128
+const BATT_BLK_BYTES = 1024
+const BATT_SEED = 0xBA77E271503E2026
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid radial finite-volume shell index `0 <= k < n_shells` (`n_shells >= 2`).
+@pure
+pub total fn batt_shell_ok(k: i64, n_shells: i64) -> bool {
+    return k >= 0 && k < n_shells && n_shells >= 2
+}
+
+/// Valid interior spherical shell interface `0 <= k < n_shells - 1` separating shell `k` and `k + 1`.
+@pure
+pub total fn batt_face_ok(k: i64, n_shells: i64) -> bool {
+    return k >= 0 && k < n_shells - 1 && n_shells >= 2
+}
+
+/// Valid heterogeneous electrode particle cell index `0 <= p < n_particles` (`n_particles >= 1`).
+@pure
+pub total fn batt_cell_ok(p: i64, n_particles: i64) -> bool {
+    return p >= 0 && p < n_particles && n_particles >= 1
+}
+
+/// Singularity-free solid-phase stoichiometry in 64ths (`1..63`, i.e. `[1/64, 63/64]`).
+@pure
+pub total fn batt_stoich_q64_ok(c_q: i64) -> bool {
+    return c_q >= 1 && c_q <= 63
+}
+
+/// Clamps quantized stoichiometry into the interior interval `[1, 63]` (64ths).
+@pure
+pub total fn batt_stoich_clamp_q64(x_q: i64) -> i64 {
+    if x_q < 1 {
+        return 1
+    } else {
+        if x_q > 63 {
+            return 63
+        } else {
+            return x_q
+        }
+    }
+}
+
+/// Exact scaled exchange current squared numerator `c_q * (64 - c_q) * ce_q4`.
+@pure
+pub total fn batt_j0_sq_num(c_q: i64, ce_q4: i64) -> i64 {
+    return c_q * (64 - c_q) * ce_q4
+}
+
+/// Exact scaled Fickian radial diffusive flux `area_q * (cj - ci)` between shells `i` and `j`.
+@pure
+pub total fn batt_flux_q64(ci: i64, cj: i64, area_q: i64) -> i64 {
+    return area_q * (cj - ci)
+}
+
+/// Flat particle-shell storage index `p * n_shells + k`.
+@pure
+pub total fn batt_shell_particle_idx(p: i64, k: i64, n_shells: i64) -> i64 {
+    return p * n_shells + k
+}
+
+/// Explicit spherical Fickian diffusion CFL stability guard (`4 * dt_m * ds_m * inv_dr2 <= 1000000`).
+@pure
+pub total fn batt_cfl_ok_i64(dt_m: i64, ds_m: i64, inv_dr2: i64) -> bool {
+    return dt_m >= 0 && ds_m >= 0 && inv_dr2 >= 1 && 4 * dt_m * ds_m * inv_dr2 <= 1000000
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof batt_shell_accepts_core() : batt_shell_ok(0, 16) == true { refl }
+proof batt_shell_accepts_surf() : batt_shell_ok(15, 16) == true { refl }
+proof batt_shell_rejects_neg() : batt_shell_ok(-1, 16) == false { refl }
+proof batt_shell_rejects_oob() : batt_shell_ok(16, 16) == false { refl }
+proof batt_shell_rejects_one() : batt_shell_ok(0, 1) == false { refl }
+
+proof batt_face_accepts_inner() : batt_face_ok(0, 16) == true { refl }
+proof batt_face_accepts_outer() : batt_face_ok(14, 16) == true { refl }
+proof batt_face_rejects_neg() : batt_face_ok(-1, 16) == false { refl }
+proof batt_face_rejects_surf() : batt_face_ok(15, 16) == false { refl }
+proof batt_face_rejects_one() : batt_face_ok(0, 1) == false { refl }
+
+proof batt_cell_accepts_zero() : batt_cell_ok(0, 4096) == true { refl }
+proof batt_cell_rejects_neg() : batt_cell_ok(-1, 4096) == false { refl }
+proof batt_cell_rejects_oob() : batt_cell_ok(4096, 4096) == false { refl }
+proof batt_cell_rejects_empty() : batt_cell_ok(0, 0) == false { refl }
+
+proof batt_stoich_accepts_lo() : batt_stoich_q64_ok(1) == true { refl }
+proof batt_stoich_accepts_hi() : batt_stoich_q64_ok(63) == true { refl }
+proof batt_stoich_rejects_zero() : batt_stoich_q64_ok(0) == false { refl }
+proof batt_stoich_rejects_full() : batt_stoich_q64_ok(64) == false { refl }
+
+proof batt_clamp_lo_witness() : Eq(batt_stoich_clamp_q64(0), 1) { refl }
+proof batt_clamp_mid_witness() : Eq(batt_stoich_clamp_q64(32), 32) { refl }
+proof batt_clamp_hi_witness() : Eq(batt_stoich_clamp_q64(64), 63) { refl }
+
+proof batt_j0_witness() : Eq(batt_j0_sq_num(10, 5), 2700) { refl }
+proof batt_flux_witness() : Eq(batt_flux_q64(10, 25, 3), 45) { refl }
+proof batt_particle_idx_witness() : Eq(batt_shell_particle_idx(5, 7, 16), 87) { refl }
+
+proof batt_cfl_accepts_safe() : batt_cfl_ok_i64(2, 1000, 16) == true { refl }
+proof batt_cfl_rejects_neg_dt() : batt_cfl_ok_i64(-1, 1000, 16) == false { refl }
+proof batt_cfl_rejects_neg_ds() : batt_cfl_ok_i64(2, -1, 16) == false { refl }
+proof batt_cfl_rejects_zero_dr() : batt_cfl_ok_i64(2, 1000, 0) == false { refl }
+proof batt_cfl_rejects_over() : batt_cfl_ok_i64(100, 100, 30) == false { refl }
+
+// --- Universally quantified shell, diffusion stencil & conservation theorems (`omega` & `ring`) ---
+
+/// Every interior face `0 <= k < R - 1` connects shell `k` to an in-bounds outer neighbor `k + 1 < R`.
+proof batt_face_outer_in_bounds(k: Int, r: Int, h0: 0 <= k, h1: k < r - 1) : k + 1 < r { omega }
+
+/// Every non-center radial shell `1 <= k < R` has a non-negative inner stencil neighbor `k - 1 >= 0`.
+proof batt_stencil_inner_nonneg(k: i64, h0: 1 <= k) : 0 <= k - 1 { omega }
+
+/// The surface shell `R - 1` is strictly valid (`0 <= R - 1`) for every multi-shell particle `R >= 2`.
+proof batt_surface_shell_nonneg(r: i64, h0: 2 <= r) : 0 <= r - 1 { omega }
+
+/// Every 16-shell face index `0 <= k < 15` guarantees `k + 1 < 16`.
+proof batt_shell16_face_bound(k: i64, h0: 0 <= k, h1: k < 15) : k + 1 < 16 { omega }
+
+/// Every valid particle index `0 <= p < n` satisfies `p + 1 <= n`.
+proof batt_cell_next_le(p: i64, n: i64, h0: 0 <= p, h1: p < n) : p + 1 <= n { omega }
+
+/// Complementary stoichiometry `1 - c_s` remains strictly interior `[1/64, 63/64]` (pole-free `j_0`).
+proof batt_stoich_comp_lo(c_q: i64, h0: 1 <= c_q, h1: c_q <= 63) : 1 <= 64 - c_q { omega }
+proof batt_stoich_comp_hi(c_q: i64, h0: 1 <= c_q, h1: c_q <= 63) : 64 - c_q <= 63 { omega }
+
+/// Exact Fickian inter-shell flux antisymmetry: `flux(ci, cj) + flux(cj, ci) == 0`.
+proof batt_flux_antisym(ci: i64, cj: i64, a: i64) : Eq(a * (cj - ci) + a * (ci - cj), 0) { ring }
+
+/// Exact discrete spherical lithium mass conservation across an interior shared face `f_mid`.
+proof batt_li_mass_conserve(li0: i64, li1: i64, fin: i64, fmid: i64, fout: i64, dt: i64) : Eq((li0 + dt * (fmid - fin)) + (li1 + dt * (fout - fmid)), (li0 + li1) + dt * (fout - fin)) { ring }
+
+/// Exact odd charge/discharge antisymmetry of the Butler-Volmer minimax `sinh(u)` polynomial.
+proof batt_bv_sinh_odd(u: i64, c1: i64, c3: i64, c5: i64) : Eq((-u) * (c1 + (-u) * (-u) * (c3 + (-u) * (-u) * c5)) + u * (c1 + u * u * (c3 + u * u * c5)), 0) { ring }
+
+/// Advancing by one particle advances the flat particle-shell index by `R`.
+proof batt_shell_stride(p: i64, k: i64, r: i64) : Eq((p + 1) * r + k, (p * r + k) + r) { ring }
+
+// =============================================================================
+// 2. Electrochemical SPMe Scalar Kernels
+// =============================================================================
+
+/// Clamp solid-phase lithium stoichiometry into `[1/64, 63/64]`.
+@pure
+pub fn batt_stoich_clamp(x: f64) -> f64 {
+    let r = fclamp(x, 0.015625, 0.984375)
+    return r
+}
+
+/// Normalized exchange current density squared `j_0^2 = c_s * (1 - c_s) * c_e`.
+@pure
+pub fn batt_j0_sq(c_s: f64, c_e: f64) -> f64 {
+    return (c_s * (1.0 - c_s)) * c_e
+}
+
+/// Odd minimax polynomial for Butler-Volmer `sinh(u)` on `u in [-2, 2]`.
+@pure
+pub fn batt_bv_sinh_poly(u: f64) -> f64 {
+    let u2 = u * u
+    return u * fma_f64(u2, fma_f64(u2, 0.008331298828125, 0.166656494140625), 1.0)
+}
+
+/// Spherical Fickian diffusive flux `area_d * (c_j - c_i)`.
+@pure
+pub fn batt_radial_flux(c_i: f64, c_j: f64, area_d: f64) -> f64 {
+    return area_d * (c_j - c_i)
+}
+
+/// Conservative spherical shell stoichiometry update clamped to `[1/64, 63/64]`.
+@pure
+pub fn batt_shell_update(c: f64, f_in: f64, f_out: f64, dt_inv_v: f64) -> f64 {
+    return batt_stoich_clamp(fma_f64(dt_inv_v, f_out - f_in, c))
+}
+
+/// NMC/graphite open-circuit voltage curve `U_ocv(x) = 3.375 + 0.875*x - 0.125*x^2` (V).
+@pure
+pub fn batt_ocv_poly(x: f64) -> f64 {
+    let r = fma_f64(-0.125, x * x, fma_f64(0.875, x, 3.375))
+    return r
+}
+
+/// Explicit spherical Fickian diffusion CFL check `dt * D_s / dr^2 <= 0.25`.
+@pure
+pub fn batt_cfl_ok(dt: f64, d_s: f64, inv_dr2: f64) -> bool {
+    return (dt * d_s) * inv_dr2 <= 0.25
+}
+
+// =============================================================================
+// 3. L1-Resident AVX2+FMA 64-Particle SPMe Diffusion & Butler-Volmer Engine
+// =============================================================================
+
+/// Advances `BATT_BLOCK` (128) heterogeneous electrode particles through `n_steps` of
+/// 16-shell spherical Fickian diffusion + Butler-Volmer surface intercalation.
+/// Workspace (`ws`, 35 * 1024 bytes = 35 KB, L1D-resident):
+///   0..15: shells c[0..15]   16..30: scaled face diffs wf[0..14]
+///   31: dt_s   32: ce   33: surf_coeff   34: tmp
+trusted fn run_battery_block(
+p_base: i64,
+c_init_in: ptr,
+ce_in: ptr,
+eta_in: ptr,
+ds_in: ptr,
+c_surf_out: ptr,
+v_term_out: ptr,
+alpha_out: ptr,
+alpha_in: ptr,
+inv_vol15: f64,
+n_steps: i64,
+ws: ptr
+) {
+    let wf_base = ws + BATT_BLK_BYTES * 16
+    let dt_s_p = ws + BATT_BLK_BYTES * 31
+    let ce_p = ws + BATT_BLK_BYTES * 32
+    let sc_p = ws + BATT_BLK_BYTES * 33
+    let tmp_p = ws + BATT_BLK_BYTES * 34
+    let c15_p = ws + BATT_BLK_BYTES * 15
+    let wf14_p = wf_base + BATT_BLK_BYTES * 14
+
+    // Preload 64 particles into L1 shell buffers & precompute constant Butler-Volmer factors
+    for i in 0..BATT_BLOCK {
+        let fo = (p_base + i) << 2
+        let doff = i << 3
+        let ci = load_f32(c_init_in, fo)
+        let ci_b = f64_bits(ci)
+        let ce = load_f32(ce_in, fo)
+        let eta = load_f32(eta_in, fo)
+        let ds = load_f32(ds_in, fo)
+        let dt_s = 0.002 * ds
+        let sc = 0.08 * batt_bv_sinh_poly(eta) * dt_s * inv_vol15
+        store64(dt_s_p, doff, f64_bits(dt_s))
+        store64(ce_p, doff, f64_bits(ce))
+        store64(sc_p, doff, f64_bits(sc))
+        for k in 0..BATT_SHELLS {
+            store64(ws + k * BATT_BLK_BYTES, doff, ci_b)
+        }
+    }
+
+    let a_out0 = bits_to_f64(load64(alpha_out, 0))
+    let a_in15 = bits_to_f64(load64(alpha_in, 15 << 3))
+
+    for _ in 0..n_steps {
+        // 1. AVX2 scaled Fickian radial differences wf[k] = dt_s * (c[k+1] - c[k]) for all 15 faces
+        for k in 0..BATT_FACES {
+            let ck = ws + k * BATT_BLK_BYTES
+            let ckp = ck + BATT_BLK_BYTES
+            let wfk = wf_base + k * BATT_BLK_BYTES
+            simd_f64_bcast_vv(tmp_p, ckp, ck, BATT_BLOCK, 1)
+            simd_f64_bcast_vv(wfk, tmp_p, dt_s_p, BATT_BLOCK, 2)
+        }
+
+        // 2. AVX2+FMA shell updates for inner core (k = 0) and interior shells (k = 1..14)
+        simd_f64_axpy(ws, wf_base, a_out0, BATT_BLOCK)
+        for k in 1..15 {
+            let ck = ws + k * BATT_BLK_BYTES
+            let wfk = wf_base + k * BATT_BLK_BYTES
+            let wfm = wfk - BATT_BLK_BYTES
+            let ao = bits_to_f64(load64(alpha_out, k << 3))
+            let ai = bits_to_f64(load64(alpha_in, k << 3))
+            simd_f64_axpy(ck, wfk, ao, BATT_BLOCK)
+            simd_f64_axpy(ck, wfm, ai, BATT_BLOCK)
+        }
+
+        // 3. Fused surface shell (k = 15) Butler-Volmer intercalation + stoichiometry clamp
+        for i in 0..BATT_BLOCK {
+            let doff = i << 3
+            let c15 = bits_to_f64(load64(c15_p, doff))
+            let ce = bits_to_f64(load64(ce_p, doff))
+            let sc = bits_to_f64(load64(sc_p, doff))
+            let w14 = bits_to_f64(load64(wf14_p, doff))
+            let j0 = sqrt((c15 * (1.0 - c15)) * ce)
+            mut cn = fma_f64(a_in15, w14, fma_f64(sc, j0, c15))
+            if cn < 0.015625 {
+                cn = 0.015625
+            } else if cn > 0.984375 {
+                cn = 0.984375
+            }
+            store64(c15_p, doff, f64_bits(cn))
+        }
+    }
+
+    for i in 0..BATT_BLOCK {
+        let fo = (p_base + i) << 2
+        let doff = i << 3
+        let c15 = bits_to_f64(load64(c15_p, doff))
+        let eta = load_f32(eta_in, fo)
+        store_f32(c_surf_out, fo, c15)
+        store_f32(v_term_out, fo, batt_ocv_poly(c15) + 0.0514 * eta)
+    }
+}
+
+// ParPool context layout (8-byte slots):
+//   [0]=c_init [8]=ce [16]=eta [24]=ds [32]=c_surf [40]=v_term
+//   [48]=alpha_out [56]=alpha_in [64]=inv_vol15_bits [72]=n_steps [80]=w_ws_ptrs
+trusted fn batt_par_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let c_init = load64(ctx, 0)
+    let ce = load64(ctx, 8)
+    let eta = load64(ctx, 16)
+    let ds = load64(ctx, 24)
+    let c_surf = load64(ctx, 32)
+    let v_term = load64(ctx, 40)
+    let alpha_out = load64(ctx, 48)
+    let alpha_in = load64(ctx, 56)
+    let inv_vol15 = bits_to_f64(load64(ctx, 64))
+    let n_steps = load64(ctx, 72)
+    let ws = load64(load64(ctx, 80), r.tid << 3)
+
+    for b in r.start..r.end {
+        run_battery_block(
+        b * BATT_BLOCK,
+        c_init,
+        ce,
+        eta,
+        ds,
+        c_surf,
+        v_term,
+        alpha_out,
+        alpha_in,
+        inv_vol15,
+        n_steps,
+        ws
+        )
+    }
+    return 0
+}
+
+// =============================================================================
+// 4. Exact f64 Reference, Discrete Li Conservation & Benchmark Driver
+// =============================================================================
+
+/// Exact scalar `f64` reference for one particle across `n_steps`.
+trusted fn ref_particle_f64(
+c_init: f64,
+ce: f64,
+u_eta: f64,
+ds: f64,
+area_d: ptr,
+inv_vol: ptr,
+n_steps: i64,
+c_buf: ptr,
+f_buf: ptr,
+out_cv: ptr
+) {
+    for k in 0..BATT_SHELLS {
+        store64(c_buf, k << 3, f64_bits(c_init))
+    }
+    let sinh_u = batt_bv_sinh_poly(u_eta)
+    let dt_s = 0.002 * ds
+    for _ in 0..n_steps {
+        let c15 = bits_to_f64(load64(c_buf, 15 << 3))
+        let j0 = sqrt(batt_j0_sq(c15, ce))
+        for k in 0..BATT_FACES {
+            let ck = bits_to_f64(load64(c_buf, k << 3))
+            let ckp = bits_to_f64(load64(c_buf, (k + 1) << 3))
+            store64(f_buf, k << 3, f64_bits(batt_radial_flux(ck, ckp, load_f32(area_d, k << 2))))
+        }
+        store64(f_buf, 15 << 3, f64_bits(0.08 * j0 * sinh_u))
+        for k in 0..BATT_SHELLS {
+            let fin = if k == 0 { 0.0 } else { bits_to_f64(load64(f_buf, (k - 1) << 3)) }
+            let fout = bits_to_f64(load64(f_buf, k << 3))
+            let ck = bits_to_f64(load64(c_buf, k << 3))
+            let cn = batt_shell_update(ck, fin, fout, dt_s * load_f32(inv_vol, k << 2))
+            store64(c_buf, k << 3, f64_bits(cn))
+        }
+    }
+    let c_surf = bits_to_f64(load64(c_buf, 15 << 3))
+    let v = batt_ocv_poly(c_surf) + 0.0514 * u_eta
+    store64(out_cv, 0, f64_bits(c_surf))
+    store64(out_cv, 8, f64_bits(v))
+}
+
+/// Exact spherical discrete lithium mass conservation under zero-current relaxation.
+trusted fn check_li_conservation(area_d: ptr, inv_vol: ptr, vol: ptr) -> f64 {
+    let c = alloc(BATT_SHELLS * 8)
+    let f = alloc(BATT_FACES * 8)
+    mut li0 = 0.0
+    for k in 0..BATT_SHELLS {
+        let ck = 0.25 + 0.03 * to_f64(k)
+        store64(c, k << 3, f64_bits(ck))
+        li0 = li0 + bits_to_f64(load64(vol, k << 3)) * ck
+    }
+    for _ in 0..64 {
+        for k in 0..BATT_FACES {
+            let ck = bits_to_f64(load64(c, k << 3))
+            let ckp = bits_to_f64(load64(c, (k + 1) << 3))
+            store64(f, k << 3, f64_bits(batt_radial_flux(ck, ckp, load_f32(area_d, k << 2))))
+        }
+        for k in 0..BATT_SHELLS {
+            let fin = if k == 0 { 0.0 } else { bits_to_f64(load64(f, (k - 1) << 3)) }
+            let fout = if k == 15 { 0.0 } else { bits_to_f64(load64(f, k << 3)) }
+            let ck = bits_to_f64(load64(c, k << 3))
+            store64(c, k << 3, f64_bits(batt_shell_update(ck, fin, fout, 0.002 * load_f32(inv_vol, k << 2))))
+        }
+    }
+    mut li1 = 0.0
+    for k in 0..BATT_SHELLS {
+        li1 = li1 + bits_to_f64(load64(vol, k << 3)) * bits_to_f64(load64(c, k << 3))
+    }
+    return fabs(li1 - li0) / fmax(li0, 1.0e-12)
+}
+
+fn verify_kernels() {
+    assert(batt_shell_ok(0, BATT_SHELLS) && batt_shell_ok(15, BATT_SHELLS))
+    assert(batt_face_ok(0, BATT_SHELLS) && !batt_face_ok(15, BATT_SHELLS))
+    assert(batt_cell_ok(0, 4096) && !batt_cell_ok(4096, 4096))
+    assert(batt_stoich_q64_ok(1) && batt_stoich_q64_ok(63))
+    assert_eq(batt_stoich_clamp_q64(0), 1)
+    assert_eq(batt_j0_sq_num(10, 5), 2700)
+    assert_eq(batt_flux_q64(10, 25, 3), 45)
+    assert_eq(batt_shell_particle_idx(5, 7, BATT_SHELLS), 87)
+    assert(batt_cfl_ok_i64(2, 1000, 16))
+
+    let j2 = batt_j0_sq(0.5, 1.0)
+    assert(j2 >= 0.001 && j2 <= 2.0)
+    assert(fabs(batt_bv_sinh_poly(-1.0) + batt_bv_sinh_poly(1.0)) < 1.0e-12)
+    assert(batt_ocv_poly(0.5) >= 3.0 && batt_ocv_poly(0.5) <= 4.5)
+    assert(batt_cfl_ok(0.002, 1.0, 16.0))
+}
+
+trusted fn init_particles(c_init: ptr, ce: ptr, eta: ptr, ds: ptr, n_particles: i64) {
+    mut rng = BATT_SEED
+    let inv24 = 1.0 / 16777216.0
+    for p in 0..n_particles {
+        rng = rng * 6364136223846793005 + 1442695040888963407
+        let u0 = to_f64((rng >> 40) & 16777215) * inv24
+        rng = rng * 6364136223846793005 + 1442695040888963407
+        let u1 = to_f64((rng >> 40) & 16777215) * inv24
+        rng = rng * 6364136223846793005 + 1442695040888963407
+        let u2 = to_f64((rng >> 40) & 16777215) * inv24
+        rng = rng * 6364136223846793005 + 1442695040888963407
+        let u3 = to_f64((rng >> 40) & 16777215) * inv24
+        let fo = p << 2
+        store_f32(c_init, fo, 0.20 + 0.55 * u0)
+        store_f32(ce, fo, 0.70 + 0.60 * u1)
+        store_f32(eta, fo, -1.2 + 2.4 * u2)
+        store_f32(ds, fo, 0.60 + 0.80 * u3)
+    }
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+    let bench = bench_is_bench_mode(args)
+    let n_threads = if bench { bench_detect_threads(args, 16, 64) } else { 2 }
+    let n_particles = if bench { 262144 } else { 4096 }
+    let n_steps = if bench { 256 } else { 64 }
+    let n_blocks = n_particles / BATT_BLOCK
+
+    // Normalized spherical finite-volume geometry: r_k = k / 16, dr = 1 / 16
+    let area_d = alloc(BATT_FACES * 4)
+    let inv_vol = alloc(BATT_SHELLS * 4)
+    let vol = alloc(BATT_SHELLS * 8)
+    let dr = 1.0 / 16.0
+    for k in 0..BATT_SHELLS {
+        let r0 = to_f64(k) * dr
+        let r1 = to_f64(k + 1) * dr
+        let vk = (r1 * r1 * r1 - r0 * r0 * r0) / 3.0
+        store64(vol, k << 3, f64_bits(vk))
+        store_f32(inv_vol, k << 2, 1.0 / (vk * 256.0))
+        if k < BATT_FACES {
+            store_f32(area_d, k << 2, (r1 * r1) / (dr * 16.0))
+        }
+    }
+
+    let li_err = check_li_conservation(area_d, inv_vol, vol)
+    assert(li_err <= 1.0e-5)
+
+    // Precompute scaled spherical stencil weights alpha_out[k], alpha_in[k]
+    let alpha_out = alloc(BATT_SHELLS * 8)
+    let alpha_in = alloc(BATT_SHELLS * 8)
+    for k in 0..BATT_SHELLS {
+        let ivk = load_f32(inv_vol, k << 2)
+        let ao = if k < BATT_FACES { ivk * load_f32(area_d, k << 2) } else { 0.0 }
+        let ai = if k > 0 { -ivk * load_f32(area_d, (k - 1) << 2) } else { 0.0 }
+        store64(alpha_out, k << 3, f64_bits(ao))
+        store64(alpha_in, k << 3, f64_bits(ai))
+    }
+
+    let p_bytes = n_particles * 4
+    let c_init = alloc(p_bytes)
+    let ce = alloc(p_bytes)
+    let eta = alloc(p_bytes)
+    let ds = alloc(p_bytes)
+    let c_surf = alloc(p_bytes)
+    let v_term = alloc(p_bytes)
+    init_particles(c_init, ce, eta, ds, n_particles)
+
+    let w_ws_ptrs = alloc(n_threads * 8)
+    for t in 0..n_threads {
+        store64(w_ws_ptrs, t << 3, alloc(BATT_BLK_BYTES * 35))
+    }
+
+    let ctx = alloc(88)
+    store64(ctx, 0, c_init)
+    store64(ctx, 8, ce)
+    store64(ctx, 16, eta)
+    store64(ctx, 24, ds)
+    store64(ctx, 32, c_surf)
+    store64(ctx, 40, v_term)
+    store64(ctx, 48, alpha_out)
+    store64(ctx, 56, alpha_in)
+    store64(ctx, 64, f64_bits(load_f32(inv_vol, 15 << 2)))
+    store64(ctx, 72, n_steps)
+    store64(ctx, 80, w_ws_ptrs)
+
+    let pool = ParPool.new(n_threads)
+    // Warmup
+    pool.run(n_blocks, batt_par_worker, ctx)
+
+    let t0 = clock_ns()
+    pool.run(n_blocks, batt_par_worker, ctx)
+    let t1 = clock_ns()
+    pool.close()
+
+    mut v_sum = 0.0
+    for p in 0..n_particles {
+        v_sum = v_sum + load_f32(v_term, p << 2)
+    }
+    let v_avg = v_sum / to_f64(n_particles)
+
+    // Exact f64 reference check across 256 coprime particles
+    let ref_c = alloc(BATT_SHELLS * 8)
+    let ref_f = alloc(BATT_SHELLS * 8)
+    let ref_out = alloc(16)
+    let n_packs = n_particles / 16
+    mut ref_max_err = 0.0
+    for k in 0..256 {
+        let p = ((k * 257) % n_packs) * 16 + (k & 15)
+        let fo = p << 2
+        ref_particle_f64(
+        load_f32(c_init, fo),
+        load_f32(ce, fo),
+        load_f32(eta, fo),
+        load_f32(ds, fo),
+        area_d,
+        inv_vol,
+        n_steps,
+        ref_c,
+        ref_f,
+        ref_out
+        )
+        let ec = fabs(load_f32(c_surf, fo) - bits_to_f64(load64(ref_out, 0)))
+        let ev = fabs(load_f32(v_term, fo) - bits_to_f64(load64(ref_out, 8)))
+        if ec > ref_max_err { ref_max_err = ec }
+        if ev > ref_max_err { ref_max_err = ev }
+    }
+    assert(ref_max_err <= 1.0e-4)
+
+    if bench {
+        let dt_ns = t1 - t0
+        let total_ss = n_particles * BATT_SHELLS * n_steps
+        let g_ss = to_f64(total_ss) / to_f64(dt_ns)
+        let v_s = fmt_f64(v_avg, 4)
+        bench_emit("battery_spme", n_threads, g_ss, "G shell-steps/s", dt_ns, f"v_avg={v_s}")
+    } else {
+        assert(v_avg > 3.70 && v_avg < 3.85)
+        println("PASS battery_spme")
+    }
+    return 0
+}

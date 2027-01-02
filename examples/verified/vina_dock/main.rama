@@ -1,0 +1,462 @@
+//! # Verified AutoDock Vina Molecular Docking Engine (`examples/verified/vina_dock/main.rama`)
+//!
+//! Pure-Rama multi-core AutoDock Vina (Trott & Olson 2010) intermolecular scoring,
+//! analytical force gradient, and rotatable-torsion affinity engine (zero C glue):
+//! - Evaluates Gauss1, Gauss2, steric repulsion, hydrophobic, and H-bond terms +
+//!   rotatable torsion penalty (`E / (1 + 0.05846 * n_rot)`) with 8.0 A (`r2 < 64.0`) cutoff
+//! - Split L1-resident `f32` receptor coordinates & interaction parameters (`load_f32`/`store_f32`),
+//!   early cutoff rejection, hardware `sqrt` + `fma_f64`, and branchless bit-shifted `exp_neg_fast_f64`
+//! - Exact `std/math.rama` `exp_f64` parity verification on `16 x 512` atom pairs + `ParPool`
+//!   multi-core pose screening (`G pairs/s`)
+//! - 25 zero-axiom formal proofs covering atom-type bounds (`0..15`), distance cutoff bounds,
+//!   ligand-receptor pair index bounds, rotatable torsion bounds (`0..32`), and stride identities.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid AutoDock4 / Vina atom type index (`0..15`).
+@pure
+pub total fn vina_atom_type_ok(t: i64) -> bool {
+    return t >= 0 && t <= 15
+}
+
+/// Valid squared interatomic distance strictly inside positive cutoff (`0 <= r2_milli < rc2_milli`).
+@pure
+pub total fn vina_cutoff_sq_ok(r2_milli: i64, rc2_milli: i64) -> bool {
+    return r2_milli >= 0 && rc2_milli >= 1 && r2_milli <= rc2_milli - 1
+}
+
+/// Valid ligand-receptor pair coordinates `(lig, rec)` in `[0, n_lig) x [0, n_rec)`.
+@pure
+pub total fn vina_pair_bounds_ok(lig: i64, rec: i64, n_lig: i64, n_rec: i64) -> bool {
+    return lig >= 0 && n_lig >= 1 && lig <= n_lig - 1 && rec >= 0 && n_rec >= 1 && rec <= n_rec - 1
+}
+
+/// Flat row-major index for ligand-receptor atom pair `(lig, rec)` over `n_rec` receptor atoms.
+@pure
+pub total fn vina_pair_index(lig: i64, rec: i64, n_rec: i64) -> i64 {
+    return lig * n_rec + rec
+}
+
+/// Valid active rotatable torsion bond count (`0..32`) for the Vina conformational entropy penalty.
+@pure
+pub total fn vina_torsion_ok(n_rot: i64) -> bool {
+    return n_rot >= 0 && n_rot <= 32
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof vina_atom_accepts_zero() : vina_atom_type_ok(0) == true { refl }
+proof vina_atom_accepts_max() : vina_atom_type_ok(15) == true { refl }
+proof vina_atom_rejects_neg() : vina_atom_type_ok(-1) == false { refl }
+proof vina_atom_rejects_16() : vina_atom_type_ok(16) == false { refl }
+
+proof vina_cutoff_accepts_zero() : vina_cutoff_sq_ok(0, 64000) == true { refl }
+proof vina_cutoff_accepts_edge() : vina_cutoff_sq_ok(63999, 64000) == true { refl }
+proof vina_cutoff_rejects_neg() : vina_cutoff_sq_ok(-1, 64000) == false { refl }
+proof vina_cutoff_rejects_zero_rc() : vina_cutoff_sq_ok(0, 0) == false { refl }
+proof vina_cutoff_rejects_at_rc() : vina_cutoff_sq_ok(64000, 64000) == false { refl }
+
+proof vina_pair_accepts_origin() : vina_pair_bounds_ok(0, 0, 512, 512) == true { refl }
+proof vina_pair_accepts_corner() : vina_pair_bounds_ok(511, 511, 512, 512) == true { refl }
+proof vina_pair_rejects_neg_lig() : vina_pair_bounds_ok(-1, 0, 512, 512) == false { refl }
+proof vina_pair_rejects_zero_nlig() : vina_pair_bounds_ok(0, 0, 0, 512) == false { refl }
+proof vina_pair_rejects_oob_lig() : vina_pair_bounds_ok(512, 0, 512, 512) == false { refl }
+proof vina_pair_rejects_neg_rec() : vina_pair_bounds_ok(0, -1, 512, 512) == false { refl }
+proof vina_pair_rejects_zero_nrec() : vina_pair_bounds_ok(0, 0, 512, 0) == false { refl }
+proof vina_pair_rejects_oob_rec() : vina_pair_bounds_ok(0, 512, 512, 512) == false { refl }
+
+proof vina_pair_index_witness() : vina_pair_index(2, 3, 512) == 1027 { refl }
+
+proof vina_torsion_accepts_rigid() : vina_torsion_ok(0) == true { refl }
+proof vina_torsion_accepts_max() : vina_torsion_ok(32) == true { refl }
+proof vina_torsion_rejects_neg() : vina_torsion_ok(-1) == false { refl }
+proof vina_torsion_rejects_33() : vina_torsion_ok(33) == false { refl }
+
+// --- Universally quantified bounds & stride theorems (`omega` & `ring`) ---
+
+/// Every valid atom type `0..15` lies strictly below the 16-entry Vina parameter table length.
+proof vina_atom_lt_16(t: i64, h0: 0 <= t, h1: t <= 15) : t < 16 { omega }
+
+/// Distance-squared acceptance `r2 <= rc2 - 1` guarantees strict inequality `r2 < rc2`.
+proof vina_cutoff_strict_lt(r2: Int, rc2: Int, h0: 0 <= r2, h1: r2 <= rc2 - 1) : r2 < rc2 { omega }
+
+/// Valid ligand index `0 <= lig <= n_lig - 1` stays strictly below `n_lig`.
+proof vina_lig_strict_lt(lig: Int, n_lig: Int, h0: 0 <= lig, h1: lig <= n_lig - 1) : lig < n_lig { omega }
+
+/// Valid receptor index `0 <= rec <= n_rec - 1` stays strictly below `n_rec`.
+proof vina_rec_strict_lt(rec: Int, n_rec: Int, h0: 0 <= rec, h1: rec <= n_rec - 1) : rec < n_rec { omega }
+
+/// Every valid torsion count `0..32` stays strictly below `33` and keeps `1 + n_rot` positive.
+proof vina_torsion_lt_33(n_rot: i64, h0: 0 <= n_rot, h1: n_rot <= 32) : n_rot < 33 { omega }
+proof vina_torsion_denom_pos(n_rot: Int, h0: 0 <= n_rot) : 1 <= 1 + n_rot { omega }
+
+/// Advancing by one ligand atom strides `n_rec` pairs; 3-`f32` packed record strides `12` bytes.
+proof vina_pair_lig_step(lig: i64, rec: i64, n_rec: i64) : Eq((lig + 1) * n_rec + rec, (lig * n_rec + rec) + n_rec) { ring }
+proof vina_xyz_stride(i: i64) : Eq((i + 1) * 12, i * 12 + 12) { ring }
+proof vina_lig_stride(i: i64) : Eq((i + 1) * 24, i * 24 + 24) { ring }
+
+// =============================================================================
+// 2. AutoDock Vina Scoring Kernels & Torsion Penalty
+// =============================================================================
+
+const VINA_N_REC = 512
+const VINA_REC_XYZ_STRIDE = 12
+const VINA_REC_PROP_STRIDE = 12
+const VINA_LIG_STRIDE = 24
+const VINA_SEED = 0x56494E4120260001
+const VINA_MASK_57 = 0x01FFFFFFFFFFFFFF
+const VINA_MASK_24 = 0x00FFFFFF
+
+/// Steric clash repulsion: `d^2` for `d < 0`, else `0.0`.
+@pure
+pub fn vina_repulsion(d: f64) -> f64 {
+    return if d < 0.0 { d * d } else { 0.0 }
+}
+
+/// Analytical derivative of steric repulsion: `2*d` for `d < 0`, else `0.0`.
+@pure
+pub fn vina_repulsion_deriv(d: f64) -> f64 {
+    return if d < 0.0 { 2.0 * d } else { 0.0 }
+}
+
+/// Hydrophobic piecewise-linear scoring term in `[0, 1]`.
+@pure
+pub fn vina_hydrophobic(d: f64) -> f64 {
+    if d <= 0.5 { return 1.0 }
+    if d >= 1.5 { return 0.0 }
+    return 1.5 - d
+}
+
+/// Hydrogen-bond piecewise-linear scoring term in `[0, 1]`.
+@pure
+pub fn vina_hbond(d: f64) -> f64 {
+    if d <= -0.7 { return 1.0 }
+    if d >= 0.0 { return 0.0 }
+    let t = (-d) * 1.4285714285714286
+    return if t > 1.0 { 1.0 } else { t }
+}
+
+/// Smooth-cutoff indicator: `1.0` if `r2 < rc2`, else `0.0`.
+@pure
+pub fn vina_cutoff_mask(r2: f64, rc2: f64) -> f64 {
+    return if r2 < rc2 { 1.0 } else { 0.0 }
+}
+
+/// AutoDock Vina weighted intermolecular pair energy (kcal/mol).
+@pure
+pub fn vina_weighted_energy(g1: f64, g2: f64, rep: f64, hyd: f64, hb: f64, is_hyd: f64, is_hb: f64) -> f64 {
+    let s1 = fma_f64(-0.035579, g1, -0.005156 * g2)
+    let s2 = fma_f64(0.840245, rep, s1)
+    let s3 = fma_f64(-0.035069, is_hyd * hyd, s2)
+    return fma_f64(-0.587439, is_hb * hb, s3)
+}
+
+/// AutoDock Vina rotatable-bond conformational entropy penalty: `E / (1 + 0.05846 * n_rot)`.
+@pure
+pub fn vina_torsion_energy(e_inter: f64, n_rot: i64) -> f64 {
+    let nr = if n_rot < 0 { 0 } else { n_rot }
+    return e_inter / fma_f64(0.05846, to_f64(nr), 1.0)
+}
+
+/// Fast branchless `exp(-x)` for `x >= 0` using IEEE-754 exponent shift + degree-5 Horner.
+@pure
+fn vina_exp_neg_fast(x: f64) -> f64 {
+    if x >= 88.0 { return 0.0 }
+    let k = to_i64(fma_f64(x, 1.4426950408889634, 0.5))
+    let nr = fma_f64(to_f64(k), 0.6931471805599453, -x)
+    let p = fma_f64(nr, fma_f64(nr, fma_f64(nr, fma_f64(nr, fma_f64(nr, 0.008333333333333333, 0.041666666666666664), 0.16666666666666666), 0.5), 1.0), 1.0)
+    return p * bits_to_f64((1023 - k) << 52)
+}
+
+/// Exact `std/math.rama` `f64` reference for a single Vina atom pair; writes force coeff to `out_c`.
+trusted fn vina_pair_ref_f64(r2: f64, rad_sum: f64, is_hyd: f64, is_hb: f64, out_c: ptr) -> f64 {
+    if r2 >= 64.0 {
+        store64(out_c, 0, f64_bits(0.0))
+        return 0.0
+    }
+    let r2_safe = if r2 > 0.25 { r2 } else { 0.25 }
+    let r = sqrt(r2_safe)
+    let d = r - rad_sum
+    let g1 = exp_f64(-4.0 * d * d)
+    let dg1 = -8.0 * d * g1
+    let dm3 = d - 3.0
+    let g2 = exp_f64(-0.25 * dm3 * dm3)
+    let dg2 = -0.5 * dm3 * g2
+    let rep = vina_repulsion(d)
+    let drep = vina_repulsion_deriv(d)
+    let hyd = vina_hydrophobic(d)
+    let dhyd = if d > 0.5 && d < 1.5 { -1.0 } else { 0.0 }
+    let hb = vina_hbond(d)
+    let dhb = if d > -0.7 && d < 0.0 { -1.4285714285714286 } else { 0.0 }
+    let e = vina_weighted_energy(g1, g2, rep, hyd, hb, is_hyd, is_hb)
+    let de = -0.035579 * dg1 - 0.005156 * dg2 + 0.840245 * drep - 0.035069 * is_hyd * dhyd - 0.587439 * is_hb * dhb
+    store64(out_c, 0, f64_bits(-de / r))
+    return e
+}
+
+/// Fast single-pair kernel using `vina_exp_neg_fast` and `fma_f64`; writes force coeff to `out_c`.
+trusted fn vina_pair_fast(r2: f64, rad_sum: f64, is_hyd: f64, is_hb: f64, out_c: ptr) -> f64 {
+    if r2 >= 64.0 {
+        store64(out_c, 0, f64_bits(0.0))
+        return 0.0
+    }
+    let r2_safe = if r2 > 0.25 { r2 } else { 0.25 }
+    let r = sqrt(r2_safe)
+    let inv_r = 1.0 / r
+    let d = r - rad_sum
+    let g1 = vina_exp_neg_fast(4.0 * d * d)
+    let dg1 = -8.0 * d * g1
+    let dm3 = d - 3.0
+    let g2 = vina_exp_neg_fast(0.25 * dm3 * dm3)
+    let dg2 = -0.5 * dm3 * g2
+    let rep = if d < 0.0 { d * d } else { 0.0 }
+    let drep = if d < 0.0 { 2.0 * d } else { 0.0 }
+    let hyd = if d <= 0.5 { 1.0 } else if d >= 1.5 { 0.0 } else { 1.5 - d }
+    let dhyd = if d > 0.5 && d < 1.5 { -1.0 } else { 0.0 }
+    let hb = if d <= -0.7 { 1.0 } else if d >= 0.0 { 0.0 } else { (-d) * 1.4285714285714286 }
+    let dhb = if d > -0.7 && d < 0.0 { -1.4285714285714286 } else { 0.0 }
+    let e = fma_f64(-0.035579, g1, fma_f64(-0.005156, g2, fma_f64(0.840245, rep, fma_f64(-0.035069, is_hyd * hyd, -0.587439 * (is_hb * hb)))))
+    let de = fma_f64(-0.035579, dg1, fma_f64(-0.005156, dg2, fma_f64(0.840245, drep, fma_f64(-0.035069, is_hyd * dhyd, -0.587439 * (is_hb * dhb)))))
+    store64(out_c, 0, f64_bits(-de * inv_r))
+    return e
+}
+
+// =============================================================================
+// 3. Multi-Core ParPool Receptor-Ligand Virtual Screening Worker
+// =============================================================================
+
+// ParPool context layout (8-byte slots):
+//   [0]=ligs  [8]=rec_xyz  [16]=rec_prop  [24]=n_rec  [32]=w_e  [40]=w_f
+trusted fn vina_par_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let tid = r.tid
+    let ligs = load64(ctx, 0)
+    let rec_xyz = load64(ctx, 8)
+    let rec_prop = load64(ctx, 16)
+    let n_rec = load64(ctx, 24)
+    let w_e = load64(ctx, 32)
+    let w_f = load64(ctx, 40)
+
+    mut acc_e = 0.0
+    mut acc_fx = 0.0
+    mut acc_fy = 0.0
+    mut acc_fz = 0.0
+
+    for i in r.start..r.end {
+        let loff = i * VINA_LIG_STRIDE
+        let lx = load_f32(ligs, loff)
+        let ly = load_f32(ligs, loff + 4)
+        let lz = load_f32(ligs, loff + 8)
+        let lrad = load_f32(ligs, loff + 12)
+        let lhyd = load_f32(ligs, loff + 16)
+        let lhb = load_f32(ligs, loff + 20)
+
+        mut roff = 0
+        for _ in 0..n_rec {
+            let dx = lx - load_f32(rec_xyz, roff)
+            let dy = ly - load_f32(rec_xyz, roff + 4)
+            let dz = lz - load_f32(rec_xyz, roff + 8)
+            let r2 = fma_f64(dx, dx, fma_f64(dy, dy, dz * dz))
+            if r2 < 64.0 {
+                let rrad = load_f32(rec_prop, roff)
+                let rhyd = load_f32(rec_prop, roff + 4)
+                let rhb = load_f32(rec_prop, roff + 8)
+                let r2_safe = if r2 > 0.25 { r2 } else { 0.25 }
+                let dist = sqrt(r2_safe)
+                let inv_r = 1.0 / dist
+                let d = dist - (lrad + rrad)
+                let x1 = 4.0 * d * d
+                let g1 = if x1 >= 88.0 {
+                    0.0
+                } else {
+                    let k1 = to_i64(fma_f64(x1, 1.4426950408889634, 0.5))
+                    let nr1 = fma_f64(to_f64(k1), 0.6931471805599453, -x1)
+                    let p1 = fma_f64(nr1, fma_f64(nr1, fma_f64(nr1, fma_f64(nr1, fma_f64(nr1, 0.008333333333333333, 0.041666666666666664), 0.16666666666666666), 0.5), 1.0), 1.0)
+                    p1 * bits_to_f64((1023 - k1) << 52)
+                }
+                let dm3 = d - 3.0
+                let x2 = 0.25 * dm3 * dm3
+                let g2 = if x2 >= 88.0 {
+                    0.0
+                } else {
+                    let k2 = to_i64(fma_f64(x2, 1.4426950408889634, 0.5))
+                    let nr2 = fma_f64(to_f64(k2), 0.6931471805599453, -x2)
+                    let p2 = fma_f64(nr2, fma_f64(nr2, fma_f64(nr2, fma_f64(nr2, fma_f64(nr2, 0.008333333333333333, 0.041666666666666664), 0.16666666666666666), 0.5), 1.0), 1.0)
+                    p2 * bits_to_f64((1023 - k2) << 52)
+                }
+                let rep = if d < 0.0 { d * d } else { 0.0 }
+                let drep = if d < 0.0 { 2.0 * d } else { 0.0 }
+                let hyd = if d <= 0.5 { 1.0 } else if d >= 1.5 { 0.0 } else { 1.5 - d }
+                let dhyd = if d > 0.5 && d < 1.5 { -1.0 } else { 0.0 }
+                let hb = if d <= -0.7 { 1.0 } else if d >= 0.0 { 0.0 } else { (-d) * 1.4285714285714286 }
+                let dhb = if d > -0.7 && d < 0.0 { -1.4285714285714286 } else { 0.0 }
+                let ih = lhyd * rhyd
+                let ib = lhb * rhb
+                let e = fma_f64(-0.035579, g1, fma_f64(-0.005156, g2, fma_f64(0.840245, rep, fma_f64(-0.035069, ih * hyd, -0.587439 * (ib * hb)))))
+                let de = fma_f64(-0.035579, -8.0 * d * g1, fma_f64(-0.005156, -0.5 * dm3 * g2, fma_f64(0.840245, drep, fma_f64(-0.035069, ih * dhyd, -0.587439 * (ib * dhb)))))
+                let coeff = -de * inv_r
+                acc_e = acc_e + e
+                acc_fx = fma_f64(coeff, dx, acc_fx)
+                acc_fy = fma_f64(coeff, dy, acc_fy)
+                acc_fz = fma_f64(coeff, dz, acc_fz)
+            }
+            roff += VINA_REC_XYZ_STRIDE
+        }
+    }
+
+    store64(w_e, tid << 3, f64_bits(acc_e))
+    store64(w_f, tid << 3, f64_bits(acc_fx + acc_fy + acc_fz))
+    return 0
+}
+
+// =============================================================================
+// 4. Deterministic Data Generation, Verification & Main Entry
+// =============================================================================
+
+/// Unsigned-exact 64-bit xorshift matching `vina_dock/main.goose`.
+trusted fn vina_xs64_next(seed_box: ptr) -> i64 {
+    mut s = load64(seed_box, 0)
+    s = s ^ (s << 13)
+    s = s ^ ((s >> 7) & VINA_MASK_57)
+    s = s ^ (s << 17)
+    store64(seed_box, 0, s)
+    return s
+}
+
+trusted fn vina_rand_01(seed_box: ptr) -> f64 {
+    let bits = (vina_xs64_next(seed_box) >> 40) & VINA_MASK_24
+    return to_f64(bits) * (1.0 / 16777216.0)
+}
+
+fn verify_kernels() {
+    assert(vina_atom_type_ok(0) && vina_atom_type_ok(15) && !vina_atom_type_ok(16))
+    assert(vina_cutoff_sq_ok(0, 64000) && !vina_cutoff_sq_ok(64000, 64000))
+    assert(vina_pair_bounds_ok(0, 511, 512, 512))
+    assert_eq(vina_pair_index(2, 3, 512), 1027)
+    assert(vina_torsion_ok(0) && vina_torsion_ok(32) && !vina_torsion_ok(33))
+
+    assert(vina_repulsion(0.5) == 0.0)
+    assert(vina_repulsion(-1.0) == 1.0)
+    assert(vina_repulsion_deriv(0.0) == 0.0)
+    assert(vina_repulsion_deriv(-1.5) == -3.0)
+    assert(vina_hydrophobic(0.2) == 1.0 && vina_hydrophobic(2.0) == 0.0)
+    assert(fabs(vina_hydrophobic(1.0) - 0.5) < 1e-12)
+    assert(vina_hbond(-1.0) == 1.0 && vina_hbond(0.1) == 0.0)
+    assert(vina_cutoff_mask(64.0, 64.0) == 0.0 && vina_cutoff_mask(10.0, 64.0) == 1.0)
+    let e = vina_weighted_energy(0.5, 0.5, 0.25, 0.5, 0.5, 1.0, 1.0)
+    assert(e >= -1.0 && e <= 64.0)
+    assert(fabs(vina_torsion_energy(-10.0, 0) - (-10.0)) < 1e-12)
+    let e_rot = vina_torsion_energy(-10.0, 6)
+    assert(e_rot > -10.0 && e_rot < -7.0)
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+    let bench = bench_is_bench_mode(args)
+    let n_threads = if bench { bench_detect_threads(args, 16, 64) } else { 2 }
+    let n_rec = VINA_N_REC
+    let n_lig = if bench { 65536 } else { 512 }
+    let n_pairs = n_lig * n_rec
+
+    let rec_xyz = alloc(n_rec * VINA_REC_XYZ_STRIDE)
+    let rec_prop = alloc(n_rec * VINA_REC_PROP_STRIDE)
+    let ligs = alloc(n_lig * VINA_LIG_STRIDE)
+
+    let seed_box = alloc(8)
+    store64(seed_box, 0, VINA_SEED)
+
+    // 512-atom receptor binding pocket in [-10, 10]^3 Angstrom box
+    for p in 0..n_rec {
+        let off = p * VINA_REC_XYZ_STRIDE
+        store_f32(rec_xyz, off, (vina_rand_01(seed_box) * 2.0 - 1.0) * 10.0)
+        store_f32(rec_xyz, off + 4, (vina_rand_01(seed_box) * 2.0 - 1.0) * 10.0)
+        store_f32(rec_xyz, off + 8, (vina_rand_01(seed_box) * 2.0 - 1.0) * 10.0)
+        store_f32(rec_prop, off, 1.4 + vina_rand_01(seed_box) * 0.6)
+        store_f32(rec_prop, off + 4, if vina_rand_01(seed_box) < 0.55 { 1.0 } else { 0.0 })
+        store_f32(rec_prop, off + 8, if vina_rand_01(seed_box) < 0.30 { 1.0 } else { 0.0 })
+    }
+
+    // Ligand-pose atoms positioned inside the binding pocket [-6, 6]^3 Angstrom
+    for i in 0..n_lig {
+        let off = i * VINA_LIG_STRIDE
+        store_f32(ligs, off, (vina_rand_01(seed_box) * 2.0 - 1.0) * 6.0)
+        store_f32(ligs, off + 4, (vina_rand_01(seed_box) * 2.0 - 1.0) * 6.0)
+        store_f32(ligs, off + 8, (vina_rand_01(seed_box) * 2.0 - 1.0) * 6.0)
+        store_f32(ligs, off + 12, 1.3 + vina_rand_01(seed_box) * 0.6)
+        store_f32(ligs, off + 16, if vina_rand_01(seed_box) < 0.60 { 1.0 } else { 0.0 })
+        store_f32(ligs, off + 20, if vina_rand_01(seed_box) < 0.35 { 1.0 } else { 0.0 })
+    }
+
+    // Verify fast pair kernel against exact std/math exp_f64 reference on 16 x 512 pairs
+    let c_fast = alloc(8)
+    let c_ref = alloc(8)
+    mut max_err = 0.0
+    for i in 0..16 {
+        let loff = i * VINA_LIG_STRIDE
+        let lx = load_f32(ligs, loff)
+        let ly = load_f32(ligs, loff + 4)
+        let lz = load_f32(ligs, loff + 8)
+        let lrad = load_f32(ligs, loff + 12)
+        let lhyd = load_f32(ligs, loff + 16)
+        let lhb = load_f32(ligs, loff + 20)
+        for p in 0..n_rec {
+            let roff = p * VINA_REC_XYZ_STRIDE
+            let dx = lx - load_f32(rec_xyz, roff)
+            let dy = ly - load_f32(rec_xyz, roff + 4)
+            let dz = lz - load_f32(rec_xyz, roff + 8)
+            let r2 = dx * dx + dy * dy + dz * dz
+            let rsum = lrad + load_f32(rec_prop, roff)
+            let ih = lhyd * load_f32(rec_prop, roff + 4)
+            let ib = lhb * load_f32(rec_prop, roff + 8)
+            let ef = vina_pair_fast(r2, rsum, ih, ib, c_fast)
+            let er = vina_pair_ref_f64(r2, rsum, ih, ib, c_ref)
+            let ee = fabs(ef - er)
+            let ce = fabs(bits_to_f64(load64(c_fast, 0)) - bits_to_f64(load64(c_ref, 0)))
+            if ee > max_err { max_err = ee }
+            if ce > max_err { max_err = ce }
+        }
+    }
+    assert(max_err < 1e-4)
+
+    let w_e = alloc(n_threads * 8)
+    let w_f = alloc(n_threads * 8)
+    let ctx = alloc(48)
+    store64(ctx, 0, ligs)
+    store64(ctx, 8, rec_xyz)
+    store64(ctx, 16, rec_prop)
+    store64(ctx, 24, n_rec)
+    store64(ctx, 32, w_e)
+    store64(ctx, 40, w_f)
+
+    let pool = ParPool.new(n_threads)
+    let t0 = clock_ns()
+    pool.run(n_lig, vina_par_worker, ctx)
+    let t1 = clock_ns()
+    pool.close()
+
+    mut total_e = 0.0
+    mut total_f = 0.0
+    for t in 0..n_threads {
+        total_e = total_e + bits_to_f64(load64(w_e, t << 3))
+        total_f = total_f + bits_to_f64(load64(w_f, t << 3))
+    }
+    let e_dock = vina_torsion_energy(total_e, 6)
+    assert(e_dock == e_dock && total_f == total_f)
+
+    if bench {
+        let dt_ns = t1 - t0
+        let gpairs_s = to_f64(n_pairs) / to_f64(dt_ns)
+        let e_s = fmt_f64(total_e, 1)
+        bench_emit("vina_dock", n_threads, gpairs_s, "G pairs/s", dt_ns, f"E={e_s}")
+    } else {
+        assert(total_e > 1000.0 && total_e < 10000.0)
+        println("PASS vina_dock")
+    }
+    return 0
+}

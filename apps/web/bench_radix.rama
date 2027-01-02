@@ -1,0 +1,124 @@
+//! # rama-web Radix Trie Benchmark (73 GitHub REST API v3 Routes) (`apps/web/bench_radix.rama`)
+//!
+//! Measures zero-allocation Radix Trie lookup throughput in ns/op across static,
+//! 1-param, 2-param, 3-param, and catch-all wildcard routes.
+
+use apps/web/radix as radix
+use std/clock
+
+fn add_github_routes(rt: radix.Router) -> i64 {
+    let g = radix.M_GET
+    let p = radix.M_POST
+    let d = radix.M_DELETE
+    let t = radix.M_PUT
+    let a = radix.M_PATCH
+    mut id = 1
+    rt.add(g, "/authorizations", id); id += 1
+    rt.add(g, "/authorizations/:id", id); id += 1
+    rt.add(p, "/authorizations", id); id += 1
+    rt.add(d, "/authorizations/:id", id); id += 1
+    rt.add(g, "/applications/:client_id/tokens/:access_token", id); id += 1
+    rt.add(d, "/applications/:client_id/tokens", id); id += 1
+    rt.add(d, "/applications/:client_id/tokens/:access_token", id); id += 1
+    rt.add(g, "/events", id); id += 1
+    rt.add(g, "/repos/:owner/:repo/events", id); id += 1
+    rt.add(g, "/networks/:owner/:repo/events", id); id += 1
+    rt.add(g, "/orgs/:org/events", id); id += 1
+    rt.add(g, "/users/:user/received_events", id); id += 1
+    rt.add(g, "/users/:user/received_events/public", id); id += 1
+    rt.add(g, "/users/:user/events", id); id += 1
+    rt.add(g, "/users/:user/events/public", id); id += 1
+    rt.add(g, "/users/:user/events/orgs/:org", id); id += 1
+    rt.add(g, "/feeds", id); id += 1
+    rt.add(g, "/notifications", id); id += 1
+    rt.add(g, "/repos/:owner/:repo/notifications", id); id += 1
+    rt.add(t, "/notifications", id); id += 1
+    rt.add(t, "/repos/:owner/:repo/notifications", id); id += 1
+    rt.add(g, "/notifications/threads/:id", id); id += 1
+    rt.add(a, "/notifications/threads/:id", id); id += 1
+    rt.add(g, "/notifications/threads/:id/subscription", id); id += 1
+    rt.add(t, "/notifications/threads/:id/subscription", id); id += 1
+    rt.add(d, "/notifications/threads/:id/subscription", id); id += 1
+    rt.add(g, "/repos/:owner/:repo/stargazers", id); id += 1
+    rt.add(g, "/users/:user/starred", id); id += 1
+    rt.add(g, "/user/starred", id); id += 1
+    rt.add(g, "/user/starred/:owner/:repo", id); id += 1
+    rt.add(t, "/user/starred/:owner/:repo", id); id += 1
+    rt.add(d, "/user/starred/:owner/:repo", id); id += 1
+    rt.add(g, "/repos/:owner/:repo/subscribers", id); id += 1
+    rt.add(g, "/users/:user/subscriptions", id); id += 1
+    rt.add(g, "/user/subscriptions", id); id += 1
+    rt.add(g, "/repos/:owner/:repo/subscription", id); id += 1
+    rt.add(t, "/repos/:owner/:repo/subscription", id); id += 1
+    rt.add(d, "/repos/:owner/:repo/subscription", id); id += 1
+    rt.add(g, "/user/subscriptions/:owner/:repo", id); id += 1
+    rt.add(t, "/user/subscriptions/:owner/:repo", id); id += 1
+    rt.add(d, "/user/subscriptions/:owner/:repo", id); id += 1
+    rt.add(g, "/users/:user/gists", id); id += 1
+    rt.add(g, "/gists", id); id += 1
+    rt.add(g, "/gists/public", id); id += 1
+    rt.add(g, "/gists/starred", id); id += 1
+    rt.add(g, "/gists/:id", id); id += 1
+    rt.add(p, "/gists", id); id += 1
+    rt.add(a, "/gists/:id", id); id += 1
+    rt.add(t, "/gists/:id/star", id); id += 1
+    rt.add(d, "/gists/:id/star", id); id += 1
+    rt.add(g, "/gists/:id/star", id); id += 1
+    rt.add(p, "/gists/:id/forks", id); id += 1
+    rt.add(d, "/gists/:id", id); id += 1
+    rt.add(g, "/repos/:owner/:repo/git/blobs/:sha", id); id += 1
+    rt.add(p, "/repos/:owner/:repo/git/blobs", id); id += 1
+    rt.add(g, "/repos/:owner/:repo/git/commits/:sha", id); id += 1
+    rt.add(p, "/repos/:owner/:repo/git/commits", id); id += 1
+    rt.add(g, "/repos/:owner/:repo/git/refs", id); id += 1
+    rt.add(g, "/repos/:owner/:repo/git/refs/*ref", id); id += 1
+    rt.add(p, "/repos/:owner/:repo/git/refs", id); id += 1
+    rt.add(g, "/repos/:owner/:repo/issues", id); id += 1
+    rt.add(g, "/repos/:owner/:repo/issues/:number", id); id += 1
+    rt.add(p, "/repos/:owner/:repo/issues", id); id += 1
+    rt.add(a, "/repos/:owner/:repo/issues/:number", id); id += 1
+    rt.add(g, "/repos/:owner/:repo/issues/:number/comments", id); id += 1
+    rt.add(p, "/repos/:owner/:repo/issues/:number/comments", id); id += 1
+    rt.add(g, "/repos/:owner/:repo/pulls", id); id += 1
+    rt.add(g, "/repos/:owner/:repo/pulls/:number", id); id += 1
+    rt.add(g, "/repos/:owner/:repo/pulls/:number/files", id); id += 1
+    rt.add(g, "/repos/:owner/:repo/releases", id); id += 1
+    rt.add(g, "/repos/:owner/:repo/releases/:id", id); id += 1
+    rt.add(g, "/search/repositories", id); id += 1
+    rt.add(g, "/search/code", id); id += 1
+    rt.freeze()
+    return id - 1
+}
+
+fn bench_one(rt: radix.Router, rm: radix.RouteMatch, label: str, mid: i64, path: str, iters: i64) -> i64 {
+    let t0 = Clock.now_ns()
+    mut sum = 0
+    mut i = 0
+    while i < iters {
+        if rt.lookup(mid, path, rm) >= 0 { sum += rm.handler_id }
+        i += 1
+    }
+    let dt = Clock.now_ns() - t0
+    let ns_op = dt / iters
+    println(rf#"[bench_radix] {label}: {ns_op} ns/op ({iters} iters, sum={sum})"#)
+    return sum
+}
+
+fn main() -> i64 {
+    let rt = radix.Router.new()
+    let nroutes = add_github_routes(rt)
+    let rm = radix.RouteMatch.new()
+    let iters = 200_000
+    println(rf#"[bench_radix] {nroutes} GitHub API v3 routes (frozen SoA Radix Trie)"#)
+    with Clock = SystemClock {
+        mut tot = 0
+        tot += bench_one(rt, rm, "static (/search/repositories)         ", radix.M_GET, "/search/repositories", iters)
+        tot += bench_one(rt, rm, "1-param (/gists/abc123/star)          ", radix.M_GET, "/gists/abc123/star", iters)
+        tot += bench_one(rt, rm, "2-param (/repos/rama/web/releases)    ", radix.M_GET, "/repos/rama/web/releases", iters)
+        tot += bench_one(rt, rm, "3-param (/repos/r/w/issues/42/comments)", radix.M_GET, "/repos/r/w/issues/42/comments", iters)
+        tot += bench_one(rt, rm, "wildcard (/repos/r/w/git/refs/heads/m)", radix.M_GET, "/repos/r/w/git/refs/heads/main", iters)
+        tot += bench_one(rt, rm, "404 miss (/does/not/exist)            ", radix.M_GET, "/does/not/exist", iters)
+        assert(tot > 0)
+    }
+    return 0
+}

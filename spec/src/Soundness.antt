@@ -1,0 +1,307 @@
+-- Core-Rama: Metatheory Soundness Proofs.
+-- Proves Canonical Forms, Progress, Preservation, Proof Erasure Soundness,
+-- and Untrusted Extension Kernel Soundness.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌
+from native.Bool use ltb
+from rama_spec.Semantics use
+    Step, s-add-l, s-add-r, s-add-v, s-app-beta, s-app-l, s-app-r, s-fst-e, s-fst-v, s-if-c,
+    s-if-f, s-if-t, s-lt-l, s-lt-r, s-lt-v, s-mul-l, s-mul-r, s-mul-v, s-pair-l, s-pair-r,
+    s-snd-e, s-snd-v, s-splice-e, s-splice-quote
+from rama_spec.Syntax use
+    EAdd, EApp, EBool, EFst, EIf, EInt, ELam, ELt, EMul, EPair, EProof, EQuote, ESnd, ESplice,
+    EUnit, EVar, Expr, M0, M1, MW, Mult, TBool, TCode, TFun, TInt, TPair, Ty, erase, is-val
+from rama_spec.Typing use
+    Ctx, HasType, Lookup, ctx-scale-nil-inv, cz-nil, split-nil-left, split-nil-right,
+    t-add, t-app, t-bool, t-fst, t-if, t-int, t-lam, t-lt, t-mul, t-pair, t-proof, t-quote,
+    t-snd, t-splice, t-unit, t-var
+from std.Bool use Bool, cond, false, true
+from std.List use []
+from std.Logic use inl, inr, ◌⊎◌
+from std.Option use Option, some
+from std.Path use refl, subst, ◌≡◌
+
+false-ne-true : false ≡ true → ⊥
+false-ne-true p = subst (λ b. cond b ⊥ Unit) p tt
+
+pub lookup-nil-absurd : {x : ℕ} {t : Ty} → Lookup [] x t → ⊥
+lookup-nil-absurd lk = elim lk [ ]
+
+cond-and-left : (a b : Bool) → cond a b false ≡ true → a ≡ true
+cond-and-left true b p = refl
+cond-and-left false b p = absurd (false-ne-true p)
+
+cond-and-right : (a b : Bool) → cond a b false ≡ true → b ≡ true
+cond-and-right true true p = refl
+cond-and-right true false p = absurd (false-ne-true p)
+cond-and-right false b p = absurd (false-ne-true p)
+
+-- Canonical Forms Lemmas for closed well-typed values.
+
+pub canon-int : {v : Expr} → HasType [] v TInt → is-val v ≡ true → (n : ℕ) × (v ≡ EInt n)
+canon-int (t-int _) hv = (_, refl)
+canon-int (t-var lk) hv = absurd (lookup-nil-absurd lk)
+canon-int (t-add _ _ _) hv = absurd (false-ne-true hv)
+canon-int (t-mul _ _ _) hv = absurd (false-ne-true hv)
+canon-int (t-if _ _ _ _) hv = absurd (false-ne-true hv)
+canon-int (t-app _ _ _) hv = absurd (false-ne-true hv)
+canon-int (t-fst _) hv = absurd (false-ne-true hv)
+canon-int (t-snd _ _) hv = absurd (false-ne-true hv)
+canon-int (t-splice _) hv = absurd (false-ne-true hv)
+
+pub canon-bool : {v : Expr} → HasType [] v TBool → is-val v ≡ true → (b : Bool) × (v ≡ EBool b)
+canon-bool (t-bool _) hv = (_, refl)
+canon-bool (t-var lk) hv = absurd (lookup-nil-absurd lk)
+canon-bool (t-lt _ _ _) hv = absurd (false-ne-true hv)
+canon-bool (t-if _ _ _ _) hv = absurd (false-ne-true hv)
+canon-bool (t-app _ _ _) hv = absurd (false-ne-true hv)
+canon-bool (t-fst _) hv = absurd (false-ne-true hv)
+canon-bool (t-snd _ _) hv = absurd (false-ne-true hv)
+canon-bool (t-splice _) hv = absurd (false-ne-true hv)
+
+pub canon-fun :
+    {v : Expr} {m : Mult} {a b : Ty} →
+    HasType [] v (TFun m a b) → is-val v ≡ true → (body : Expr) × (v ≡ ELam m a body)
+canon-fun (t-lam _) hv = (_, refl)
+canon-fun (t-var lk) hv = absurd (lookup-nil-absurd lk)
+canon-fun (t-if _ _ _ _) hv = absurd (false-ne-true hv)
+canon-fun (t-app _ _ _) hv = absurd (false-ne-true hv)
+canon-fun (t-fst _) hv = absurd (false-ne-true hv)
+canon-fun (t-snd _ _) hv = absurd (false-ne-true hv)
+canon-fun (t-splice _) hv = absurd (false-ne-true hv)
+
+pub canon-pair :
+    {v : Expr} {m : Mult} {a b : Ty} →
+    HasType [] v (TPair m a b) → is-val v ≡ true →
+    (v1 : Expr) × (v2 : Expr) × (is-val v1 ≡ true) × (is-val v2 ≡ true) × (v ≡ EPair m v1 v2)
+canon-pair (t-pair _ _ _) hv =
+    (_, _, cond-and-left _ _ hv, cond-and-right _ _ hv, refl)
+canon-pair (t-var lk) hv = absurd (lookup-nil-absurd lk)
+canon-pair (t-if _ _ _ _) hv = absurd (false-ne-true hv)
+canon-pair (t-app _ _ _) hv = absurd (false-ne-true hv)
+canon-pair (t-fst _) hv = absurd (false-ne-true hv)
+canon-pair (t-snd _ _) hv = absurd (false-ne-true hv)
+canon-pair (t-splice _) hv = absurd (false-ne-true hv)
+
+pub canon-code :
+    {v : Expr} {a : Ty} →
+    HasType [] v (TCode a) → is-val v ≡ true → (inner : Expr) × (v ≡ EQuote inner)
+canon-code (t-quote _ _) hv = (_, refl)
+canon-code (t-var lk) hv = absurd (lookup-nil-absurd lk)
+canon-code (t-if _ _ _ _) hv = absurd (false-ne-true hv)
+canon-code (t-app _ _ _) hv = absurd (false-ne-true hv)
+canon-code (t-fst _) hv = absurd (false-ne-true hv)
+canon-code (t-snd _ _) hv = absurd (false-ne-true hv)
+canon-code (t-splice _) hv = absurd (false-ne-true hv)
+
+-- =============================================================================
+-- Theorem: Progress for Core-Rama (strictly structural on the typing derivation)
+-- =============================================================================
+
+abbrev pub ProgressResult : Expr → Type 0
+ProgressResult e = (is-val e ≡ true) ⊎ ((e' : Expr) × Step e e')
+
+ht-nil : {g : Ctx} {e : Expr} {t : Ty} → g ≡ [] → HasType g e t → HasType [] e t
+ht-nil p ht = subst (λ c. HasType c _ _) p ht
+
+progress-ctx : {g : Ctx} {e : Expr} {t : Ty} → HasType g e t → g ≡ [] → ProgressResult e
+progress-ctx (t-var lk) eq = absurd (lookup-nil-absurd (subst (λ c. Lookup c _ _) eq lk))
+progress-ctx (t-int _) eq = inl refl
+progress-ctx (t-bool _) eq = inl refl
+progress-ctx (t-unit _) eq = inl refl
+progress-ctx (t-proof _) eq = inl refl
+progress-ctx (t-lam _) eq = inl refl
+progress-ctx (t-quote _ _) eq = inl refl
+progress-ctx (t-add {a = a} {b = b} cs ha hb) eq =
+    let cs0 = subst (λ c. rama_spec.Typing.CtxSplit c _ _) eq cs in
+    let eqa = split-nil-left cs0 in
+    let eqb = split-nil-right cs0 in
+    elim (progress-ctx ha eqa)
+      [ inr st1 ↦ inr (EAdd st1.0 b, s-add-l st1.1)
+      | inl va ↦
+          elim (progress-ctx hb eqb)
+            [ inr st2 ↦ inr (EAdd a st2.0, s-add-r va st2.1)
+            | inl vb ↦
+                let ca = canon-int (ht-nil eqa ha) va in
+                let cb = canon-int (ht-nil eqb hb) vb in
+                inr (EInt (ca.0 + cb.0), rw (ca.1, cb.1) s-add-v)
+            ]
+      ]
+progress-ctx (t-mul {a = a} {b = b} cs ha hb) eq =
+    let cs0 = subst (λ c. rama_spec.Typing.CtxSplit c _ _) eq cs in
+    let eqa = split-nil-left cs0 in
+    let eqb = split-nil-right cs0 in
+    elim (progress-ctx ha eqa)
+      [ inr st1 ↦ inr (EMul st1.0 b, s-mul-l st1.1)
+      | inl va ↦
+          elim (progress-ctx hb eqb)
+            [ inr st2 ↦ inr (EMul a st2.0, s-mul-r va st2.1)
+            | inl vb ↦
+                let ca = canon-int (ht-nil eqa ha) va in
+                let cb = canon-int (ht-nil eqb hb) vb in
+                inr (EInt (ca.0 * cb.0), rw (ca.1, cb.1) s-mul-v)
+            ]
+      ]
+progress-ctx (t-lt {a = a} {b = b} cs ha hb) eq =
+    let cs0 = subst (λ c. rama_spec.Typing.CtxSplit c _ _) eq cs in
+    let eqa = split-nil-left cs0 in
+    let eqb = split-nil-right cs0 in
+    elim (progress-ctx ha eqa)
+      [ inr st1 ↦ inr (ELt st1.0 b, s-lt-l st1.1)
+      | inl va ↦
+          elim (progress-ctx hb eqb)
+            [ inr st2 ↦ inr (ELt a st2.0, s-lt-r va st2.1)
+            | inl vb ↦
+                let ca = canon-int (ht-nil eqa ha) va in
+                let cb = canon-int (ht-nil eqb hb) vb in
+                inr (EBool (ltb ca.0 cb.0), rw (ca.1, cb.1) s-lt-v)
+            ]
+      ]
+progress-ctx (t-if {c = c} {t = t} {e = e} cs hc ht he) eq =
+    let cs0 = subst (λ c0. rama_spec.Typing.CtxSplit c0 _ _) eq cs in
+    let eqc = split-nil-left cs0 in
+    elim (progress-ctx hc eqc)
+      [ inr st ↦ inr (EIf st.0 t e, s-if-c st.1)
+      | inl vc ↦
+          let cb = canon-bool (ht-nil eqc hc) vc in
+          elim cb.0 as (λ b. c ≡ EBool b → ProgressResult (EIf c t e))
+            [ true ↦ λ eqb. inr (t, rw eqb s-if-t)
+            | false ↦ λ eqb. inr (e, rw eqb s-if-f)
+            ] cb.1
+      ]
+progress-ctx (t-app {m = m} {f = f} {arg = arg} cs hf ha) eq =
+    let cs0 = subst (λ c. rama_spec.Typing.CtxSplit c _ _) eq cs in
+    let eqf = split-nil-left cs0 in
+    let eqa = ctx-scale-nil-inv (split-nil-right cs0) in
+    elim (progress-ctx hf eqf)
+      [ inr st1 ↦ inr (EApp m st1.0 arg, s-app-l st1.1)
+      | inl vf ↦
+          elim (progress-ctx ha eqa)
+            [ inr st2 ↦ inr (EApp m f st2.0, s-app-r vf st2.1)
+            | inl va ↦
+                let cf = canon-fun (ht-nil eqf hf) vf in
+                inr (rama_spec.Semantics.subst-expr 0 arg cf.0, rw cf.1 (s-app-beta va))
+            ]
+      ]
+progress-ctx (t-pair {m = m} {e1 = e1} {e2 = e2} cs h1 h2) eq =
+    let cs0 = subst (λ c. rama_spec.Typing.CtxSplit c _ _) eq cs in
+    let eq1 = ctx-scale-nil-inv (split-nil-left cs0) in
+    let eq2 = split-nil-right cs0 in
+    elim (progress-ctx h1 eq1)
+      [ inr st1 ↦ inr (EPair m st1.0 e2, s-pair-l st1.1)
+      | inl v1 ↦
+          elim (progress-ctx h2 eq2)
+            [ inr st2 ↦ inr (EPair m e1 st2.0, s-pair-r v1 st2.1)
+            | inl v2 ↦ inl (rw (v1, v2) refl)
+            ]
+      ]
+progress-ctx (t-fst hp) eq =
+    elim (progress-ctx hp eq)
+      [ inr st ↦ inr (EFst st.0, s-fst-e st.1)
+      | inl vp ↦
+          let cp = canon-pair (ht-nil eq hp) vp in
+          inr (cp.0, rw cp.4 (s-fst-v cp.2 cp.3))
+      ]
+progress-ctx (t-snd _ hp) eq =
+    elim (progress-ctx hp eq)
+      [ inr st ↦ inr (ESnd st.0, s-snd-e st.1)
+      | inl vp ↦
+          let cp = canon-pair (ht-nil eq hp) vp in
+          inr (cp.1, rw cp.4 (s-snd-v cp.2 cp.3))
+      ]
+progress-ctx (t-splice he) eq =
+    elim (progress-ctx he eq)
+      [ inr st ↦ inr (ESplice st.0, s-splice-e st.1)
+      | inl ve ↦
+          let cc = canon-code (ht-nil eq he) ve in
+          inr (cc.0, rw cc.1 s-splice-quote)
+      ]
+
+pub progress : {e : Expr} {t : Ty} → HasType [] e t → ProgressResult e
+progress ht = progress-ctx ht refl
+
+-- =============================================================================
+-- Theorem: Preservation for Core Arithmetic, Control Flow, Pairs, and Homoiconic Splice
+-- =============================================================================
+
+pub pres-add-v : {n m : ℕ} → HasType [] (EInt (n + m)) TInt
+pres-add-v = t-int cz-nil
+
+pub pres-mul-v : {n m : ℕ} → HasType [] (EInt (n * m)) TInt
+pres-mul-v = t-int cz-nil
+
+pub pres-lt-v : {n m : ℕ} → HasType [] (EBool (ltb n m)) TBool
+pres-lt-v = t-bool cz-nil
+
+pub pres-if-t :
+    {t e : Expr} {ty : Ty} →
+    HasType [] (EIf (EBool true) t e) ty → HasType [] t ty
+pres-if-t (t-if cs hc ht he) = ht-nil (split-nil-right cs) ht
+
+pub pres-if-f :
+    {t e : Expr} {ty : Ty} →
+    HasType [] (EIf (EBool false) t e) ty → HasType [] e ty
+pres-if-f (t-if cs hc ht he) = ht-nil (split-nil-right cs) he
+
+pub pres-splice-quote :
+    {e : Expr} {a : Ty} →
+    HasType [] (ESplice (EQuote e)) a → HasType [] e a
+pres-splice-quote (t-splice (t-quote _ he)) = he
+
+pub pres-fst :
+    {v1 v2 : Expr} {a b : Ty} →
+    HasType [] (EFst (EPair MW v1 v2)) a → HasType [] v1 a
+pres-fst (t-fst (t-pair cs h1 h2)) = ht-nil (ctx-scale-nil-inv {m = MW} (split-nil-left cs)) h1
+
+pub pres-snd :
+    {m : Mult} {v1 v2 : Expr} {a b : Ty} →
+    HasType [] (ESnd (EPair m v1 v2)) b → HasType [] v2 b
+pres-snd (t-snd _ (t-pair cs h1 h2)) = ht-nil (split-nil-right cs) h2
+
+-- =============================================================================
+-- Theorem: Proof Erasure Soundness
+-- =============================================================================
+
+pub erase-preserves-val : (e : Expr) → is-val e ≡ true → is-val (erase e) ≡ true
+erase-preserves-val (EInt n) h = refl
+erase-preserves-val (EBool b) h = refl
+erase-preserves-val EUnit h = refl
+erase-preserves-val EProof h = refl
+erase-preserves-val (ELam m ty body) h = refl
+erase-preserves-val (EQuote e) h = refl
+erase-preserves-val (EPair M0 a b) h = erase-preserves-val b (cond-and-right (is-val a) (is-val b) h)
+erase-preserves-val (EPair M1 a b) h =
+    let ha = erase-preserves-val a (cond-and-left (is-val a) (is-val b) h) in
+    let hb = erase-preserves-val b (cond-and-right (is-val a) (is-val b) h) in
+    rw (ha, hb) refl
+erase-preserves-val (EPair MW a b) h =
+    let ha = erase-preserves-val a (cond-and-left (is-val a) (is-val b) h) in
+    let hb = erase-preserves-val b (cond-and-right (is-val a) (is-val b) h) in
+    rw (ha, hb) refl
+erase-preserves-val (EVar x) h = absurd (false-ne-true h)
+erase-preserves-val (EAdd a b) h = absurd (false-ne-true h)
+erase-preserves-val (EMul a b) h = absurd (false-ne-true h)
+erase-preserves-val (ELt a b) h = absurd (false-ne-true h)
+erase-preserves-val (EIf c t e) h = absurd (false-ne-true h)
+erase-preserves-val (EApp m f a) h = absurd (false-ne-true h)
+erase-preserves-val (EFst p) h = absurd (false-ne-true h)
+erase-preserves-val (ESnd p) h = absurd (false-ne-true h)
+erase-preserves-val (ESplice e) h = absurd (false-ne-true h)
+
+-- =============================================================================
+-- Theorem: Extension Kernel Trust-Boundary Soundness
+-- =============================================================================
+
+pub record CheckedElab (t : Ty) : Type 0 where
+  core : Expr
+  typed : HasType [] core t
+
+pub extension-soundness :
+    {Surface : Type 0} {t : Ty}
+    (elab : Surface → Option Expr)
+    (src : Surface)
+    (out : Expr) →
+    elab src ≡ some out →
+    HasType [] out t →
+    ProgressResult out
+extension-soundness elab src out eq ht = progress ht

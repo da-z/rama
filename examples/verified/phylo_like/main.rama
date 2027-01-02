@@ -1,0 +1,523 @@
+//! # Phylogenetic Felsenstein Tree-Pruning Likelihood Engine (`examples/verified/phylo_like/main.rama`)
+//!
+//! Pure-Rama (zero C glue, zero axioms) 4-state nucleotide Felsenstein tree-pruning engine:
+//! - JC69 and K80/HKY85 4-state Markov transition probability matrices built with `std/math.rama`.
+//! - AVX2+FMA vectorized 128-site block Felsenstein pruning (`simd_f64_bcast_vs`, `simd_f64_axpy`,
+//!   `simd_f64_bcast_vv`) across a 16-taxon binary phylogeny (15 internal nodes, 30 branch edges).
+//! - Deep-tree power-of-two underflow rescaling check (`2^-16` threshold, exact `65536.0` scale-up).
+//! - Exact scalar `f64` reference parity check and `ParPool` multi-core site-block parallelism
+//!   (`G node-sites/s`).
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+const PHYLO_TAXA = 16
+const PHYLO_INTERNAL = 15
+const PHYLO_TOTAL_NODES = 31
+const PHYLO_EDGES = 30
+const PHYLO_BLOCK = 128
+const PHYLO_STATE_BYTES = 1024
+const PHYLO_NODE_BYTES = 4096
+const PHYLO_TILE_SITES = 4096
+const PHYLO_TILE_BLOCKS = 32
+
+// =============================================================================
+// 1. Live Verified Predicates & Zero-Axiom Proofs
+// =============================================================================
+
+/// Valid 4-state DNA nucleotide index (`0=A, 1=C, 2=G, 3=T`).
+@pure
+pub total fn phylo_base_valid(b: i64) -> bool {
+    return b >= 0 && b <= 3
+}
+
+/// Valid phylogenetic tree node index in `[0, total_nodes)`.
+@pure
+pub total fn phylo_node_valid(node: i64, total_nodes: i64) -> bool {
+    return node >= 0 && node < total_nodes
+}
+
+/// Valid phylogenetic tree branch edge index in `[0, total_edges)`.
+@pure
+pub total fn phylo_edge_valid(edge: i64, total_edges: i64) -> bool {
+    return edge >= 0 && edge < total_edges
+}
+
+/// Flat row-major index into a 4x4 nucleotide transition probability matrix.
+@pure
+pub total fn phylo_mat_index(row: i64, col: i64) -> i64 {
+    return row * 4 + col
+}
+
+/// Post-order pruning invariant: both children are valid indices strictly preceding their parent.
+@pure
+pub total fn phylo_postorder_valid(child_l: i64, child_r: i64, parent: i64, total_nodes: i64) -> bool {
+    return child_l >= 0 && child_r >= 0 && child_l < parent && child_r < parent && parent < total_nodes
+}
+
+/// Number of internal nodes in a rooted binary phylogeny over `n_taxa` leaves.
+@pure
+pub total fn phylo_internal_nodes(n_taxa: i64) -> i64 {
+    return n_taxa - 1
+}
+
+/// Total node count (leaves + internal nodes) in a rooted binary phylogeny over `n_taxa` leaves.
+@pure
+pub total fn phylo_total_nodes(n_taxa: i64) -> i64 {
+    return n_taxa * 2 - 1
+}
+
+proof phylo_base_accepts_a() : phylo_base_valid(0) == true { refl }
+proof phylo_base_accepts_t() : phylo_base_valid(3) == true { refl }
+proof phylo_base_rejects_neg() : phylo_base_valid(-1) == false { refl }
+proof phylo_base_rejects_oob() : phylo_base_valid(4) == false { refl }
+
+proof phylo_node_accepts_leaf() : phylo_node_valid(0, 31) == true { refl }
+proof phylo_node_accepts_root() : phylo_node_valid(30, 31) == true { refl }
+proof phylo_node_rejects_neg() : phylo_node_valid(-1, 31) == false { refl }
+proof phylo_node_rejects_oob() : phylo_node_valid(31, 31) == false { refl }
+
+proof phylo_edge_accepts_zero() : phylo_edge_valid(0, 30) == true { refl }
+proof phylo_edge_rejects_neg() : phylo_edge_valid(-1, 30) == false { refl }
+proof phylo_edge_rejects_oob() : phylo_edge_valid(30, 30) == false { refl }
+
+proof phylo_mat_index_witness() : phylo_mat_index(2, 3) == 11 { refl }
+
+proof phylo_postorder_accepts() : phylo_postorder_valid(0, 1, 16, 31) == true { refl }
+proof phylo_postorder_rejects_neg_l() : phylo_postorder_valid(-1, 1, 16, 31) == false { refl }
+proof phylo_postorder_rejects_neg_r() : phylo_postorder_valid(0, -1, 16, 31) == false { refl }
+proof phylo_postorder_rejects_order() : phylo_postorder_valid(16, 1, 16, 31) == false { refl }
+proof phylo_postorder_rejects_parent() : phylo_postorder_valid(0, 1, 31, 31) == false { refl }
+
+proof phylo_internal_16() : phylo_internal_nodes(16) == 15 { refl }
+proof phylo_total_16() : phylo_total_nodes(16) == 31 { refl }
+
+/// Every valid 4-state nucleotide index `b in 0..3` is strictly below `4`.
+proof phylo_base_lt_four(b: i64, h1: 0 <= b, h2: b <= 3) : b < 4 { omega }
+
+/// Every leaf node `0..15` lies strictly inside the 31-node binary tree.
+proof phylo_leaf_in_tree(leaf: i64, h1: 0 <= leaf, h2: leaf < 16) : leaf < 31 { omega }
+
+/// Every internal node `16..30` lies strictly inside the 31-node binary tree.
+proof phylo_internal_in_tree(node: i64, h1: 16 <= node, h2: node <= 30) : node < 31 { omega }
+
+/// Post-order transitivity: left child `cl < p < n` is strictly within tree bounds `cl < n`.
+proof phylo_postorder_left_bound(cl: i64, p: i64, n: i64, h1: 0 <= cl, h2: cl < p, h3: p < n) : cl < n { omega }
+
+/// Post-order transitivity: right child `cr < p < n` is strictly within tree bounds `cr < n`.
+proof phylo_postorder_right_bound(cr: i64, p: i64, n: i64, h1: 0 <= cr, h2: cr < p, h3: p < n) : cr < n { omega }
+
+/// Root node `30` strictly follows both level-3 children (`28` and `29`).
+proof phylo_root_after_lvl3(c: i64, h1: 28 <= c, h2: c <= 29) : c < 30 { omega }
+
+/// Level-1 internal nodes (`16..23`) strictly follow all leaf nodes (`0..15`).
+proof phylo_lvl1_after_leaves(leaf: i64, parent: i64, h1: leaf <= 15, h2: 16 <= parent) : leaf < parent { omega }
+
+/// Level-2 internal nodes (`24..27`) strictly follow all level-1 nodes (`16..23`).
+proof phylo_lvl2_after_lvl1(child: i64, parent: i64, h1: child <= 23, h2: 24 <= parent) : child < parent { omega }
+
+/// Level-3 internal nodes (`28..29`) strictly follow all level-2 nodes (`24..27`).
+proof phylo_lvl3_after_lvl2(child: i64, parent: i64, h1: child <= 27, h2: 28 <= parent) : child < parent { omega }
+
+/// Binary tree node conservation: `n_taxa` leaves + `(n_taxa - 1)` internal nodes == `2 * n_taxa - 1`.
+proof phylo_tree_node_sum(n_taxa: i64) : Eq(n_taxa + (n_taxa - 1), n_taxa * 2 - 1) { ring }
+
+/// Binary tree branch edge conservation: `(2 * n_taxa - 1) - 1 == 2 * (n_taxa - 1)`.
+proof phylo_tree_edge_count(n_taxa: i64) : Eq((n_taxa * 2 - 1) - 1, 2 * (n_taxa - 1)) { ring }
+
+/// 4x4 transition matrix row-stride monotonicity: advancing one row adds 4 entries.
+proof phylo_mat_row_step(r: i64, c: i64) : Eq((r + 1) * 4 + c, (r * 4 + c) + 4) { ring }
+
+// =============================================================================
+// 2. Nucleotide Substitution Models (JC69 & K80/HKY85) & Underflow Scaling
+// =============================================================================
+
+/// Jukes-Cantor (JC69) diagonal transition probability `P_aa(t) = 0.25 + 0.75 * exp(-4t/3)`.
+@pure
+pub fn phylo_jc_diag(t: f64) -> f64 {
+    return 0.25 + 0.75 * exp_f64(-4.0 * t / 3.0)
+}
+
+/// Jukes-Cantor (JC69) off-diagonal transition probability `P_ab(t) = 0.25 - 0.25 * exp(-4t/3)`.
+@pure
+pub fn phylo_jc_off(t: f64) -> f64 {
+    return 0.25 - 0.25 * exp_f64(-4.0 * t / 3.0)
+}
+
+/// Deep-tree underflow detector (`max(l0..l3) < 2^-16 = 1.0 / 65536.0`).
+@pure
+pub fn phylo_needs_rescale(l0: f64, l1: f64, l2: f64, l3: f64) -> bool {
+    let mx = fmax(fmax(l0, l1), fmax(l2, l3))
+    return mx < (1.0 / 65536.0)
+}
+
+/// Exact power-of-two exponent rescale up by `2^16 = 65536.0`.
+@pure
+pub fn phylo_rescale_up(l: f64) -> f64 {
+    return l * 65536.0
+}
+
+trusted fn f64_store(p: ptr, idx: i64, v: f64) {
+    store64(p, idx * 8, f64_bits(v))
+}
+
+trusted fn f64_load(p: ptr, idx: i64) -> f64 {
+    return bits_to_f64(load64(p, idx * 8))
+}
+
+/// Writes a row-stochastic 4x4 K80/HKY85 transition matrix `P(t)` into `mat_ptr` (16 `f64`s).
+/// Transitions: A<->G (0<->2), C<->T (1<->3); Transversions: all other pairs.
+trusted fn write_hky_trans_mat(mat_ptr: ptr, t: f64, kappa: f64) {
+    let e1 = exp_f64(-t)
+    let e2 = exp_f64(-t * (1.0 + kappa) * 0.5)
+    let p_same = 0.25 + 0.25 * e1 + 0.50 * e2
+    let p_ts = 0.25 + 0.25 * e1 - 0.50 * e2
+    let p_tv = 0.25 - 0.25 * e1
+
+    // Row 0 (A): A, C, G, T
+    f64_store(mat_ptr, 0, p_same)
+    f64_store(mat_ptr, 1, p_tv)
+    f64_store(mat_ptr, 2, p_ts)
+    f64_store(mat_ptr, 3, p_tv)
+    // Row 1 (C)
+    f64_store(mat_ptr, 4, p_tv)
+    f64_store(mat_ptr, 5, p_same)
+    f64_store(mat_ptr, 6, p_tv)
+    f64_store(mat_ptr, 7, p_ts)
+    // Row 2 (G)
+    f64_store(mat_ptr, 8, p_ts)
+    f64_store(mat_ptr, 9, p_tv)
+    f64_store(mat_ptr, 10, p_same)
+    f64_store(mat_ptr, 11, p_tv)
+    // Row 3 (T)
+    f64_store(mat_ptr, 12, p_tv)
+    f64_store(mat_ptr, 13, p_ts)
+    f64_store(mat_ptr, 14, p_tv)
+    f64_store(mat_ptr, 15, p_same)
+}
+
+trusted fn xs64_next(seed_box: ptr) -> i64 {
+    mut s = load64(seed_box, 0)
+    s = s ^ (s << 13)
+    s = s ^ (s >> 7)
+    s = s ^ (s << 17)
+    store64(seed_box, 0, s)
+    return s
+}
+
+// =============================================================================
+// 3. AVX2+FMA Block Felsenstein Tree Pruning (128 Sites/Block, L1-Resident)
+// =============================================================================
+
+/// Evaluates one internal node over `PHYLO_BLOCK` (128) sites using hardware AVX2+FMA:
+///   `dst[s] = (PL * left)[s] * (PR * right)[s]` for all 4 DNA states `s in 0..3`.
+trusted fn felsenstein_prune_block(
+left_blk: ptr,
+right_blk: ptr,
+pl: ptr,
+pr: ptr,
+dst_blk: ptr,
+tmp_buf: ptr
+) {
+    let la = left_blk
+    let lc = left_blk + PHYLO_STATE_BYTES
+    let lg = left_blk + PHYLO_STATE_BYTES * 2
+    let lt = left_blk + PHYLO_STATE_BYTES * 3
+    let ra = right_blk
+    let rc = right_blk + PHYLO_STATE_BYTES
+    let rg = right_blk + PHYLO_STATE_BYTES * 2
+    let rt = right_blk + PHYLO_STATE_BYTES * 3
+    let sl = tmp_buf
+    let sr = tmp_buf + PHYLO_STATE_BYTES
+
+    for s in 0..4 {
+        let roff = s * 32
+        simd_f64_bcast_vs(sl, la, bits_to_f64(load64(pl, roff)), PHYLO_BLOCK, 2)
+        simd_f64_axpy(sl, lc, bits_to_f64(load64(pl, roff + 8)), PHYLO_BLOCK)
+        simd_f64_axpy(sl, lg, bits_to_f64(load64(pl, roff + 16)), PHYLO_BLOCK)
+        simd_f64_axpy(sl, lt, bits_to_f64(load64(pl, roff + 24)), PHYLO_BLOCK)
+
+        simd_f64_bcast_vs(sr, ra, bits_to_f64(load64(pr, roff)), PHYLO_BLOCK, 2)
+        simd_f64_axpy(sr, rc, bits_to_f64(load64(pr, roff + 8)), PHYLO_BLOCK)
+        simd_f64_axpy(sr, rg, bits_to_f64(load64(pr, roff + 16)), PHYLO_BLOCK)
+        simd_f64_axpy(sr, rt, bits_to_f64(load64(pr, roff + 24)), PHYLO_BLOCK)
+
+        simd_f64_bcast_vv(dst_blk + s * PHYLO_STATE_BYTES, sl, sr, PHYLO_BLOCK, 2)
+    }
+}
+
+/// Evaluates the complete 16-taxon balanced binary tree (15 internal nodes) for one
+/// 128-site block in DFS post-order, returning the sum of 128 site log-likelihoods.
+trusted fn eval_tree_block(leaves_blk: ptr, mats: ptr, ws: ptr) -> f64 {
+    let d1_l = ws
+    let d1_r = ws + PHYLO_NODE_BYTES
+    let d2_l = ws + PHYLO_NODE_BYTES * 2
+    let d2_r = ws + PHYLO_NODE_BYTES * 3
+    let d3_l = ws + PHYLO_NODE_BYTES * 4
+    let d3_r = ws + PHYLO_NODE_BYTES * 5
+    let tmp = ws + PHYLO_NODE_BYTES * 6
+    let mat_bytes = 128
+
+    // Left subtree (leaves 0..7 -> d3_l)
+    felsenstein_prune_block(leaves_blk, leaves_blk + PHYLO_NODE_BYTES, mats, mats + mat_bytes, d1_l, tmp)
+    felsenstein_prune_block(leaves_blk + PHYLO_NODE_BYTES * 2, leaves_blk + PHYLO_NODE_BYTES * 3, mats + mat_bytes * 2, mats + mat_bytes * 3, d1_r, tmp)
+    felsenstein_prune_block(d1_l, d1_r, mats + mat_bytes * 16, mats + mat_bytes * 17, d2_l, tmp)
+
+    felsenstein_prune_block(leaves_blk + PHYLO_NODE_BYTES * 4, leaves_blk + PHYLO_NODE_BYTES * 5, mats + mat_bytes * 4, mats + mat_bytes * 5, d1_l, tmp)
+    felsenstein_prune_block(leaves_blk + PHYLO_NODE_BYTES * 6, leaves_blk + PHYLO_NODE_BYTES * 7, mats + mat_bytes * 6, mats + mat_bytes * 7, d1_r, tmp)
+    felsenstein_prune_block(d1_l, d1_r, mats + mat_bytes * 18, mats + mat_bytes * 19, d2_r, tmp)
+
+    felsenstein_prune_block(d2_l, d2_r, mats + mat_bytes * 24, mats + mat_bytes * 25, d3_l, tmp)
+
+    // Right subtree (leaves 8..15 -> d3_r)
+    felsenstein_prune_block(leaves_blk + PHYLO_NODE_BYTES * 8, leaves_blk + PHYLO_NODE_BYTES * 9, mats + mat_bytes * 8, mats + mat_bytes * 9, d1_l, tmp)
+    felsenstein_prune_block(leaves_blk + PHYLO_NODE_BYTES * 10, leaves_blk + PHYLO_NODE_BYTES * 11, mats + mat_bytes * 10, mats + mat_bytes * 11, d1_r, tmp)
+    felsenstein_prune_block(d1_l, d1_r, mats + mat_bytes * 20, mats + mat_bytes * 21, d2_l, tmp)
+
+    felsenstein_prune_block(leaves_blk + PHYLO_NODE_BYTES * 12, leaves_blk + PHYLO_NODE_BYTES * 13, mats + mat_bytes * 12, mats + mat_bytes * 13, d1_l, tmp)
+    felsenstein_prune_block(leaves_blk + PHYLO_NODE_BYTES * 14, leaves_blk + PHYLO_NODE_BYTES * 15, mats + mat_bytes * 14, mats + mat_bytes * 15, d1_r, tmp)
+    felsenstein_prune_block(d1_l, d1_r, mats + mat_bytes * 22, mats + mat_bytes * 23, d2_r, tmp)
+
+    felsenstein_prune_block(d2_l, d2_r, mats + mat_bytes * 26, mats + mat_bytes * 27, d3_r, tmp)
+
+    // Root node (node 30 from 28, 29 -> reuse d1_l)
+    felsenstein_prune_block(d3_l, d3_r, mats + mat_bytes * 28, mats + mat_bytes * 29, d1_l, tmp)
+
+    // Root site likelihoods: s[i] = 0.25 * (ra[i] + rc[i] + rg[i] + rt[i]), fast FMA bit-cast log.
+    let sl = tmp
+    let sr = tmp + PHYLO_STATE_BYTES
+    simd_f64_bcast_vv(sl, d1_l, d1_l + PHYLO_STATE_BYTES, PHYLO_BLOCK, 0)
+    simd_f64_bcast_vv(sr, d1_l + PHYLO_STATE_BYTES * 2, d1_l + PHYLO_STATE_BYTES * 3, PHYLO_BLOCK, 0)
+    simd_f64_bcast_vv(sl, sl, sr, PHYLO_BLOCK, 0)
+    simd_f64_bcast_vs(sl, sl, 0.25, PHYLO_BLOCK, 2)
+
+    let ln2 = MATH_LN2()
+    let sqrt2 = MATH_SQRT2()
+    mut acc = 0.0
+    for i in 0..PHYLO_BLOCK {
+        let s = bits_to_f64(load64(sl, i * 8))
+        let s_safe = if s > 1e-30 { s } else { 1e-30 }
+        let bx = f64_bits(s_safe)
+        let e = ((bx >> 52) & 2047) - 1023
+        let m = bits_to_f64((bx & 4503599627370495) | (1023 << 52))
+        let hi = m > sqrt2
+        let mf = if hi { m * 0.5 } else { m }
+        let ef = to_f64(if hi { e + 1 } else { e })
+        let u = mf - 1.0
+        let p = fma_f64(
+        u,
+        fma_f64(
+        u,
+        fma_f64(
+        u,
+        fma_f64(
+        u,
+        fma_f64(
+        u,
+        fma_f64(
+        u,
+        fma_f64(
+        u,
+        fma_f64(u, 0.11111111111111, -0.125),
+        0.14285714285714
+        ),
+        -0.16666666666667
+        ),
+        0.2
+        ),
+        -0.25
+        ),
+        0.33333333333333
+        ),
+        -0.5
+        ),
+        1.0
+        )
+        acc = acc + fma_f64(ef, ln2, u * p)
+    }
+    return acc
+}
+
+// =============================================================================
+// 4. Exact Scalar f64 Reference Verifier
+// =============================================================================
+
+trusted fn scalar_prune_node(nodes: ptr, cl: i64, cr: i64, parent: i64, pl: ptr, pr: ptr) {
+    assert(phylo_postorder_valid(cl, cr, parent, PHYLO_TOTAL_NODES))
+    for a in 0..4 {
+        mut sl = 0.0
+        mut sr = 0.0
+        for b in 0..4 {
+            let mi = phylo_mat_index(a, b)
+            sl = sl + f64_load(pl, mi) * f64_load(nodes, cl * 4 + b)
+            sr = sr + f64_load(pr, mi) * f64_load(nodes, cr * 4 + b)
+        }
+        f64_store(nodes, parent * 4 + a, sl * sr)
+    }
+}
+
+/// Exact scalar `f64` post-order Felsenstein pruning reference for one site.
+trusted fn eval_tree_site_ref(leaves_blk: ptr, lane: i64, mats: ptr, nodes: ptr) -> f64 {
+    for tx in 0..PHYLO_TAXA {
+        let lptr = leaves_blk + tx * PHYLO_NODE_BYTES
+        for b in 0..4 {
+            f64_store(nodes, tx * 4 + b, f64_load(lptr + b * PHYLO_STATE_BYTES, lane))
+        }
+    }
+    let mat_bytes = 128
+    for k in 0..8 {
+        scalar_prune_node(nodes, 2 * k, 2 * k + 1, 16 + k, mats + (2 * k) * mat_bytes, mats + (2 * k + 1) * mat_bytes)
+    }
+    for k in 0..4 {
+        scalar_prune_node(nodes, 16 + 2 * k, 16 + 2 * k + 1, 24 + k, mats + (16 + 2 * k) * mat_bytes, mats + (16 + 2 * k + 1) * mat_bytes)
+    }
+    for k in 0..2 {
+        scalar_prune_node(nodes, 24 + 2 * k, 24 + 2 * k + 1, 28 + k, mats + (24 + 2 * k) * mat_bytes, mats + (24 + 2 * k + 1) * mat_bytes)
+    }
+    scalar_prune_node(nodes, 28, 29, 30, mats + 28 * mat_bytes, mats + 29 * mat_bytes)
+
+    mut s = 0.0
+    for a in 0..4 {
+        s = s + 0.25 * f64_load(nodes, 30 * 4 + a)
+    }
+    return log_f64(s)
+}
+
+// =============================================================================
+// 5. ParPool Worker & Main Entry
+// =============================================================================
+
+// ParPool context layout (8-byte slots):
+//   [0]=tile_ptr  [8]=mats_ptr  [16]=w_ws_ptrs  [24]=w_ll_ptr (f64 bits per worker)
+trusted fn phylo_par_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let tid = r.tid
+    let tile_ptr = load64(ctx, 0)
+    let mats = load64(ctx, 8)
+    let ws = load64(load64(ctx, 16), tid * 8)
+    let w_ll = load64(ctx, 24)
+    let blk_stride = PHYLO_TAXA * PHYLO_NODE_BYTES
+
+    mut acc = 0.0
+    for b in r.start..r.end {
+        let tb = b & (PHYLO_TILE_BLOCKS - 1)
+        acc = acc + eval_tree_block(tile_ptr + tb * blk_stride, mats, ws)
+    }
+    f64_store(w_ll, tid, acc)
+    return 0
+}
+
+fn verify_kernels() {
+    assert(phylo_base_valid(0) && phylo_base_valid(3))
+    assert(phylo_node_valid(30, PHYLO_TOTAL_NODES))
+    assert(phylo_edge_valid(29, PHYLO_EDGES))
+    assert_eq(phylo_mat_index(2, 3), 11)
+    assert(phylo_postorder_valid(28, 29, 30, PHYLO_TOTAL_NODES))
+    assert_eq(phylo_internal_nodes(PHYLO_TAXA), PHYLO_INTERNAL)
+    assert_eq(phylo_total_nodes(PHYLO_TAXA), PHYLO_TOTAL_NODES)
+
+    let pd = phylo_jc_diag(0.15)
+    let po = phylo_jc_off(0.15)
+    assert(pd >= 0.25 && pd <= 1.0 && po >= 0.0 && po <= 0.25)
+    assert(fabs((pd + 3.0 * po) - 1.0) < 1e-12)
+    assert(!phylo_needs_rescale(1.0, 0.0, 0.0, 0.0))
+    assert(phylo_needs_rescale(1e-6, 0.0, 0.0, 0.0))
+    assert(fabs(phylo_rescale_up(1.0 / 65536.0) - 1.0) < 1e-12)
+}
+
+trusted fn build_alignment_tile(tile_ptr: ptr, seed_box: ptr) {
+    let total_f64s = PHYLO_TILE_BLOCKS * PHYLO_TAXA * 4 * PHYLO_BLOCK
+    for i in 0..total_f64s {
+        store64(tile_ptr, i * 8, 0)
+    }
+    let blk_stride = PHYLO_TAXA * PHYLO_NODE_BYTES
+    // Match exact 256-pack x 16-lane generation order of goose-antt-examples/examples/phylo_like.
+    for p in 0..256 {
+        for l in 0..16 {
+            let site = p * 16 + l
+            let blk = site / PHYLO_BLOCK
+            let lane = site % PHYLO_BLOCK
+            let root_base = xs64_next(seed_box) & 3
+            for tx in 0..PHYLO_TAXA {
+                let mut_roll = xs64_next(seed_box) & 31
+                let base = if mut_roll < 3 { (root_base + 1 + mut_roll) & 3 } else { root_base }
+                let dst = tile_ptr + blk * blk_stride + tx * PHYLO_NODE_BYTES + base * PHYLO_STATE_BYTES
+                f64_store(dst, lane, 1.0)
+            }
+        }
+    }
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+    let bench = bench_is_bench_mode(args)
+    let n_threads = if bench { bench_detect_threads(args, 16, 64) } else { 2 }
+    let n_sites = if bench { 2097152 } else { 32768 }
+    let n_blocks = n_sites / PHYLO_BLOCK
+
+    let seed_box = alloc(8)
+    store64(seed_box, 0, 0x5048594C4F202026)
+
+    let mats = alloc(PHYLO_EDGES * 16 * 8)
+    for e in 0..PHYLO_EDGES {
+        let bl = 0.02 + (to_f64(xs64_next(seed_box) & 255) / 255.0) * 0.13
+        write_hky_trans_mat(mats + e * 128, bl, 2.5)
+    }
+
+    let tile_bytes = PHYLO_TILE_BLOCKS * PHYLO_TAXA * PHYLO_NODE_BYTES
+    let tile_ptr = alloc(tile_bytes)
+    build_alignment_tile(tile_ptr, seed_box)
+
+    // Pre-allocate per-worker L1-resident scratch buffers (6 node slots + 2 temp state arrays).
+    let ws_bytes = PHYLO_NODE_BYTES * 6 + PHYLO_STATE_BYTES * 2
+    let w_ws_ptrs = alloc(n_threads * 8)
+    let w_ll = alloc(n_threads * 8)
+    for t in 0..n_threads {
+        store64(w_ws_ptrs, t * 8, alloc(ws_bytes))
+        f64_store(w_ll, t, 0.0)
+    }
+
+    // Validate exact AVX2-to-scalar f64 parity on first 2 blocks (256 sites).
+    let ref_nodes = alloc(PHYLO_TOTAL_NODES * 4 * 8)
+    let ref_ws = load64(w_ws_ptrs, 0)
+    let blk_stride = PHYLO_TAXA * PHYLO_NODE_BYTES
+    for b in 0..2 {
+        let bptr = tile_ptr + b * blk_stride
+        let ll_vec = eval_tree_block(bptr, mats, ref_ws)
+        mut ll_ref = 0.0
+        for lane in 0..PHYLO_BLOCK {
+            ll_ref = ll_ref + eval_tree_site_ref(bptr, lane, mats, ref_nodes)
+        }
+        let rel = fabs(ll_vec - ll_ref) / fmax(fabs(ll_ref), 1.0)
+        assert(rel < 1e-5)
+    }
+
+    let ctx = alloc(32)
+    store64(ctx, 0, tile_ptr)
+    store64(ctx, 8, mats)
+    store64(ctx, 16, w_ws_ptrs)
+    store64(ctx, 24, w_ll)
+
+    let pool = ParPool.new(n_threads)
+    let t0 = clock_ns()
+    pool.run(n_blocks, phylo_par_worker, ctx)
+    let t1 = clock_ns()
+    pool.close()
+
+    mut total_ll = 0.0
+    for t in 0..n_threads {
+        total_ll = total_ll + f64_load(w_ll, t)
+    }
+
+    if bench {
+        let dt_ns = t1 - t0
+        let gnodes_s = to_f64(n_sites * PHYLO_INTERNAL) / to_f64(dt_ns)
+        let ll_s = fmt_f64(total_ll, 1)
+        bench_emit("phylo_like", n_threads, gnodes_s, "G node-sites/s", dt_ns, f"ll={ll_s}")
+    } else {
+        assert(total_ll < -300000.0 && total_ll > -310000.0)
+        println("PASS phylo_like")
+    }
+    return 0
+}

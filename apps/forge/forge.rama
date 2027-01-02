@@ -1,0 +1,852 @@
+//! # Rama Forge — Fossil-Style Forge & Content-Addressed SHA-256 Package CDN (`apps/forge/forge.rama`)
+//!
+//! Pure-Rama, zero-libc Fossil-inspired software forge and immutable SHA-256 package CDN
+//! built on `apps/web/web.rama` and `art/wordmark_lib.rama`:
+//! - Machine-checked formal predicates for SHA-256 hex digest length, ticket state
+//!   bounds, and wiki page path-traversal safety (`rama prove` + `tools/spec_fuzz.rama`)
+//! - Content-addressed immutable blob store (`<store_dir>/<sha256>.rama`) using
+//!   `apps/web/jwt.rama`'s FIPS 180-4 SHA-256 with tamper-rejecting verification on read
+//! - Dark `#0D1117` HTML forge dashboard embedding the vector `RAMA` wordmark
+//! - Non-blocking Linux `epoll` HTTP/1.1 server (`GET /`, `/health`, `/tickets`, `/wiki`, `/pkg/:hash`)
+//!
+//! Run:
+//!   ./stage1/rama run apps/forge/forge.rama -- --port 8089
+//!   ./stage1/rama run apps/forge/forge.rama -- --self-test
+
+use apps/web/web as web
+use std/sys
+use apps/web/ui_shell
+use std/encoding
+use ext/html@0.1.0
+use ext/json@0.1.0 as json
+
+// =============================================================================
+// 1. Formal Safety & Integrity Predicates (Verified by `rama prove`)
+// =============================================================================
+
+/// Content-addressed SHA-256 hex digest length predicate: must be exactly 64 hex chars.
+@pure
+pub total fn forge_hash_len_ok(hex_len: i64) -> bool {
+    return hex_len == 64
+}
+
+/// Ticket lifecycle status predicate: 0 = open, 1 = in_progress, 2 = closed.
+@pure
+pub total fn forge_ticket_status_ok(status: i64) -> bool {
+    return status >= 0 && status <= 2
+}
+
+/// Wiki page name safety predicate: rejects traversal (`..`) and enforces 1..=64 bytes.
+@pure
+pub total fn forge_page_safe(has_dotdot: i64, name_len: i64) -> bool {
+    return has_dotdot == 0 && name_len > 0 && name_len <= 64
+}
+
+// --- Boundary Witness Proofs (Kill Every Operator/Literal Mutant) ---
+
+proof forge_hash_accepts_64() : forge_hash_len_ok(64) == true { refl }
+proof forge_hash_rejects_63() : forge_hash_len_ok(63) == false { refl }
+proof forge_hash_rejects_65() : forge_hash_len_ok(65) == false { refl }
+proof forge_hash_rejects_zero() : forge_hash_len_ok(0) == false { refl }
+
+proof forge_ticket_accepts_open() : forge_ticket_status_ok(0) == true { refl }
+proof forge_ticket_accepts_in_progress() : forge_ticket_status_ok(1) == true { refl }
+proof forge_ticket_accepts_closed() : forge_ticket_status_ok(2) == true { refl }
+proof forge_ticket_rejects_neg() : forge_ticket_status_ok(0 - 1) == false { refl }
+proof forge_ticket_rejects_three() : forge_ticket_status_ok(3) == false { refl }
+
+proof forge_page_accepts_min() : forge_page_safe(0, 1) == true { refl }
+proof forge_page_accepts_max() : forge_page_safe(0, 64) == true { refl }
+proof forge_page_rejects_dotdot() : forge_page_safe(1, 8) == false { refl }
+proof forge_page_rejects_empty() : forge_page_safe(0, 0) == false { refl }
+proof forge_page_rejects_too_long() : forge_page_safe(0, 65) == false { refl }
+
+// =============================================================================
+// 2. Pure-Rama SHA-256 Digest & Content-Addressed Store
+// =============================================================================
+
+const FORGE_TICKET_OPEN = 0
+const FORGE_TICKET_IN_PROGRESS = 1
+const FORGE_TICKET_CLOSED = 2
+const FORGE_STATE_BSS_SLOT = 60
+const FORGE_MAX_BLOB_BYTES = 16_777_216
+const FORGE_DEFAULT_PORT = 8089
+const FORGE_SYS_RENAME = 82
+const FORGE_SYS_RMDIR = 84
+
+pub struct ForgeBlob {
+    pub ok: bool,
+    pub data: Vec<u8>
+}
+
+fn forge_blob_err() -> ForgeBlob {
+    return ForgeBlob { ok: false, data: Vec<u8>.with_cap(0) }
+}
+
+/// Percent-encodes a URL query component (delegates to `std/encoding.rama` `pct_encode`).
+pub fn forge_url_encode(s: str) -> str = pct_encode(s)
+
+@pure
+fn forge_is_hex_lower(s: str) -> bool {
+    let n = str_len(s)
+    if n == 0 { return false }
+    for i in 0..n {
+        let c = s[i]
+        let ok = (c >= '0' && c <= '9') || (c >= 'a' && c <= 'f')
+        if !ok { return false }
+    }
+    return true
+}
+
+@pure
+fn forge_name_has_dotdot(name: str) -> i64 {
+    if str_find(name, 0, "..") >= 0 { return 1 }
+    let n = str_len(name)
+    for i in 0..n {
+        let c = name[i]
+        if c == '/' || c == '\\' || c < 32 || c == 127 { return 1 }
+    }
+    return 0
+}
+
+@pure
+fn forge_raw_query_has_nul_escape(raw_q: str) -> bool {
+    return str_find(raw_q, 0, "%00") >= 0
+}
+
+fn forge_raw_query_has_param(raw_q: str, key: str) -> bool {
+    if str_len(raw_q) == 0 { return false }
+    for part in raw_q.split('&') {
+        let pair: str = part
+        let eq = pair.find_byte('=')
+        let k = if eq >= 0 { pair[..eq] } else { pair }
+        if str_eq(web.url_decode(k), key) {
+            return true
+        }
+    }
+    return false
+}
+
+@pure
+fn forge_status_label(status: i64) -> str {
+    if status == FORGE_TICKET_OPEN { return "open" }
+    if status == FORGE_TICKET_IN_PROGRESS { return "in_progress" }
+    if status == FORGE_TICKET_CLOSED { return "closed" }
+    return "invalid"
+}
+
+/// Computes the 64-character lowercase hexadecimal SHA-256 digest of `data`.
+pub fn forge_sha256_hex(data: Vec<u8>) -> str = hex_encode(web.sha256(data))
+
+/// Publishes `src_bytes` into `<store_dir>/<sha256>.rama` atomically and returns the 64-char SHA-256 hex digest.
+pub trusted fn forge_publish(store_dir: str, pkg_name: str, ver: str, src_bytes: Vec<u8>) -> str {
+    if str_len(store_dir) == 0 || str_len(pkg_name) == 0 || str_len(ver) == 0 {
+        return ""
+    }
+    if src_bytes == 0 || bytes_len(src_bytes) == 0 || bytes_len(src_bytes) > FORGE_MAX_BLOB_BYTES {
+        return ""
+    }
+    if !is_dir(store_dir) {
+        mkdir_all(store_dir)
+        if !is_dir(store_dir) {
+            return ""
+        }
+    }
+    let dig = forge_sha256_hex(src_bytes)
+    if !forge_hash_len_ok(str_len(dig)) {
+        return ""
+    }
+    let blob_path = f"{store_dir}/{dig}.rama"
+    let tmp_path = f"{store_dir}/{dig}.tmp.{getpid()}"
+    let nw = write_file(tmp_path, src_bytes)
+    if nw != bytes_len(src_bytes) {
+        remove_file(tmp_path)
+        return ""
+    }
+    if syscall2(FORGE_SYS_RENAME, tmp_path, blob_path) < 0 {
+        remove_file(tmp_path)
+        return ""
+    }
+    return dig
+}
+
+/// Fetches `<store_dir>/<sha256_hex>.rama` as binary `Vec<u8>`, re-hashes on read, and rejects tamper or mismatch.
+pub fn forge_fetch_verified(store_dir: str, sha256_hex: str) -> ForgeBlob {
+    if str_len(store_dir) == 0 { return forge_blob_err() }
+    if !forge_hash_len_ok(str_len(sha256_hex)) { return forge_blob_err() }
+    if !forge_is_hex_lower(sha256_hex) { return forge_blob_err() }
+    let rel = f"{sha256_hex}.rama"
+    let blob_path = f"{store_dir}/{rel}"
+    if !file_exists(blob_path) || is_dir(blob_path) { return forge_blob_err() }
+    let sz = file_size(blob_path)
+    if sz <= 0 || sz > FORGE_MAX_BLOB_BYTES { return forge_blob_err() }
+    let blob = web.read_static(store_dir, rel, FORGE_MAX_BLOB_BYTES)
+    if blob == 0 || bytes_len(blob) == 0 { return forge_blob_err() }
+    let got = forge_sha256_hex(blob)
+    if !str_eq(got, sha256_hex) { return forge_blob_err() }
+    return ForgeBlob { ok: true, data: blob }
+}
+
+// =============================================================================
+// 3. Forge State (Store, Tickets, Wiki Pages, Package Index)
+// =============================================================================
+
+pub struct ForgeState {
+    store_dir: str,
+    logo_svg: str,
+    ticket_titles: Vec<str>,
+    ticket_statuses: Vec,
+    wiki_names: Vec<str>,
+    wiki_bodies: Vec<str>,
+    pkg_names: Vec<str>,
+    pkg_vers: Vec<str>,
+    pkg_hashes: Vec<str>
+}
+
+impl ForgeState {
+    pub fn new(store_dir: str) -> ForgeState {
+        return ForgeState {
+            store_dir,
+            logo_svg: ui_oc_wordmark(),
+            ticket_titles: [],
+            ticket_statuses: [],
+            wiki_names: [],
+            wiki_bodies: [],
+            pkg_names: [],
+            pkg_vers: [],
+            pkg_hashes: []
+        }
+    }
+
+    pub fn add_ticket(self, title: str, status: i64) -> bool {
+        if str_len(title) == 0 || !forge_ticket_status_ok(status) {
+            return false
+        }
+        self.ticket_titles.push(title)
+        self.ticket_statuses.push(status)
+        return true
+    }
+
+    pub fn add_wiki(self, name: str, body: str) -> bool {
+        let has_dd = forge_name_has_dotdot(name)
+        if !forge_page_safe(has_dd, str_len(name)) {
+            return false
+        }
+        self.wiki_names.push(name)
+        self.wiki_bodies.push(body)
+        return true
+    }
+
+    pub fn publish_pkg(self, pkg_name: str, ver: str, src_bytes: Vec<u8>) -> str {
+        let dig = forge_publish(self.store_dir, pkg_name, ver, src_bytes)
+        if forge_hash_len_ok(str_len(dig)) {
+            self.pkg_names.push(pkg_name)
+            self.pkg_vers.push(ver)
+            self.pkg_hashes.push(dig)
+        }
+        return dig
+    }
+}
+
+fn forge_seed_state(store_dir: str) -> ForgeState {
+    let st = ForgeState.new(store_dir)
+    st.add_ticket("Verify SHA-256 content-addressed blobs on CDN read", FORGE_TICKET_CLOSED)
+    st.add_ticket("Add signed lockfile mirrors for std packages", FORGE_TICKET_IN_PROGRESS)
+    st.add_ticket("Expose wiki history timeline endpoint", FORGE_TICKET_OPEN)
+    st.add_wiki("Home", "Rama Forge pairs a Fossil-style ticket tracker and wiki with an immutable SHA-256 package CDN.")
+    st.add_wiki("Package-CDN", "Every artifact is addressed at /pkg/<sha256> and re-hashed on read before serving.")
+    return st
+}
+
+trusted fn forge_set_state(st: ForgeState) -> i64 {
+    #bss_set(FORGE_STATE_BSS_SLOT, st)
+    return 0
+}
+
+trusted fn forge_get_state() -> ForgeState {
+    let slot_val = #bss_get(FORGE_STATE_BSS_SLOT)
+    if slot_val != 0 {
+        let existing: ForgeState = slot_val
+        return existing
+    }
+    let base = "/tmp"
+    let st = forge_seed_state(f"{base}/rama_forge_store")
+    #bss_set(FORGE_STATE_BSS_SLOT, st)
+    return st
+}
+
+// =============================================================================
+// 4. OpenCode `oc-2` Web UI & JSON API Renderers
+// =============================================================================
+
+fn forge_status_chip_class(status: i64) -> str {
+    if status == FORGE_TICKET_CLOSED { return "chip ok" }
+    if status == FORGE_TICKET_IN_PROGRESS { return "chip warn" }
+    return "chip accent"
+}
+
+fn forge_render_dashboard_inner(
+logo_svg: str,
+tickets: Vec<str>,
+ticket_statuses: Vec,
+wiki_pages: Vec<str>,
+pkg_names: Vec<str>,
+pkg_vers: Vec<str>,
+pkg_hashes: Vec<str>,
+pkg_count: i64
+) -> str {
+    let t_count = tickets.len()
+    let w_count = wiki_pages.len()
+    let p_rows = pkg_hashes.len()
+    let t_cnt_s = f"{t_count}"
+    let w_cnt_s = f"{w_count}"
+    let p_cnt_s = f"{pkg_count}"
+
+    let ticket_rows = Vec<u8>.with_cap(512)
+    if t_count == 0 {
+        html_into!(ticket_rows) { <div class="empty-msg">No tickets tracked yet.</div> }
+    } else {
+        for i in 0..t_count {
+            let title = tickets[i]
+            let sc = if ticket_statuses != 0 && i < ticket_statuses.len() { ticket_statuses[i] } else { FORGE_TICKET_OPEN }
+            let lbl = forge_status_label(sc)
+            let cls = forge_status_chip_class(sc)
+            let id_s = f"#{i + 1}"
+            html_into!(ticket_rows) {
+                <div class="row-item">
+                    <div class="row-main"><span class="row-id">{id_s}</span><span class="row-title">{title}</span></div>
+                    <span class={cls}>{lbl}</span>
+                </div>
+            }
+        }
+    }
+
+    let wiki_rows = Vec<u8>.with_cap(512)
+    if w_count == 0 {
+        html_into!(wiki_rows) { <div class="empty-msg">No wiki pages available.</div> }
+    } else {
+        for i in 0..w_count {
+            let raw_name = wiki_pages[i]
+            let wiki_href = f"/wiki?page={forge_url_encode(raw_name)}"
+            html_into!(wiki_rows) {
+                <div class="row-item">
+                    <a class="row-link wiki-link" href={wiki_href}>{raw_name}</a>
+                    <span class="chip">read</span>
+                </div>
+            }
+        }
+    }
+
+    let pkg_rows = Vec<u8>.with_cap(512)
+    if p_rows == 0 {
+        html_into!(pkg_rows) {
+            <div class="panel-body">
+                <p class="muted" style="margin:0">Fetch verified artifacts via <code>GET /pkg/&lt;64-char-sha256&gt;</code>. Every read re-hashes the blob and rejects tampered bytes with <code>404</code>.</p>
+            </div>
+        }
+    } else {
+        for i in 0..p_rows {
+            let pn = pkg_names[i]
+            let pv_lbl = f"v{pkg_vers[i]}"
+            let ph = pkg_hashes[i]
+            let pkg_href = f"/pkg/{ph}"
+            let pshort = if str_len(ph) >= 16 { f"{str_slice(ph, 0, 16)}..." } else { f"{ph}..." }
+            html_into!(pkg_rows) {
+                <div class="row-item">
+                    <div class="row-main"><span class="row-title">{pn}</span><span class="chip">{pv_lbl}</span></div>
+                    <div style="display:flex;align-items:center;gap:8px">
+                        <a class="chip accent mono" href={pkg_href}>{pshort}</a>
+                    </div>
+                </div>
+            }
+        }
+    }
+
+    let blobs_lbl = f"{pkg_count} / 16 MiB cap"
+    let t_tot_lbl = f"{t_count} total"
+    let w_tot_lbl = f"{w_count} pages"
+
+    let body = html! {
+        <div id="app-shell" class="app-shell">
+            <aside class="rail" aria-label="Primary navigation">
+                <div id="rail-resize" class="resize-handle" role="separator" aria-orientation="vertical" aria-label="Resize sidebar"></div>
+                <div class="rail-top"><a class="brand" href="/">{!logo_svg}<span class="brand-sub">Forge</span></a></div>
+                <nav class="rail-nav">
+                    <button type="button" class="rail-link active" data-nav="overview"><span class="rail-link-l">{!ui_ico_grid()}<span>Overview</span></span></button>
+                    <button type="button" class="rail-link" data-nav="tickets"><span class="rail-link-l">{!ui_ico_ticket()}<span>Tickets</span></span><span class="rail-count">{t_cnt_s}</span></button>
+                    <button type="button" class="rail-link" data-nav="wiki"><span class="rail-link-l">{!ui_ico_book()}<span>Wiki</span></span><span class="rail-count">{w_cnt_s}</span></button>
+                    <button type="button" class="rail-link" data-nav="packages"><span class="rail-link-l">{!ui_ico_box()}<span>Packages</span></span><span class="rail-count">{p_cnt_s}</span></button>
+                </nav>
+                <div class="rail-sec-lbl">Endpoints</div>
+                <div class="rail-nav">
+                    <a class="rail-link" href="/tickets"><span class="rail-link-l">{!ui_ico_code()}<span>/tickets</span></span><span class="rail-count">JSON</span></a>
+                    <a class="rail-link" href="/wiki"><span class="rail-link-l">{!ui_ico_code()}<span>/wiki</span></span><span class="rail-count">JSON</span></a>
+                    <a class="rail-link" href="/health"><span class="rail-link-l">{!ui_ico_pulse()}<span>/health</span></span><span class="rail-count">200</span></a>
+                </div>
+                <div class="rail-hw">
+                    <div class="hw-head"><span class="hw-name">Content Store</span><span class="hw-tag">SHA-256</span></div>
+                    <div class="meter"><div class="meter-row"><span>Integrity</span><span>100%</span></div><div class="meter-track"><div class="meter-fill ok" style="width:100%"></div></div></div>
+                    <div class="meter"><div class="meter-row"><span>Blobs</span><span>{blobs_lbl}</span></div><div class="meter-track"><div class="meter-fill accent" style="width:36%"></div></div></div>
+                </div>
+                <div class="rail-foot">
+                    <button id="theme-toggle" type="button" class="theme-toggle" aria-label="Toggle color theme">{!ui_ico_theme()}<span id="theme-lbl">Dark</span></button>
+                    <span class="hw-tag">v0.58</span>
+                </div>
+            </aside>
+
+            <div class="workspace">
+                <header class="hdr">
+                    <div class="hdr-left">
+                        <button id="rail-toggle" type="button" class="btn ghost icon" title="Toggle sidebar (Ctrl/Cmd+B)" aria-label="Toggle sidebar">{!ui_ico_sidebar()}</button>
+                        <span class="hdr-crumb">Rama</span><span class="hdr-sep">/</span><span id="hdr-view" class="hdr-title">Forge</span>
+                        <span class="hdr-sub">Fossil-style tracker &amp; content-addressed package CDN</span>
+                    </div>
+                    <div class="hdr-right">
+                        <span class="live-pill"><span class="live-pip"></span><span>SHA-256 verified</span></span>
+                        <a class="btn sm" href="/health">Health JSON</a>
+                    </div>
+                </header>
+
+                <main class="scroll">
+                    <div class="container">
+                        <section class="kpi-grid" aria-label="Summary metrics">
+                            <div class="kpi"><span class="kpi-lbl">Verified packages</span><span class="kpi-val">{p_cnt_s}</span><span class="kpi-sub">re-hashed on every read</span></div>
+                            <div class="kpi"><span class="kpi-lbl">Tracked tickets</span><span class="kpi-val">{t_cnt_s}</span><span class="kpi-sub">open · in progress · closed</span></div>
+                            <div class="kpi"><span class="kpi-lbl">Wiki pages</span><span class="kpi-val">{w_cnt_s}</span><span class="kpi-sub">path-traversal guarded</span></div>
+                        </section>
+
+                        <section id="sec-tickets" class="panel view-sec" data-sec="tickets">
+                            <div class="panel-hdr"><span class="panel-title">{!ui_ico_ticket()}<span>Tickets</span></span><span class="chip">{t_tot_lbl}</span></div>
+                            <div class="row-list">{!ticket_rows.to_str()}</div>
+                        </section>
+
+                        <section id="sec-wiki" class="panel view-sec" data-sec="wiki">
+                            <div class="panel-hdr"><span class="panel-title">{!ui_ico_book()}<span>Wiki</span></span><span class="chip">{w_tot_lbl}</span></div>
+                            <div class="panel-body">
+                                <div class="split-2">
+                                    <div class="row-list" style="background:var(--bg-deep);border:1px solid var(--border-muted);border-radius:8px;overflow:hidden">
+                                        {!wiki_rows.to_str()}
+                                    </div>
+                                    <div style="display:flex;flex-direction:column;gap:8px">
+                                        <div class="muted" id="wiki-preview-title">Select a wiki page to preview inline</div>
+                                        <pre class="out-box" id="wiki-preview-body" style="margin:0;min-height:84px">Click any page link to fetch JSON from /wiki?page=&lt;name&gt;.</pre>
+                                    </div>
+                                </div>
+                            </div>
+                        </section>
+
+                        <section id="sec-packages" class="panel view-sec" data-sec="packages">
+                            <div class="panel-hdr"><span class="panel-title">{!ui_ico_box()}<span>Content-Addressed Package CDN</span></span><span class="chip ok">immutable</span></div>
+                            <div class="row-list">{!pkg_rows.to_str()}</div>
+                            <div class="panel-body" style="border-top:1px solid var(--border-muted)">
+                                <p class="muted" style="margin:0">Endpoint: <code>GET /pkg/&lt;64-char-sha256&gt;</code> · returns <code>application/octet-stream</code> + <code>X-Content-SHA256</code> header.</p>
+                            </div>
+                        </section>
+                    </div>
+                </main>
+            </div>
+        </div>
+    }
+
+    let forge_js = r#"
+(function(){
+  var navs=document.querySelectorAll('[data-nav]');
+  var secs=document.querySelectorAll('[data-sec]');
+  var hdrView=document.getElementById('hdr-view');
+  function setView(v){
+    navs.forEach(function(b){b.classList.toggle('active',b.dataset.nav===v);});
+    secs.forEach(function(s){s.hidden=(v!=='overview'&&s.dataset.sec!==v);});
+    if(hdrView)hdrView.textContent=v==='overview'?'Forge':(v.charAt(0).toUpperCase()+v.slice(1));
+  }
+  navs.forEach(function(b){b.addEventListener('click',function(){setView(b.dataset.nav);});});
+  document.querySelectorAll('.wiki-link').forEach(function(a){
+    a.addEventListener('click',function(ev){
+      ev.preventDefault();
+      var titleEl=document.getElementById('wiki-preview-title');
+      var bodyEl=document.getElementById('wiki-preview-body');
+      if(titleEl)titleEl.textContent='Loading '+a.textContent+'...';
+      fetch(a.getAttribute('href')).then(function(r){return r.json();}).then(function(j){
+        if(titleEl)titleEl.textContent=j.name||a.textContent;
+        if(bodyEl)bodyEl.textContent=j.body||JSON.stringify(j,null,2);
+      }).catch(function(e){if(bodyEl)bodyEl.textContent='Error: '+e;});
+    });
+  });
+})();"#
+    return ui_oc_page("Rama Forge", "rf", body, forge_js)
+}
+
+/// Renders the OpenCode `oc-2` Rama Forge dashboard from full `ForgeState`.
+pub fn forge_render_state(st: ForgeState) -> str {
+    return forge_render_dashboard_inner(
+    st.logo_svg,
+    st.ticket_titles,
+    st.ticket_statuses,
+    st.wiki_names,
+    st.pkg_names,
+    st.pkg_vers,
+    st.pkg_hashes,
+    st.pkg_hashes.len()
+    )
+}
+
+/// Renders the OpenCode `oc-2` Rama Forge dashboard using a pre-rendered vector `RAMA` wordmark SVG.
+pub fn forge_render_home_with_logo(logo_svg: str, tickets: Vec<str>, wiki_pages: Vec<str>, pkg_count: i64) -> str {
+    let empty_s: Vec = []
+    let empty_str: Vec<str> = []
+    return forge_render_dashboard_inner(logo_svg, tickets, empty_s, wiki_pages, empty_str, empty_str, empty_str, pkg_count)
+}
+
+/// Renders the OpenCode `oc-2` Rama Forge dashboard with theme-adaptive vector `RAMA` wordmark.
+pub fn forge_render_home(tickets: Vec<str>, wiki_pages: Vec<str>, pkg_count: i64) -> str {
+    return forge_render_home_with_logo(ui_oc_wordmark(), tickets, wiki_pages, pkg_count)
+}
+
+fn forge_tickets_json(st: ForgeState) -> json.Value {
+    let tickets: Vec<json.Value> = []
+    for i in 0..st.ticket_titles.len() {
+        let status: i64 = st.ticket_statuses[i]
+        tickets.push(json! { "id": i, "title": st.ticket_titles[i], "status": status, "label": forge_status_label(status) })
+    }
+    return json! { "count": tickets.len(), "tickets": tickets }
+}
+
+fn forge_wiki_page_json(st: ForgeState, i: i64) -> json.Value = json! { "name": st.wiki_names[i], "body": st.wiki_bodies[i] }
+
+fn forge_wiki_json(st: ForgeState) -> json.Value {
+    let pages: Vec<json.Value> = []
+    for i in 0..st.wiki_names.len() { pages.push(forge_wiki_page_json(st, i)) }
+    return json! { "count": pages.len(), "pages": pages }
+}
+
+// =============================================================================
+// 5. HTTP/1.1 Application Handler (`ForgeApp`)
+// =============================================================================
+
+struct ForgeApp { st: ForgeState }
+
+impl web.HttpHandler for ForgeApp {
+    fn handle(self, cx: web.Cx) {
+        cx.security_headers()
+        let st = self.st
+
+        if cx.get("/") {
+            cx.html(forge_render_state(st))
+            return
+        }
+
+        if cx.get("/health") {
+            let (pkgs, tickets, pages) = (st.pkg_hashes.len(), st.ticket_titles.len(), st.wiki_names.len())
+            cx.json(json! { "status": "ok", "app": "rama-forge", "packages": pkgs, "tickets": tickets, "wiki": pages })
+            return
+        }
+
+        if cx.get("/tickets") {
+            cx.json(forge_tickets_json(st))
+            return
+        }
+
+        if cx.get("/wiki") {
+            let raw_q = cx.req.raw_query
+            if forge_raw_query_has_nul_escape(raw_q) {
+                cx.bad_request("invalid null byte in query")
+                return
+            }
+            if forge_raw_query_has_param(raw_q, "page") {
+                let q = cx.query_param("page")
+                if !forge_page_safe(forge_name_has_dotdot(q), str_len(q)) {
+                    cx.bad_request("unsafe wiki page name")
+                    return
+                }
+                let n = st.wiki_names.len()
+                for i in 0..n {
+                    if str_eq(st.wiki_names[i], q) {
+                        cx.json(forge_wiki_page_json(st, i))
+                        return
+                    }
+                }
+                cx.not_found()
+                return
+            }
+            cx.json(forge_wiki_json(st))
+            return
+        }
+
+        if cx.get("/pkg/:hash") {
+            let h = cx.param("hash")
+            if !forge_hash_len_ok(str_len(h)) || !forge_is_hex_lower(h) {
+                cx.bad_request("invalid sha256 digest")
+                return
+            }
+            let res = forge_fetch_verified(st.store_dir, h)
+            if !res.ok {
+                cx.not_found()
+                return
+            }
+            cx.set_header("X-Content-SHA256", h).send_bytes("application/octet-stream", res.data)
+            return
+        }
+    }
+}
+
+// =============================================================================
+// 6. Self-Test & CLI Entrypoint
+// =============================================================================
+
+fn forge_dispatch_local_bytes(raw_req: str) -> Vec<u8> {
+    let req = web.parse_http_req(raw_req, web.MAX_BODY_BYTES)
+    assert_eq(req.status, web.PARSE_OK)
+    let cx = web.Cx.new(req)
+    ForgeApp { st: forge_get_state() }.handle(cx)
+    cx.finish()
+    return cx.to_http_bytes()
+}
+
+fn forge_dispatch_local(raw_req: str) -> str {
+    return bytes_to_str(forge_dispatch_local_bytes(raw_req))
+}
+
+fn forge_find_http_body_offset(wire: Vec<u8>) -> i64 {
+    let n = bytes_len(wire)
+    mut i = 0
+    while i + 3 < n {
+        if bytes_get(wire, i) == '\r' && bytes_get(wire, i + 1) == '\n' && bytes_get(wire, i + 2) == '\r' && bytes_get(wire, i + 3) == '\n' {
+            return i + 4
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn forge_test_port_and_encoding() -> i64 {
+    assert_eq(forge_parse_port("999999999999999999999"), FORGE_DEFAULT_PORT)
+    assert_eq(forge_parse_port("abc80"), FORGE_DEFAULT_PORT)
+    assert_eq(forge_parse_port("80abc"), FORGE_DEFAULT_PORT)
+    assert_eq(forge_parse_port(""), FORGE_DEFAULT_PORT)
+    assert_eq(forge_parse_port("0"), FORGE_DEFAULT_PORT)
+    assert_eq(forge_parse_port("65536"), FORGE_DEFAULT_PORT)
+    assert_eq(forge_parse_port("8080"), 8080)
+    assert_eq(forge_parse_port("65535"), 65535)
+    assert_eq(forge_url_encode("Home"), "Home")
+    assert_eq(forge_url_encode("C++ & Q"), "C%2B%2B%20%26%20Q")
+    assert_eq(forge_url_encode("a.b_c-d~e"), "a.b_c-d~e")
+    return 0
+}
+
+fn forge_test_binary_blob(st: ForgeState, sdir: str) -> str {
+    let bin_src = bytes_new(9)
+    bytes_push(bin_src, 0)
+    bytes_push(bin_src, 'R')
+    bytes_push(bin_src, 'A')
+    bytes_push(bin_src, 'M')
+    bytes_push(bin_src, 'A')
+    bytes_push(bin_src, 0)
+    bytes_push(bin_src, 'B')
+    bytes_push(bin_src, 'I')
+    bytes_push(bin_src, 'N')
+    assert_eq(bytes_len(bin_src), 9)
+
+    let bin_dig = st.publish_pkg("std/bin_nul.rama", "0.52.0", bin_src)
+    assert(forge_hash_len_ok(str_len(bin_dig)))
+    assert_eq(bin_dig, forge_sha256_hex(bin_src))
+
+    let bin_res = forge_fetch_verified(sdir, bin_dig)
+    assert(bin_res.ok)
+    assert_eq(bytes_len(bin_res.data), 9)
+    for i in 0..9 {
+        assert_eq(bytes_get(bin_res.data, i), bytes_get(bin_src, i))
+    }
+
+    let r_bin_wire = forge_dispatch_local_bytes(f"GET /pkg/{bin_dig} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    let hdr_end = forge_find_http_body_offset(r_bin_wire)
+    assert(hdr_end > 0)
+    let r_bin_hdrs = bytes_slice_str(r_bin_wire, 0, hdr_end)
+    assert(str_find(r_bin_hdrs, 0, "HTTP/1.1 200 OK") == 0)
+    assert(r_bin_hdrs.contains("Content-Type: application/octet-stream"))
+    assert(r_bin_hdrs.contains("Content-Length: 9"))
+    assert(r_bin_hdrs.contains(f"X-Content-SHA256: {bin_dig}"))
+    assert_eq(bytes_len(r_bin_wire) - hdr_end, 9)
+    for i in 0..9 {
+        assert_eq(bytes_get(r_bin_wire, hdr_end + i), bytes_get(bin_src, i))
+    }
+    return bin_dig
+}
+
+fn forge_test_wiki_and_html(st: ForgeState) -> i64 {
+    let home_html = forge_render_home(st.ticket_titles, st.wiki_names, st.pkg_hashes.len())
+    assert(home_html.contains("Rama Forge") && home_html.contains("<svg") && home_html.contains("data-theme=\"dark\"") && home_html.contains("resize-handle"))
+    assert(home_html.contains("href=\"/wiki?page=C%2B%2B%20%26%20Q\">C++ &amp; Q</a>"))
+    assert(home_html.contains("&lt;script&gt;alert(1)&lt;/script&gt;") && !home_html.contains("<script>alert(1)</script>"))
+
+    let r_home = forge_dispatch_local("GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    assert(str_find(r_home, 0, "HTTP/1.1 200 OK") == 0 && r_home.contains("Rama Forge") && r_home.contains("<svg"))
+    assert(r_home.contains("href=\"/wiki?page=C%2B%2B%20%26%20Q\">C++ &amp; Q</a>"))
+    assert(r_home.contains("&lt;script&gt;alert(1)&lt;/script&gt;") && !r_home.contains("<script>alert(1)</script>"))
+
+    let r_health = forge_dispatch_local("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    assert(str_find(r_health, 0, "HTTP/1.1 200 OK") == 0 && r_health.contains("rama-forge"))
+
+    let r_tickets = forge_dispatch_local("GET /tickets HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    assert(str_find(r_tickets, 0, "HTTP/1.1 200 OK") == 0 && r_tickets.contains("in_progress"))
+
+    let r_wiki = forge_dispatch_local("GET /wiki HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    assert(str_find(r_wiki, 0, "HTTP/1.1 200 OK") == 0 && r_wiki.contains("Package-CDN"))
+
+    let r_wiki_home = forge_dispatch_local("GET /wiki?page=Home HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    assert(str_find(r_wiki_home, 0, "HTTP/1.1 200 OK") == 0 && r_wiki_home.contains("Fossil-style"))
+
+    let r_wiki_special = forge_dispatch_local("GET /wiki?page=C%2B%2B%20%26%20Q HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    assert(str_find(r_wiki_special, 0, "HTTP/1.1 200 OK") == 0 && r_wiki_special.contains("Special characters"))
+
+    let r_wiki_missing = forge_dispatch_local("GET /wiki?page=missing HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    assert(str_find(r_wiki_missing, 0, "HTTP/1.1 404 Not Found") == 0)
+
+    let r_wiki_bad = forge_dispatch_local("GET /wiki?page=..%2Fsecret HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    assert(str_find(r_wiki_bad, 0, "HTTP/1.1 400 Bad Request") == 0)
+
+    let r_wiki_nul_mid = forge_dispatch_local("GET /wiki?page=Home%00../../etc/passwd HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    assert(str_find(r_wiki_nul_mid, 0, "HTTP/1.1 400 Bad Request") == 0)
+
+    let r_wiki_nul_lead = forge_dispatch_local("GET /wiki?page=%00../../etc/passwd HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    assert(str_find(r_wiki_nul_lead, 0, "HTTP/1.1 400 Bad Request") == 0)
+
+    let r_wiki_empty = forge_dispatch_local("GET /wiki?page= HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    assert(str_find(r_wiki_empty, 0, "HTTP/1.1 400 Bad Request") == 0)
+
+    let r_wiki_ctrl = forge_dispatch_local("GET /wiki?page=Home%0a HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    assert(str_find(r_wiki_ctrl, 0, "HTTP/1.1 400 Bad Request") == 0)
+    return 0
+}
+
+trusted fn forge_self_test() -> i64 {
+    forge_test_port_and_encoding()
+
+    let base = "/tmp"
+    let sdir = f"{base}/rama_forge_test_{getpid()}_{clock_ns() & 65535}"
+    mkdir_all(sdir)
+    assert(is_dir(sdir))
+
+    // 1. Seed ForgeState, publish std/linalg.rama via st.publish_pkg, and verify exact fetch
+    let st = forge_seed_state(sdir)
+    let orig_bytes = read_file("std/linalg.rama")
+    assert(orig_bytes != 0 && bytes_len(orig_bytes) > 0)
+    let orig_text = bytes_to_str(orig_bytes)
+    let dig = st.publish_pkg("std/linalg.rama", "0.52.0", orig_bytes)
+    assert(forge_hash_len_ok(str_len(dig)))
+    assert_eq(dig, forge_sha256_hex(orig_bytes))
+    assert_eq(st.pkg_hashes.len(), 1)
+
+    let fetched = forge_fetch_verified(sdir, dig)
+    assert(fetched.ok)
+    assert_eq(bytes_len(fetched.data), bytes_len(orig_bytes))
+    assert_eq(bytes_to_str(fetched.data), orig_text)
+    assert(!forge_fetch_verified(sdir, "too-short").ok)
+    assert(!forge_fetch_verified(sdir, "../../etc/passwd000000000000000000000000000000000000000000000000").ok)
+
+    let upper_hash = "0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF0123456789ABCDEF"
+    assert(!forge_fetch_verified(sdir, upper_hash).ok)
+
+    // 2. Check ticket/wiki safety predicates, XSS/URL encoding, and HTTP routes
+    assert(!st.add_ticket("bad status", 9))
+    assert(!st.add_wiki("../etc/passwd", "blocked"))
+    assert(!st.add_wiki("bad\nname", "blocked"))
+    assert(st.add_wiki("C++ & Q", "Special characters in wiki title."))
+    assert(st.add_ticket("<script>alert(1)</script>", FORGE_TICKET_OPEN))
+    forge_set_state(st)
+
+    forge_test_wiki_and_html(st)
+
+    // 3. Binary NUL-byte blob publish, verified fetch, and HTTP /pkg/:hash check
+    let bin_dig = forge_test_binary_blob(st, sdir)
+
+    let r_pkg = forge_dispatch_local(f"GET /pkg/{dig} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    assert(str_find(r_pkg, 0, "HTTP/1.1 200 OK") == 0 && r_pkg.contains(f"X-Content-SHA256: {dig}"))
+
+    let r_pkg_bad = forge_dispatch_local("GET /pkg/not-a-sha256 HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    assert(str_find(r_pkg_bad, 0, "HTTP/1.1 400 Bad Request") == 0)
+
+    let r_pkg_upper = forge_dispatch_local(f"GET /pkg/{upper_hash} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    assert(str_find(r_pkg_upper, 0, "HTTP/1.1 400 Bad Request") == 0)
+
+    // 4. Tamper test: overwrite stored blob on disk -> fetch and HTTP CDN MUST reject!
+    let blob_path = f"{sdir}/{dig}.rama"
+    write_file(blob_path, str_to_bytes("// tampered package payload\n"))
+    let tampered = forge_fetch_verified(sdir, dig)
+    assert(!tampered.ok)
+
+    let r_pkg_tampered = forge_dispatch_local(f"GET /pkg/{dig} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    assert(str_find(r_pkg_tampered, 0, "HTTP/1.1 404 Not Found") == 0)
+
+    // Clean up temporary store directory (both blobs must be gone for rmdir to succeed)
+    remove_file(blob_path)
+    remove_file(f"{sdir}/{bin_dig}.rama")
+    assert_eq(syscall1(FORGE_SYS_RMDIR, sdir), 0)
+
+    println(f"FORGE_OK|{str_slice(dig, 0, 16)}|tamper_blocked")
+    return 0
+}
+
+fn forge_parse_port(s: str) -> i64 {
+    let n = s.len()
+    if n == 0 { return FORGE_DEFAULT_PORT }
+    mut v = 0
+    for i in 0..n {
+        let c = s[i]
+        if c < '0' || c > '9' { return FORGE_DEFAULT_PORT }
+        v = v * 10 + (c - '0')
+        if v > 65535 { return FORGE_DEFAULT_PORT }
+    }
+    return if v > 0 { v } else { FORGE_DEFAULT_PORT }
+}
+
+fn main(args: Vec<str>) -> i64 {
+    if args.len() >= 1 && args[0] == "--self-test" {
+        return forge_self_test()
+    }
+    if args.len() >= 2 && args[0] == "--dump-html" {
+        let st = forge_seed_state("/tmp/rama_forge_preview")
+        if file_exists("std/linalg.rama") {
+            let b = read_file("std/linalg.rama")
+            st.pkg_names.push("std/linalg.rama"); st.pkg_vers.push("0.58.0"); st.pkg_hashes.push(forge_sha256_hex(b))
+        }
+        if file_exists("std/stm.rama") {
+            let b2 = read_file("std/stm.rama")
+            st.pkg_names.push("std/stm.rama"); st.pkg_vers.push("0.58.0"); st.pkg_hashes.push(forge_sha256_hex(b2))
+        }
+        write_file(args[1], str_to_bytes(forge_render_state(st)))
+        return 0
+    }
+    mut port = FORGE_DEFAULT_PORT
+    let base = "/tmp"
+    mut sdir = f"{base}/rama_forge_store"
+    mut i = 0
+    while i < args.len() {
+        if args[i] == "--port" && i + 1 < args.len() {
+            port = forge_parse_port(args[i + 1])
+            i += 2
+            continue
+        }
+        if args[i] == "--store" && i + 1 < args.len() {
+            sdir = args[i + 1]
+            i += 2
+            continue
+        }
+        i += 1
+    }
+    if !is_dir(sdir) {
+        mkdir_all(sdir)
+        if !is_dir(sdir) {
+            eprintln(f"rama-forge: failed to create store directory: {sdir}")
+            return 1
+        }
+    }
+    forge_set_state(forge_seed_state(sdir))
+
+    let server = web.listen(web.Config.loopback(port)) else { eprintln(f"rama-forge: port {port} is already in use"); return 1 }
+    println(f"Rama Forge listening on http://127.0.0.1:{server.port}/")
+    let srv_rc = web.serve(server, ForgeApp { st: forge_get_state() })
+    if srv_rc < 0 {
+        eprintln("rama-forge: epoll server loop failed")
+        return 1
+    }
+    return 0
+}

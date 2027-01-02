@@ -1,0 +1,310 @@
+//! # Rama Swarm Systems Invariants Specification (`spec/swarm_invariants.rama`)
+//!
+//! Machine-checked, zero-axiom formal proofs for Rama's v0.55-v0.57 systems:
+//! 1. **SIMD Vector Lane Partitioning** (`simd_lanes_ok`, `simd_chunk_in_bounds`,
+//!    `simd_full_chunks`, `simd_tail_valid`): 4-lane (NEON/RVV `4xi32`) and 8-lane
+//!    (AVX2 `8xi32`) stride bounds and exact `chunks * lanes + tail == n` element partitioning.
+//! 2. **Content-Addressed CDN Immutability** (`CdnState`, `HashRes`, `cdn_accepts`,
+//!    `cdn_publish`, `cdn_verify_state`): an inductive model of a stateful sealed cache
+//!    slot covering publish, tamper rejection, hash-mismatch poisoning, and sealed
+//!    preservation under matching digests. Runtime apps (`apps/forge/forge.rama` and
+//!    `apps/pkg/pkg.rama`) re-verify digests statelessly on every read.
+//! 3. **STM Epoch & Persistent Arena Monotonicity** (`epoch_valid`, `arena_epoch_ok`):
+//!    snapshot transitivity, epoch advancement bounds, and arena root preservation.
+//!
+//! Note on arithmetic domain: `omega` and `ring` verify bounds over unbounded
+//! mathematical integers. Runtime callers enforce machine `i64` bounds separately.
+
+// =============================================================================
+// 1. SIMD Vector Lane Partitioning (NEON/RVV 4-Lane & AVX2 8-Lane)
+// =============================================================================
+
+/// Valid vector length and lane width (`n >= 0` and `lanes > 0`).
+@pure
+pub total fn simd_lanes_ok(n: i64, lanes: i64) -> bool {
+    return n >= 0 && lanes > 0
+}
+
+/// Bounds certificate for a full SIMD vector load/store at `[base, base + lanes)`.
+@pure
+pub total fn simd_chunk_in_bounds(base: i64, lanes: i64, n: i64) -> bool {
+    return base >= 0 && lanes > 0 && base + lanes <= n
+}
+
+/// Full-chunk prefix certificate: `chunks` SIMD vectors of width `lanes` fit within `n`.
+@pure
+pub total fn simd_full_chunks(chunks: i64, lanes: i64, n: i64) -> bool {
+    return chunks >= 0 && lanes > 0 && chunks * lanes <= n
+}
+
+/// Scalar tail partition certificate: `chunks` full vectors of width `lanes`
+/// plus `tail < lanes` equal `n`, ensuring the vectorized prefix is a multiple of `lanes`.
+@pure
+pub total fn simd_tail_valid(chunks: i64, tail: i64, lanes: i64, n: i64) -> bool {
+    return chunks >= 0 && lanes > 0 && tail >= 0 && tail < lanes && chunks * lanes + tail == n
+}
+
+// --- Witness proofs (boundary & rejection certificates) ---
+
+proof sw_simd_lanes_accepts_zero() : simd_lanes_ok(0, 4) == true { refl }
+proof sw_simd_lanes_accepts_avx2() : simd_lanes_ok(64, 8) == true { refl }
+proof sw_simd_lanes_rejects_neg_n() : simd_lanes_ok(-1, 4) == false { refl }
+proof sw_simd_lanes_rejects_zero_lanes() : simd_lanes_ok(16, 0) == false { refl }
+proof sw_simd_lanes_rejects_neg_lanes() : simd_lanes_ok(16, -4) == false { refl }
+
+proof sw_simd_chunk_accepts_neon_exact() : simd_chunk_in_bounds(0, 4, 4) == true { refl }
+proof sw_simd_chunk_accepts_avx2_mid() : simd_chunk_in_bounds(8, 8, 24) == true { refl }
+proof sw_simd_chunk_rejects_neg_base() : simd_chunk_in_bounds(-1, 4, 16) == false { refl }
+proof sw_simd_chunk_rejects_zero_lanes() : simd_chunk_in_bounds(0, 0, 16) == false { refl }
+proof sw_simd_chunk_rejects_overflow() : simd_chunk_in_bounds(12, 8, 16) == false { refl }
+
+proof sw_simd_full_accepts_zero() : simd_full_chunks(0, 4, 0) == true { refl }
+proof sw_simd_full_accepts_exact() : simd_full_chunks(3, 8, 24) == true { refl }
+proof sw_simd_full_rejects_neg_chunks() : simd_full_chunks(-1, 4, 16) == false { refl }
+proof sw_simd_full_rejects_zero_lanes() : simd_full_chunks(3, 0, 24) == false { refl }
+proof sw_simd_full_rejects_overflow() : simd_full_chunks(3, 8, 20) == false { refl }
+
+proof sw_simd_tail_accepts_zero_chunks() : simd_tail_valid(0, 3, 4, 3) == true { refl }
+proof sw_simd_tail_accepts_zero_tail() : simd_tail_valid(2, 0, 4, 8) == true { refl }
+proof sw_simd_tail_accepts_split() : simd_tail_valid(2, 5, 8, 21) == true { refl }
+proof sw_simd_tail_rejects_neg_chunks() : simd_tail_valid(-1, 3, 4, -1) == false { refl }
+proof sw_simd_tail_rejects_zero_lanes() : simd_tail_valid(2, 0, 0, 0) == false { refl }
+proof sw_simd_tail_rejects_neg_lanes() : simd_tail_valid(1, 0, -4, -4) == false { refl }
+proof sw_simd_tail_rejects_neg_tail() : simd_tail_valid(2, -1, 4, 7) == false { refl }
+proof sw_simd_tail_rejects_tail_ge_lanes() : simd_tail_valid(2, 4, 4, 12) == false { refl }
+proof sw_simd_tail_rejects_mismatch() : simd_tail_valid(2, 5, 8, 22) == false { refl }
+
+// --- Universally quantified SIMD stride & partition theorems (`omega` & `ring`) ---
+
+/// 4-lane (NEON/RVV `4xi32`) stride bound: `0 <= i` and `i + 4 <= n` guarantee `i < n` and `i + 3 < n`.
+proof sw_simd_neon_base_in_bounds(i: Int, n: Int, h0: 0 <= i, h1: i + 4 <= n) : i < n { omega }
+proof sw_simd_neon_last_lane_in_bounds(i: Int, n: Int, h0: 0 <= i, h1: i + 4 <= n) : i + 3 < n { omega }
+proof sw_simd_neon_chunk_step(c: i64) : Eq((c + 1) * 4, c * 4 + 4) { ring }
+proof sw_simd_neon_byte_span(i: i64) : Eq((i + 4) * 4, i * 4 + 16) { ring }
+
+/// 8-lane (AVX2 `8xi32`) stride bound: `0 <= i` and `i + 8 <= n` imply `i + 4 <= n`, `i < n`, and `i + 7 < n`.
+proof sw_simd_avx2_implies_neon(i: Int, n: Int, h0: 0 <= i, h1: i + 8 <= n) : i + 4 <= n { omega }
+proof sw_simd_avx2_base_in_bounds(i: Int, n: Int, h0: 0 <= i, h1: i + 8 <= n) : i < n { omega }
+proof sw_simd_avx2_last_lane_in_bounds(i: Int, n: Int, h0: 0 <= i, h1: i + 8 <= n) : i + 7 < n { omega }
+proof sw_simd_avx2_chunk_step(c: i64) : Eq((c + 1) * 8, c * 8 + 8) { ring }
+proof sw_simd_avx2_byte_span(i: i64) : Eq((i + 8) * 4, i * 4 + 32) { ring }
+
+/// Exact element partition `full + tail == n`: full prefix fits within `n`, tail indices stay in bounds,
+/// and subtracting the vectorized prefix recovers the exact scalar tail.
+proof sw_simd_partition_full_le_sum(full: Int, tail: Int, h0: 0 <= full, h1: 0 <= tail) : full <= full + tail { omega }
+proof sw_simd_partition_prefix_le_n(full: i64, part_sum: i64, n: i64, h0: 0 <= full, h1: full <= part_sum, h2: part_sum <= n) : full <= n { omega }
+proof sw_simd_partition_tail_step(full: Int, k: Int, tail: Int, h0: 0 <= full, h1: 0 <= k, h2: k < tail) : full + k < full + tail { omega }
+proof sw_simd_partition_tail_in_bounds(full: Int, k: Int, tail: Int, n: Int, h0: 0 <= full, h1: 0 <= k, h2: k < tail, h3: Eq(full + tail, n)) : full + k < n { rw_rev(h3, omega) }
+proof sw_simd_partition_tail_le_n(idx: i64, part_sum: i64, n: i64, h0: 0 <= idx, h1: idx < part_sum, h2: part_sum <= n) : idx < n { omega }
+proof sw_simd_partition_exact_rem(full: i64, tail: i64) : Eq((full + tail) - full, tail) { ring }
+proof sw_simd_partition_sum_eq(full: i64, tail: i64, n: i64, h1: Eq(full + tail, n)) : Eq(n - full, tail) { ring }
+
+// =============================================================================
+// 2. Content-Addressed CDN Immutability State Machine
+// =============================================================================
+// Inductive model of a stateful sealed cache slot (publish -> verify -> serve/poison).
+// Runtime tools (`apps/forge/forge.rama` and `apps/pkg/pkg.rama`) re-verify digests
+// statelessly on every read rather than persisting a per-slot tampered state.
+
+inductive CdnState {
+    CdnEmpty,
+    CdnSealed,
+    CdnTampered
+}
+
+inductive HashRes {
+    HMatch,
+    HMismatch
+}
+
+/// Whether a CDN slot in state `s` is admissible to serve to clients.
+total fn cdn_accepts(s: CdnState) -> bool {
+    match s {
+        CdnEmpty => false,
+        CdnSealed => true,
+        CdnTampered => false
+    }
+}
+
+/// Publish an artifact into a CDN cache slot. Empty slots become sealed,
+/// sealed slots remain sealed, and tampered slots cannot be healed by re-publishing.
+total fn cdn_publish(s: CdnState) -> CdnState {
+    match s {
+        CdnEmpty => CdnSealed,
+        CdnSealed => CdnSealed,
+        CdnTampered => CdnTampered
+    }
+}
+
+/// State transition after verifying a stored CDN artifact's content-addressed digest.
+/// An empty slot stays `CdnEmpty` (unpopulated, not tampered); tampering occurs when
+/// a `CdnSealed` or `CdnTampered` slot fails digest verification.
+total fn cdn_verify_state(stored: CdnState, res: HashRes) -> CdnState {
+    match stored {
+        CdnEmpty => CdnEmpty,
+        CdnSealed => match res {
+            HMatch => CdnSealed,
+            HMismatch => CdnTampered
+        },
+        CdnTampered => CdnTampered
+    }
+}
+
+proof sw_cdn_empty_rejected() : cdn_accepts(CdnEmpty) == false { refl }
+proof sw_cdn_sealed_accepted() : cdn_accepts(CdnSealed) == true { refl }
+proof sw_cdn_tampered_rejected() : cdn_accepts(CdnTampered) == false { refl }
+
+/// Publishing into an empty slot seals it, and verifying with a matching digest accepts it.
+proof sw_cdn_publish_seals() : Eq(cdn_publish(CdnEmpty), CdnSealed) { refl }
+proof sw_cdn_publish_sealed_idempotent() : Eq(cdn_publish(CdnSealed), CdnSealed) { refl }
+proof sw_cdn_publish_verify_accepted() : cdn_accepts(cdn_verify_state(cdn_publish(CdnEmpty), HMatch)) == true { refl }
+
+/// Publishing cannot clear a tampered slot.
+proof sw_cdn_publish_tampered_stays_tampered() : Eq(cdn_publish(CdnTampered), CdnTampered) { refl }
+
+/// A digest mismatch on a sealed slot transitions it to `CdnTampered`.
+proof sw_cdn_sealed_mismatch_tampers() : Eq(cdn_verify_state(CdnSealed, HMismatch), CdnTampered) { refl }
+
+/// Any digest mismatch is always rejected after verification regardless of prior slot state.
+proof sw_cdn_mismatch_always_rejected(stored: CdnState) : cdn_accepts(cdn_verify_state(stored, HMismatch)) == false {
+    match stored {
+        CdnEmpty => refl,
+        CdnSealed => refl,
+        CdnTampered => refl
+    }
+}
+
+/// A sealed content-addressed artifact with a matching digest stays sealed and accepted.
+proof sw_cdn_sealed_match_stays_sealed() : Eq(cdn_verify_state(CdnSealed, HMatch), CdnSealed) { refl }
+proof sw_cdn_sealed_match_accepted() : cdn_accepts(cdn_verify_state(CdnSealed, HMatch)) == true { refl }
+
+/// Tampered artifacts are permanently poisoned and rejected regardless of subsequent hash checks.
+proof sw_cdn_tampered_irreversible(res: HashRes) : Eq(cdn_verify_state(CdnTampered, res), CdnTampered) {
+    match res {
+        HMatch => refl,
+        HMismatch => refl
+    }
+}
+
+proof sw_cdn_tampered_always_rejected(res: HashRes) : cdn_accepts(cdn_verify_state(CdnTampered, res)) == false {
+    match res {
+        HMatch => refl,
+        HMismatch => refl
+    }
+}
+
+/// An empty slot stays empty and cannot become accepted via verification.
+proof sw_cdn_empty_stays_empty(res: HashRes) : Eq(cdn_verify_state(CdnEmpty, res), CdnEmpty) {
+    match res {
+        HMatch => refl,
+        HMismatch => refl
+    }
+}
+
+proof sw_cdn_empty_never_accepted(res: HashRes) : cdn_accepts(cdn_verify_state(CdnEmpty, res)) == false {
+    match res {
+        HMatch => refl,
+        HMismatch => refl
+    }
+}
+
+// =============================================================================
+// 3. STM Epoch & Persistent Arena Monotonicity
+// =============================================================================
+
+/// Valid STM snapshot epoch relative to the current monotonic epoch (`0 <= snap <= cur`).
+@pure
+pub total fn epoch_valid(cur: i64, snap: i64) -> bool {
+    return snap >= 0 && snap <= cur
+}
+
+/// Persistent arena snapshot validity (`0 <= root < used <= cap`).
+@pure
+pub total fn arena_epoch_ok(root: i64, used: i64, cap: i64) -> bool {
+    return root >= 0 && root < used && used <= cap
+}
+
+proof sw_epoch_accepts_zero() : epoch_valid(0, 0) == true { refl }
+proof sw_epoch_accepts_past() : epoch_valid(10, 4) == true { refl }
+proof sw_epoch_rejects_neg_snap() : epoch_valid(10, -1) == false { refl }
+proof sw_epoch_rejects_future_snap() : epoch_valid(4, 5) == false { refl }
+
+proof sw_arena_epoch_accepts_exact() : arena_epoch_ok(0, 8, 8) == true { refl }
+proof sw_arena_epoch_rejects_neg_root() : arena_epoch_ok(-1, 4, 8) == false { refl }
+proof sw_arena_epoch_rejects_oob_root() : arena_epoch_ok(4, 4, 8) == false { refl }
+proof sw_arena_epoch_rejects_overflow() : arena_epoch_ok(0, 9, 8) == false { refl }
+
+/// Epoch monotonicity transitivity (`e0 <= e1` and `e1 <= e2` implies `e0 <= e2`).
+proof sw_epoch_trans(e0: i64, e1: i64, e2: i64, h1: e0 <= e1, h2: e1 <= e2) : e0 <= e2 { omega }
+
+/// Advancing the current epoch preserves every prior snapshot bound (`snap <= cur => snap <= cur + 1`).
+proof sw_epoch_advance_preserves_snap(snap: Int, cur: Int, h1: snap <= cur) : snap <= cur + 1 { omega }
+
+/// Committing a transaction strictly advances the monotonic epoch counter.
+proof sw_epoch_commit_advances(cur: Int, h1: 0 <= cur) : cur < cur + 1 { omega }
+
+/// Multi-commit epoch advancement (`delta >= 0`) is monotone (`cur <= cur + delta`).
+proof sw_epoch_delta_monotone(cur: Int, delta: Int, h1: 0 <= delta) : cur <= cur + delta { omega }
+
+/// Persistent arena bump-pointer monotonicity preserves prior snapshot roots across allocations.
+proof sw_arena_monotone(used: Int, added: Int, h1: 0 <= added) : used <= used + added { omega }
+proof sw_arena_root_survives_alloc(root: i64, used: i64, next_used: i64, h1: root < used, h2: used <= next_used) : root < next_used { omega }
+proof sw_arena_cap_trans(used: i64, next_used: i64, cap: i64, h1: used <= next_used, h2: next_used <= cap) : used <= cap { omega }
+
+// =============================================================================
+// 4. Executable Predicate Verification Suite (`rama test spec/swarm_invariants.rama`)
+// =============================================================================
+
+test "swarm invariants live predicates for SIMD, epoch, and arena" {
+    // SIMD 4-lane (NEON/RVV) and 8-lane (AVX2) bounds and exact partitions
+    assert(simd_lanes_ok(0, 4))
+    assert(simd_lanes_ok(64, 8))
+    assert(!simd_lanes_ok(-1, 4))
+    assert(!simd_lanes_ok(16, 0))
+
+    assert(simd_chunk_in_bounds(0, 4, 4))
+    assert(simd_chunk_in_bounds(8, 8, 24))
+    assert(!simd_chunk_in_bounds(-1, 4, 16))
+    assert(!simd_chunk_in_bounds(12, 8, 16))
+
+    assert(simd_full_chunks(0, 4, 0))
+    assert(simd_full_chunks(3, 8, 24))
+    assert(!simd_full_chunks(3, 8, 20))
+
+    let n = 29
+    let lanes = 8
+    let chunks = n / lanes
+    let full = chunks * lanes
+    let tail = n - full
+    assert(simd_lanes_ok(n, lanes))
+    assert(simd_full_chunks(chunks, lanes, n))
+    assert(simd_tail_valid(chunks, tail, lanes, n))
+    assert(!simd_tail_valid(-1, tail, lanes, -lanes + tail))
+    assert(!simd_tail_valid(chunks, 0, 0, 0))
+    assert(!simd_tail_valid(chunks, -1, lanes, full - 1))
+    assert(!simd_tail_valid(chunks, lanes, lanes, full + lanes))
+    assert(!simd_tail_valid(chunks, tail, lanes, n + 1))
+    assert(!simd_tail_valid(3, 1, 4, 4))
+    for c in 0..chunks {
+        assert(simd_chunk_in_bounds(c * lanes, lanes, n))
+    }
+
+    // STM epoch and persistent arena monotonicity
+    mut cur_epoch = 0
+    assert(epoch_valid(cur_epoch, 0))
+    assert(!epoch_valid(cur_epoch, 1))
+    assert(!epoch_valid(cur_epoch, -1))
+    for step in 1..16 {
+        cur_epoch += 1
+        assert(epoch_valid(cur_epoch, 0))
+        assert(epoch_valid(cur_epoch, step - 1))
+        assert(epoch_valid(cur_epoch, cur_epoch))
+        assert(!epoch_valid(cur_epoch, cur_epoch + 1))
+    }
+
+    assert(arena_epoch_ok(0, 1, 16))
+    assert(arena_epoch_ok(5, 16, 16))
+    assert(!arena_epoch_ok(-1, 4, 16))
+    assert(!arena_epoch_ok(4, 4, 16))
+    assert(!arena_epoch_ok(0, 17, 16))
+}

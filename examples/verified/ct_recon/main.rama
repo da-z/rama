@@ -1,0 +1,633 @@
+//! # Verified 3D Cone-Beam CT FDK Filtered Backprojection (`examples/verified/ct_recon/main.rama`)
+//!
+//! Pure-Rama (zero C glue, zero axioms) 3D Feldkamp-Davis-Kress (FDK) cone-beam CT
+//! reconstruction engine matching `goose-antt-examples/examples/ct_recon`:
+//! - Analytic 3D thoracic/ellipsoidal ray-integral phantom (body + spine + lung + tumor)
+//!   with cosine cone-beam weighting and Ram-Lak ramp filtering
+//! - AVX2-vectorized perspective projection geometry (`w`, `d_so / w`, FDK inverse-square
+//!   weights, detector `(u, v)` coordinates) paired with 4-Z-slice register blocking and
+//!   FMA bilinear detector interpolation
+//! - Multi-core parallelism over Z4-row slabs via `std/sync.rama` `ParPool` (`G vox-proj/s`)
+//! - Exact scalar `f64` reference parity check across 256 sampled voxels
+//! - 40 zero-axiom formal proofs covering 3D volume bounds, bilinear detector `(u, v)`
+//!   bounds (`0 <= iu <= nu - 2`, `0 <= iv <= nv - 2`), padded sinogram safety,
+//!   projection index bounds, 4-Z-slice blocking, and pole-free denominator positivity.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+const CT_DET_U = 128
+const CT_DET_V = 128
+const CT_DET_STRIDE = 16513
+const CT_DET_STRIDE_B = 66052
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid 3D voxel coordinates `(ix, iy, iz)` inside an `n x n x n` volume (`n >= 4`).
+@pure
+pub total fn ct_vol_coord_ok(ix: i64, iy: i64, iz: i64, n: i64) -> bool {
+    return ix >= 0 && iy >= 0 && iz >= 0 && n >= 4 && ix <= n - 1 && iy <= n - 1 && iz <= n - 1
+}
+
+/// Flat row-major 3D voxel index `(iz * n + iy) * n + ix`.
+@pure
+pub total fn ct_vol_idx(ix: i64, iy: i64, iz: i64, n: i64) -> i64 {
+    return (iz * n + iy) * n + ix
+}
+
+/// Valid bilinear detector base indices `(iu, iv)` ensuring all 4 corners fit in `nu x nv`.
+@pure
+pub total fn ct_det_bilerp_ok(iu: i64, iv: i64, nu: i64, nv: i64) -> bool {
+    return iu >= 0 && iv >= 0 && nu >= 2 && nv >= 2 && iu <= nu - 2 && iv <= nv - 2
+}
+
+/// Valid cone-beam projection angle index `p` in `[0, n_proj)` (`n_proj >= 2`).
+@pure
+pub total fn ct_proj_idx_ok(p: i64, n_proj: i64) -> bool {
+    return p >= 0 && n_proj >= 2 && p <= n_proj - 1
+}
+
+/// Flat sinogram pixel offset `p * stride + iv * nu + iu`.
+@pure
+pub total fn ct_sino_off(p: i64, iv: i64, iu: i64, stride: i64, nu: i64) -> i64 {
+    return p * stride + iv * nu + iu
+}
+
+/// Valid 4-Z-slice register-blocked slab index `iz4` keeping slices `4*iz4..4*iz4+3` in bounds.
+@pure
+pub total fn ct_z4_slab_ok(iz4: i64, n_vox: i64) -> bool {
+    return iz4 >= 0 && n_vox >= 4 && iz4 * 4 + 3 <= n_vox - 1
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof ct_vol_accepts_origin() : ct_vol_coord_ok(0, 0, 0, 4) == true { refl }
+proof ct_vol_accepts_max() : ct_vol_coord_ok(127, 127, 127, 128) == true { refl }
+proof ct_vol_rejects_neg_x() : ct_vol_coord_ok(-1, 0, 0, 64) == false { refl }
+proof ct_vol_rejects_neg_y() : ct_vol_coord_ok(0, -1, 0, 64) == false { refl }
+proof ct_vol_rejects_neg_z() : ct_vol_coord_ok(0, 0, -1, 64) == false { refl }
+proof ct_vol_rejects_small_n() : ct_vol_coord_ok(0, 0, 0, 3) == false { refl }
+proof ct_vol_rejects_oob_x() : ct_vol_coord_ok(128, 0, 0, 128) == false { refl }
+proof ct_vol_rejects_oob_y() : ct_vol_coord_ok(0, 128, 0, 128) == false { refl }
+proof ct_vol_rejects_oob_z() : ct_vol_coord_ok(0, 0, 128, 128) == false { refl }
+
+proof ct_vol_idx_witness() : Eq(ct_vol_idx(3, 5, 2, 16), 595) { refl }
+
+proof ct_bilerp_accepts_min() : ct_det_bilerp_ok(0, 0, 2, 2) == true { refl }
+proof ct_bilerp_accepts_max() : ct_det_bilerp_ok(126, 126, 128, 128) == true { refl }
+proof ct_bilerp_rejects_neg_u() : ct_det_bilerp_ok(-1, 0, 128, 128) == false { refl }
+proof ct_bilerp_rejects_neg_v() : ct_det_bilerp_ok(0, -1, 128, 128) == false { refl }
+proof ct_bilerp_rejects_tiny_u() : ct_det_bilerp_ok(0, 0, 1, 2) == false { refl }
+proof ct_bilerp_rejects_tiny_v() : ct_det_bilerp_ok(0, 0, 2, 1) == false { refl }
+proof ct_bilerp_rejects_edge_u() : ct_det_bilerp_ok(127, 0, 128, 128) == false { refl }
+proof ct_bilerp_rejects_edge_v() : ct_det_bilerp_ok(0, 127, 128, 128) == false { refl }
+
+proof ct_proj_accepts_zero() : ct_proj_idx_ok(0, 2) == true { refl }
+proof ct_proj_accepts_last() : ct_proj_idx_ok(127, 128) == true { refl }
+proof ct_proj_rejects_neg() : ct_proj_idx_ok(-1, 128) == false { refl }
+proof ct_proj_rejects_small_n() : ct_proj_idx_ok(0, 1) == false { refl }
+proof ct_proj_rejects_oob() : ct_proj_idx_ok(128, 128) == false { refl }
+
+proof ct_sino_off_witness() : Eq(ct_sino_off(2, 3, 5, 16513, 128), 33415) { refl }
+
+proof ct_z4_accepts_min() : ct_z4_slab_ok(0, 4) == true { refl }
+proof ct_z4_accepts_max() : ct_z4_slab_ok(31, 128) == true { refl }
+proof ct_z4_rejects_neg() : ct_z4_slab_ok(-1, 128) == false { refl }
+proof ct_z4_rejects_small_n() : ct_z4_slab_ok(0, 3) == false { refl }
+proof ct_z4_rejects_tight_oob() : ct_z4_slab_ok(1, 7) == false { refl }
+proof ct_z4_rejects_oob() : ct_z4_slab_ok(32, 128) == false { refl }
+
+// --- Universally quantified bounds, stride & pole-free theorems (`omega` & `ring`) ---
+
+/// Every bilinear neighbor `(iu + 1, iv + 1)` stays strictly inside `nu x nv`.
+proof ct_bilerp_u_plus1_lt(iu: Int, nu: Int, h0: 0 <= iu, h1: iu <= nu - 2) : iu + 1 < nu { omega }
+proof ct_bilerp_v_plus1_lt(iv: Int, nv: Int, h0: 0 <= iv, h1: iv <= nv - 2) : iv + 1 < nv { omega }
+
+/// Bilinear bottom-right corner offset equals base offset plus `nu + 1`.
+proof ct_bilerp_corner_stride(iu: i64, iv: i64, nu: i64) : Eq((iv + 1) * nu + (iu + 1), (iv * nu + iu) + nu + 1) { ring }
+
+/// Padded 128x128 detector plane keeps all 4 bilinear loads strictly below `CT_DET_STRIDE = 16513`.
+proof ct_det_pad_safe(idx: i64, h0: 0 <= idx, h1: idx <= 16254) : idx + 129 < 16513 { omega }
+
+/// 3D volume row, slice, and total-size stride identities.
+proof ct_vol_y_stride(ix: i64, iy: i64, iz: i64, n: i64) : Eq((iz * n + (iy + 1)) * n + ix, ((iz * n + iy) * n + ix) + n) { ring }
+proof ct_vol_z_stride(ix: i64, iy: i64, iz: i64, n: i64) : Eq(((iz + 1) * n + iy) * n + ix, ((iz * n + iy) * n + ix) + n * n) { ring }
+proof ct_vol_max_corner(n: i64) : Eq(((n - 1) * n + (n - 1)) * n + (n - 1) + 1, n * n * n) { ring }
+
+/// 4-Z-slice block top slice and projection index stay strictly below volume/sinogram bounds.
+proof ct_z4_top_lt_n(z0: Int, n_vox: Int, h0: 0 <= z0, h1: z0 + 3 <= n_vox - 1) : z0 + 3 < n_vox { omega }
+proof ct_proj_lt_n(p: Int, n_proj: Int, h0: 0 <= p, h1: p <= n_proj - 1) : p < n_proj { omega }
+
+/// Pole-free cone-beam projection denominator: `d_so >= 4`, `shift <= 2` => `d_so - shift >= 2 > 0` (milli-units).
+proof ct_denom_pole_free(d_so: Int, shift: Int, h0: 4000 <= d_so, h1: shift <= 2000) : 2000 <= d_so - shift { omega }
+
+// =============================================================================
+// 2. FDK Cone-Beam Kernels & Analytic Sinogram Generator
+// =============================================================================
+
+@pure
+pub fn fdk_proj_denom(d_so: f64, x: f64, y: f64, cos_t: f64, sin_t: f64) -> f64 {
+    return fma_f64(x, cos_t, fma_f64(y, sin_t, d_so))
+}
+
+@pure
+pub fn fdk_inv_w_sq(d_so: f64, inv_w: f64) -> f64 {
+    let r = d_so * inv_w
+    return r * r
+}
+
+@pure
+pub fn fdk_det_coord(num: f64, inv_w: f64, d_sd: f64, center: f64) -> f64 {
+    return fma_f64(num * inv_w, d_sd, center)
+}
+
+@pure
+pub fn fdk_bilerp(p00: f64, p10: f64, p01: f64, p11: f64, fx: f64, fy: f64) -> f64 {
+    let top = fma_f64(fx, p10 - p00, p00)
+    let bot = fma_f64(fx, p11 - p01, p01)
+    return fma_f64(fy, bot - top, top)
+}
+
+@pure
+pub fn fdk_in_detector(u: f64, v: f64, max_u: f64, max_v: f64) -> bool {
+    return u >= 0.0 && u < max_u && v >= 0.0 && v < max_v
+}
+
+@pure
+fn ct_ellipsoid_chord(
+sx: f64,
+sy: f64,
+sz: f64,
+dx: f64,
+dy: f64,
+dz: f64,
+cx: f64,
+cy: f64,
+cz: f64,
+rx: f64,
+ry: f64,
+rz: f64
+) -> f64 {
+    let ox = (sx - cx) / rx
+    let oy = (sy - cy) / ry
+    let oz = (sz - cz) / rz
+    let vx = dx / rx
+    let vy = dy / ry
+    let vz = dz / rz
+    let a = vx * vx + vy * vy + vz * vz
+    let b = ox * vx + oy * vy + oz * vz
+    let c = ox * ox + oy * oy + oz * oz - 1.0
+    let disc = b * b - a * c
+    if disc <= 0.0 { return 0.0 }
+    return (2.0 * sqrt(disc)) / a
+}
+
+// Sinogram worker context layout (8-byte slots):
+//   [0]=sino  [8]=cos_t  [16]=sin_t  [24]=ramp  [32]=w_row_ptrs
+//   [40]=n_proj  [48]=d_so_bits  [56]=d_sd_bits  [64]=det_scale_bits
+trusted fn ct_sino_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let sino = load64(ctx, 0)
+    let cos_t = load64(ctx, 8)
+    let sin_t = load64(ctx, 16)
+    let ramp = load64(ctx, 24)
+    let row_raw = load64(load64(ctx, 32), r.tid << 3)
+    let n_proj = load64(ctx, 40)
+    let d_so = bits_to_f64(load64(ctx, 48))
+    let d_sd = bits_to_f64(load64(ctx, 56))
+    let det_scale = bits_to_f64(load64(ctx, 64))
+    let half_u = to_f64(CT_DET_U - 1) * 0.5
+    let half_v = to_f64(CT_DET_V - 1) * 0.5
+    let filt_scale = (2.0 * MATH_PI()) / to_f64(n_proj)
+    let ramp0 = bits_to_f64(load64(ramp, 0))
+
+    for p in r.start..r.end {
+        let ct = load_f32(cos_t, p << 2)
+        let st = load_f32(sin_t, p << 2)
+        let sx = -d_so * ct
+        let sy = -d_so * st
+        let base_p = sino + p * CT_DET_STRIDE_B
+
+        for iv in 0..CT_DET_V {
+            let v_phys = (to_f64(iv) - half_v) / det_scale
+            for iu in 0..CT_DET_U {
+                let u_phys = (to_f64(iu) - half_u) / det_scale
+                let rx = d_sd * ct - u_phys * st
+                let ry = d_sd * st + u_phys * ct
+                let rz = v_phys
+                let inv_len = 1.0 / sqrt(rx * rx + ry * ry + rz * rz)
+                let dx = rx * inv_len
+                let dy = ry * inv_len
+                let dz = rz * inv_len
+
+                mut line = ct_ellipsoid_chord(sx, sy, 0.0, dx, dy, dz, 0.0, 0.0, 0.0, 0.75, 0.60, 0.80)
+                line = line + 1.2 * ct_ellipsoid_chord(sx, sy, 0.0, dx, dy, dz, 0.0, -0.35, 0.0, 0.14, 0.14, 0.75)
+                line = line - 0.7 * ct_ellipsoid_chord(sx, sy, 0.0, dx, dy, dz, -0.28, 0.05, 0.0, 0.22, 0.30, 0.55)
+                line = line + 0.8 * ct_ellipsoid_chord(sx, sy, 0.0, dx, dy, dz, 0.22, 0.12, 0.10, 0.12, 0.12, 0.12)
+                store64(row_raw, iu << 3, f64_bits(line * (d_sd * inv_len)))
+            }
+
+            let row_ptr = base_p + (iv << 9)
+            for iu in 0..CT_DET_U {
+                mut acc = bits_to_f64(load64(row_raw, iu << 3)) * ramp0
+                mut k = 1
+                while k < CT_DET_U {
+                    let h = bits_to_f64(load64(ramp, k << 3))
+                    if iu - k >= 0 { acc = fma_f64(bits_to_f64(load64(row_raw, (iu - k) << 3)), h, acc) }
+                    if iu + k < CT_DET_U { acc = fma_f64(bits_to_f64(load64(row_raw, (iu + k) << 3)), h, acc) }
+                    k += 2
+                }
+                store_f32(row_ptr, iu << 2, acc * filt_scale)
+            }
+        }
+    }
+    return 0
+}
+
+// =============================================================================
+// 3. AVX2 Geometry + 4-Z-Slice L1-Hot Backprojection Worker
+// =============================================================================
+
+/// Sample one detector coordinate `(pa_u, fx, v_raw)` with clamped bilinear interpolation.
+trusted fn ct_sample_det(pa_u: ptr, fx: f64, v_raw: f64) -> f64 {
+    mut vc = v_raw
+    if vc < 0.0 { vc = 0.0 }
+    if vc > 126.999 { vc = 126.999 }
+    let iv = to_i64(vc)
+    let fy = vc - to_f64(iv)
+    let b = iv << 9
+    let p00 = load_f32(pa_u, b)
+    let p01 = load_f32(pa_u, b + 512)
+    let top = fma_f64(fx, load_f32(pa_u, b + 4) - p00, p00)
+    let bot = fma_f64(fx, load_f32(pa_u, b + 516) - p01, p01)
+    let res = fma_f64(fy, bot - top, top)
+    return res
+}
+
+/// Fast-path bilinear gather for 4 Z-slices along one projection row (minimal register pressure).
+trusted fn ct_gather_row_z4(
+pa: ptr,
+n_vox: i64,
+u_buf: ptr,
+v0_buf: ptr,
+dv_buf: ptr,
+s0_buf: ptr,
+s1_buf: ptr,
+s2_buf: ptr,
+s3_buf: ptr
+) {
+    for ix in 0..n_vox {
+        let off8 = ix << 3
+        mut uc = bits_to_f64(load64(u_buf, off8))
+        if uc < 0.0 { uc = 0.0 }
+        if uc > 126.999 { uc = 126.999 }
+        let iu = to_i64(uc)
+        let fx = uc - to_f64(iu)
+        let pa_u = pa + (iu << 2)
+        let dv = bits_to_f64(load64(dv_buf, off8))
+        mut v = bits_to_f64(load64(v0_buf, off8))
+        let v3 = v + 3.0 * dv
+
+        if v >= 0.0 && v3 <= 126.999 {
+            mut iv = to_i64(v)
+            mut b = iv << 9
+            mut p00 = load_f32(pa_u, b)
+            mut p01 = load_f32(pa_u, b + 512)
+            mut top = fma_f64(fx, load_f32(pa_u, b + 4) - p00, p00)
+            mut bot = fma_f64(fx, load_f32(pa_u, b + 516) - p01, p01)
+            store64(s0_buf, off8, f64_bits(fma_f64(v - to_f64(iv), bot - top, top)))
+
+            v = v + dv
+            iv = to_i64(v)
+            b = iv << 9
+            p00 = load_f32(pa_u, b)
+            p01 = load_f32(pa_u, b + 512)
+            top = fma_f64(fx, load_f32(pa_u, b + 4) - p00, p00)
+            bot = fma_f64(fx, load_f32(pa_u, b + 516) - p01, p01)
+            store64(s1_buf, off8, f64_bits(fma_f64(v - to_f64(iv), bot - top, top)))
+
+            v = v + dv
+            iv = to_i64(v)
+            b = iv << 9
+            p00 = load_f32(pa_u, b)
+            p01 = load_f32(pa_u, b + 512)
+            top = fma_f64(fx, load_f32(pa_u, b + 4) - p00, p00)
+            bot = fma_f64(fx, load_f32(pa_u, b + 516) - p01, p01)
+            store64(s2_buf, off8, f64_bits(fma_f64(v - to_f64(iv), bot - top, top)))
+
+            v = v + dv
+            iv = to_i64(v)
+            b = iv << 9
+            p00 = load_f32(pa_u, b)
+            p01 = load_f32(pa_u, b + 512)
+            top = fma_f64(fx, load_f32(pa_u, b + 4) - p00, p00)
+            bot = fma_f64(fx, load_f32(pa_u, b + 516) - p01, p01)
+            store64(s3_buf, off8, f64_bits(fma_f64(v - to_f64(iv), bot - top, top)))
+        } else {
+            store64(s0_buf, off8, f64_bits(ct_sample_det(pa_u, fx, v)))
+            store64(s1_buf, off8, f64_bits(ct_sample_det(pa_u, fx, v + dv)))
+            store64(s2_buf, off8, f64_bits(ct_sample_det(pa_u, fx, v + 2.0 * dv)))
+            store64(s3_buf, off8, f64_bits(ct_sample_det(pa_u, fx, v3)))
+        }
+    }
+}
+
+// Backprojection worker context layout (8-byte slots):
+//   [0]=vol  [8]=sino  [16]=cos_t  [24]=sin_t  [32]=x_coords  [40]=d_so_vec
+//   [48]=w_scratch_ptrs  [56]=n_vox  [64]=n_proj
+//   [72]=d_so_bits  [80]=d_sd_scale_bits  [88]=step_bits  [96]=start_bits
+// Per-worker scratch (15 arrays of n_vox * 8 bytes):
+//   0..3:acc0..3  4:w  5:r  6:wf  7:iws  8:u  9:v0  10:dv  11..14:s0..3
+trusted fn ct_backproj_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let vol = load64(ctx, 0)
+    let sino = load64(ctx, 8)
+    let cos_t = load64(ctx, 16)
+    let sin_t = load64(ctx, 24)
+    let x_coords = load64(ctx, 32)
+    let d_so_vec = load64(ctx, 40)
+    let n_vox = load64(ctx, 56)
+    let n_proj = load64(ctx, 64)
+    let d_so = bits_to_f64(load64(ctx, 72))
+    let d_sd_scale = bits_to_f64(load64(ctx, 80))
+    let step = bits_to_f64(load64(ctx, 88))
+    let start = bits_to_f64(load64(ctx, 96))
+
+    let sc_base = load64(load64(ctx, 48), r.tid << 3)
+    let stride_s = n_vox << 3
+    let acc0 = sc_base
+    let acc1 = sc_base + stride_s
+    let acc2 = sc_base + stride_s * 2
+    let acc3 = sc_base + stride_s * 3
+    let w_buf = sc_base + stride_s * 4
+    let r_buf = sc_base + stride_s * 5
+    let wf_buf = sc_base + stride_s * 6
+    let iws_buf = sc_base + stride_s * 7
+    let u_buf = sc_base + stride_s * 8
+    let v0_buf = sc_base + stride_s * 9
+    let dv_buf = sc_base + stride_s * 10
+    let s0_buf = sc_base + stride_s * 11
+    let s1_buf = sc_base + stride_s * 12
+    let s2_buf = sc_base + stride_s * 13
+    let s3_buf = sc_base + stride_s * 14
+
+    let plane_b = (n_vox * n_vox) << 2
+    let row_b = n_vox << 2
+    let center_u = to_f64(CT_DET_U - 1) * 0.5
+    let center_v = to_f64(CT_DET_V - 1) * 0.5
+    let scale_over_dso = d_sd_scale / d_so
+
+    for job in r.start..r.end {
+        let iz4 = job / n_vox
+        let iy = job - iz4 * n_vox
+        let z0 = start + to_f64(iz4 * 4) * step
+        let y = start + to_f64(iy) * step
+
+        for ix in 0..n_vox {
+            let off8 = ix << 3
+            store64(acc0, off8, 0)
+            store64(acc1, off8, 0)
+            store64(acc2, off8, 0)
+            store64(acc3, off8, 0)
+        }
+
+        for p in 0..n_proj {
+            let ct = load_f32(cos_t, p << 2)
+            let st = load_f32(sin_t, p << 2)
+            let pa = sino + p * CT_DET_STRIDE_B
+
+            // AVX2 perspective geometry across all `n_vox` X-voxels
+            simd_f64_bcast_vs(w_buf, x_coords, ct, n_vox, 2)
+            simd_f64_bcast_vs(w_buf, w_buf, fma_f64(y, st, d_so), n_vox, 0)
+            simd_f64_bcast_vv(r_buf, d_so_vec, w_buf, n_vox, 3)
+            simd_f64_bcast_vv(wf_buf, r_buf, r_buf, n_vox, 2)
+            simd_f64_bcast_vs(iws_buf, r_buf, scale_over_dso, n_vox, 2)
+
+            simd_f64_bcast_vs(u_buf, x_coords, -st, n_vox, 2)
+            simd_f64_bcast_vs(u_buf, u_buf, y * ct, n_vox, 0)
+            simd_f64_bcast_vv(u_buf, u_buf, iws_buf, n_vox, 2)
+            simd_f64_bcast_vs(u_buf, u_buf, center_u, n_vox, 0)
+
+            simd_f64_bcast_vs(v0_buf, iws_buf, z0, n_vox, 2)
+            simd_f64_bcast_vs(v0_buf, v0_buf, center_v, n_vox, 0)
+            simd_f64_bcast_vs(dv_buf, iws_buf, step, n_vox, 2)
+
+            ct_gather_row_z4(pa, n_vox, u_buf, v0_buf, dv_buf, s0_buf, s1_buf, s2_buf, s3_buf)
+
+            // AVX2 weighted FDK accumulation across all 4 Z-slices
+            simd_f64_bcast_vv(s0_buf, s0_buf, wf_buf, n_vox, 2)
+            simd_f64_bcast_vv(acc0, acc0, s0_buf, n_vox, 0)
+            simd_f64_bcast_vv(s1_buf, s1_buf, wf_buf, n_vox, 2)
+            simd_f64_bcast_vv(acc1, acc1, s1_buf, n_vox, 0)
+            simd_f64_bcast_vv(s2_buf, s2_buf, wf_buf, n_vox, 2)
+            simd_f64_bcast_vv(acc2, acc2, s2_buf, n_vox, 0)
+            simd_f64_bcast_vv(s3_buf, s3_buf, wf_buf, n_vox, 2)
+            simd_f64_bcast_vv(acc3, acc3, s3_buf, n_vox, 0)
+        }
+
+        let base_z = (iz4 * 4) * plane_b + iy * row_b
+        let out0 = vol + base_z
+        let out1 = out0 + plane_b
+        let out2 = out1 + plane_b
+        let out3 = out2 + plane_b
+        for ix in 0..n_vox {
+            let off8 = ix << 3
+            let off4 = ix << 2
+            store_f32(out0, off4, bits_to_f64(load64(acc0, off8)))
+            store_f32(out1, off4, bits_to_f64(load64(acc1, off8)))
+            store_f32(out2, off4, bits_to_f64(load64(acc2, off8)))
+            store_f32(out3, off4, bits_to_f64(load64(acc3, off8)))
+        }
+    }
+    return 0
+}
+
+// =============================================================================
+// 4. Scalar Reference Parity Check & Main Entry
+// =============================================================================
+
+trusted fn ct_ref_voxel_f64(
+sino: ptr,
+cos_t: ptr,
+sin_t: ptr,
+n_proj: i64,
+x: f64,
+y: f64,
+z: f64,
+d_so: f64,
+d_sd_scale: f64
+) -> f64 {
+    let center_u = to_f64(CT_DET_U - 1) * 0.5
+    let center_v = to_f64(CT_DET_V - 1) * 0.5
+    mut acc = 0.0
+    for p in 0..n_proj {
+        let ct = load_f32(cos_t, p << 2)
+        let st = load_f32(sin_t, p << 2)
+        let w = fdk_proj_denom(d_so, x, y, ct, st)
+        let inv_w = 1.0 / w
+        let wf = fdk_inv_w_sq(d_so, inv_w)
+        mut u = fdk_det_coord(-x * st + y * ct, inv_w, d_sd_scale, center_u)
+        mut v = fdk_det_coord(z, inv_w, d_sd_scale, center_v)
+        if u < 0.0 { u = 0.0 }
+        if u > 126.999 { u = 126.999 }
+        if v < 0.0 { v = 0.0 }
+        if v > 126.999 { v = 126.999 }
+        let iu = to_i64(u)
+        let iv = to_i64(v)
+        let fx = u - to_f64(iu)
+        let fy = v - to_f64(iv)
+        let boff = p * CT_DET_STRIDE_B + (iv << 9) + (iu << 2)
+        let sample = fdk_bilerp(
+        load_f32(sino, boff),
+        load_f32(sino, boff + 4),
+        load_f32(sino, boff + 512),
+        load_f32(sino, boff + 516),
+        fx,
+        fy
+        )
+        acc = fma_f64(wf, sample, acc)
+    }
+    return acc
+}
+
+fn verify_kernels() {
+    assert(ct_vol_coord_ok(0, 0, 0, 64) && ct_vol_coord_ok(63, 63, 63, 64))
+    assert_eq(ct_vol_idx(3, 5, 2, 16), 595)
+    assert(ct_det_bilerp_ok(0, 0, 128, 128) && ct_det_bilerp_ok(126, 126, 128, 128))
+    assert(ct_proj_idx_ok(0, 128) && ct_z4_slab_ok(31, 128))
+    assert_eq(ct_sino_off(2, 3, 5, 16513, 128), 33415)
+
+    let w = fdk_proj_denom(6.0, -0.5, 0.25, 0.8, 0.6)
+    assert(w > 4.0 && w < 8.0)
+    assert(fdk_in_detector(64.0, 64.0, 127.0, 127.0))
+    assert(!fdk_in_detector(-0.1, 64.0, 127.0, 127.0))
+    let bl = fdk_bilerp(1.0, 3.0, 5.0, 7.0, 0.5, 0.5)
+    assert(fabs(bl - 4.0) < 1e-12)
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+    let bench = bench_is_bench_mode(args)
+    let n_threads = if bench { bench_detect_threads(args, 16, 64) } else { 2 }
+    let n_vox = if bench { 128 } else { 64 }
+    let n_proj = if bench { 128 } else { 64 }
+    let d_so = 6.0
+    let d_sd = 10.0
+    let det_scale = 28.0
+    let d_sd_scale = d_sd * det_scale
+
+    let cos_t = alloc(n_proj * 4)
+    let sin_t = alloc(n_proj * 4)
+    let two_pi = 2.0 * MATH_PI()
+    for p in 0..n_proj {
+        let th = (two_pi * to_f64(p)) / to_f64(n_proj)
+        store_f32(cos_t, p << 2, cos_f64(th))
+        store_f32(sin_t, p << 2, sin_f64(th))
+    }
+
+    let ramp = alloc(CT_DET_U * 8)
+    store64(ramp, 0, f64_bits(0.25))
+    let pi2 = MATH_PI() * MATH_PI()
+    for k in 1..CT_DET_U {
+        let v = if (k & 1) == 1 { -1.0 / (pi2 * to_f64(k * k)) } else { 0.0 }
+        store64(ramp, k << 3, f64_bits(v))
+    }
+
+    let sino = alloc(n_proj * CT_DET_STRIDE_B)
+    let sino_rows = alloc(n_threads * 8)
+    for t in 0..n_threads {
+        store64(sino_rows, t << 3, alloc(CT_DET_U * 8))
+    }
+
+    let sino_ctx = alloc(72)
+    store64(sino_ctx, 0, sino)
+    store64(sino_ctx, 8, cos_t)
+    store64(sino_ctx, 16, sin_t)
+    store64(sino_ctx, 24, ramp)
+    store64(sino_ctx, 32, sino_rows)
+    store64(sino_ctx, 40, n_proj)
+    store64(sino_ctx, 48, f64_bits(d_so))
+    store64(sino_ctx, 56, f64_bits(d_sd))
+    store64(sino_ctx, 64, f64_bits(det_scale))
+
+    let pool = ParPool.new(n_threads)
+    pool.run(n_proj, ct_sino_worker, sino_ctx)
+
+    let total_vox = n_vox * n_vox * n_vox
+    let vol = alloc(total_vox * 4)
+    let step = 2.0 / to_f64(n_vox)
+    let start = -1.0 + 0.5 * step
+    let x_coords = alloc(n_vox * 8)
+    let d_so_vec = alloc(n_vox * 8)
+    for ix in 0..n_vox {
+        store64(x_coords, ix << 3, f64_bits(start + to_f64(ix) * step))
+        store64(d_so_vec, ix << 3, f64_bits(d_so))
+    }
+
+    let w_scratch = alloc(n_threads * 8)
+    for t in 0..n_threads {
+        store64(w_scratch, t << 3, alloc(15 * n_vox * 8))
+    }
+
+    let bp_ctx = alloc(104)
+    store64(bp_ctx, 0, vol)
+    store64(bp_ctx, 8, sino)
+    store64(bp_ctx, 16, cos_t)
+    store64(bp_ctx, 24, sin_t)
+    store64(bp_ctx, 32, x_coords)
+    store64(bp_ctx, 40, d_so_vec)
+    store64(bp_ctx, 48, w_scratch)
+    store64(bp_ctx, 56, n_vox)
+    store64(bp_ctx, 64, n_proj)
+    store64(bp_ctx, 72, f64_bits(d_so))
+    store64(bp_ctx, 80, f64_bits(d_sd_scale))
+    store64(bp_ctx, 88, f64_bits(step))
+    store64(bp_ctx, 96, f64_bits(start))
+
+    let n_jobs = (n_vox / 4) * n_vox
+    // Warmup
+    pool.run(n_jobs, ct_backproj_worker, bp_ctx)
+
+    let t0 = clock_ns()
+    pool.run(n_jobs, ct_backproj_worker, bp_ctx)
+    let dt_ns = clock_ns() - t0
+    pool.close()
+
+    let vol_sum = simd_f32_sum(vol, total_vox)
+    let plane = n_vox * n_vox
+    mut ref_max_err = 0.0
+    for k in 0..256 {
+        let idx = (k * 7919 + 137) % total_vox
+        let iz = idx / plane
+        let rem = idx - iz * plane
+        let iy = rem / n_vox
+        let ix = rem - iy * n_vox
+        let ref_v = ct_ref_voxel_f64(
+        sino,
+        cos_t,
+        sin_t,
+        n_proj,
+        start + to_f64(ix) * step,
+        start + to_f64(iy) * step,
+        start + to_f64(iz) * step,
+        d_so,
+        d_sd_scale
+        )
+        let err = fabs(load_f32(vol, idx << 2) - ref_v)
+        if err > ref_max_err { ref_max_err = err }
+    }
+    assert(ref_max_err <= 1e-3)
+
+    if bench {
+        let total_vp = to_f64(total_vox * n_proj)
+        let g_vp_s = total_vp / to_f64(dt_ns)
+        let sum_s = fmt_f64(vol_sum, 1)
+        bench_emit("ct_recon", n_threads, g_vp_s, "G vox-proj/s", dt_ns, f"sum={sum_s}")
+    } else {
+        println("PASS ct_recon")
+    }
+    return 0
+}

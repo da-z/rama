@@ -1,0 +1,501 @@
+//! # Tutorials Section Content (`apps/site/tutorials_data.rama`)
+//!
+//! Step-by-step hands-on tutorials,
+//! including the flagship Database Access tutorial using in-memory SQLite (`:memory:`)
+//! and Rama's compile-time typed `sql!` DSL (`ext/sqlite@0.1.0`).
+
+use apps/site/book_data
+
+/// Appends the Tutorials index and hands-on tutorial pages to `pages`.
+pub fn book_append_tutorials(pages: Vec) -> i64 {
+    book_add(pages, "tutorials", "/tutorials", "", "Tutorials", 1, "", r##"# Tutorials
+
+If you are new to Rama or want to walk through a complete task from scratch, start with one of the hands-on tutorials below. Each guide builds a small, self-contained program step by step and shows the exact compiler commands and output.
+
+| Tutorial | Description |
+| --- | --- |
+| [Get started with Rama](/tutorials/getting-started) | Write, format, run, and build a standalone static binary with Rama. |
+| [Storing data in SQLite](/tutorials/database-access) | Keep a list of mountain huts in a database, with SQL that the compiler checks. |
+| [A JSON service with `rama-web`](/tutorials/web-service-rama-web) | Offer the list of huts over HTTP. |
+| [Building verified parallel pipelines with `flow!`](/tutorials/verified-dataflow) | Fuse data streams, parallelize across OS threads with Clojure Reducers (`par`, `chunk`, `foldcat`), and prove custom monoids in the kernel. |
+
+> [!TIP]
+> All tutorial programs live as runnable source files in the repository under `examples/tutorials/` and are compiled and tested in the test suite.
+"##)
+
+    book_add(pages, "tutorial-getting-started", "/tutorials/getting-started", "", "Get started with Rama", 2, "", r##"# Tutorial: Get started with Rama
+
+In this tutorial, you write your first Rama program, format it into canonical style, run it, and compile it into a standalone zero-libc Linux ELF64 executable.
+
+## Prerequisites
+
+- Linux on x86-64 with `clang` and `make` installed.
+- `rama` on your path, as in [Installation](/book/ch01-01-installation).
+
+## Write the program
+
+Create a project and go to its folder:
+
+```sh
+rama new hello
+cd hello
+```
+
+Replace the code in `main.rama` with this:
+
+```rama
+fn greet(who: str) -> str {
+    return f"Hello, {who}!"
+}
+
+fn main() {
+    println(greet("Rama"))
+}
+```
+
+Every program starts at `fn main()`. Write `fn main() -> i64` only when the program should return its own exit status, and `fn main(args: Vec<str>)` when it needs the words of the command line.
+
+## Format and run your program
+
+Rama has one standard format. Bring your code into it with `rama fmt`, then run the program:
+
+```sh
+rama fmt
+rama run
+```
+
+Output:
+
+```text
+Hello, Rama!
+```
+
+## Build a standalone static binary
+
+`rama build` writes the program to the folder `build`:
+
+```sh
+rama build
+./build/hello
+```
+
+Inspect the compiled executable:
+
+```sh
+ls -lh ./hello
+file ./hello
+```
+
+The output is a statically linked x86-64 Linux ELF binary around 5 KiB with zero `libc` dependency and direct Linux syscalls.
+
+## Next steps
+
+Continue with [Storing data in SQLite](/tutorials/database-access).
+"##)
+
+    book_add(pages, "tutorial-database-access", "/tutorials/database-access", "", "Storing data in SQLite", 2, "", r##"# Tutorial: Storing data in SQLite
+
+Mountain huts give hikers a bed for the night. In this tutorial you build a small program that keeps a list of huts in a SQLite database: it finds the huts of an area, adds new ones, and saves several changes together.
+
+The SQL goes into `sql!` blocks of the extension [`ext/sqlite@0.1.0`](/extensions/sqlite). The compiler reads these blocks:
+
+- A wrong table, column, or type is a **compile error**, not a failure at the customer.
+- Values such as `$area` are sent to SQLite separately from the SQL text, so input from users cannot change a query.
+
+You need a built Rama and the library `libsqlite3.so.0`, which most Linux systems have. The database lives in memory, so there is no server to set up. The finished program is `examples/tutorials/database_access/main.rama`.
+
+## Describe a hut
+
+Start a file `main.rama`. It imports the extension and describes what the program works with:
+
+```rama
+use ext/sqlite@0.1.0
+
+struct Hut {
+    id: i64,
+    name: str,
+    area: str,
+    price: str
+}
+
+enum HutLookup {
+    Found(Hut),
+    NotFound
+}
+
+impl Hut {
+    fn from_row(row: SqlRow) -> Hut {
+        return Hut { id: row.col(0).to_int(), name: row.col(1), area: row.col(2), price: row.col(3) }
+    }
+
+    fn describe(self) -> str = f"#{self.id} {self.name}, {self.area}: {self.price} per night"
+}
+```
+
+- Every hut has a number, a name, an area, and a price for one night.
+- A search for one hut may find nothing. `HutLookup` says so in its type, and callers have to handle both cases.
+- `Hut.from_row` turns a row of the database into a `Hut`.
+
+## Create the table
+
+```rama
+fn create_huts(db: SqliteDb) -> i64 {
+    return sql!(db) {
+        CREATE TABLE hut (
+            id INTEGER PRIMARY KEY AUTOINCREMENT,
+            name TEXT NOT NULL,
+            area TEXT NOT NULL,
+            price REAL NOT NULL
+        );
+        INSERT INTO hut (name, area, price) VALUES
+            ('Falcon Hut', 'North Ridge', 34.5),
+            ('Cloud Hut', 'North Ridge', 41.0),
+            ('Reed Hut', 'Lake Valley', 28.0),
+            ('Larch Hut', 'South Pass', 30.5);
+    }
+}
+```
+
+The block runs both statements on `db` and returns the number of the last new row. It is **atomic**: when one statement fails, SQLite undoes all of them, and the block returns a negative number. `db.error()` then says why.
+
+While compiling, the extension notes the columns of `hut` and checks the `INSERT` against them: all three columns exist, and every row has a text, a text, and a number.
+
+Nothing in the block names SQLite. It works with every type that has the methods `exec` and `query`.
+
+## Find the huts of an area
+
+```rama
+fn huts_in(db: SqliteDb, area: str) -> Vec<Hut> {
+    let rows = sql!(db) {
+        schema hut (id INT, name TEXT, area TEXT, price REAL);
+        SELECT id, name, area, price FROM hut
+        WHERE area = $area
+        ORDER BY price;
+    }
+    return rows.map(Hut.from_row)
+}
+```
+
+- This function has no `CREATE TABLE`, so `schema hut (..)` tells the compiler which columns there are. The line is only for checking and is not sent to the database.
+- `$area` stands for the parameter `area`. SQLite gets `WHERE area = ?1` and the value next to it.
+- A block that ends in `SELECT` returns rows, and `map` turns each of them into a `Hut`.
+
+## Find one hut
+
+```rama
+fn find_hut(db: SqliteDb, id: i64) -> HutLookup {
+    let rows = sql!(db) {
+        schema hut (id INT, name TEXT, area TEXT, price REAL);
+        SELECT id, name, area, price FROM hut WHERE id = $id;
+    }
+    return if rows.len() == 0 { NotFound } else { Found(Hut.from_row(rows[0])) }
+}
+```
+
+## Add a hut
+
+```rama
+fn add_hut(db: SqliteDb, name: str, area: str, price: f64) -> i64 {
+    let rows = sql!(db) {
+        schema hut (id INT, name TEXT, area TEXT, price REAL);
+        INSERT INTO hut (name, area, price) VALUES ($name, $area, $price) RETURNING id;
+    }
+    return if rows.len() == 0 { -1 } else { rows[0].col(0).to_int() }
+}
+```
+
+`RETURNING id` makes the `INSERT` return the number that the database chose for the new row. Without it, a block that ends in `INSERT`, `UPDATE`, or `DELETE` returns how many rows changed.
+
+## Save several changes together
+
+A new area should appear with all of its huts or not at all. `db.begin()` starts a transaction that can hold many blocks and any Rama code between them:
+
+```rama
+fn open_area(db: SqliteDb, area: str, names: Vec<str>) -> i64 {
+    with db.begin() as tx {
+        for name in names {
+            let added = sql!(tx) {
+                schema hut (id INT, name TEXT, area TEXT, price REAL);
+                INSERT INTO hut (name, area, price) VALUES ($name, $area, 25.0);
+            }
+            if added < 0 { return added } // nothing is saved
+        }
+        return tx.commit()
+    }
+}
+```
+
+Only `tx.commit()` saves the changes. Leaving the `with` block in any other way undoes them, so the early `return` needs no cleanup.
+
+## Put it together
+
+```rama
+fn main() {
+    let db = sqlite_open(":memory:")
+    if db.handle == 0 || create_huts(db) < 0 {
+        eprintln(f"no database: {db.error()}")
+        return 1
+    }
+
+    println("North Ridge:")
+    for h in huts_in(db, "North Ridge") { println(f"  {h.describe()}") }
+
+    match find_hut(db, 3) {
+        Found(h) => println(f"Hut 3 is {h.name}"),
+        NotFound => println("There is no hut 3")
+    }
+
+    let id = add_hut(db, "Juniper Hut", "High Moor", 37.25)
+    println(f"Juniper Hut got the number {id}")
+
+    if open_area(db, "Glacier Basin", ["Ice Hut", "Moraine Hut"]) == 0 {
+        let count = huts_in(db, "Glacier Basin").len()
+        println(f"Glacier Basin has {count} huts")
+    }
+
+    let probe = huts_in(db, "x' OR '1'='1")
+    println(f"The injection attempt found {probe.len()} huts")
+    db.close()
+}
+```
+
+Run the program, or build it as a file of its own:
+
+```sh
+rama run examples/tutorials/database_access/main.rama
+rama build -O2 examples/tutorials/database_access/main.rama -o huts
+./huts
+```
+
+```text
+North Ridge:
+  #1 Falcon Hut, North Ridge: 34.5 per night
+  #2 Cloud Hut, North Ridge: 41.0 per night
+Hut 3 is Reed Hut
+Juniper Hut got the number 5
+Glacier Basin has 2 huts
+The injection attempt found 0 huts
+```
+
+The last line is an attempt to smuggle SQL into the search. It finds nothing, because SQLite looks for an area with that odd name.
+
+## Make a mistake
+
+Compare the number of a hut with its area:
+
+```rama
+let rows = sql!(db) {
+    schema hut (id INT, name TEXT, area TEXT, price REAL);
+    SELECT name FROM hut WHERE id = area;
+}
+```
+
+```text
+error[dsl_error]: sql!: `id` is INT, and `area` is TEXT: they cannot be compared
+```
+
+`SELECT nmae FROM hut` does not compile either: ``there is no column `nmae` here; there are id, name, area, price``. A Rama value of the wrong type is an error as well.
+
+## Keep a query for later
+
+`sql!(db)` runs its block at once. Without a database, `sql!` returns the checked query as a value:
+
+```rama
+let cheap = sql! {
+    schema hut (id INT, name TEXT, area TEXT, price REAL);
+    SELECT name FROM hut WHERE price < $limit;
+}
+println(cheap.to_str())    // SELECT name FROM hut WHERE price < ?1
+let rows = db.query(cheap)
+```
+
+Use `db.query` for a `SELECT` and `db.exec` for everything else. The text shows `?1` instead of the value, so it is safe to write into a log.
+
+## Next steps
+
+- [`ext/sql@0.1.0`](/extensions/sql) describes everything that `sql!` checks, and how one function can work with any database.
+- [`ext/sqlite@0.1.0`](/extensions/sqlite) shows joins, `RETURNING`, and what else SQLite offers.
+- [A JSON service with `rama-web`](/tutorials/web-service-rama-web) offers the list of huts over HTTP.
+"##)
+
+    book_add(pages, "tutorial-web-service", "/tutorials/web-service-rama-web", "", "A JSON service with rama-web", 2, "", r##"# Tutorial: A JSON service with `rama-web`
+
+In this tutorial you build a web service for a list of mountain huts. It answers three requests:
+
+| Request | Answer |
+| --- | --- |
+| `GET /huts` | All huts and how many there are |
+| `GET /huts/:id` | One hut, or `404 Not Found` |
+| `POST /huts` | Adds the hut in the request and returns it with `201 Created` |
+
+The finished program is `examples/tutorials/web_service/main.rama`.
+
+## Describe a hut
+
+```rama
+use apps/web/web as web
+use ext/json@0.1.0 as json
+
+struct Hut { id: i64 = 0, name: str, area: str, price: f64 }
+
+impl json.Data for Hut // a hut can become JSON, and JSON a hut
+
+fn first_huts() -> Vec<Hut> {
+    return [
+        Hut { id: 1, name: "Falcon Hut", area: "North Ridge", price: 34.5 },
+        Hut { id: 2, name: "Cloud Hut", area: "North Ridge", price: 41.0 },
+        Hut { id: 3, name: "Reed Hut", area: "Lake Valley", price: 28.0 }
+    ]
+}
+```
+
+The line `impl json.Data for Hut` is all that JSON needs. Every field is written and read under its own name. `id` has a default value, so it may be missing in a request.
+
+## Answer requests
+
+A service implements `web.HttpHandler`. Its method `handle` runs for every request, and its fields keep what it has to remember between them:
+
+```rama
+struct HutsApi { huts: Vec<Hut> }
+
+impl web.HttpHandler for HutsApi {
+    fn handle(self, cx: web.Cx) {
+        cx.security_headers()
+
+        if cx.get("/huts") {
+            cx.json(json! { "count": self.huts.len(), "huts": self.huts })
+        } else if cx.get("/huts/:id") {
+            let id = cx.param_i64("id", 0)
+            for hut in self.huts { if hut.id == id { cx.json(hut); return } }
+            cx.not_found()
+        } else if cx.post("/huts") {
+            match json.read<Hut>(cx.body()) {
+                Hut as hut => {
+                    hut.id = self.huts.len() + 1
+                    self.huts.push(hut)
+                    cx.created(hut)
+                },
+                json.DataError as e => cx.bad_request(e.message())
+            }
+        }
+    }
+}
+```
+
+- `cx.get("/huts/:id")` is true for a `GET` request to such a path, and `cx.param_i64("id", 0)` is the number after `/huts/`, or 0.
+- `cx.json(hut)` answers with one hut, and a list works the same way. `json! { .. }` builds an object of its own, and any Rama expression can be a value in it.
+- `json.read<Hut>(text)` returns a `Hut`, or a `json.DataError` whose message names the field that is wrong.
+
+`rama-web` answers everything else: `404` for unknown paths, and `405` with the allowed methods for a request such as `DELETE /huts`.
+
+## Start the server
+
+```rama
+fn main(args: Vec<str>) -> i64 {
+    let server = web.listen(web.Config.from_args(args, 8081)) else {
+        eprintln("the port is already in use")
+        return 1
+    }
+    println(f"Huts: http://127.0.0.1:{server.port}/huts")
+    web.serve(server, HutsApi { huts: first_huts() })
+    return 0
+}
+```
+
+`web.Config.from_args(args, 8081)` uses port 8081 unless the command line says `--port`. Build the program and start it:
+
+```sh
+rama build -O2 examples/tutorials/web_service/main.rama -o huts_api
+./huts_api
+```
+
+Ask for a hut in a second terminal, add one, and then send one with a mistake:
+
+```sh
+curl -s http://127.0.0.1:8081/huts/2
+curl -s http://127.0.0.1:8081/huts -d '{"name":"Juniper Hut","area":"High Moor","price":37.25}'
+curl -s http://127.0.0.1:8081/huts -d '{"name":"Juniper Hut","area":"High Moor","price":"cheap"}'
+```
+
+```json
+{"id":2,"name":"Cloud Hut","area":"North Ridge","price":41.0}
+{"id":4,"name":"Juniper Hut","area":"High Moor","price":37.25}
+{"error":"price: expected a number, found \"cheap\""}
+```
+"##)
+
+    book_add(pages, "tutorial-verified-dataflow", "/tutorials/verified-dataflow", "", "Building verified parallel pipelines with flow!", 2, "", r##"# Tutorial: Building verified parallel pipelines with `flow!`
+
+This tutorial introduces `ext/flow@0.1.0`, Rama's verified dataflow extension inspired by Clojure Reducers and Red Planet Labs. You will write a fused sequential pipeline, scale it across OS threads with chunked parallel reduction, prove a custom algebraic monoid in Rama's proof kernel, and collect results in deterministic input order using `foldcat`.
+
+## Fuse a multi-stage stream with zero intermediate allocations
+
+Import `ext/flow@0.1.0` and write a pipeline that filters even numbers, removes multiples of 4, squares each surviving element, and sums the result:
+
+```rama
+use ext/flow@0.1.0
+
+flow! {
+    pipeline even_squares(n: i64) -> i64 {
+        from x in 0..n
+        where (x & 1) == 0
+        remove (x % 4) == 0
+        reduce sum(x * x)
+    }
+}
+```
+
+At compile time, `flow!` lowers this entire pipeline into a single tight `for` loop with zero intermediate `Vec` allocations and zero closure indirection.
+
+## Parallelize across OS threads with Clojure Reducers
+
+Add `par 4 chunk 512` to partition the input across 4 Linux OS threads. When `n <= 512`, `flow!` runs directly on the caller thread with zero thread-spawn overhead:
+
+```rama
+flow! {
+    pipeline par_sum(n: i64) par 4 chunk 512 -> i64 {
+        from x in 0..n
+        where (x % 3) != 0
+        reduce sum(x)
+    }
+}
+```
+
+For order-preserving parallel collection, replace `reduce sum(x)` with `reduce foldcat(expr)`. Each worker accumulates into its own `mmap` buffer without locks or contention, and the coordinator concatenates the slices in exact input order:
+
+```rama
+flow! {
+    pipeline par_even_squares(n: i64) par 4 chunk 256 -> Vec<i64> {
+        from x in 0..n
+        where (x & 1) == 0
+        reduce foldcat(x * x)
+    }
+}
+```
+
+## Prove a custom monoid at compile time
+
+When you need a custom parallel reduction, declare a `monoid`. `flow!` emits real left-identity, right-identity, and associativity theorems that Rama's own proof kernel verifies via `ring` before accepting your `par` pipeline:
+
+```rama
+flow! {
+    monoid SumMonoid(a: Int, b: Int) {
+        id: 0
+        combine: a + b
+    }
+
+    pipeline custom_par_sum(n: i64) par 4 chunk 512 -> i64 {
+        from x in 1..n
+        reduce monoid(SumMonoid, x * 2)
+    }
+}
+```
+
+If you write a non-associative combiner such as `a - b`, or try to use sequential `take`, `drop`, `take_while`, or `collect` inside a `par N` pipeline, compilation fails with a clear error instead of shipping a race condition or order-dependent bug.
+
+## Next steps
+
+Read the complete literate source and all 17 machine-checked proofs of [`ext/flow@0.1.0`](/extensions/flow).
+"##)
+    return 0
+}

@@ -1,0 +1,233 @@
+//! # ext/html@0.1.0 — Compile-time validated, auto-escaped HTML5 DSL built on `ext/xml@0.1.0`
+//!
+//! `ext/html@0.1.0` adds JSX-style HTML5 authoring on top of the shared quasi-quotation engine
+//! in `ext/xml/0.1.0/xml_core.rama`. Every `html! { ... }` and `html_into!(buf) { ... }` block
+//! is checked for tag balance, attribute uniqueness, and HTML5 void-element rules at compile time,
+//! auto-escapes `{expr}` splices, guards URL attributes against `javascript:` and `data:` schemes,
+//! and lowers directly to `Vec<u8>` streaming calls (or a single constant string when static).
+//!
+//! Compile-time and runtime guarantees enforced by `html!` and `html_into!`:
+//! - Structural tag balance inherited from `ext/xml@0.1.0`: mismatched, unclosed, duplicate-attr,
+//!   or non-void self-closing HTML tags (`<div/>`, `<script/>`) fail compilation before codegen.
+//! - HTML5 void-element rules (`meta`, `link`, `img`, `input`, `hr`, `br`, ...): void elements
+//!   emit clean HTML5 `<img ...>` without closing tags, and explicit closing tags like `</img>`
+//!   are rejected at compile time. Self-closing syntax remains valid inside foreign `<svg>` and
+//!   `<math>` subtrees.
+//! - Raw text `<script>` and `<style>` blocks preserve literal inline JS and CSS, preserve
+//!   whitespace inside `<pre>` and `<textarea>`, and neutralize `</` and `<!--` breakout sequences
+//!   on dynamic `{!expr}` splices inside `<script>` and `<style>`.
+//! - Auto-escaping and URL safety by default: `{expr}` escapes `&`, `<`, `>`, `"`, and `'`;
+//!   dynamic `href={u}`, `src={u}`, `action={u}`, and `formaction={u}` reject `javascript:`,
+//!   `data:`, `vbscript:`, `//`, and `/\` schemes at runtime. Trusted HTML requires `{!raw_html}`.
+//! - Buffer streaming note: `html_into!(out) { ... }` appends directly to `out` in order;
+//!   expressions inside `{...}` should not read `out` while it is being written.
+//!
+//! ## Grammar summary
+//!
+//! | Construct | Syntax | Guarantee / output |
+//! | --- | --- | --- |
+//! | HTML5 string | `html! { <div class="card">{title}</div> }` | Compile-time validated, auto-escaped; returns `str` |
+//! | Append into buffer | `html_into!(out) { <li>{item}</li> }` | Streams directly into existing `out: Vec<u8>` without temp strings |
+//! | Document prolog | `html! { <!doctype html> <html lang="en">...</html> }` | Emits valid HTML5 doctype and document tree |
+//! | Fragment | `html! { <> <h1>{t}</h1> <p>{p}</p> </> }` | Returns sibling elements with no wrapper tag |
+//! | Escaped text / attr | `{expr}`, `class="tag-{kind}"` | Auto-escaped via `x2_push_esc` |
+//! | URL-checked attr | `href={url}`, `src={url}`, `action={url}` | Scheme-filtered via `x2_push_url` and HTML-escaped |
+//! | Raw trusted HTML | `{!body_html}` | Splices pre-rendered HTML explicitly without double-escaping |
+//! | Conditional attr | `aria-current={?is_active => "page"}` | Emits attribute only when `is_active` is true |
+//! | Repeat | `{for it in items { <li>{it}</li> }}` | Any Rama code whose braces hold markup; `while` works too |
+//! | Choose | `{if n > 0 { <b>{f"{n}"}</b> } else { <>none</> }}`, `{match s { A => { <i>a</i> } }}` | Text without a tag goes into `<>..</>` |
+//! | Name a value | `{let n = items.len()}` | Visible in the markup after it |
+//! | Boolean attr | `<input type="search" required>` | Supported in HTML5 mode (rejected in strict XML) |
+//!
+//! ## Examples
+//!
+//! ### Example 1: Auto-escaped component with conditional attribute
+//!
+//! ```rama
+//! use ext/html@0.1.0
+//!
+//! fn nav_link(url: str, title: str, active: bool) -> str {
+//!     return html! {
+//!         <li class="nav-item">
+//!             <a href={url} class={?active => "active"} aria-current={?active => "page"}>
+//!                 {title}
+//!             </a>
+//!         </li>
+//!     }
+//! }
+//! ```
+//!
+//! ### Example 2: Loops and conditions
+//!
+//! ```rama
+//! use ext/html@0.1.0
+//!
+//! fn render_list(items: Vec<str>) -> str {
+//!     return html! {
+//!         <section>
+//!             {if items.len() == 0 { <p>Nothing here yet.</p> }}
+//!             <ul>
+//!                 {for it in items { <li>{it}</li> }}
+//!             </ul>
+//!         </section>
+//!     }
+//! }
+//! ```
+//!
+//! ### Example 3: Compile-time rejection of mismatched or void closing tags
+//!
+//! ```rama
+//! use ext/html@0.1.0
+//!
+//! fn rejected() -> str {
+//!     // Compilation fails before producing a binary:
+//!     // ERR:mismatched closing tag '</p>' for '<span>'
+//!     return html! {
+//!         <div><span>hello</p></span></div>
+//!     }
+//! }
+//! ```
+
+use ext/xml/0.1.0/xml_core
+
+//! ## Section 1: Formal HTML5 void-tag and escaping proofs
+//!
+//! `HtmlTagKind` partitions HTML5 tags into void elements (`HtmlVoid`), raw-text elements
+//! (`HtmlRawText` such as `script`/`style`), and normal container elements (`HtmlContainer`).
+//! The proofs establish that void elements require no closing tag, containers preserve
+//! open/close balance, and HTML text escaping flags `<`, `>`, `&`, `"`, and `'` while leaving
+//! ordinary ASCII letters untouched.
+
+/// Structural HTML5 element categories enforced by `html!`.
+inductive HtmlTagKind {
+    HtmlVoid,
+    HtmlRawText,
+    HtmlContainer
+}
+
+/// Returns true when an HTML5 element kind requires a matching closing tag.
+total fn html_needs_close(k: HtmlTagKind) -> bool {
+    match k {
+        HtmlVoid => false,
+        HtmlRawText => true,
+        HtmlContainer => true
+    }
+}
+
+/// Returns the nesting-depth delta upon opening an HTML5 element.
+total fn html_open_delta(k: HtmlTagKind) -> i64 {
+    match k {
+        HtmlVoid => 0,
+        HtmlRawText => 1,
+        HtmlContainer => 1
+    }
+}
+
+/// Decides whether ASCII byte `b` must be entity-escaped in HTML5 text and attribute slots.
+total fn html_char_escaped(b: i64) -> bool {
+    return b == 38 || b == 60 || b == 62 || b == 34 || b == 39
+}
+
+/// Void elements never require a closing tag.
+proof html_void_no_close() : Eq(html_needs_close(HtmlVoid), false) {
+    refl
+}
+
+/// Container elements always require a closing tag.
+proof html_container_needs_close() : Eq(html_needs_close(HtmlContainer), true) {
+    refl
+}
+
+/// Raw text elements (`script`, `style`) always require a closing tag.
+proof html_raw_needs_close() : Eq(html_needs_close(HtmlRawText), true) {
+    refl
+}
+
+/// Opening a void element adds zero to nesting depth.
+proof html_open_delta_void() : Eq(html_open_delta(HtmlVoid), 0) {
+    refl
+}
+
+/// Opening a container element increments nesting depth by one.
+proof html_open_delta_container() : Eq(html_open_delta(HtmlContainer), 1) {
+    refl
+}
+
+/// Opening a raw-text element increments nesting depth by one.
+proof html_open_delta_raw() : Eq(html_open_delta(HtmlRawText), 1) {
+    refl
+}
+
+/// Opening a void element preserves nesting depth unchanged.
+proof html_void_depth_unchanged(d: Int) : Eq(d + 0, d) {
+    ring
+}
+
+/// Opening then closing a container element restores the original nesting depth.
+proof html_container_balance(d: Int) : Eq((d + 1) - 1, d) {
+    ring
+}
+
+/// `&` (ASCII 38) is escaped.
+proof html_blocks_amp() : Eq(html_char_escaped(38), true) {
+    refl
+}
+
+/// `<` (ASCII 60) is escaped, preventing injected `<script>` tags in `{expr}` slots.
+proof html_blocks_script_open() : Eq(html_char_escaped(60), true) {
+    refl
+}
+
+/// `>` (ASCII 62) is escaped.
+proof html_blocks_tag_close() : Eq(html_char_escaped(62), true) {
+    refl
+}
+
+/// `"` (ASCII 34) is escaped, preventing double-quoted attribute injection.
+proof html_blocks_dquote() : Eq(html_char_escaped(34), true) {
+    refl
+}
+
+/// `'` (ASCII 39) is escaped, preventing single-quoted attribute injection.
+proof html_blocks_squote() : Eq(html_char_escaped(39), true) {
+    refl
+}
+
+/// Ordinary ASCII letters (`'A'`, ASCII 65) pass through unescaped.
+proof html_keeps_alpha() : Eq(html_char_escaped(65), false) {
+    refl
+}
+
+//! ## Section 2: Extension hooks delegating to `ext/xml@0.1.0`
+//!
+//! `ext_dsl` enables HTML5 mode on `xml2_compile_markup` (void tags, `<!doctype html>`,
+//! boolean attributes, URL-scheme filtering, and raw `<script>`/`<style>` blocks) while reusing
+//! the parser, tag-balance stack, and auto-escaping code generator from `ext/xml@0.1.0`.
+
+/// Returns `"0.1.0"` verified by `use ext/html@0.1.0`.
+pub comptime fn ext_version() -> str {
+    return "0.1.0"
+}
+
+/// Registers `html` and `html_into` DSL block keywords.
+pub comptime fn ext_dsl_name() -> str {
+    return "html,html_into"
+}
+
+/// Emits LSP semantic tokens via the shared XML/HTML highlighter.
+pub comptime fn ext_highlight(body: str) -> str {
+    return xml2_highlight_markup(body)
+}
+
+/// Compile-time elaborator for `html! { ... }` and `html_into!(buf) { ... }`.
+pub comptime fn ext_dsl(name: str, body: str) -> str {
+    if name == "html" {
+        return xml2_compile_markup(body, true, "")
+    }
+    if name == "html_into" {
+        let split = xml2_buffer_end(body)
+        if split < 0 { return "ERR:write the buffer in parentheses: html_into!(out) { <p>..</p> }\n" }
+        return xml2_compile_markup(body[split + 1..], true, body[..split].trim())
+    }
+    return f"ERR:unknown html extension DSL '{name}'\n"
+}

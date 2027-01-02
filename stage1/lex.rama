@@ -1,0 +1,953 @@
+// =============================================================================
+// Rama Stage-1 Self-Hosted Compiler — Lexer & O(1) String Intern Pool
+// Written in pure Rama.
+// =============================================================================
+
+// Token kinds (matching Stage-0 & Core-Rama grammar)
+use std/float
+use std/source
+
+const TK_EOF = 0
+const TK_IDENT = 1
+const TK_INT = 2
+const TK_STR = 3
+const TK_FN = 4
+const TK_TOTAL = 5
+const TK_PROOF = 6
+const TK_INDUCTIVE = 7
+const TK_STRUCT = 8
+const TK_ENUM = 9
+const TK_LET = 10
+const TK_MUT = 11
+const TK_OWN = 12
+const TK_MOVE = 13
+const TK_GHOST = 14
+const TK_IF = 15
+const TK_ELSE = 16
+const TK_WHILE = 17
+const TK_FOR = 18
+const TK_IN = 19
+const TK_LOOP = 20
+const TK_BREAK = 21
+const TK_CONTINUE = 22
+const TK_RETURN = 23
+const TK_MATCH = 24
+const TK_DEFER = 25
+const TK_REGION = 26
+const TK_CHECKFREE = 27
+const TK_REQUIRES = 28
+const TK_ENSURES = 29
+const TK_NEEDS = 30
+const TK_IMPL = 32
+const TK_PROTO = 33
+const TK_PROVIDE = 34
+const TK_USE = 36
+const TK_AS = 37
+const TK_MOD = 38
+const TK_PUB = 39
+const TK_FACT = 40
+const TK_RULE = 41
+const TK_QUERY = 42
+const TK_TRUE = 43
+const TK_FALSE = 44
+const TK_REFL = 45
+const TK_SYM = 46
+const TK_TRANS = 47
+const TK_CONG = 48
+const TK_RW = 49
+const TK_RW_REV = 50
+const TK_OMEGA = 51
+const TK_DECIDE = 52
+const TK_ABSURD = 53
+const TK_SORRY = 54
+const TK_AXIOM = 55
+const TK_AND_KW = 56
+const TK_OR_KW = 57
+const TK_NOT_KW = 58
+const TK_EQ_KW = 59
+const TK_LPAREN = 60
+const TK_RPAREN = 61
+const TK_LBRACE = 62
+const TK_RBRACE = 63
+const TK_LBRACKET = 64
+const TK_RBRACKET = 65
+const TK_COMMA = 66
+const TK_COLON = 67
+const TK_SEMI = 68
+const TK_DOT = 69
+const TK_DOTDOT = 70
+const TK_ARROW = 71
+const TK_FATARROW = 72
+const TK_PIPE_GT = 73
+const TK_HORN = 74
+const TK_QUOTE = 75
+const TK_TILDE = 76
+const TK_AT = 77
+const TK_ASSIGN = 78
+const TK_PLUS_EQ = 79
+const TK_MINUS_EQ = 80
+const TK_EQEQ = 81
+const TK_NEQ = 82
+const TK_LT = 83
+const TK_LE = 84
+const TK_GT = 85
+const TK_GE = 86
+const TK_PLUS = 87
+const TK_MINUS = 88
+const TK_STAR = 89
+const TK_SLASH = 90
+const TK_PERCENT = 91
+const TK_AMP = 92
+const TK_PIPE = 93
+const TK_CARET = 94
+const TK_SHL = 95
+const TK_SHR = 96
+const TK_ANDAND = 97
+const TK_OROR = 98
+const TK_BANG = 99
+const TK_QUESTION = 100
+const TK_COMPTIME = 101
+const TK_COLONCOLON = 102
+const TK_DSL_BLOCK = 103
+const TK_FSTR = 104
+const TK_SWAP = 105
+const TK_FLOAT = 106
+const TK_DOT_PLUS = 107
+const TK_DOT_MINUS = 108
+const TK_DOT_STAR = 109
+const TK_DOT_SLASH = 110
+const TK_HASH = 111
+const TK_IS_A = 112
+const TK_IS_NOT_A = 113
+
+// Interned String Pool (open-addressed hash table, 8192 buckets)
+struct S1Pool {
+    strs: ptr,
+    lens: ptr,
+    hashes: ptr,
+    buckets: ptr,
+    bmask: i64,
+    kw_kinds: ptr,
+    kw_limit: i64,
+    has_floats: bool, // some code uses `f64`
+    classes: Vec<i64> // what the checker knows about the function with this name; see `s1_name_class`
+}
+
+// Does the word `from..to` end in `f64`, as `to_f64` does?
+trusted fn s1_names_float(src: ptr, from: i64, to: i64) -> bool = to - from >= 3 && load8(src, to - 2) == '6' && load8(src, to - 3) == 'f'
+
+trusted fn s1_hash(s: ptr, n: i64) -> i64 {
+    mut h = 2166136261
+    mut i = 0
+    while i < n {
+        h = (h ^ load8(s, i)) * 16777619
+        h = h & 4294967295
+        i += 1
+    }
+    return h
+}
+
+trusted fn s1_pool_reg_kw(p: S1Pool, s: str, tk: i64) -> i64 {
+    let id = s1_intern_raw(p, s, str_len(s))
+    if id >= 128 {
+        eprintln("fatal: keyword table capacity exceeded")
+        syscall1(231, 1)
+    }
+    store64(p.kw_kinds, id * 8, tk)
+    return id
+}
+
+pub trusted fn s1_pool_new() -> S1Pool {
+    let nb = 2048
+    let b = alloc(nb * 8)
+    mut i = 0
+    while i < nb {
+        store64(b, i * 8, 0)
+        i += 1
+    }
+    let kwk = alloc(128 * 8)
+    i = 0
+    while i < 128 { store64(kwk, i * 8, TK_IDENT); i += 1 }
+    let p = S1Pool {
+        strs: vec_new(),
+        lens: vec_new(),
+        hashes: vec_new(),
+        buckets: b,
+        bmask: nb - 1,
+        kw_kinds: kwk,
+        kw_limit: 0,
+        has_floats: false,
+        classes: []
+    }
+    // Sym 0 is ""
+    s1_intern_raw(p, "", 0)
+    // Pre-intern all keywords once for O(1) lexer classification (zero str_eq / str_slice per ident)
+    s1_pool_reg_kw(p, "fn", TK_FN); s1_pool_reg_kw(p, "total", TK_TOTAL)
+    s1_pool_reg_kw(p, "proof", TK_PROOF); s1_pool_reg_kw(p, "inductive", TK_INDUCTIVE)
+    s1_pool_reg_kw(p, "struct", TK_STRUCT); s1_pool_reg_kw(p, "enum", TK_ENUM)
+    s1_pool_reg_kw(p, "let", TK_LET); s1_pool_reg_kw(p, "mut", TK_MUT)
+    s1_pool_reg_kw(p, "own", TK_OWN); s1_pool_reg_kw(p, "move", TK_MOVE)
+    s1_pool_reg_kw(p, "ghost", TK_GHOST); s1_pool_reg_kw(p, "if", TK_IF)
+    s1_pool_reg_kw(p, "else", TK_ELSE); s1_pool_reg_kw(p, "while", TK_WHILE)
+    s1_pool_reg_kw(p, "for", TK_FOR); s1_pool_reg_kw(p, "in", TK_IN)
+    s1_pool_reg_kw(p, "loop", TK_LOOP); s1_pool_reg_kw(p, "break", TK_BREAK)
+    s1_pool_reg_kw(p, "continue", TK_CONTINUE); s1_pool_reg_kw(p, "return", TK_RETURN)
+    s1_pool_reg_kw(p, "match", TK_MATCH); s1_pool_reg_kw(p, "defer", TK_DEFER)
+    s1_pool_reg_kw(p, "region", TK_REGION); s1_pool_reg_kw(p, "checkfree", TK_CHECKFREE)
+    s1_pool_reg_kw(p, "requires", TK_REQUIRES); s1_pool_reg_kw(p, "ensures", TK_ENSURES)
+    s1_pool_reg_kw(p, "needs", TK_NEEDS)
+    s1_pool_reg_kw(p, "impl", TK_IMPL); s1_pool_reg_kw(p, "proto", TK_PROTO)
+    s1_pool_reg_kw(p, "is_a", TK_IS_A); s1_pool_reg_kw(p, "is_not_a", TK_IS_NOT_A)
+    s1_pool_reg_kw(p, "provide", TK_PROVIDE)
+    s1_pool_reg_kw(p, "use", TK_USE); s1_pool_reg_kw(p, "as", TK_AS)
+    s1_pool_reg_kw(p, "comptime", TK_COMPTIME); s1_pool_reg_kw(p, "mod", TK_MOD)
+    s1_pool_reg_kw(p, "pub", TK_PUB); s1_pool_reg_kw(p, "fact", TK_FACT)
+    s1_pool_reg_kw(p, "rule", TK_RULE); s1_pool_reg_kw(p, "query", TK_QUERY)
+    s1_pool_reg_kw(p, "true", TK_TRUE); s1_pool_reg_kw(p, "false", TK_FALSE)
+    s1_pool_reg_kw(p, "refl", TK_REFL); s1_pool_reg_kw(p, "sym", TK_SYM)
+    s1_pool_reg_kw(p, "trans", TK_TRANS); s1_pool_reg_kw(p, "cong", TK_CONG)
+    s1_pool_reg_kw(p, "rw", TK_RW); s1_pool_reg_kw(p, "rw_rev", TK_RW_REV)
+    s1_pool_reg_kw(p, "omega", TK_OMEGA); s1_pool_reg_kw(p, "decide", TK_DECIDE)
+    s1_pool_reg_kw(p, "absurd", TK_ABSURD); s1_pool_reg_kw(p, "sorry", TK_SORRY)
+    s1_pool_reg_kw(p, "axiom", TK_AXIOM); s1_pool_reg_kw(p, "And", TK_AND_KW)
+    s1_pool_reg_kw(p, "Or", TK_OR_KW); s1_pool_reg_kw(p, "Not", TK_NOT_KW)
+    s1_pool_reg_kw(p, "Eq", TK_EQ_KW)
+    p.kw_limit = vec_len(p.strs)
+    return p
+}
+
+trusted fn s1_bytes_eq(a: ptr, b: ptr, n: i64) -> bool {
+    mut i = 0
+    while i < n {
+        if load8(a, i) != load8(b, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+trusted fn s1_pool_rehash(p: S1Pool) -> i64 {
+    let nb = (p.bmask + 1) * 2
+    let b = alloc(nb * 8)
+    mut z = 0
+    while z < nb {
+        store64(b, z * 8, 0)
+        z += 1
+    }
+    let nm = nb - 1
+    let cnt = vec_len(p.strs)
+    mut id = 0
+    while id < cnt {
+        let h = vec_get(p.hashes, id)
+        mut idx = h & nm
+        while load64(b, idx * 8) != 0 {
+            idx = (idx + 1) & nm
+        }
+        store64(b, idx * 8, id + 1)
+        id += 1
+    }
+    p.buckets = b
+    p.bmask = nm
+    return 0
+}
+
+pub trusted fn s1_intern_raw(p: S1Pool, s: ptr, n: i64) -> i64 {
+    if vec_len(p.strs) * 2 >= p.bmask + 1 {
+        s1_pool_rehash(p)
+    }
+    let h = s1_hash(s, n)
+    mut idx = h & p.bmask
+    loop {
+        let cur = load64(p.buckets, idx * 8)
+        if cur == 0 { break }
+        let id = cur - 1
+        if vec_get(p.hashes, id) == h && vec_get(p.lens, id) == n {
+            if s1_bytes_eq(vec_get(p.strs, id), s, n) {
+                return id
+            }
+        }
+        idx = (idx + 1) & p.bmask
+    }
+    let copy = alloc(n + 1)
+    mut i = 0
+    while i < n {
+        store8(copy, i, load8(s, i))
+        i += 1
+    }
+    store8(copy, n, 0)
+    let id = vec_len(p.strs)
+    vec_push(p.strs, copy)
+    vec_push(p.lens, n)
+    vec_push(p.hashes, h)
+    store64(p.buckets, idx * 8, id + 1)
+    return id
+}
+
+pub fn s1_intern(p: S1Pool, s: str) -> i64 {
+    return s1_intern_raw(p, s, str_len(s))
+}
+
+pub fn s1_sym_str(p: S1Pool, id: i64) -> str {
+    return vec_get(p.strs, id)
+}
+
+pub fn s1_sym_len(p: S1Pool, id: i64) -> i64 {
+    return vec_get(p.lens, id)
+}
+
+// Lexer Token Stream (SoA vectors)
+struct S1Toks {
+    kind: ptr,
+    line: ptr,
+    ival: ptr,
+    sym_id: ptr,
+    count: i64,
+    had_err: i64,
+    err_line: i64, // where a block is not closed, and why
+    err_msg: str
+}
+
+fn is_id_start(c: i64) -> bool {
+    return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || c == 95
+}
+
+pub fn is_id_cont(c: i64) -> bool {
+    return is_id_start(c) || (c >= 48 && c <= 57)
+}
+
+/// Given index `start` just past `name!`, returns the index of the block's `{`, skipping an
+/// optional same-line `(args)` list, or `-1` when this is not a DSL block.
+pub trusted fn dsl_brace_pos(s: ptr, n: i64, start: i64) -> i64 {
+    mut j = start
+    while j < n && (load8(s, j) == ' ' || load8(s, j) == '\t') { j += 1 }
+    if j < n && load8(s, j) == '(' {
+        mut depth = 0
+        while j < n && load8(s, j) != '\n' {
+            let c = load8(s, j)
+            if c == '"' {
+                j += 1
+                while j < n && load8(s, j) != '"' && load8(s, j) != '\n' {
+                    if load8(s, j) == '\\' { j += 1 }
+                    j += 1
+                }
+                if j >= n || load8(s, j) != '"' { return -1 }
+            } else if c == '\'' && j + 2 < n && load8(s, j + 1) != '\\' && load8(s, j + 2) == '\'' {
+                j += 2
+            } else if c == '(' {
+                depth += 1
+            } else if c == ')' {
+                depth -= 1
+                if depth == 0 { j += 1; break }
+            }
+            j += 1
+        }
+        if depth != 0 { return -1 }
+        while j < n && (load8(s, j) == ' ' || load8(s, j) == '\t') { j += 1 }
+    }
+    return if j < n && load8(s, j) == '{' { j } else { -1 }
+}
+
+fn s1_push_tok(t: S1Toks, k: i64, ln: i64, iv: i64, sm: i64) -> i64 {
+    vec_push(t.kind, k)
+    vec_push(t.line, ln)
+    vec_push(t.ival, iv)
+    vec_push(t.sym_id, sm)
+    t.count = t.count + 1
+    return 0
+}
+
+fn s1_dedent_multiline(sb: Vec<u8>, lstarts: Vec, had_leading_nl: i64, t: S1Toks, start_ln: i64) -> Vec<u8> {
+    let lcount = lstarts.len()
+    if lcount == 0 || had_leading_nl == 0 { return sb }
+    let blen = sb.len()
+    let last_st = lstarts[lcount - 1]
+    for k in last_st..blen {
+        let c = sb[k]
+        if c != ' ' && c != '\t' { return sb }
+    }
+    let indent = blen - last_st
+    if lcount == 1 { return Vec<u8>.with_cap(16) }
+    let out = Vec<u8>.with_cap(blen + 1)
+    let nlines = lcount - 1
+    for li in 0..nlines {
+        let ls = lstarts[li]
+        mut le = lstarts[li + 1]
+        if le > ls && sb[le - 1] == '\n' { le -= 1 }
+        mut blank = true
+        for k in ls..le {
+            let c = sb[k]
+            if c != ' ' && c != '\t' { blank = false; break }
+        }
+        if !blank {
+            mut ok = (le - ls) >= indent
+            for k in 0..indent {
+                if !ok { break }
+                if sb[ls + k] != sb[last_st + k] { ok = false; break }
+            }
+            if !ok {
+                t.had_err = 1
+                let err_ln = start_ln + li + 1
+                eprintln(f"error[multiline_indent] line {err_ln}: multiline string line is indented less than closing delimiter")
+                return sb
+            }
+            for k in ls + indent..le { out.push(sb[k]) }
+        }
+        if li + 1 < nlines { out.push('\n') }
+    }
+    return out
+}
+
+// Reads the escape after the backslash before `i`. Returns its code point and the place after it.
+trusted fn s1_read_escape(src: ptr, n: i64, i: i64, t: S1Toks, ln: i64) -> (i64, i64) {
+    let c = load8(src, i)
+    if c == 'n' { return ('\n', i + 1) }
+    if c == 'r' { return ('\r', i + 1) }
+    if c == 't' { return ('\t', i + 1) }
+    if c == '0' { return (0, i + 1) }
+    if c == '\\' || c == '"' || c == '\'' { return (c, i + 1) }
+    let braces = c == 'u' && i + 1 < n && load8(src, i + 1) == '{'
+    let from = if braces { i + 2 } else { i + 1 }
+    let most = if c == 'x' { 2 } else if braces { 6 } else { 0 }
+    mut j = from
+    mut code = 0
+    while j < n && j < from + most && is_hex_digit(load8(src, j)) {
+        code = code * 16 + hex_val(load8(src, j))
+        j += 1
+    }
+    if c == 'x' && j == from + 2 && code < 128 { return (code, j) }
+    let is_char = code < 0xD800 || (code > 0xDFFF && code <= 0x10FFFF)
+    if braces && j > from && j < n && load8(src, j) == '}' && is_char { return (code, j + 1) }
+    t.had_err = 1
+    let why = if c == 'x' { "`\\x` needs two hex digits up to `7F`, as in `\\x1B`; write other characters as `\\u{E9}`" } else if c == 'u' { "`\\u` needs the number of a character in braces, as in `\\u{1F600}`" } else { "the escapes are `\\n`, `\\r`, `\\t`, `\\0`, `\\\\`, `\\\"`, `\\'`, `\\x1B`, and `\\u{1F600}`; write `\\\\` for a backslash, or `r\"..\"` for text without escapes" }
+    eprintln(f"error[bad_escape] line {ln}: {why}")
+    return (0, if c == '\n' { i } else { i + 1 })
+}
+
+// Tells `'\n'` and `'\x1B'` from a quoted name such as `'a` in a proof.
+trusted fn s1_escape_ends_at_quote(src: ptr, n: i64, i: i64) -> bool {
+    mut j = i + 1
+    while j < n && j < i + 10 {
+        let c = load8(src, j)
+        if c == '\'' { return true }
+        if !is_hex_digit(c) && c != '{' && c != '}' { return false }
+        j += 1
+    }
+    return false
+}
+
+// Returns the character that starts at `i` and the place after it, as `s1_read_escape` does. Broken UTF-8 gives the byte.
+trusted fn s1_read_code_point(src: ptr, n: i64, i: i64) -> (i64, i64) {
+    let c = load8(src, i)
+    let more = if c >= 0xF0 { 3 } else if c >= 0xE0 { 2 } else if c >= 0xC0 { 1 } else { 0 }
+    if i + more >= n { return (c, i + 1) }
+    mut code = if more == 3 { c & 7 } else if more == 2 { c & 15 } else if more == 1 { c & 31 } else { c }
+    for k in 0..more { code = code << 6 | (load8(src, i + 1 + k) & 63) }
+    return (code, i + 1 + more)
+}
+
+// Adds a character as UTF-8
+fn s1_push_code_point(out: Vec<u8>, c: i64) {
+    if c < 0x80 {
+        out.push(c)
+    } else if c < 0x800 {
+        out.push(0xC0 | c >> 6)
+        out.push(0x80 | (c & 63))
+    } else if c < 0x10000 {
+        out.push(0xE0 | c >> 12)
+        out.push(0x80 | (c >> 6 & 63))
+        out.push(0x80 | (c & 63))
+    } else {
+        out.push(0xF0 | c >> 18)
+        out.push(0x80 | (c >> 12 & 63))
+        out.push(0x80 | (c >> 6 & 63))
+        out.push(0x80 | (c & 63))
+    }
+}
+
+trusted fn s1_scan_string(src: ptr, n: i64, pos_box: ptr, ln_box: ptr, is_raw: i64, is_fstr: i64, hashes: i64, pool: S1Pool, t: S1Toks) -> i64 {
+    mut i = load64(pos_box, 0)
+    mut ln = load64(ln_box, 0)
+    let start_ln = ln
+    if is_raw != 0 { i += 1 }
+    if is_fstr != 0 { i += 1 }
+    i += hashes
+    let is_multi = if i + 2 < n && load8(src, i) == '"' && load8(src, i + 1) == '"' && load8(src, i + 2) == '"' { 1 } else { 0 }
+    let qcount = if is_multi != 0 { 3 } else { 1 }
+    i += qcount
+    // Strip a single optional leading newline immediately after opening `"""`
+    mut had_leading_nl = 0
+    if is_multi != 0 {
+        if i + 1 < n && load8(src, i) == '\r' && load8(src, i + 1) == '\n' { i += 2; ln += 1; had_leading_nl = 1 }
+        else if i < n && load8(src, i) == '\n' { i += 1; ln += 1; had_leading_nl = 1 }
+    }
+    mut sb = Vec<u8>.with_cap(64)
+    let lstarts: Vec = []
+    if is_multi != 0 { lstarts.push(0) }
+    mut closed = 0
+    while i < n {
+        if i + qcount + hashes <= n {
+            mut matched = 1
+            mut q = 0
+            while q < qcount {
+                if load8(src, i + q) != '"' { matched = 0; break }
+                q += 1
+            }
+            if matched != 0 {
+                mut h = 0
+                while h < hashes {
+                    if load8(src, i + qcount + h) != '#' { matched = 0; break }
+                    h += 1
+                }
+            }
+            if matched != 0 {
+                i += qcount + hashes
+                closed = 1
+                break
+            }
+        }
+        mut ch = load8(src, i)
+        if ch == '{' && is_fstr != 0 { // the code in braces stays as written, with its own texts
+            let end = if i + 1 < n && load8(src, i + 1) == '{' { i + 2 } else { hole_end(src, n, i, is_multi == 0) }
+            if end > 0 {
+                for k in i..end {
+                    sb.push(load8(src, k))
+                    if load8(src, k) == '\n' { ln += 1; lstarts.push(sb.len()) }
+                }
+                i = end
+                continue
+            }
+        }
+        i += 1
+        mut raw_nl = 0
+        if is_multi != 0 && ch == '\r' && i < n && load8(src, i) == '\n' {
+            i += 1
+            ch = '\n'
+            ln += 1
+            raw_nl = 1
+        } else if ch == '\n' {
+            ln += 1
+            raw_nl = 1
+        } else if is_raw == 0 && ch == '\\' && i < n {
+            let (code, next) = s1_read_escape(src, n, i, t, ln)
+            i = next
+            s1_push_code_point(sb, code)
+            continue
+        }
+        sb.push(ch)
+        if is_multi != 0 && raw_nl != 0 { lstarts.push(sb.len()) }
+    }
+    if closed == 0 {
+        t.had_err = 1
+        eprintln(f"error[unterminated_string] line {start_ln}: unterminated string literal")
+    } else if is_multi != 0 {
+        sb = s1_dedent_multiline(sb, lstarts, had_leading_nl, t, start_ln)
+    }
+    let sm = s1_intern_raw(pool, sb.ptr(), sb.len())
+    let tk = if is_fstr != 0 { TK_FSTR } else { TK_STR }
+    s1_push_tok(t, tk, start_ln, sb.len(), sm)
+    store64(pos_box, 0, i)
+    store64(ln_box, 0, ln)
+    return 0
+}
+
+// The first line from `from` on with a `"` whose text goes on in the next line, or 0
+trusted fn s1_odd_quote_line(src: ptr, n: i64, from: i64, line: i64) -> i64 {
+    mut i = from
+    mut ln = line
+    while i < n {
+        if load8(src, i) == '\n' { ln += 1 }
+        let found = literal_end(src, n, i)
+        let end = if found < 0 { n } else { found }
+        if load8(src, i) == '"' { for k in i..end { if load8(src, k) == '\n' { return ln } } }
+        for k in i..end { if load8(src, k) == '\n' { ln += 1 } }
+        i = if end > i { end } else { i + 1 }
+    }
+    return 0
+}
+
+// Words that are keywords only in one place, and ordinary names everywhere else
+fn s1_is_soft_keyword(k: i64) -> bool = k == TK_TOTAL || k == TK_COMPTIME || k == TK_CHECKFREE || k == TK_OWN || k == TK_GHOST || k == TK_MOVE ||
+k == TK_REGION || k == TK_QUERY || k == TK_FACT || k == TK_RULE || k == TK_MOD || k == TK_PROOF || k == TK_AXIOM || k == TK_INDUCTIVE ||
+k == TK_PROTO || k == TK_PROVIDE || k == TK_REFL || k == TK_SYM || k == TK_TRANS || k == TK_CONG || k == TK_RW || k == TK_RW_REV ||
+k == TK_OMEGA || k == TK_DECIDE || k == TK_ABSURD || k == TK_SORRY || k == TK_DEFER
+
+// Is the word at `i` used as a keyword? `in_proof` says whether it stands between `proof` and the end of its block.
+fn s1_is_keyword_here(t: S1Toks, i: i64, in_proof: bool) -> bool {
+    let kinds: Vec<i64> = t.kind
+    let lines: Vec<i64> = t.line
+    let k = kinds[i]
+    let prev = if i > 0 { kinds[i - 1] } else { TK_SEMI }
+    let next = kinds[i + 1] // there is always a `TK_EOF`
+    if prev == TK_DOT || prev == TK_FN { return false }
+    let goes_on = prev >= TK_EQEQ && prev <= TK_OROR && prev != TK_GT && prev != TK_SHR // `a +` at the end of the line before
+    let starts = prev == TK_SEMI || prev == TK_LBRACE || prev == TK_RBRACE || prev == TK_PUB || (lines[i - 1] < lines[i] && !goes_on)
+    let name = (next == TK_IDENT || s1_is_soft_keyword(next)) && lines[i + 1] == lines[i]
+    let after = if name { kinds[i + 2] } else { TK_EOF }
+    if k == TK_CHECKFREE && prev == TK_AT { return true }
+    if k == TK_TOTAL || k == TK_COMPTIME || k == TK_CHECKFREE { // `total fn`, `comptime pub fn`, `total trusted fn`
+        if !starts && prev != TK_IDENT && prev != TK_RPAREN && prev != TK_TOTAL && prev != TK_COMPTIME && prev != TK_CHECKFREE { return false }
+        return next == TK_FN || next == TK_PUB || next == TK_AT || after == TK_FN
+    }
+    if k == TK_OWN || k == TK_GHOST { // `(own x: T)`, `let own x`
+        return name && (prev == TK_LPAREN || prev == TK_COMMA || prev == TK_LET || prev == TK_MUT || prev == TK_OWN)
+    }
+    if k == TK_MOVE || k == TK_QUERY { return name } // `move x`
+    if k == TK_REGION { return (starts || prev == TK_FATARROW) && (next == TK_LBRACE || after == TK_LBRACE) } // `region { .. }`, `region r { .. }`
+    if k == TK_FACT || k == TK_RULE || k == TK_MOD || k == TK_PROOF || k == TK_AXIOM || k == TK_INDUCTIVE || k == TK_PROTO {
+        return starts && name // `proto Show { .. }`
+    }
+    if k == TK_PROVIDE { return (starts && name) || ((starts || prev == TK_STR) && next == TK_LBRACE) } // also `test ".." provide { .. }`
+    if k == TK_DEFER { return starts && (name || next == TK_LBRACE) } // not in the language; the parser names the replacement
+    return in_proof
+}
+
+// The end of the proof that starts at `start`: behind its block, or at the next declaration
+fn s1_proof_end(t: S1Toks, start: i64) -> i64 {
+    let kinds: Vec<i64> = t.kind
+    mut depth = 0
+    for i in start + 1..kinds.len() {
+        let k = kinds[i]
+        if k == TK_LBRACE || k == TK_LPAREN { depth += 1 }
+        if k == TK_RBRACE || k == TK_RPAREN { depth -= 1 }
+        if (k == TK_RBRACE && depth <= 0) || k == TK_FN || k == TK_STRUCT || k == TK_ENUM { return i }
+    }
+    return kinds.len()
+}
+
+// `soft` holds the place and the name of every word that may be a keyword.
+fn s1_find_soft_names(t: S1Toks, soft: Vec<(i64, i64)>) {
+    mut end = 0
+    for word in soft {
+        let (i, name) = word
+        let k = vec_get(t.kind, i)
+        if !s1_is_keyword_here(t, i, i < end) {
+            vec_set(t.kind, i, TK_IDENT)
+            vec_set(t.sym_id, i, name)
+        } else if k == TK_PROOF || k == TK_AXIOM { end = s1_proof_end(t, i) }
+    }
+}
+
+pub trusted fn s1_lex(src: ptr, n: i64, pool: S1Pool) -> S1Toks {
+    let t = S1Toks {
+        kind: vec_new(),
+        line: vec_new(),
+        ival: vec_new(),
+        sym_id: vec_new(),
+        count: 0,
+        had_err: 0,
+        err_line: 0,
+        err_msg: ""
+    }
+    let soft: Vec<(i64, i64)> = []
+    let pos_box = alloc(8)
+    let ln_box = alloc(8)
+    mut i = 0
+    mut ln = 1
+    // Skip optional UNIX `#!` shebang on line 1
+    if n >= 2 && load8(src, 0) == 35 && load8(src, 1) == 33 {
+        while i < n && load8(src, i) != 10 { i += 1 }
+    }
+    while i < n {
+        let c = load8(src, i)
+        if c == 32 || c == 9 || c == 13 {
+            i += 1
+            continue
+        }
+        if c == 10 {
+            ln += 1
+            i += 1
+            continue
+        }
+        // Comments // ... and /* ... */
+        if c == 47 && i + 1 < n && load8(src, i + 1) == 47 {
+            i += 2
+            while i < n && load8(src, i) != 10 { i += 1 }
+            continue
+        }
+        if c == 47 && i + 1 < n && load8(src, i + 1) == 42 {
+            let start_ln = ln
+            i += 2
+            mut closed = 0
+            while i + 1 < n {
+                if load8(src, i) == 42 && load8(src, i + 1) == 47 {
+                    i += 2
+                    closed = 1
+                    break
+                }
+                if load8(src, i) == 10 { ln += 1 }
+                i += 1
+            }
+            if closed == 0 {
+                i = n
+                t.had_err = 1
+                eprint("error[unterminated_comment] line ")
+                eprint(int_to_str(start_ln))
+                eprintln(": unterminated block comment '/*'")
+            }
+            continue
+        }
+        // Reject non-canonical `fr#*"..."` with a clear diagnostic pointing to `rf`
+        if c == 'f' && i + 1 < n && load8(src, i + 1) == 'r' {
+            mut h = 0
+            while i + 2 + h < n && load8(src, i + 2 + h) == '#' { h += 1 }
+            if i + 2 + h < n && load8(src, i + 2 + h) == '"' {
+                t.had_err = 1
+                eprintln(f"error[invalid_str_prefix] line {ln}: use canonical 'rf' prefix instead of 'fr' for raw interpolated strings")
+                store64(pos_box, 0, i)
+                store64(ln_box, 0, ln)
+                s1_scan_string(src, n, pos_box, ln_box, 1, 1, h, pool, t)
+                i = load64(pos_box, 0)
+                ln = load64(ln_box, 0)
+                continue
+            }
+        }
+        // Prefixed string literals: f#*"..."#*, r#*"..."#*, rf#*"..."#* (single or multiline)
+        if (c == 'r' || c == 'f') && i + 1 < n {
+            mut is_r = if c == 'r' { 1 } else { 0 }
+            mut is_f = if c == 'f' { 1 } else { 0 }
+            mut pl = 1
+            if is_r != 0 && load8(src, i + 1) == 'f' { is_f = 1; pl = 2 }
+            mut hashes = 0
+            while i + pl + hashes < n && load8(src, i + pl + hashes) == '#' { hashes += 1 }
+            if i + pl + hashes < n && load8(src, i + pl + hashes) == '"' {
+                store64(pos_box, 0, i)
+                store64(ln_box, 0, ln)
+                s1_scan_string(src, n, pos_box, ln_box, is_r, is_f, hashes, pool, t)
+                i = load64(pos_box, 0)
+                ln = load64(ln_box, 0)
+                continue
+            }
+        }
+        // Identifier / keyword / DSL block `<name>! { ... }` / unquoted `use <spec>`
+        if is_id_start(c) {
+            let st = i
+            i += 1
+            while i < n && is_id_cont(load8(src, i)) { i += 1 }
+            let id = s1_intern_raw(pool, src + st, i - st)
+            let kw = if id < pool.kw_limit { load64(pool.kw_kinds, id * 8) } else { TK_IDENT }
+            if kw == TK_IDENT && i < n && load8(src, i) == 33 {
+                let args = i + 1
+                let j = dsl_brace_pos(src, n, args)
+                if j >= 0 {
+                    let dln = ln
+                    s1_push_tok(t, TK_DSL_BLOCK, dln, 0, id)
+                    i = j + 1
+                    let bst = i
+                    let end = block_end(src, n, j)
+                    i = if end < 0 { n } else { end }
+                    for k in bst..i { if load8(src, k) == '\n' { ln += 1 } }
+                    if end < 0 {
+                        let odd_quote = s1_odd_quote_line(src, n, bst, dln)
+                        t.had_err = 1
+                        t.err_line = if odd_quote > 0 { odd_quote } else { dln }
+                        t.err_msg = if odd_quote > 0 { f"a closing '\"' is missing on this line, so the block that starts on line {dln} never ends" }
+                        else { "the block is never closed with '}'" }
+                        continue
+                    }
+                    mut bsm = s1_intern_raw(pool, src + bst, i - bst)
+                    mut blen = i - bst
+                    let arg_s = str_trim(str_slice(src, args, bst - 1 - args))
+                    if arg_s.len() > 0 { // `name!(args) { body }` reaches the extension as `(args) | body`
+                        let joined = f"{arg_s} | {str_slice(src, bst, blen)}"
+                        blen = joined.len()
+                        bsm = s1_intern_raw(pool, joined, blen)
+                    }
+                    s1_push_tok(t, TK_STR, dln, blen, bsm)
+                    i += 1
+                    continue
+                }
+            }
+            if kw == TK_IDENT {
+                s1_push_tok(t, TK_IDENT, ln, 0, id)
+                if load8(src, i - 1) == '4' && s1_names_float(src, st, i) { pool.has_floats = true }
+                else if load8(src, i - 1) == 't' && i - st == 8 && s1_sym_str(pool, id) == "to_float" { pool.has_floats = true }
+            } else {
+                if s1_is_soft_keyword(kw) { soft.push((t.count, id)) }
+                s1_push_tok(t, kw, ln, 0, 0)
+                if kw == TK_USE {
+                    mut j = i
+                    while j < n && (load8(src, j) == 32 || load8(src, j) == 9) { j += 1 }
+                    if j < n && load8(src, j) != 10 && load8(src, j) != 13 && load8(src, j) != 59 {
+                        let ust = j
+                        while j < n {
+                            let uc = load8(src, j)
+                            if uc == 32 || uc == 9 || uc == 10 || uc == 13 || uc == 59 { break }
+                            j += 1
+                        }
+                        if j > ust {
+                            let usm = s1_intern_raw(pool, src + ust, j - ust)
+                            s1_push_tok(t, TK_STR, ln, j - ust, usm)
+                            i = j
+                        }
+                    }
+                }
+            }
+            continue
+        }
+        // Integer literal (decimal or 0x hex)
+        if c >= 48 && c <= 57 {
+            let from = i
+            mut val = 0
+            mut ovf = 0
+            if c == 48 && i + 1 < n && (load8(src, i + 1) == 120 || load8(src, i + 1) == 88) {
+                i += 2
+                mut hdig = 0
+                while i < n {
+                    let h = load8(src, i)
+                    mut dv = -1
+                    if h >= 48 && h <= 57 { dv = h - 48 }
+                    else if h >= 97 && h <= 102 { dv = h - 97 + 10 }
+                    else if h >= 65 && h <= 70 { dv = h - 65 + 10 }
+                    else if h == 95 { i += 1; continue }
+                    else { break }
+                    if val != 0 || dv != 0 { hdig += 1 }
+                    if hdig > 16 { ovf = 1 }
+                    val = (val << 4) | dv
+                    i += 1
+                }
+            } else {
+                while i < n {
+                    let d = load8(src, i)
+                    if d >= 48 && d <= 57 {
+                        let dv = d - 48
+                        if val > (9223372036854775807 - dv) / 10 { ovf = 1 }
+                        else { val = val * 10 + dv }
+                    }
+                    else if d == 95 { }
+                    else { break }
+                    i += 1
+                }
+                // A fraction has a point with a digit after it, or an exponent
+                mut is_flt = i + 1 < n && load8(src, i) == '.' && is_digit(load8(src, i + 1))
+                if is_flt {
+                    i += 1
+                    while i < n && (is_digit(load8(src, i)) || load8(src, i) == '_') { i += 1 }
+                }
+                if i + 1 < n && (load8(src, i) == 'e' || load8(src, i) == 'E') {
+                    let next = load8(src, i + 1)
+                    let first = if next == '+' || next == '-' { i + 2 } else { i + 1 }
+                    if first < n && is_digit(load8(src, first)) {
+                        is_flt = true
+                        i = first
+                        while i < n && (is_digit(load8(src, i)) || load8(src, i) == '_') { i += 1 }
+                    }
+                }
+                if is_flt {
+                    let text = Vec<u8>.with_cap(i - from)
+                    for k in from..i { if load8(src, k) != '_' { text.push(load8(src, k)) } }
+                    let fv = match f64_read(text.to_str()) { f64 as x => x, NotANumber => 1.0 / 0.0 }
+                    ovf = 0
+                    pool.has_floats = true
+                    s1_push_tok(t, TK_FLOAT, ln, f64_bits(fv), 0)
+                    continue
+                }
+            }
+            if ovf != 0 {
+                eprintln(f"line {ln}: error[int_overflow]: integer literal overflows 64-bit signed range")
+                t.had_err = 1
+            }
+            s1_push_tok(t, TK_INT, ln, val, 0)
+            continue
+        }
+        // Standard or multiline string literal (`"..."` or `"""..."""`)
+        if c == '"' {
+            store64(pos_box, 0, i)
+            store64(ln_box, 0, ln)
+            s1_scan_string(src, n, pos_box, ln_box, 0, 0, 0, pool, t)
+            i = load64(pos_box, 0)
+            ln = load64(ln_box, 0)
+            continue
+        }
+        // Quote vs char literal
+        if c == 39 {
+            if i + 2 < n && load8(src, i + 1) != 92 && load8(src, i + 2) == 39 {
+                s1_push_tok(t, TK_INT, ln, load8(src, i + 1), 0)
+                i += 3
+                continue
+            }
+            if i + 3 < n && load8(src, i + 1) == '\\' && s1_escape_ends_at_quote(src, n, i + 2) {
+                let (code, next) = s1_read_escape(src, n, i + 2, t, ln)
+                s1_push_tok(t, TK_INT, ln, code, 0)
+                i = next + 1
+                continue
+            }
+            if i + 3 < n && load8(src, i + 1) >= 0xC0 {
+                let (code, next) = s1_read_code_point(src, n, i + 1)
+                if next < n && load8(src, next) == '\'' {
+                    s1_push_tok(t, TK_INT, ln, code, 0)
+                    i = next + 1
+                    continue
+                }
+            }
+            s1_push_tok(t, TK_QUOTE, ln, 0, 0)
+            i += 1
+            continue
+        }
+        // Punctuation & operators
+        let nx = if i + 1 < n { load8(src, i + 1) } else { 0 }
+        if c == 40 { s1_push_tok(t, TK_LPAREN, ln, 0, 0); i += 1 }
+        else if c == 41 { s1_push_tok(t, TK_RPAREN, ln, 0, 0); i += 1 }
+        else if c == 123 { s1_push_tok(t, TK_LBRACE, ln, 0, 0); i += 1 }
+        else if c == 125 { s1_push_tok(t, TK_RBRACE, ln, 0, 0); i += 1 }
+        else if c == 91 { s1_push_tok(t, TK_LBRACKET, ln, 0, 0); i += 1 }
+        else if c == 93 { s1_push_tok(t, TK_RBRACKET, ln, 0, 0); i += 1 }
+        else if c == 44 { s1_push_tok(t, TK_COMMA, ln, 0, 0); i += 1 }
+        else if c == 59 { s1_push_tok(t, TK_SEMI, ln, 0, 0); i += 1 }
+        else if c == 126 { s1_push_tok(t, TK_TILDE, ln, 0, 0); i += 1 }
+        else if c == '@' { s1_push_tok(t, TK_AT, ln, 0, 0); i += 1 }
+        else if c == '#' && is_id_start(nx) { s1_push_tok(t, TK_HASH, ln, 0, 0); i += 1 }
+        else if c == 63 { s1_push_tok(t, TK_QUESTION, ln, 0, 0); i += 1 }
+        else if c == 94 { s1_push_tok(t, TK_CARET, ln, 0, 0); i += 1 }
+        else if c == 42 { s1_push_tok(t, TK_STAR, ln, 0, 0); i += 1 }
+        else if c == 47 { s1_push_tok(t, TK_SLASH, ln, 0, 0); i += 1 }
+        else if c == 37 { s1_push_tok(t, TK_PERCENT, ln, 0, 0); i += 1 }
+        else if c == 46 {
+            if nx == 46 { s1_push_tok(t, TK_DOTDOT, ln, 0, 0); i += 2 }
+            else if nx == 43 { s1_push_tok(t, TK_DOT_PLUS, ln, 0, 0); i += 2 }
+            else if nx == 45 { s1_push_tok(t, TK_DOT_MINUS, ln, 0, 0); i += 2 }
+            else if nx == 42 { s1_push_tok(t, TK_DOT_STAR, ln, 0, 0); i += 2 }
+            else if nx == 47 { s1_push_tok(t, TK_DOT_SLASH, ln, 0, 0); i += 2 }
+            else { s1_push_tok(t, TK_DOT, ln, 0, 0); i += 1 }
+        } else if c == 58 {
+            if nx == 45 { s1_push_tok(t, TK_HORN, ln, 0, 0); i += 2 }
+            else if nx == 58 { s1_push_tok(t, TK_COLONCOLON, ln, 0, 0); i += 2 }
+            else { s1_push_tok(t, TK_COLON, ln, 0, 0); i += 1 }
+        } else if c == 45 {
+            if nx == 62 { s1_push_tok(t, TK_ARROW, ln, 0, 0); i += 2 }
+            else if nx == 61 { s1_push_tok(t, TK_MINUS_EQ, ln, 0, 0); i += 2 }
+            else { s1_push_tok(t, TK_MINUS, ln, 0, 0); i += 1 }
+        } else if c == 43 {
+            if nx == 61 { s1_push_tok(t, TK_PLUS_EQ, ln, 0, 0); i += 2 }
+            else { s1_push_tok(t, TK_PLUS, ln, 0, 0); i += 1 }
+        } else if c == 61 {
+            if nx == 61 { s1_push_tok(t, TK_EQEQ, ln, 0, 0); i += 2 }
+            else if nx == 62 { s1_push_tok(t, TK_FATARROW, ln, 0, 0); i += 2 }
+            else { s1_push_tok(t, TK_ASSIGN, ln, 0, 0); i += 1 }
+        } else if c == 33 {
+            if nx == 61 { s1_push_tok(t, TK_NEQ, ln, 0, 0); i += 2 }
+            else { s1_push_tok(t, TK_BANG, ln, 0, 0); i += 1 }
+        } else if c == 60 {
+            if nx == 45 && i + 2 < n && load8(src, i + 2) == 62 { s1_push_tok(t, TK_SWAP, ln, 0, 0); i += 3 }
+            else if nx == 61 { s1_push_tok(t, TK_LE, ln, 0, 0); i += 2 }
+            else if nx == 60 { s1_push_tok(t, TK_SHL, ln, 0, 0); i += 2 }
+            else { s1_push_tok(t, TK_LT, ln, 0, 0); i += 1 }
+        } else if c == 62 {
+            if nx == 61 { s1_push_tok(t, TK_GE, ln, 0, 0); i += 2 }
+            else if nx == 62 { s1_push_tok(t, TK_SHR, ln, 0, 0); i += 2 }
+            else { s1_push_tok(t, TK_GT, ln, 0, 0); i += 1 }
+        } else if c == 38 {
+            if nx == 38 { s1_push_tok(t, TK_ANDAND, ln, 0, 0); i += 2 }
+            else { s1_push_tok(t, TK_AMP, ln, 0, 0); i += 1 }
+        } else if c == 124 {
+            if nx == 62 { s1_push_tok(t, TK_PIPE_GT, ln, 0, 0); i += 2 }
+            else if nx == 124 { s1_push_tok(t, TK_OROR, ln, 0, 0); i += 2 }
+            else { s1_push_tok(t, TK_PIPE, ln, 0, 0); i += 1 }
+        } else {
+            eprintln(f"line {ln}: error[lex_char]: unexpected character {c}")
+            t.had_err = 1
+            i += 1
+        }
+    }
+    s1_push_tok(t, TK_EOF, ln, 0, 0)
+    s1_find_soft_names(t, soft)
+    return t
+}

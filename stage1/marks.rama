@@ -1,0 +1,103 @@
+//! Which line of source each instruction comes from, for the profiler. The code generators note it only when it is asked for.
+//!
+//! A place is a line and the inlined call around it. `offs[i]` is where the code of place `ids[i]` begins, in the order of the
+//! code, and it ends where the next one begins.
+
+pub const MARK_STEP = 65528 // 8 times a prime, so that no pattern of sizes meets the marks in step
+
+pub const RUNTIME_PARTS = 3 // `(start)`, `(memory)`, and `(data stack)` come before the functions
+
+struct Marks {
+    on: bool,
+    offs: Vec<i64>,
+    ids: Vec<i64>,
+    lines: Vec<i64>, // of each place, with the number of the file in the upper bits
+    scopes: Vec<i64>, // the inlined call around each place, or 0
+    fns: Vec<i64>, // the function of each inlined call, as a symbol
+    fn_heads: Vec<i64>, // and its first line
+    callers: Vec<i64>, // the place of each inlined call
+    now: i64,
+    names: Vec<str>, // the functions of the program in the order of their code
+    starts: Vec<i64>,
+    sizes: Vec<i64>,
+    heads: Vec<i64>, // their first lines
+    probe: i64, // code that runs when something happens, such as MARK_STEP more bytes in the allocator
+    cupti: str, // path of the library that measures the GPU, or ""
+    has_libraries: bool,
+    kernels: Vec<str>,
+    kernel_lines: Vec<i64>,
+    code: Vec<u8>,
+    base: i64 // its address
+}
+
+pub fn marks_new() -> Marks {
+    return Marks { on: false, offs: [], ids: [], lines: [0], scopes: [0], fns: [0], fn_heads: [0], callers: [0], now: 0, names: [], starts: [], sizes: [], heads: [], probe: 0, cupti: "", has_libraries: false, kernels: [], kernel_lines: [], code: [], base: 0 }
+}
+
+impl Marks {
+    /// The code that follows belongs to `line`. Nodes without a line belong to the one before.
+    pub fn go_to(self, line: i64) {
+        if line == 0 || line == self.lines[self.now] { return }
+        self.add(line, self.scopes[self.now])
+    }
+
+    fn add(self, line: i64, scope: i64) {
+        self.lines.push(line)
+        self.scopes.push(scope)
+        self.now = self.lines.len() - 1
+    }
+
+    /// The code that follows belongs to a call of `function` that was replaced by its body. The caller keeps `now`.
+    pub fn enter(self, function: i64, line: i64) {
+        self.fns.push(function)
+        self.fn_heads.push(line)
+        self.callers.push(self.now)
+        self.add(line, self.fns.len() - 1)
+    }
+
+    /// The function at the top level begins.
+    pub fn begin(self, line: i64) { self.add(line, 0) }
+
+    /// The code from `at` on belongs to `place`. What was noted for later code was thrown away by the code generator.
+    pub fn mark(self, at: i64, place: i64) {
+        while self.offs.len() > 0 && self.offs[self.offs.len() - 1] >= at { self.offs.pop(); self.ids.pop() }
+        let n = self.ids.len()
+        if n > 0 && self.ids[n - 1] == place { return }
+        self.offs.push(at)
+        self.ids.push(place)
+    }
+
+    pub fn function(self, name: str, start: i64, size: i64, line: i64) {
+        self.names.push(name)
+        self.starts.push(start)
+        self.sizes.push(size)
+        self.heads.push(line)
+    }
+
+    /// The number of the function that holds the code at `at`, or -1
+    pub fn function_at(self, at: i64) -> i64 {
+        mut low = 0
+        mut high = self.starts.len()
+        while low < high {
+            let mid = (low + high) / 2
+            if self.starts[mid] <= at { low = mid + 1 } else { high = mid }
+        }
+        return low - 1
+    }
+
+    pub fn start_of(self, at: i64) -> i64 {
+        let f = self.function_at(at)
+        return if f < 0 { 0 } else { self.starts[f] }
+    }
+
+    /// The place of the code at `at`, or 0
+    pub fn place(self, at: i64) -> i64 {
+        mut low = 0
+        mut high = self.offs.len()
+        while low < high {
+            let mid = (low + high) / 2
+            if self.offs[mid] <= at { low = mid + 1 } else { high = mid }
+        }
+        return if low == 0 { 0 } else { self.ids[low - 1] }
+    }
+}

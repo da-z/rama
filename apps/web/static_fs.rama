@@ -1,0 +1,104 @@
+//! # rama-web Path-Traversal-Safe Static File Serving & MIME Detection (`apps/web/static_fs.rama`)
+//!
+//! Two-layer defense-in-depth with zero C FFI:
+//! - Layer 1 (Formal proofs in `core.rama`): every byte passes `path_byte_safe`
+//!   and every `/` segment passes `path_seg_safe` (rejecting empty, `.`, `..`, `%`, `\`, NUL).
+//! - Layer 2 (Linux kernel `openat` per-segment walk with `O_NOFOLLOW` + `fstat` `S_ISREG` check):
+//!   refuses symlinks at every directory component and on the leaf file itself, preventing
+//!   TOCTOU symlink escapes without needing libc `realpath()`.
+
+use apps/web/core
+use std/sys
+
+/// Validates a relative static path against the proved byte allowlist and segment rules.
+@pure
+pub fn validate_static_rel(rel: str) -> bool {
+    if rel.is_empty() || rel.len() > 511 || rel.starts_with("/") || rel.ends_with("/") {
+        return false
+    }
+    mut seg = 0
+    mut dots = 0
+    for b in rel {
+        if !path_byte_safe(b) { return false }
+        if b == '/' {
+            if !path_seg_safe(seg, dots) { return false }
+            seg = 0; dots = 0
+        } else {
+            seg += 1
+            if b == '.' { dots += 1 }
+        }
+    }
+    return path_seg_safe(seg, dots)
+}
+
+/// Automatic MIME type detection from file extension (case-insensitive).
+@pure
+pub fn mime_type(path: str) -> str {
+    if path.ends_with_ci(".html") || path.ends_with_ci(".htm") { return "text/html; charset=utf-8" }
+    if path.ends_with_ci(".css") { return "text/css; charset=utf-8" }
+    if path.ends_with_ci(".js") { return "application/javascript; charset=utf-8" }
+    if path.ends_with_ci(".json") { return "application/json; charset=utf-8" }
+    if path.ends_with_ci(".svg") { return "image/svg+xml" }
+    if path.ends_with_ci(".png") { return "image/png" }
+    if path.ends_with_ci(".jpg") || path.ends_with_ci(".jpeg") { return "image/jpeg" }
+    if path.ends_with_ci(".wasm") { return "application/wasm" }
+    if path.ends_with_ci(".txt") { return "text/plain; charset=utf-8" }
+    return "application/octet-stream"
+}
+
+/// Reads a static file strictly jailed inside `root_dir` via per-segment `openat(O_NOFOLLOW)`.
+/// Uses `O_NONBLOCK | O_CLOEXEC` on leaf opens so FIFOs cannot block before `fstat(S_ISREG)`.
+/// Returns a `Vec<u8>` handle on success (regular file <= `max_bytes`), or `0` on rejection/error.
+pub fn read_static(root_dir: str, rel: str, max_bytes: i64) -> Vec<u8> {
+    if !validate_static_rel(rel) || max_bytes < 0 { return 0 }
+    let o_dir = SYS_O_DIRECTORY | SYS_O_CLOEXEC
+    let o_dir_nf = SYS_O_DIRECTORY | SYS_O_NOFOLLOW | SYS_O_CLOEXEC
+    let o_leaf = SYS_O_NOFOLLOW | SYS_O_NONBLOCK | SYS_O_CLOEXEC
+    mut dir_fd = sys_openat(SYS_AT_FDCWD, root_dir, o_dir)
+    if dir_fd < 0 { return 0 }
+
+    mut pos = 0
+    mut file_fd = -1
+    let n = rel.len()
+    while pos < n {
+        mut slash = pos
+        while slash < n && rel[slash] != '/' { slash += 1 }
+        let seg = rel[pos..slash]
+        if slash < n {
+            let next_fd = sys_openat(dir_fd, seg, o_dir_nf)
+            sys_close(dir_fd)
+            if next_fd < 0 { return 0 }
+            dir_fd = next_fd
+            pos = slash + 1
+        } else {
+            file_fd = sys_openat(dir_fd, seg, o_leaf)
+            sys_close(dir_fd)
+            break
+        }
+    }
+    if file_fd < 0 { return 0 }
+
+    let st = sys_fstat(file_fd)
+    if !st.ok || !sys_is_reg(st.mode) || st.size < 0 || st.size > max_bytes {
+        sys_close(file_fd)
+        return 0
+    }
+
+    let out = Vec<u8>.with_cap(st.size + 1)
+    loop {
+        let rem = max_bytes - out.len()
+        let chunk = if rem < 4_096 { rem + 1 } else { 4_096 }
+        let nr = sys_fd_read_into(file_fd, out, chunk)
+        if nr < 0 {
+            sys_close(file_fd)
+            return 0
+        }
+        if nr == 0 { break }
+        if out.len() > max_bytes {
+            sys_close(file_fd)
+            return 0
+        }
+    }
+    sys_close(file_fd)
+    return out
+}

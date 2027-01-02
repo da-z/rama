@@ -1,0 +1,649 @@
+// =============================================================================
+// Core-Rama Formal Self-Specification & Soundness Proofs (Written IN Rama)
+// Verified directly by Rama's own self-hosted compiler (ramac2) and its
+// built-in dependent proof kernel with 0 axioms and 0 holes.
+// Mirrors the AnTT formal specification in spec/src/*.antt.
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// 1. Quantitative Type Theory Multiplicity Semiring {M0, M1, MW}
+// -----------------------------------------------------------------------------
+
+inductive Mult {
+    M0,
+    M1,
+    MW
+}
+
+total fn mult_add(a: Mult, b: Mult) -> Mult {
+    match a {
+        M0 => b,
+        M1 => match b { M0 => M1, M1 => MW, MW => MW },
+        MW => MW
+    }
+}
+
+total fn mult_mul(a: Mult, b: Mult) -> Mult {
+    match a {
+        M0 => M0,
+        M1 => b,
+        MW => match b { M0 => M0, M1 => MW, MW => MW }
+    }
+}
+
+proof mult_add_zero_r(a: Mult) : Eq(mult_add(a, M0), a) {
+    match a {
+        M0 => refl,
+        M1 => refl,
+        MW => refl
+    }
+}
+
+proof mult_add_comm(a: Mult, b: Mult) : Eq(mult_add(a, b), mult_add(b, a)) {
+    match a {
+        M0 => match b { M0 => refl, M1 => refl, MW => refl },
+        M1 => match b { M0 => refl, M1 => refl, MW => refl },
+        MW => match b { M0 => refl, M1 => refl, MW => refl }
+    }
+}
+
+proof mult_add_assoc(a: Mult, b: Mult, c: Mult) :
+Eq(mult_add(mult_add(a, b), c), mult_add(a, mult_add(b, c))) {
+    match a {
+        M0 => refl,
+        M1 => match b {
+            M0 => refl,
+            M1 => match c { M0 => refl, M1 => refl, MW => refl },
+            MW => match c { M0 => refl, M1 => refl, MW => refl }
+        },
+        MW => match b {
+            M0 => refl,
+            M1 => match c { M0 => refl, M1 => refl, MW => refl },
+            MW => match c { M0 => refl, M1 => refl, MW => refl }
+        }
+    }
+}
+
+proof mult_mul_comm(a: Mult, b: Mult) : Eq(mult_mul(a, b), mult_mul(b, a)) {
+    match a {
+        M0 => match b { M0 => refl, M1 => refl, MW => refl },
+        M1 => match b { M0 => refl, M1 => refl, MW => refl },
+        MW => match b { M0 => refl, M1 => refl, MW => refl }
+    }
+}
+
+proof mult_mul_one_r(a: Mult) : Eq(mult_mul(a, M1), a) {
+    match a { M0 => refl, M1 => refl, MW => refl }
+}
+
+proof mult_mul_zero_r(a: Mult) : Eq(mult_mul(a, M0), M0) {
+    match a { M0 => refl, M1 => refl, MW => refl }
+}
+
+proof mult_distrib_l(a: Mult, b: Mult, c: Mult) :
+Eq(mult_mul(a, mult_add(b, c)), mult_add(mult_mul(a, b), mult_mul(a, c))) {
+    match a {
+        M0 => refl,
+        M1 => refl,
+        MW => match b {
+            M0 => refl,
+            M1 => match c { M0 => refl, M1 => refl, MW => refl },
+            MW => match c { M0 => refl, M1 => refl, MW => refl }
+        }
+    }
+}
+
+// Linearity Exclusivity: splitting a linear resource M1 gives M1 to at most one side.
+inductive MultSplit {
+    Ms00,
+    Ms1L,
+    Ms1R,
+    MsWW
+}
+
+total fn split_left(s: MultSplit) -> Mult {
+    match s { Ms00 => M0, Ms1L => M1, Ms1R => M0, MsWW => MW }
+}
+
+total fn split_right(s: MultSplit) -> Mult {
+    match s { Ms00 => M0, Ms1L => M0, Ms1R => M1, MsWW => MW }
+}
+
+total fn split_flip(s: MultSplit) -> MultSplit {
+    match s { Ms00 => Ms00, Ms1L => Ms1R, Ms1R => Ms1L, MsWW => MsWW }
+}
+
+proof split_flip_involutive(s: MultSplit) : Eq(split_flip(split_flip(s)), s) {
+    match s { Ms00 => refl, Ms1L => refl, Ms1R => refl, MsWW => refl }
+}
+
+proof linear_exclusivity(s: MultSplit, h: Eq(split_left(s), M1)) : Eq(split_right(s), M0) {
+    match s {
+        Ms00 => absurd(h),
+        Ms1L => refl,
+        Ms1R => absurd(h),
+        MsWW => absurd(h)
+    }
+}
+
+// -----------------------------------------------------------------------------
+// 2. Core-Rama Expressions, Homoiconic Quote/Splice & 0-Multiplicity Proof Erasure
+// -----------------------------------------------------------------------------
+
+inductive CoreExpr {
+    CEInt(n: i64),
+    CEUnit,
+    CEProof,
+    CEAdd(a: CoreExpr, b: CoreExpr),
+    CEApp0(f: CoreExpr, proof_arg: CoreExpr),
+    CEApp1(f: CoreExpr, arg: CoreExpr),
+    CEQuote(inner: CoreExpr),
+    CESplice(inner: CoreExpr)
+}
+
+total fn core_erase(e: CoreExpr) -> CoreExpr {
+    match e {
+        CEInt(n) => CEInt(n),
+        CEUnit => CEUnit,
+        CEProof => CEUnit,
+        CEAdd(a, b) => CEAdd(core_erase(a), core_erase(b)),
+        CEApp0(f, p) => CEApp0(core_erase(f), CEUnit),
+        CEApp1(f, a) => CEApp1(core_erase(f), core_erase(a)),
+        CEQuote(inner) => CEQuote(core_erase(inner)),
+        CESplice(inner) => CESplice(core_erase(inner))
+    }
+}
+
+proof core_erase_idempotent(e: CoreExpr) : Eq(core_erase(core_erase(e)), core_erase(e)) {
+    match e {
+        CEInt(n) => refl,
+        CEUnit => refl,
+        CEProof => refl,
+        CEAdd(a, b) => {
+            let ha = core_erase_idempotent(a)
+            let hb = core_erase_idempotent(b)
+            rw(ha, rw(hb, refl))
+        },
+        CEApp0(f, p) => {
+            let hf = core_erase_idempotent(f)
+            rw(hf, refl)
+        },
+        CEApp1(f, a) => {
+            let hf = core_erase_idempotent(f)
+            let ha = core_erase_idempotent(a)
+            rw(hf, rw(ha, refl))
+        },
+        CEQuote(inner) => cong(CEQuote, core_erase_idempotent(inner)),
+        CESplice(inner) => cong(CESplice, core_erase_idempotent(inner))
+    }
+}
+
+// Clean explicit version of CEApp0 case using rw
+proof core_erase_app0_idem(f: CoreExpr, p: CoreExpr) :
+Eq(core_erase(core_erase(CEApp0(f, p))), core_erase(CEApp0(f, p))) {
+    let hf = core_erase_idempotent(f)
+    rw(hf, refl)
+}
+
+// Homoiconic quote-splice beta identity
+total fn splice_eval(e: CoreExpr) -> CoreExpr {
+    match e {
+        CEInt(n) => CEInt(n),
+        CEUnit => CEUnit,
+        CEProof => CEProof,
+        CEAdd(a, b) => CEAdd(a, b),
+        CEApp0(f, p) => CEApp0(f, p),
+        CEApp1(f, a) => CEApp1(f, a),
+        CEQuote(inner) => CEQuote(inner),
+        CESplice(inner) => match inner {
+            CEQuote(x) => x,
+            CEInt(n) => CESplice(CEInt(n)),
+            CEUnit => CESplice(CEUnit),
+            CEProof => CESplice(CEProof),
+            CEAdd(a, b) => CESplice(CEAdd(a, b)),
+            CEApp0(f, p) => CESplice(CEApp0(f, p)),
+            CEApp1(f, a) => CESplice(CEApp1(f, a)),
+            CESplice(x) => CESplice(CESplice(x))
+        }
+    }
+}
+
+proof homoiconic_splice_quote(e: CoreExpr) : Eq(splice_eval(CESplice(CEQuote(e))), e) {
+    refl
+}
+
+// -----------------------------------------------------------------------------
+// 3. Goose-Style Data-Stack Memory Safety & BCE Invariants
+// -----------------------------------------------------------------------------
+
+inductive NatList {
+    NLNil,
+    NLCons(head: i64, tail: NatList)
+}
+
+inductive OptInt {
+    ONone,
+    OSome(v: i64)
+}
+
+inductive Peano {
+    PZ,
+    PS(n: Peano)
+}
+
+total fn nl_append(xs: NatList, ys: NatList) -> NatList {
+    match xs {
+        NLNil => ys,
+        NLCons(h, t) => NLCons(h, nl_append(t, ys))
+    }
+}
+
+total fn nl_push(s: NatList, v: i64) -> NatList {
+    return nl_append(s, NLCons(v, NLNil))
+}
+
+total fn nl_take(k: Peano, xs: NatList) -> NatList {
+    match k {
+        PZ => NLNil,
+        PS(m) => match xs {
+            NLNil => NLNil,
+            NLCons(h, t) => NLCons(h, nl_take(m, t))
+        }
+    }
+}
+
+total fn nl_read(i: Peano, xs: NatList) -> OptInt {
+    match i {
+        PZ => match xs { NLNil => ONone, NLCons(h, t) => OSome(h) },
+        PS(k) => match xs { NLNil => ONone, NLCons(h, t) => nl_read(k, t) }
+    }
+}
+
+total fn nl_len(xs: NatList) -> Peano {
+    match xs {
+        NLNil => PZ,
+        NLCons(h, t) => PS(nl_len(t))
+    }
+}
+
+// Theorem: Data-stack push increases list length by 1 (`PS`).
+proof nl_len_push(xs: NatList, v: i64) : Eq(nl_len(nl_push(xs, v)), PS(nl_len(xs))) {
+    match xs {
+        NLNil => refl,
+        NLCons(h, t) => rw(nl_len_push(t, v), refl)
+    }
+}
+
+// Theorem: Data-stack push preserves read of head element at index 0.
+proof ds_push_preserves_head(h: i64, t: NatList, v: i64) :
+Eq(nl_read(PZ, nl_push(NLCons(h, t), v)), nl_read(PZ, NLCons(h, t))) {
+    refl
+}
+
+// Theorem: O(1) watermark reset `nl_take (PS m) (NLCons h t)` preserves outer head pointer 0.
+proof ds_reset_preserves_head(m: Peano, h: i64, t: NatList) :
+Eq(nl_read(PZ, nl_take(PS(m), NLCons(h, t))), nl_read(PZ, NLCons(h, t))) {
+    refl
+}
+
+// Theorem: Linear arithmetic BCE bounds invariant proved by built-in `omega`.
+proof ds_bce_monotonic(p: i64, len: i64, mark: i64, h1: p < mark, h2: mark <= len) : p < len {
+    omega
+}
+
+proof ds_push_extends_bound(p: Int, len: Int, h: p < len) : p < len + 1 {
+    omega
+}
+
+// -----------------------------------------------------------------------------
+// 4. Core Compiler IR Lowering & Constant-Folding Soundness
+// -----------------------------------------------------------------------------
+
+inductive AExpr {
+    ALit(n: i64),
+    AAdd(a: AExpr, b: AExpr),
+    AMul(a: AExpr, b: AExpr)
+}
+
+total fn aeval(e: AExpr) -> i64 {
+    match e {
+        ALit(n) => n,
+        AAdd(a, b) => aeval(a) + aeval(b),
+        AMul(a, b) => aeval(a) * aeval(b)
+    }
+}
+
+total fn cfold_add(a: AExpr, b: AExpr) -> AExpr {
+    match a {
+        ALit(n) => match b {
+            ALit(m) => ALit(n + m),
+            AAdd(x, y) => AAdd(ALit(n), AAdd(x, y)),
+            AMul(x, y) => AAdd(ALit(n), AMul(x, y))
+        },
+        AAdd(x, y) => AAdd(AAdd(x, y), b),
+        AMul(x, y) => AAdd(AMul(x, y), b)
+    }
+}
+
+total fn cfold_mul(a: AExpr, b: AExpr) -> AExpr {
+    match a {
+        ALit(n) => match b {
+            ALit(m) => ALit(n * m),
+            AAdd(x, y) => AMul(ALit(n), AAdd(x, y)),
+            AMul(x, y) => AMul(ALit(n), AMul(x, y))
+        },
+        AAdd(x, y) => AMul(AAdd(x, y), b),
+        AMul(x, y) => AMul(AMul(x, y), b)
+    }
+}
+
+total fn cfold(e: AExpr) -> AExpr {
+    match e {
+        ALit(n) => ALit(n),
+        AAdd(a, b) => cfold_add(cfold(a), cfold(b)),
+        AMul(a, b) => cfold_mul(cfold(a), cfold(b))
+    }
+}
+
+proof cfold_add_sound(a: AExpr, b: AExpr) : Eq(aeval(cfold_add(a, b)), aeval(a) + aeval(b)) {
+    match a {
+        ALit(n) => match b { ALit(m) => refl, AAdd(x, y) => refl, AMul(x, y) => refl },
+        AAdd(x, y) => refl,
+        AMul(x, y) => refl
+    }
+}
+
+proof cfold_mul_sound(a: AExpr, b: AExpr) : Eq(aeval(cfold_mul(a, b)), aeval(a) * aeval(b)) {
+    match a {
+        ALit(n) => match b { ALit(m) => refl, AAdd(x, y) => refl, AMul(x, y) => refl },
+        AAdd(x, y) => refl,
+        AMul(x, y) => refl
+    }
+}
+
+// Theorem: Constant folding preserves exact expression semantics for ALL AExpr!
+proof cfold_sound(e: AExpr) : Eq(aeval(cfold(e)), aeval(e)) {
+    match e {
+        ALit(n) => refl,
+        AAdd(a, b) => {
+            let h0 = cfold_add_sound(cfold(a), cfold(b))
+            let ha = cfold_sound(a)
+            let hb = cfold_sound(b)
+            rw(h0, rw(ha, rw(hb, refl)))
+        },
+        AMul(a, b) => {
+            let h0 = cfold_mul_sound(cfold(a), cfold(b))
+            let ha = cfold_sound(a)
+            let hb = cfold_sound(b)
+            rw(h0, rw(ha, rw(hb, refl)))
+        }
+    }
+}
+
+// Stack-machine IR + compiler lowering + semantic preservation proof!
+inductive Instr {
+    IPush(n: i64),
+    IAdd,
+    IMul
+}
+
+inductive Prog {
+    PNil,
+    PCons(ins: Instr, rest: Prog)
+}
+
+inductive OptStack {
+    SNone,
+    SSome(stk: NatList)
+}
+
+total fn prog_app(p: Prog, q: Prog) -> Prog {
+    match p {
+        PNil => q,
+        PCons(ins, r) => PCons(ins, prog_app(r, q))
+    }
+}
+
+total fn exec_one(ins: Instr, stk: NatList) -> OptStack {
+    match ins {
+        IPush(n) => SSome(NLCons(n, stk)),
+        IAdd => match stk {
+            NLNil => SNone,
+            NLCons(b, r1) => match r1 {
+                NLNil => SNone,
+                NLCons(a, r2) => SSome(NLCons(a + b, r2))
+            }
+        },
+        IMul => match stk {
+            NLNil => SNone,
+            NLCons(b, r1) => match r1 {
+                NLNil => SNone,
+                NLCons(a, r2) => SSome(NLCons(a * b, r2))
+            }
+        }
+    }
+}
+
+total fn exec_prog(p: Prog, stk: NatList) -> OptStack {
+    match p {
+        PNil => SSome(stk),
+        PCons(ins, rest) => match exec_one(ins, stk) {
+            SNone => SNone,
+            SSome(s) => exec_prog(rest, s)
+        }
+    }
+}
+
+total fn exec_opt(st: OptStack, q: Prog) -> OptStack {
+    match st {
+        SNone => SNone,
+        SSome(s) => exec_prog(q, s)
+    }
+}
+
+total fn compile_aexpr(e: AExpr) -> Prog {
+    match e {
+        ALit(n) => PCons(IPush(n), PNil),
+        AAdd(a, b) => prog_app(compile_aexpr(a), prog_app(compile_aexpr(b), PCons(IAdd, PNil))),
+        AMul(a, b) => prog_app(compile_aexpr(a), prog_app(compile_aexpr(b), PCons(IMul, PNil)))
+    }
+}
+
+// Theorem: Sequential program composition preserves stack execution semantics.
+proof exec_app_clean(p: Prog, q: Prog, stk: NatList) :
+Eq(exec_prog(prog_app(p, q), stk), exec_opt(exec_prog(p, stk), q)) {
+    match p {
+        PNil => refl,
+        PCons(ins, rest) => match ins {
+            IPush(n) => exec_app_clean(rest, q, NLCons(n, stk)),
+            IAdd => match stk {
+                NLNil => refl,
+                NLCons(b, r1) => match r1 {
+                    NLNil => refl,
+                    NLCons(a, r2) => exec_app_clean(rest, q, NLCons(a + b, r2))
+                }
+            },
+            IMul => match stk {
+                NLNil => refl,
+                NLCons(b, r1) => match r1 {
+                    NLNil => refl,
+                    NLCons(a, r2) => exec_app_clean(rest, q, NLCons(a * b, r2))
+                }
+            }
+        }
+    }
+}
+
+// Theorem: Core compiler IR lowering preserves exact semantics!
+proof compile_sound(e: AExpr, stk: NatList) :
+Eq(exec_prog(compile_aexpr(e), stk), SSome(NLCons(aeval(e), stk))) {
+    match e {
+        ALit(n) => refl,
+        AAdd(a, b) => {
+            let h1 = exec_app_clean(compile_aexpr(a), prog_app(compile_aexpr(b), PCons(IAdd, PNil)), stk)
+            let ha = compile_sound(a, stk)
+            let h2 = exec_app_clean(compile_aexpr(b), PCons(IAdd, PNil), NLCons(aeval(a), stk))
+            let hb = compile_sound(b, NLCons(aeval(a), stk))
+            rw(h1, rw(ha, rw(h2, rw(hb, refl))))
+        },
+        AMul(a, b) => {
+            let h1 = exec_app_clean(compile_aexpr(a), prog_app(compile_aexpr(b), PCons(IMul, PNil)), stk)
+            let ha = compile_sound(a, stk)
+            let h2 = exec_app_clean(compile_aexpr(b), PCons(IMul, PNil), NLCons(aeval(a), stk))
+            let hb = compile_sound(b, NLCons(aeval(a), stk))
+            rw(h1, rw(ha, rw(h2, rw(hb, refl))))
+        }
+    }
+}
+
+// Theorem: End-to-end optimizing compiler soundness (cfold + compile_aexpr)!
+proof opt_compile_sound(e: AExpr, stk: NatList) :
+Eq(exec_prog(compile_aexpr(cfold(e)), stk), SSome(NLCons(aeval(e), stk))) {
+    let hc = compile_sound(cfold(e), stk)
+    let hf = cfold_sound(e)
+    rw(hc, rw(hf, refl))
+}
+
+// -----------------------------------------------------------------------------
+// 5. Homoiconic CPU/GPU SPIR-V Equivalence & Kernel Fusion Soundness
+// -----------------------------------------------------------------------------
+
+inductive KExpr {
+    KGid,
+    KConst(n: i64),
+    KAdd(a: KExpr, b: KExpr),
+    KMul(a: KExpr, b: KExpr)
+}
+
+total fn keval(k: KExpr, gid: i64) -> i64 {
+    match k {
+        KGid => gid,
+        KConst(n) => n,
+        KAdd(a, b) => keval(a, gid) + keval(b, gid),
+        KMul(a, b) => keval(a, gid) * keval(b, gid)
+    }
+}
+
+inductive SpvOp {
+    SpvGid,
+    SpvConst(n: i64),
+    SpvAdd,
+    SpvMul
+}
+
+inductive SpvProg {
+    SPNil,
+    SPCons(op: SpvOp, rest: SpvProg)
+}
+
+total fn sp_app(p: SpvProg, q: SpvProg) -> SpvProg {
+    match p {
+        SPNil => q,
+        SPCons(op, r) => SPCons(op, sp_app(r, q))
+    }
+}
+
+total fn spv_one(op: SpvOp, gid: i64, stk: NatList) -> OptStack {
+    match op {
+        SpvGid => SSome(NLCons(gid, stk)),
+        SpvConst(n) => SSome(NLCons(n, stk)),
+        SpvAdd => match stk {
+            NLNil => SNone,
+            NLCons(b, r1) => match r1 { NLNil => SNone, NLCons(a, r2) => SSome(NLCons(a + b, r2)) }
+        },
+        SpvMul => match stk {
+            NLNil => SNone,
+            NLCons(b, r1) => match r1 { NLNil => SNone, NLCons(a, r2) => SSome(NLCons(a * b, r2)) }
+        }
+    }
+}
+
+total fn spv_exec(p: SpvProg, gid: i64, stk: NatList) -> OptStack {
+    match p {
+        SPNil => SSome(stk),
+        SPCons(op, r) => match spv_one(op, gid, stk) {
+            SNone => SNone,
+            SSome(s) => spv_exec(r, gid, s)
+        }
+    }
+}
+
+total fn spv_opt(st: OptStack, q: SpvProg, gid: i64) -> OptStack {
+    match st {
+        SNone => SNone,
+        SSome(s) => spv_exec(q, gid, s)
+    }
+}
+
+total fn compile_spv(k: KExpr) -> SpvProg {
+    match k {
+        KGid => SPCons(SpvGid, SPNil),
+        KConst(n) => SPCons(SpvConst(n), SPNil),
+        KAdd(a, b) => sp_app(compile_spv(a), sp_app(compile_spv(b), SPCons(SpvAdd, SPNil))),
+        KMul(a, b) => sp_app(compile_spv(a), sp_app(compile_spv(b), SPCons(SpvMul, SPNil)))
+    }
+}
+
+total fn fuse_kernels(k1: KExpr, k2: KExpr) -> KExpr {
+    return KAdd(k1, k2)
+}
+
+proof spv_app_sound(p: SpvProg, q: SpvProg, gid: i64, stk: NatList) :
+Eq(spv_exec(sp_app(p, q), gid, stk), spv_opt(spv_exec(p, gid, stk), q, gid)) {
+    match p {
+        SPNil => refl,
+        SPCons(op, r) => match op {
+            SpvGid => spv_app_sound(r, q, gid, NLCons(gid, stk)),
+            SpvConst(n) => spv_app_sound(r, q, gid, NLCons(n, stk)),
+            SpvAdd => match stk {
+                NLNil => refl,
+                NLCons(b, r1) => match r1 {
+                    NLNil => refl,
+                    NLCons(a, r2) => spv_app_sound(r, q, gid, NLCons(a + b, r2))
+                }
+            },
+            SpvMul => match stk {
+                NLNil => refl,
+                NLCons(b, r1) => match r1 {
+                    NLNil => refl,
+                    NLCons(a, r2) => spv_app_sound(r, q, gid, NLCons(a * b, r2))
+                }
+            }
+        }
+    }
+}
+
+// Theorem: CPU / GPU SPIR-V Equivalence for all homoiconic kernels!
+proof cpu_gpu_equiv(k: KExpr, gid: i64, stk: NatList) :
+Eq(spv_exec(compile_spv(k), gid, stk), SSome(NLCons(keval(k, gid), stk))) {
+    match k {
+        KGid => refl,
+        KConst(n) => refl,
+        KAdd(a, b) => {
+            let h1 = spv_app_sound(compile_spv(a), sp_app(compile_spv(b), SPCons(SpvAdd, SPNil)), gid, stk)
+            let ha = cpu_gpu_equiv(a, gid, stk)
+            let h2 = spv_app_sound(compile_spv(b), SPCons(SpvAdd, SPNil), gid, NLCons(keval(a, gid), stk))
+            let hb = cpu_gpu_equiv(b, gid, NLCons(keval(a, gid), stk))
+            rw(h1, rw(ha, rw(h2, rw(hb, refl))))
+        },
+        KMul(a, b) => {
+            let h1 = spv_app_sound(compile_spv(a), sp_app(compile_spv(b), SPCons(SpvMul, SPNil)), gid, stk)
+            let ha = cpu_gpu_equiv(a, gid, stk)
+            let h2 = spv_app_sound(compile_spv(b), SPCons(SpvMul, SPNil), gid, NLCons(keval(a, gid), stk))
+            let hb = cpu_gpu_equiv(b, gid, NLCons(keval(a, gid), stk))
+            rw(h1, rw(ha, rw(h2, rw(hb, refl))))
+        }
+    }
+}
+
+// Theorem: Homoiconic Kernel Fusion Soundness on GPU!
+proof fusion_gpu_sound(k1: KExpr, k2: KExpr, gid: i64) :
+Eq(spv_exec(compile_spv(fuse_kernels(k1, k2)), gid, NLNil),
+SSome(NLCons(keval(k1, gid) + keval(k2, gid), NLNil))) {
+    cpu_gpu_equiv(KAdd(k1, k2), gid, NLNil)
+}
+
+fn main() -> i64 {
+    println("Core-Rama self-specification compiled with 0-erased proofs.")
+    return 0
+}

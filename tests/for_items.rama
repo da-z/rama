@@ -1,0 +1,101 @@
+//! `for x in list` must do the same with and without optimizing. `run_for_items_tests` in `run_tests.py` knows the results.
+
+struct Hut { name: str, beds: i64 }
+struct Trip { days: Vec<i64> }
+
+fn grows(v: Vec<i64>) -> i64 {
+    mut s = 0
+    for x in v {
+        s = s * 3 + x
+        if x < 6 { v.push(x + 3) }
+    }
+    return s
+}
+fn renamed(a: Vec<i64>, b: Vec<i64>) -> i64 {
+    mut v = a
+    mut s = 0
+    for x in v { s = s * 10 + x; v = b }
+    return s + v[0]
+}
+fn inner(rows: Vec<Vec<i64>>, v: Vec<i64>) -> i64 {
+    mut s = 0
+    for i in 0..2 {
+        for v in rows { s = s * 7 + v[0] + v[1] }
+        s += v[i]
+    }
+    return s
+}
+fn leaves(v: Vec<i32>) -> i64 {
+    mut s = 0
+    for x in v {
+        if x == 2 { continue }
+        if x == 5 { break }
+        for y in v { if y > x { continue }; s = s * 2 + y }
+    }
+    return s
+}
+fn finds(v: Vec<u8>, c: i64) -> i64 {
+    mut i = 0
+    for x in v { if x == c { return i }; i += 1 }
+    return -1
+}
+fn sums(a: Vec<i64>, b: Vec<i32>, c: Vec<u8>) -> i64 {
+    mut s = 1
+    for x in a { s += x }
+    for x in b { s += x }
+    for x in c { s += x }
+    return s
+}
+fn floats(v: Vec<f64>) -> f64 {
+    mut s = 0.5
+    for x in v { s += x }
+    for x in v { s = s * x }
+    return s
+}
+fn letters(text: str) -> i64 {
+    mut h = 7
+    for c in text { h = (h * 31 + c) & 0xFFFFFF }
+    return h
+}
+fn beds(huts: Vec<Hut>) -> i64 {
+    mut s = 0
+    for h in huts { s = s * 100 + h.beds }
+    return s
+}
+fn fields(t: Trip, more: Vec<i64>) -> i64 {
+    mut s = 0
+    for x in t.days { s = s * 10 + x; if x == 1 { t.days = more } }
+    return s
+}
+fn changes(v: Vec<i64>) -> i64 {
+    mut s = 0
+    mut i = 0
+    for x in v {
+        if i + 1 < v.len() { v[i + 1] += x }
+        i += 1
+        s = s * 10 + x
+    }
+    return s
+}
+fn outer(v: Vec<i64>, x: i64) -> i64 {
+    mut s = x
+    for x in v { s += x * 2 }
+    return s * 10 + x
+}
+fn past(v: Vec<i64>) -> i64 {
+    mut s = 0
+    for x in v { s += v[x] }
+    return s
+}
+fn main() {
+    println(f"{grows([1, 2, 7])} {renamed([1, 2, 3], [9])} {inner([[1, 2], [3, 4]], [5, 6])}")
+    let small: Vec<i32> = [3, 2, 4, 5, 1]
+    let bytes: Vec<u8> = [200, 7, 255, 0, 9]
+    println(f"{leaves(small)} {finds(bytes, 255)} {finds(bytes, 3)} {finds(bytes, 0)}")
+    let many: Vec<i64> = []; let few: Vec<i32> = []
+    for i in 0..1003 { many.push(i * i - 5000); few.push(i - 700) }
+    println(f"{sums(many, few, bytes)} {sums([], [], [])} {floats([1.5, 2.25, 0.5])}")
+    println(f"{letters("sunny day")} {letters("")} {beds([Hut { name: "a", beds: 4 }, Hut { name: "b", beds: 12 }])}")
+    println(f"{fields(Trip { days: [1, 2, 3] }, [7, 8])} {changes([1, 1, 1, 1])} {outer([1, 2], 5)} {past([1, 2, 0])}")
+    println(f"{past([1, 2, 3])}")
+}

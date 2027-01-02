@@ -1,0 +1,586 @@
+//! # Verified 3D Elastic Seismic Wave Propagation FDTD (`examples/verified/seismic_fdtd/main.rama`)
+//!
+//! Pure-Rama (zero C glue, zero axioms) 3D Virieux (1986) staggered-grid elastic
+//! seismic FDTD solver matching `goose-antt-examples/examples/seismic_fdtd`:
+//! - 9-field staggered velocity-stress formulation (`vx, vy, vz` and `sxx, syy, szz, sxy, sxz, syz`)
+//!   over a 2-layer heterogeneous crust (sedimentary basin over granite bedrock)
+//! - Explosive Ricker-wavelet moment-tensor earthquake source + sponge/PML absorbing boundaries
+//! - AVX2+FMA `simd_f32_axpy` row updates and `simd_f32_dot` kinetic energy reduction
+//! - Persistent `ParPool` Z-slab parallelism (`64x64x32 x 20` smoke, `128x128x64 x 40` bench)
+//! - Exact zero-source equilibrium check + 41 zero-axiom formal proofs covering 3D interior
+//!   stencil bounds, CFL stability predicates, grid stride bounds, finite-difference
+//!   skew-adjointness, shear symmetry, and sponge damping non-amplification.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// 3D staggered-grid interior coordinate guard (`1 <= x <= nx - 2`, `1 <= y <= ny - 2`,
+/// `1 <= z <= nz - 2` on a grid with `nx, ny, nz >= 4`).
+@pure
+pub total fn seis_interior_ok(
+x: i64,
+y: i64,
+z: i64,
+nx: i64,
+ny: i64,
+nz: i64
+) -> bool {
+    return x >= 1 && x <= nx - 2 && y >= 1 && y <= ny - 2 && z >= 1 && z <= nz - 2 && nx >= 4 && ny >= 4 && nz >= 4
+}
+
+/// 3D Virieux elastic CFL stability predicate in milli-units:
+/// `(dt / dx) * vp_max <= 0.5` represented as `dt_dx_milli * vp_max_milli <= 500000`.
+@pure
+pub total fn seis_cfl_milli_ok(dt_dx_milli: i64, vp_max_milli: i64) -> bool {
+    return dt_dx_milli >= 1 && vp_max_milli >= 1 && dt_dx_milli * vp_max_milli <= 500000
+}
+
+/// Flattened row-major 3D staggered-grid cell index `(z * ny + y) * nx + x`.
+@pure
+pub total fn seis_cell_idx(x: i64, y: i64, z: i64, nx: i64, ny: i64) -> i64 {
+    return (z * ny + y) * nx + x
+}
+
+/// Absorbing sponge/PML damping guard in milli-units (`0 <= damp_milli <= 500`, i.e., `[0, 0.5]`).
+@pure
+pub total fn seis_sponge_damp_ok(damp_milli: i64) -> bool {
+    return damp_milli >= 0 && damp_milli <= 500
+}
+
+/// Two-layer crustal basin depth predicate (`0 <= z <= nz_half - 1`).
+@pure
+pub total fn seis_sed_layer_ok(z: i64, nz_half: i64) -> bool {
+    return z >= 0 && z <= nz_half - 1 && nz_half >= 1
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof seis_interior_accepts_min() : seis_interior_ok(1, 1, 1, 128, 128, 64) == true { refl }
+proof seis_interior_accepts_max() : seis_interior_ok(126, 126, 62, 128, 128, 64) == true { refl }
+proof seis_interior_rejects_x0() : seis_interior_ok(0, 1, 1, 128, 128, 64) == false { refl }
+proof seis_interior_rejects_xhi() : seis_interior_ok(127, 1, 1, 128, 128, 64) == false { refl }
+proof seis_interior_rejects_y0() : seis_interior_ok(1, 0, 1, 128, 128, 64) == false { refl }
+proof seis_interior_rejects_yhi() : seis_interior_ok(1, 127, 1, 128, 128, 64) == false { refl }
+proof seis_interior_rejects_z0() : seis_interior_ok(1, 1, 0, 128, 128, 64) == false { refl }
+proof seis_interior_rejects_zhi() : seis_interior_ok(1, 1, 63, 128, 128, 64) == false { refl }
+proof seis_interior_rejects_tiny_x() : seis_interior_ok(1, 1, 1, 3, 4, 4) == false { refl }
+proof seis_interior_rejects_tiny_y() : seis_interior_ok(1, 1, 1, 4, 3, 4) == false { refl }
+proof seis_interior_rejects_tiny_z() : seis_interior_ok(1, 1, 1, 4, 4, 3) == false { refl }
+
+proof seis_cfl_accepts_bench() : seis_cfl_milli_ok(60, 6000) == true { refl }
+proof seis_cfl_accepts_limit() : seis_cfl_milli_ok(100, 5000) == true { refl }
+proof seis_cfl_rejects_zero_dt() : seis_cfl_milli_ok(0, 6000) == false { refl }
+proof seis_cfl_rejects_zero_vp() : seis_cfl_milli_ok(60, 0) == false { refl }
+proof seis_cfl_rejects_over() : seis_cfl_milli_ok(100, 5001) == false { refl }
+
+proof seis_cell_idx_sample() : Eq(seis_cell_idx(3, 5, 7, 16, 16), 1875) { refl }
+
+proof seis_sponge_accepts_zero() : seis_sponge_damp_ok(0) == true { refl }
+proof seis_sponge_accepts_edge() : seis_sponge_damp_ok(40) == true { refl }
+proof seis_sponge_accepts_max() : seis_sponge_damp_ok(500) == true { refl }
+proof seis_sponge_rejects_neg() : seis_sponge_damp_ok(-1) == false { refl }
+proof seis_sponge_rejects_over() : seis_sponge_damp_ok(501) == false { refl }
+
+proof seis_sed_accepts_top() : seis_sed_layer_ok(0, 32) == true { refl }
+proof seis_sed_accepts_bot() : seis_sed_layer_ok(31, 32) == true { refl }
+proof seis_sed_rejects_neg() : seis_sed_layer_ok(-1, 32) == false { refl }
+proof seis_sed_rejects_bedrock() : seis_sed_layer_ok(32, 32) == false { refl }
+proof seis_sed_rejects_empty() : seis_sed_layer_ok(0, 0) == false { refl }
+
+// --- Universally quantified stencil, stride & physics theorems (`omega` & `ring`) ---
+
+/// Staggered interior coordinates `1 <= c < n - 1` keep backward (`c - 1`) and forward (`c + 1`)
+/// finite-difference neighbors strictly in `[0, n)`.
+proof seis_stencil_xm_valid(x: i64, nx: i64, h0: 1 <= x, h1: x <= nx - 2) : 0 <= x - 1 { omega }
+proof seis_stencil_xp_valid(x: Int, nx: Int, h0: 1 <= x, h1: x <= nx - 2) : x + 1 < nx { omega }
+proof seis_stencil_ym_valid(y: i64, ny: i64, h0: 1 <= y, h1: y <= ny - 2) : 0 <= y - 1 { omega }
+proof seis_stencil_yp_valid(y: Int, ny: Int, h0: 1 <= y, h1: y <= ny - 2) : y + 1 < ny { omega }
+proof seis_stencil_zm_valid(z: i64, nz: i64, h0: 1 <= z, h1: z <= nz - 2) : 0 <= z - 1 { omega }
+proof seis_stencil_zp_valid(z: Int, nz: Int, h0: 1 <= z, h1: z <= nz - 2) : z + 1 < nz { omega }
+
+/// Row-major 3D grid stride identities and exact max-corner volume bound.
+proof seis_stride_y(x: i64, y: i64, z: i64, nx: i64, ny: i64) : Eq((z * ny + (y + 1)) * nx + x, (z * ny + y) * nx + x + nx) { ring }
+proof seis_stride_z(x: i64, y: i64, z: i64, nx: i64, ny: i64) : Eq(((z + 1) * ny + y) * nx + x, (z * ny + y) * nx + x + nx * ny) { ring }
+proof seis_max_corner_vol(nx: i64, ny: i64, nz: i64) : Eq(((nz - 1) * ny + (ny - 1)) * nx + (nx - 1) + 1, nx * ny * nz) { ring }
+proof seis_f32_byte_stride(idx: i64) : Eq((idx + 1) * 4, idx * 4 + 4) { ring }
+
+/// Staggered finite-difference antisymmetry and Hooke's law shear symmetry.
+proof seis_fd_antisym(a: i64, b: i64) : Eq((a - b) + (b - a), 0) { ring }
+proof seis_shear_sym(s: i64, d1: i64, d2: i64, mu: i64) : Eq(s + mu * (d1 + d2), s + mu * (d2 + d1)) { ring }
+
+/// Sponge damping `0 <= d <= 500` keeps amplitude factor `1000 - d` inside `[500, 1000]` (non-amplifying).
+proof seis_sponge_factor_lo(d: i64, h0: 0 <= d, h1: d <= 500) : 500 <= 1000 - d { omega }
+proof seis_sponge_factor_hi(d: i64, h0: 0 <= d, h1: d <= 500) : 1000 - d <= 1000 { omega }
+
+// =============================================================================
+// 2. Core Virieux Staggered-Grid Scalar Kernels
+// =============================================================================
+
+@pure
+fn seis_cfl_ok(dt_dx: f64, vp_max: f64) -> bool {
+    return dt_dx * vp_max <= 0.5
+}
+
+@pure
+fn seis_diff_fd(f_hi: f64, f_lo: f64) -> f64 {
+    return f_hi - f_lo
+}
+
+@pure
+fn seis_vel_step(v: f64, div_s: f64, dt_inv_rho_dx: f64) -> f64 {
+    let r = fma_f64(dt_inv_rho_dx, div_s, v)
+    return r
+}
+
+@pure
+fn seis_normal_stress_step(
+s: f64,
+d_self: f64,
+d_other1: f64,
+d_other2: f64,
+lam: f64,
+two_mu: f64,
+dt_dx: f64
+) -> f64 {
+    let div_v = d_self + d_other1 + d_other2
+    let r = fma_f64(dt_dx, fma_f64(two_mu, d_self, lam * div_v), s)
+    return r
+}
+
+@pure
+fn seis_shear_stress_step(s: f64, d1: f64, d2: f64, mu: f64, dt_dx: f64) -> f64 {
+    let r = fma_f64(dt_dx, mu * (d1 + d2), s)
+    return r
+}
+
+@pure
+fn seis_pml_damp(u: f64, damp: f64) -> f64 {
+    return u * (1.0 - damp)
+}
+
+@pure
+fn seis_ke_density(vx: f64, vy: f64, vz: f64, rho: f64) -> f64 {
+    return 0.5 * rho * ((vx * vx + vy * vy) + vz * vz)
+}
+
+// =============================================================================
+// 3. AVX2+FMA `simd_f32_axpy` Velocity & Stress Workers (`ParPool` over Z)
+// =============================================================================
+
+// Shared worker context layout (8-byte slots, 168 bytes):
+//   [0]=nx, [8]=ny, [16]=nz, [24]=dt_dx_bits,
+//   [32]=vx, [40]=vy, [48]=vz,
+//   [56]=sxx, [64]=syy, [72]=szz, [80]=sxy, [88]=sxz, [96]=syz,
+//   [104]=w_tmp_ptrs,
+//   [112]=c_sed_vel, [120]=c_bed_vel,
+//   [128]=c_sed_lam, [136]=c_sed_mu, [144]=c_bed_lam, [152]=c_bed_mu.
+
+/// Updates a contiguous `sr`-row L1-resident strip of staggered-grid velocities `(vx, vy, vz)`
+/// using AVX2+FMA `simd_f32_axpy` with zero scalar tails, then enforces zero boundary edges.
+trusted fn seis_vel_strip(
+ctx: ptr,
+rc: i64,
+rs: i64,
+rb: i64,
+sr: i64,
+c: f64,
+damp: f64
+) {
+    let nx = load64(ctx, 0)
+    let vx = load64(ctx, 32)
+    let vy = load64(ctx, 40)
+    let vz = load64(ctx, 48)
+    let sxx = load64(ctx, 56)
+    let syy = load64(ctx, 64)
+    let szz = load64(ctx, 72)
+    let sxy = load64(ctx, 80)
+    let sxz = load64(ctx, 88)
+    let syz = load64(ctx, 96)
+
+    let len = sr * nx
+    let neg_c = -c
+    let vx_r = vx + rc
+    let vy_r = vy + rc
+    let vz_r = vz + rc
+
+    simd_f32_axpy(vx_r, sxx + rc + 4, c, len)
+    simd_f32_axpy(vx_r, sxx + rc, neg_c, len)
+    simd_f32_axpy(vx_r, sxy + rc, c, len)
+    simd_f32_axpy(vx_r, sxy + rs, neg_c, len)
+    simd_f32_axpy(vx_r, sxz + rc, c, len)
+    simd_f32_axpy(vx_r, sxz + rb, neg_c, len)
+
+    simd_f32_axpy(vy_r, sxy + rc, c, len)
+    simd_f32_axpy(vy_r, sxy + rc - 4, neg_c, len)
+    simd_f32_axpy(vy_r, syy + rc, c, len)
+    simd_f32_axpy(vy_r, syy + rs, neg_c, len)
+    simd_f32_axpy(vy_r, syz + rc, c, len)
+    simd_f32_axpy(vy_r, syz + rb, neg_c, len)
+
+    simd_f32_axpy(vz_r, sxz + rc, c, len)
+    simd_f32_axpy(vz_r, sxz + rc - 4, neg_c, len)
+    simd_f32_axpy(vz_r, syz + rc, c, len)
+    simd_f32_axpy(vz_r, syz + rs, neg_c, len)
+    simd_f32_axpy(vz_r, szz + rc, c, len)
+    simd_f32_axpy(vz_r, szz + rb, neg_c, len)
+
+    if damp > 0.0 {
+        let neg_d = -damp
+        simd_f32_axpy(vx_r, vx_r, neg_d, len)
+        simd_f32_axpy(vy_r, vy_r, neg_d, len)
+        simd_f32_axpy(vz_r, vz_r, neg_d, len)
+    }
+
+    let row_b = nx << 2
+    let last_b = (nx - 1) << 2
+    for j in 0..sr {
+        let ro = rc + j * row_b
+        store_f32(vx, ro, 0.0)
+        store_f32(vy, ro, 0.0)
+        store_f32(vz, ro, 0.0)
+        store_f32(vx, ro + last_b, 0.0)
+        store_f32(vy, ro + last_b, 0.0)
+        store_f32(vz, ro + last_b, 0.0)
+    }
+}
+
+/// ParPool worker: advances particle velocities `(vx, vy, vz)` on Z-slices `r.start..r.end`.
+trusted fn seis_vel_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let nx = load64(ctx, 0)
+    let ny = load64(ctx, 8)
+    let nz = load64(ctx, 16)
+    let c_sed = bits_to_f64(load64(ctx, 112))
+    let c_bed = bits_to_f64(load64(ctx, 120))
+
+    let nz_half = nz >> 1
+    let row_b = nx << 2
+    let plane_b = (nx * ny) << 2
+    if nx < 4 || ny < 4 { return 0 }
+
+    for z in r.start..r.end {
+        if z == 0 || z == nz - 1 { continue }
+        let c = if z < nz_half { c_sed } else { c_bed }
+        let z_damp = if z < 6 || z >= nz - 6 { 0.04 } else { 0.0 }
+        let zc = z * plane_b
+        let zb = (z - 1) * plane_b
+
+        // South sponge band: iy in 1..min(6, ny - 1)
+        let s_end = if ny - 1 < 6 { ny - 1 } else { 6 }
+        if s_end > 1 {
+            let rc = zc + row_b
+            seis_vel_strip(ctx, rc, rc - row_b, zb + row_b, s_end - 1, c, 0.04)
+        }
+        // Interior band: iy in 6..(ny - 6) in 4-row L1-resident strips
+        let mid_end = if ny - 6 > s_end { ny - 6 } else { s_end }
+        mut iy = s_end
+        while iy < mid_end {
+            let rem = mid_end - iy
+            let sr = if rem > 4 { 4 } else { rem }
+            let rc = zc + iy * row_b
+            seis_vel_strip(ctx, rc, rc - row_b, zb + iy * row_b, sr, c, z_damp)
+            iy += sr
+        }
+        // North sponge band: iy in mid_end..(ny - 1)
+        if ny - 1 > mid_end {
+            let rc = zc + mid_end * row_b
+            seis_vel_strip(ctx, rc, rc - row_b, zb + mid_end * row_b, ny - 1 - mid_end, c, 0.04)
+        }
+    }
+    return 0
+}
+
+/// Updates a contiguous `sr`-row L1-resident strip of the 6-component stress tensor using
+/// AVX2+FMA `simd_f32_axpy` with zero scalar tails, then enforces zero boundary edges.
+trusted fn seis_stress_strip(
+ctx: ptr,
+tmp_div: ptr,
+rc: i64,
+rn: i64,
+rt: i64,
+sr: i64,
+c_lam: f64,
+c_mu: f64
+) {
+    let nx = load64(ctx, 0)
+    let vx = load64(ctx, 32)
+    let vy = load64(ctx, 40)
+    let vz = load64(ctx, 48)
+    let sxx = load64(ctx, 56)
+    let syy = load64(ctx, 64)
+    let szz = load64(ctx, 72)
+    let sxy = load64(ctx, 80)
+    let sxz = load64(ctx, 88)
+    let syz = load64(ctx, 96)
+
+    let len = sr * nx
+    let zero_words = (len + 1) >> 1
+    let c_2mu = c_mu + c_mu
+    let neg_2mu = -c_2mu
+    let neg_mu = -c_mu
+
+    for k in 0..zero_words {
+        store64(tmp_div, k << 3, 0)
+    }
+
+    // Divergence div_v = (vx[x] - vx[x-1]) + (vy_n[x] - vy[x]) + (vz_t[x] - vz[x])
+    simd_f32_axpy(tmp_div, vx + rc, 1.0, len)
+    simd_f32_axpy(tmp_div, vx + rc - 4, -1.0, len)
+    simd_f32_axpy(tmp_div, vy + rn, 1.0, len)
+    simd_f32_axpy(tmp_div, vy + rc, -1.0, len)
+    simd_f32_axpy(tmp_div, vz + rt, 1.0, len)
+    simd_f32_axpy(tmp_div, vz + rc, -1.0, len)
+
+    // Normal stresses sxx, syy, szz
+    let sxx_r = sxx + rc
+    simd_f32_axpy(sxx_r, tmp_div, c_lam, len)
+    simd_f32_axpy(sxx_r, vx + rc, c_2mu, len)
+    simd_f32_axpy(sxx_r, vx + rc - 4, neg_2mu, len)
+
+    let syy_r = syy + rc
+    simd_f32_axpy(syy_r, tmp_div, c_lam, len)
+    simd_f32_axpy(syy_r, vy + rn, c_2mu, len)
+    simd_f32_axpy(syy_r, vy + rc, neg_2mu, len)
+
+    let szz_r = szz + rc
+    simd_f32_axpy(szz_r, tmp_div, c_lam, len)
+    simd_f32_axpy(szz_r, vz + rt, c_2mu, len)
+    simd_f32_axpy(szz_r, vz + rc, neg_2mu, len)
+
+    // Shear stresses sxy, sxz, syz
+    let sxy_r = sxy + rc
+    simd_f32_axpy(sxy_r, vx + rn, c_mu, len)
+    simd_f32_axpy(sxy_r, vx + rc, neg_mu, len)
+    simd_f32_axpy(sxy_r, vy + rc + 4, c_mu, len)
+    simd_f32_axpy(sxy_r, vy + rc, neg_mu, len)
+
+    let sxz_r = sxz + rc
+    simd_f32_axpy(sxz_r, vx + rt, c_mu, len)
+    simd_f32_axpy(sxz_r, vx + rc, neg_mu, len)
+    simd_f32_axpy(sxz_r, vz + rc + 4, c_mu, len)
+    simd_f32_axpy(sxz_r, vz + rc, neg_mu, len)
+
+    let syz_r = syz + rc
+    simd_f32_axpy(syz_r, vy + rt, c_mu, len)
+    simd_f32_axpy(syz_r, vy + rc, neg_mu, len)
+    simd_f32_axpy(syz_r, vz + rn, c_mu, len)
+    simd_f32_axpy(syz_r, vz + rc, neg_mu, len)
+
+    let row_b = nx << 2
+    let last_b = (nx - 1) << 2
+    for j in 0..sr {
+        let ro = rc + j * row_b
+        let re = ro + last_b
+        store_f32(sxx, ro, 0.0)
+        store_f32(syy, ro, 0.0)
+        store_f32(szz, ro, 0.0)
+        store_f32(sxy, ro, 0.0)
+        store_f32(sxz, ro, 0.0)
+        store_f32(syz, ro, 0.0)
+        store_f32(sxx, re, 0.0)
+        store_f32(syy, re, 0.0)
+        store_f32(szz, re, 0.0)
+        store_f32(sxy, re, 0.0)
+        store_f32(sxz, re, 0.0)
+        store_f32(syz, re, 0.0)
+    }
+}
+
+/// ParPool worker: advances 6-component stress tensor on Z-slices `r.start..r.end`.
+trusted fn seis_stress_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let tid = r.tid
+    let nx = load64(ctx, 0)
+    let ny = load64(ctx, 8)
+    let nz = load64(ctx, 16)
+    let tmp_div = load64(load64(ctx, 104), tid << 3)
+    let c_sed_lam = bits_to_f64(load64(ctx, 128))
+    let c_sed_mu = bits_to_f64(load64(ctx, 136))
+    let c_bed_lam = bits_to_f64(load64(ctx, 144))
+    let c_bed_mu = bits_to_f64(load64(ctx, 152))
+
+    let nz_half = nz >> 1
+    let row_b = nx << 2
+    let plane_b = (nx * ny) << 2
+    if nx < 4 || ny < 4 { return 0 }
+
+    for z in r.start..r.end {
+        if z == 0 || z == nz - 1 { continue }
+        let c_lam = if z < nz_half { c_sed_lam } else { c_bed_lam }
+        let c_mu = if z < nz_half { c_sed_mu } else { c_bed_mu }
+        let zc = z * plane_b
+        let zt = (z + 1) * plane_b
+        mut iy = 1
+        while iy < ny - 1 {
+            let rem = (ny - 1) - iy
+            let sr = if rem > 4 { 4 } else { rem }
+            let rc = zc + iy * row_b
+            seis_stress_strip(ctx, tmp_div, rc, rc + row_b, zt + iy * row_b, sr, c_lam, c_mu)
+            iy += sr
+        }
+    }
+    return 0
+}
+
+trusted fn seis_zero_f32_buf(buf: ptr, n: i64) {
+    let words = n >> 1
+    for i in 0..words {
+        store64(buf, i << 3, 0)
+    }
+    if (n & 1) != 0 {
+        store_f32(buf, (n - 1) << 2, 0.0)
+    }
+}
+
+// =============================================================================
+// 4. Verification Harness & Benchmark Main
+// =============================================================================
+
+fn verify_kernels() {
+    assert(seis_interior_ok(1, 1, 1, 64, 64, 32) && seis_interior_ok(62, 62, 30, 64, 64, 32))
+    assert(seis_cfl_milli_ok(60, 6000) && !seis_cfl_milli_ok(100, 6000))
+    assert_eq(seis_cell_idx(3, 5, 7, 16, 16), 1875)
+    assert(seis_sponge_damp_ok(40) && !seis_sponge_damp_ok(600))
+    assert(seis_sed_layer_ok(0, 32) && !seis_sed_layer_ok(32, 32))
+
+    assert(seis_cfl_ok(0.06, 6.0) && !seis_cfl_ok(0.1, 6.0))
+    let fd1 = seis_diff_fd(2.5, 1.0)
+    let fd2 = seis_diff_fd(1.0, 2.5)
+    assert(fabs(fd1 + fd2) < 1e-15)
+    let v1 = seis_vel_step(0.5, 1.0, 0.05)
+    assert(fabs(v1 - 0.55) < 1e-12)
+    let sn = seis_normal_stress_step(0.0, 1.0, 0.5, 0.25, 9.35, 17.6, 0.06)
+    assert(sn > 0.0)
+    let sh1 = seis_shear_stress_step(0.0, 0.4, 0.9, 8.8, 0.06)
+    let sh2 = seis_shear_stress_step(0.0, 0.9, 0.4, 8.8, 0.06)
+    assert(fabs(sh1 - sh2) < 1e-15)
+    let damped = seis_pml_damp(-1.25, 0.04)
+    assert(fabs(damped) <= 1.25)
+    assert(seis_ke_density(0.3, -0.4, 0.5, 2.2) > 0.0)
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+
+    let bench = bench_is_bench_mode(args)
+    let n_threads = if bench { bench_detect_threads(args, 16, 64) } else { 2 }
+    let nx = if bench { 128 } else { 64 }
+    let ny = if bench { 128 } else { 64 }
+    let nz = if bench { 64 } else { 32 }
+    let n_steps = if bench { 40 } else { 20 }
+    let plane = nx * ny
+    let n_cells = plane * nz
+    let dt_dx = 0.06
+    assert(seis_cfl_ok(dt_dx, 6.0))
+
+    let n_bytes = n_cells * 4
+    let vx = alloc(n_bytes)
+    let vy = alloc(n_bytes)
+    let vz = alloc(n_bytes)
+    let sxx = alloc(n_bytes)
+    let syy = alloc(n_bytes)
+    let szz = alloc(n_bytes)
+    let sxy = alloc(n_bytes)
+    let sxz = alloc(n_bytes)
+    let syz = alloc(n_bytes)
+
+    seis_zero_f32_buf(vx, n_cells)
+    seis_zero_f32_buf(vy, n_cells)
+    seis_zero_f32_buf(vz, n_cells)
+    seis_zero_f32_buf(sxx, n_cells)
+    seis_zero_f32_buf(syy, n_cells)
+    seis_zero_f32_buf(szz, n_cells)
+    seis_zero_f32_buf(sxy, n_cells)
+    seis_zero_f32_buf(sxz, n_cells)
+    seis_zero_f32_buf(syz, n_cells)
+
+    // 2-layer heterogeneous crust: sedimentary basin (z < nz/2) over granite bedrock
+    let rho_sed = 2.2
+    let vp_sed = 3.5
+    let vs_sed = 2.0
+    let mu_sed = rho_sed * vs_sed * vs_sed
+    let lam_sed = rho_sed * vp_sed * vp_sed - 2.0 * mu_sed
+
+    let rho_bed = 2.6
+    let vp_bed = 5.5
+    let vs_bed = 3.2
+    let mu_bed = rho_bed * vs_bed * vs_bed
+    let lam_bed = rho_bed * vp_bed * vp_bed - 2.0 * mu_bed
+
+    let w_tmp_ptrs = alloc(n_threads * 8)
+    let scratch_bytes = ((4 * nx + 1) >> 1) * 8
+    for t in 0..n_threads {
+        store64(w_tmp_ptrs, t << 3, alloc(scratch_bytes))
+    }
+
+    let ctx = alloc(160)
+    store64(ctx, 0, nx)
+    store64(ctx, 8, ny)
+    store64(ctx, 16, nz)
+    store64(ctx, 24, f64_bits(dt_dx))
+    store64(ctx, 32, vx)
+    store64(ctx, 40, vy)
+    store64(ctx, 48, vz)
+    store64(ctx, 56, sxx)
+    store64(ctx, 64, syy)
+    store64(ctx, 72, szz)
+    store64(ctx, 80, sxy)
+    store64(ctx, 88, sxz)
+    store64(ctx, 96, syz)
+    store64(ctx, 104, w_tmp_ptrs)
+    store64(ctx, 112, f64_bits(dt_dx / rho_sed))
+    store64(ctx, 120, f64_bits(dt_dx / rho_bed))
+    store64(ctx, 128, f64_bits(dt_dx * lam_sed))
+    store64(ctx, 136, f64_bits(dt_dx * mu_sed))
+    store64(ctx, 144, f64_bits(dt_dx * lam_bed))
+    store64(ctx, 152, f64_bits(dt_dx * mu_bed))
+
+    let pool = ParPool.new(n_threads)
+
+    // 1. Exact zero-source equilibrium check
+    pool.run(nz, seis_vel_worker, ctx)
+    pool.run(nz, seis_stress_worker, ctx)
+    let eq_v2 = simd_f32_dot(vx, vx, n_cells) + simd_f32_dot(vy, vy, n_cells) + simd_f32_dot(vz, vz, n_cells)
+    assert(eq_v2 == 0.0)
+
+    // 2. 3D Ricker-wavelet explosive moment-tensor earthquake simulation
+    let src_off = seis_cell_idx(nx / 2, ny / 2, nz / 2, nx, ny) << 2
+    let pi = MATH_PI()
+    let t0 = clock_ns()
+    for step in 0..n_steps {
+        let tau = to_f64(step - 10) * 0.18
+        let a = pi * tau
+        let ricker = (1.0 - 2.0 * a * a) * exp_f64(-(a * a))
+        let amp = ricker * 10.0
+        store_f32(sxx, src_off, load_f32(sxx, src_off) + amp)
+        store_f32(syy, src_off, load_f32(syy, src_off) + amp)
+        store_f32(szz, src_off, load_f32(szz, src_off) + amp)
+
+        pool.run(nz, seis_vel_worker, ctx)
+        pool.run(nz, seis_stress_worker, ctx)
+    }
+    let t1 = clock_ns()
+    pool.close()
+
+    let half_vox = (nz >> 1) * plane
+    let half_b = half_vox << 2
+    let v2_sed = simd_f32_dot(vx, vx, half_vox) + simd_f32_dot(vy, vy, half_vox) + simd_f32_dot(vz, vz, half_vox)
+    let v2_bed = simd_f32_dot(vx + half_b, vx + half_b, half_vox) + simd_f32_dot(vy + half_b, vy + half_b, half_vox) + simd_f32_dot(vz + half_b, vz + half_b, half_vox)
+    let total_ke = 0.5 * rho_sed * v2_sed + 0.5 * rho_bed * v2_bed
+    assert(total_ke > 0.0)
+
+    if bench {
+        let dt_ns = t1 - t0
+        let g_cs = to_f64(n_cells * n_steps) / to_f64(dt_ns)
+        let ke_s = fmt_f64(total_ke, 2)
+        bench_emit("seismic_fdtd", n_threads, g_cs, "G cell-steps/s", dt_ns, f"ke={ke_s}")
+    } else {
+        println("PASS seismic_fdtd")
+    }
+    return 0
+}

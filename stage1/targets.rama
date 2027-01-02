@@ -1,0 +1,1186 @@
+// =============================================================================
+// Rama Stage-1 Self-Hosted Compiler — Multi-Architecture Direct Emitters
+// Zero external toolchains:
+//   1. `aarch64-linux` (`arm64`)       — Static ARM64 Linux ELF64 (EM_AARCH64=183)
+//   2. `riscv64-embedded` (`embedded`) — Bare-metal RV64I ELF64 (EM_RISCV=243)
+//   3. `wasm32` (`wasm`)               — Binary WebAssembly 1.0 module
+//   4. `ptx` (`cuda`)                  — NVIDIA PTX 8.0 compute kernel
+//   5. `spirv`                         — Binary SPIR-V 1.3 Vulkan compute shader
+// =============================================================================
+
+use stage1/ir_multi
+use stage1/lex
+use stage1/output
+use stage1/parse
+
+fn t1_uleb(buf: ptr, v_in: i64) -> i64 {
+    mut v = v_in
+    loop {
+        mut b = v & 127
+        v = v >> 7
+        if v != 0 { b = b | 128 }
+        bytes_push(buf, b)
+        if v == 0 { break }
+    }
+    return 0
+}
+
+fn t1_sleb(buf: ptr, v_in: i64) -> i64 {
+    mut v = v_in
+    loop {
+        mut b = v & 127
+        let neg = v < 0
+        // Arithmetic shift right by 7
+        v = if neg { (v >> 7) | (0 - 144115188075855872) } else { v >> 7 }
+        let done = (v == 0 && (b & 64) == 0) || (v == 0 - 1 && (b & 64) != 0)
+        if !done { b = b | 128 }
+        bytes_push(buf, b)
+        if done { break }
+    }
+    return 0
+}
+
+pub trusted fn t1_write_generic_elf64(path: str, e_machine: i64, base_vaddr: i64, code: ptr) -> i64 {
+    let clen = bytes_len(code)
+    let text_off = 256
+    let tot = text_off + clen
+    let img = bytes_new(tot)
+    mut z = 0
+    while z < tot { bytes_push(img, 0); z += 1 }
+    let ip = bytes_ptr(img)
+    store8(ip, 0, 0x7F); store8(ip, 1, 69); store8(ip, 2, 76); store8(ip, 3, 70)
+    store8(ip, 4, 2); store8(ip, 5, 1); store8(ip, 6, 1)
+    store8(ip, 16, 2); store8(ip, 17, 0)
+    store8(ip, 18, e_machine & 255); store8(ip, 19, (e_machine >> 8) & 255)
+    store32(ip, 20, 1)
+    store64(ip, 24, base_vaddr + text_off)
+    store64(ip, 32, 64)
+    store8(ip, 52, 64); store8(ip, 54, 56); store8(ip, 56, 1)
+    store32(ip, 64, 1); store32(ip, 68, 5)
+    store64(ip, 72, 0); store64(ip, 80, base_vaddr); store64(ip, 88, base_vaddr)
+    store64(ip, 96, tot); store64(ip, 104, tot); store64(ip, 112, 4096)
+    let cp = bytes_ptr(code)
+    mut i = 0
+    while i < clen { store8(ip, text_off + i, load8(cp, i)); i += 1 }
+    return if write_program(path, img) { 1 } else { 0 }
+}
+
+fn t1_find_main(ast: S1Ast, items: ptr) -> i64 {
+    let msym = s1_intern(ast.pool, "main")
+    mut i = 0
+    while i < vec_len(items) {
+        let nd = vec_get(items, i)
+        if nd_kind(ast, nd) == ND1_FN && nd_sym(ast, nd) == msym { return nd }
+        i += 1
+    }
+    return 0
+}
+
+// --- 2. Bare-Metal RISC-V RV64I ELF64 (EM_RISCV = 243) ---
+
+fn t1_rv_imm32(cb: ptr, rd: i64, v: i64) -> i64 {
+    if v >= 0 - 2048 && v <= 2047 {
+        bytes_push_u32(cb, ((v & 4095) << 20) | (rd << 7) | 0x13)
+    } else {
+        let hi = ((v + 2048) >> 12) & 1048575
+        let lo = v & 4095
+        bytes_push_u32(cb, (hi << 12) | (rd << 7) | 0x37)
+        bytes_push_u32(cb, (lo << 20) | (rd << 15) | (rd << 7) | 0x1B) // addiw
+    }
+    return 0
+}
+
+fn t1_rv_imm(cb: ptr, rd: i64, v: i64) -> i64 {
+    if v >= 0 - 2147483648 && v <= 2147483647 {
+        return t1_rv_imm32(cb, rd, v)
+    }
+    let lo32 = v & 4294967295
+    let lo_neg = (lo32 & 2147483648) != 0
+    let lo_s = if lo_neg { lo32 - 4294967296 } else { lo32 }
+    let hi32_raw = (v >> 32) & 4294967295
+    let hi32_adj = (hi32_raw + (if lo_neg { 1 } else { 0 })) & 4294967295
+    let hi_s = if (hi32_adj & 2147483648) != 0 { hi32_adj - 4294967296 } else { hi32_adj }
+    t1_rv_imm32(cb, rd, hi_s)
+    bytes_push_u32(cb, (32 << 20) | (rd << 15) | (1 << 12) | (rd << 7) | 0x13) // slli rd, rd, 32
+    t1_rv_imm32(cb, 5, lo_s) // t0 = lo_s
+    bytes_push_u32(cb, (5 << 20) | (rd << 15) | (rd << 7) | 0x33) // add rd, rd, t0
+    return 0
+}
+
+// `body` is the block of `main`, the only one that may return.
+fn t1_rv_expr(a: S1Ast, nd: i64, cb: ptr, locs: ptr, body: i64) -> i64 {
+    if nd == 0 { bytes_push_u32(cb, 0x00000513); return 0 }
+    let k = nd_kind(a, nd)
+    if k == ND1_INT || k == ND1_BOOL {
+        return t1_rv_imm(cb, 10, nd_ival(a, nd))
+    }
+    if k == ND1_UNOP {
+        if nd_op(a, nd) == TK_MINUS {
+            t1_rv_expr(a, nd_a(a, nd), cb, locs, body)
+            bytes_push_u32(cb, 0x40A00533) // sub a0, x0, a0
+            return 0
+        }
+        s1_err(a, nd_line(a, nd), "unsupported_op", "unsupported unary operator for riscv64-embedded")
+        return 0
+    }
+    if k == ND1_IDENT {
+        let sm = nd_sym(a, nd)
+        mut i = vec_len(locs) - 1
+        while i >= 0 {
+            if vec_get(locs, i) == sm {
+                let off = (i + 1) * 8
+                bytes_push_u32(cb, (off << 20) | (8 << 15) | (3 << 12) | (10 << 7) | 0x03) // ld a0, off(s0)
+                return 0
+            }
+            i -= 1
+        }
+        s1_err(a, nd_line(a, nd), "undefined_ident", s1_sym_str(a.pool, sm))
+        return 0
+    }
+    if k == ND1_BINOP {
+        t1_rv_expr(a, nd_a(a, nd), cb, locs, body)
+        bytes_push_u32(cb, 0xFF010113) // addi sp, sp, -16
+        bytes_push_u32(cb, 0x00A13023) // sd a0, 0(sp)
+        t1_rv_expr(a, nd_b(a, nd), cb, locs, body)
+        bytes_push_u32(cb, 0x00050593) // addi a1, a0, 0
+        bytes_push_u32(cb, 0x00013503) // ld a0, 0(sp)
+        bytes_push_u32(cb, 0x01010113) // addi sp, sp, 16
+        let op = nd_op(a, nd)
+        if op == TK_PLUS { bytes_push_u32(cb, 0x00B50533) }
+        else if op == TK_MINUS { bytes_push_u32(cb, 0x40B50533) }
+        else if op == TK_STAR { bytes_push_u32(cb, 0x02B50533) }
+        else if op == TK_SLASH { bytes_push_u32(cb, 0x02B54533) }
+        else if op == TK_PERCENT { bytes_push_u32(cb, 0x02B56533) }
+        else if op == TK_AMP { bytes_push_u32(cb, 0x00B57533) }
+        else if op == TK_PIPE { bytes_push_u32(cb, 0x00B56533) }
+        else if op == TK_CARET { bytes_push_u32(cb, 0x00B54533) }
+        else { s1_err(a, nd_line(a, nd), "unsupported_op", "unsupported binary operator for riscv64-embedded") }
+        return 0
+    }
+    if k == ND1_BLOCK {
+        let saved = vec_len(locs)
+        mut i = 0
+        while i < nd_klen(a, nd) {
+            let st = nd_kid(a, nd, i)
+            let sk = nd_kind(a, st)
+            if sk == ND1_LET {
+                t1_rv_expr(a, nd_a(a, st), cb, locs, body)
+                if vec_len(locs) >= 31 {
+                    s1_err(a, nd_line(a, st), "target_limit", "riscv64-embedded target supports at most 31 locals")
+                    return 0
+                }
+                vec_push(locs, nd_sym(a, st))
+                let off = vec_len(locs) * 8
+                let imm11_5 = (off >> 5) & 127
+                let imm4_0 = off & 31
+                bytes_push_u32(cb, (imm11_5 << 25) | (10 << 20) | (8 << 15) | (3 << 12) | (imm4_0 << 7) | 0x23) // sd a0, off(s0)
+            } else if sk == ND1_RETURN {
+                if nd != body { s1_err(a, nd_line(a, st), "unsupported_on_target", "this statement is not supported on riscv64-embedded yet") }
+                t1_rv_expr(a, nd_a(a, st), cb, locs, body)
+                while vec_len(locs) > saved { vec_pop(locs) }
+                return 0
+            } else if sk == ND1_EXPR_STMT {
+                t1_rv_expr(a, nd_a(a, st), cb, locs, body)
+            } else {
+                s1_err(a, nd_line(a, st), "unsupported_on_target", "this statement is not supported on riscv64-embedded yet")
+            }
+            i += 1
+        }
+        while vec_len(locs) > saved { vec_pop(locs) }
+        return 0
+    }
+    s1_err(a, nd_line(a, nd), "unsupported_on_target", "this expression is not supported on riscv64-embedded yet")
+    return 0
+}
+
+fn t1_emit_riscv64(ast: S1Ast, items: ptr, out_path: str) -> i64 {
+    let mnd = t1_find_main(ast, items)
+    if mnd == 0 { s1_err(ast, 1, "missing_main", "no main function"); return 0 }
+    let cb = bytes_new(512)
+    bytes_push_u32(cb, 0xF0010113) // addi sp, sp, -256
+    bytes_push_u32(cb, 0x00010413) // addi s0, sp, 0
+    t1_rv_expr(ast, nd_a(ast, mnd), cb, vec_new(), nd_a(ast, mnd))
+    if ast.had_err != 0 { return 0 }
+    bytes_push_u32(cb, 0x10040113) // addi sp, s0, 256
+    bytes_push_u32(cb, 0x00100073) // ebreak
+    bytes_push_u32(cb, 0x0000006F) // jal x0, 0
+    return t1_write_generic_elf64(out_path, 243, 0x80000000, cb)
+}
+
+// --- 3. Binary WebAssembly 1.0 (`wasm32`) ---
+
+trusted fn t1_wasm_expr(a: S1Ast, nd: i64, body: ptr, loc_names: ptr, loc_idxs: ptr, nloc_box: ptr) -> i64 {
+    if nd == 0 { bytes_push(body, 0x42); t1_sleb(body, 0); return 0 }
+    let k = nd_kind(a, nd)
+    if k == ND1_INT || k == ND1_BOOL {
+        bytes_push(body, 0x42); t1_sleb(body, nd_ival(a, nd))
+        return 0
+    }
+    if k == ND1_UNOP {
+        if nd_op(a, nd) == TK_MINUS {
+            bytes_push(body, 0x42); t1_sleb(body, 0)
+            t1_wasm_expr(a, nd_a(a, nd), body, loc_names, loc_idxs, nloc_box)
+            bytes_push(body, 0x7D) // i64.sub
+            return 0
+        }
+        s1_err(a, nd_line(a, nd), "unsupported_op", "unsupported unary operator for wasm32")
+        return 0
+    }
+    if k == ND1_IDENT {
+        let sm = nd_sym(a, nd)
+        mut i = vec_len(loc_names) - 1
+        while i >= 0 {
+            if vec_get(loc_names, i) == sm {
+                bytes_push(body, 0x20); t1_uleb(body, vec_get(loc_idxs, i))
+                return 0
+            }
+            i -= 1
+        }
+        s1_err(a, nd_line(a, nd), "undefined_ident", s1_sym_str(a.pool, sm))
+        return 0
+    }
+    if k == ND1_BINOP {
+        t1_wasm_expr(a, nd_a(a, nd), body, loc_names, loc_idxs, nloc_box)
+        t1_wasm_expr(a, nd_b(a, nd), body, loc_names, loc_idxs, nloc_box)
+        let op = nd_op(a, nd)
+        if op == TK_PLUS { bytes_push(body, 0x7C) }
+        else if op == TK_MINUS { bytes_push(body, 0x7D) }
+        else if op == TK_STAR { bytes_push(body, 0x7E) }
+        else if op == TK_SLASH { bytes_push(body, 0x7F) }
+        else if op == TK_PERCENT { bytes_push(body, 0x81) }
+        else if op == TK_AMP { bytes_push(body, 0x83) }
+        else if op == TK_PIPE { bytes_push(body, 0x84) }
+        else if op == TK_CARET { bytes_push(body, 0x85) }
+        else { s1_err(a, nd_line(a, nd), "unsupported_op", "unsupported binary operator for wasm32") }
+        return 0
+    }
+    if k == ND1_BLOCK {
+        let saved = vec_len(loc_names)
+        mut produced = 0
+        mut i = 0
+        while i < nd_klen(a, nd) {
+            let st = nd_kid(a, nd, i)
+            let sk = nd_kind(a, st)
+            if sk == ND1_LET {
+                t1_wasm_expr(a, nd_a(a, st), body, loc_names, loc_idxs, nloc_box)
+                let idx = load64(nloc_box, 0)
+                store64(nloc_box, 0, idx + 1)
+                vec_push(loc_names, nd_sym(a, st))
+                vec_push(loc_idxs, idx)
+                bytes_push(body, 0x21); t1_uleb(body, idx)
+                produced = 0
+            } else if sk == ND1_RETURN {
+                t1_wasm_expr(a, nd_a(a, st), body, loc_names, loc_idxs, nloc_box)
+                bytes_push(body, 0x0F)
+                while vec_len(loc_names) > saved { vec_pop(loc_names); vec_pop(loc_idxs) }
+                return 0
+            } else if sk == ND1_EXPR_STMT {
+                t1_wasm_expr(a, nd_a(a, st), body, loc_names, loc_idxs, nloc_box)
+                if i + 1 < nd_klen(a, nd) { bytes_push(body, 0x1A); produced = 0 } else { produced = 1 }
+            } else {
+                s1_err(a, nd_line(a, st), "unsupported_on_target", "this statement is not supported on wasm32 yet")
+            }
+            i += 1
+        }
+        while vec_len(loc_names) > saved { vec_pop(loc_names); vec_pop(loc_idxs) }
+        if produced == 0 { bytes_push(body, 0x42); t1_sleb(body, 0) }
+        return 0
+    }
+    s1_err(a, nd_line(a, nd), "unsupported_on_target", "this expression is not supported on wasm32 yet")
+    return 0
+}
+
+fn t1_wasm_sec(out: ptr, sec_id: i64, sec: ptr) -> i64 {
+    bytes_push(out, sec_id)
+    t1_uleb(out, bytes_len(sec))
+    bytes_push_bytes(out, sec)
+    return 0
+}
+
+trusted fn t1_emit_wasm32(ast: S1Ast, items: ptr, out_path: str) -> i64 {
+    let mnd = t1_find_main(ast, items)
+    if mnd == 0 { s1_err(ast, 1, "missing_main", "no main function"); return 0 }
+    let expr = bytes_new(256)
+    let loc_names = vec_new()
+    let loc_idxs = vec_new()
+    let nloc_box = alloc(8)
+    store64(nloc_box, 0, 0)
+    t1_wasm_expr(ast, nd_a(ast, mnd), expr, loc_names, loc_idxs, nloc_box)
+    if ast.had_err != 0 { return 0 }
+    bytes_push(expr, 0x0B)
+    let out = bytes_new(512)
+    bytes_push(out, 0); bytes_push(out, 97); bytes_push(out, 115); bytes_push(out, 109)
+    bytes_push_u32(out, 1)
+    let s_ty = bytes_new(16)
+    t1_uleb(s_ty, 1); bytes_push(s_ty, 0x60); t1_uleb(s_ty, 0); t1_uleb(s_ty, 1); bytes_push(s_ty, 0x7E)
+    t1_wasm_sec(out, 1, s_ty)
+    let s_fn = bytes_new(8)
+    t1_uleb(s_fn, 1); t1_uleb(s_fn, 0)
+    t1_wasm_sec(out, 3, s_fn)
+    let s_ex = bytes_new(16)
+    t1_uleb(s_ex, 1); t1_uleb(s_ex, 4); bytes_push_str(s_ex, "main"); bytes_push(s_ex, 0); t1_uleb(s_ex, 0)
+    t1_wasm_sec(out, 7, s_ex)
+    let fbody = bytes_new(256)
+    let nlocs = load64(nloc_box, 0)
+    if nlocs > 0 {
+        t1_uleb(fbody, 1); t1_uleb(fbody, nlocs); bytes_push(fbody, 0x7E)
+    } else {
+        t1_uleb(fbody, 0)
+    }
+    bytes_push_bytes(fbody, expr)
+    let s_cd = bytes_new(256)
+    t1_uleb(s_cd, 1); t1_uleb(s_cd, bytes_len(fbody)); bytes_push_bytes(s_cd, fbody)
+    t1_wasm_sec(out, 10, s_cd)
+    return if write_file(out_path, out) == bytes_len(out) { 1 } else { 0 }
+}
+
+// --- 4. NVIDIA PTX 8.0 Compute Kernel (`--target ptx`) ---
+
+trusted fn t1_ptx_ast(a: S1Ast, nd: i64, out: ptr, reg_box: ptr, loc_names: ptr, loc_regs: ptr) -> i64 {
+    if nd == 0 {
+        let r = load64(reg_box, 0); store64(reg_box, 0, r + 1)
+        bytes_push_str(out, f"    mov.u32 %r{r}, 0;\n")
+        return r
+    }
+    let k = nd_kind(a, nd)
+    if k == ND1_INT || k == ND1_BOOL {
+        let r = load64(reg_box, 0); store64(reg_box, 0, r + 1)
+        bytes_push_str(out, f"    mov.u32 %r{r}, {nd_ival(a, nd) & 4294967295};\n")
+        return r
+    }
+    if k == ND1_UNOP {
+        if nd_op(a, nd) == TK_MINUS {
+            let ra = t1_ptx_ast(a, nd_a(a, nd), out, reg_box, loc_names, loc_regs)
+            let res = load64(reg_box, 0); store64(reg_box, 0, res + 1)
+            bytes_push_str(out, f"    neg.s32 %r{res}, %r{ra};\n")
+            return res
+        }
+        s1_err(a, nd_line(a, nd), "unsupported_op", "unsupported unary operator for ptx")
+        return 0
+    }
+    if k == ND1_IDENT {
+        let sm = nd_sym(a, nd)
+        mut i = vec_len(loc_names) - 1
+        while i >= 0 {
+            if vec_get(loc_names, i) == sm { return vec_get(loc_regs, i) }
+            i -= 1
+        }
+        let nm = s1_sym_str(a.pool, sm)
+        if nm == "gid" || nm == "i" { return 0 }
+        s1_err(a, nd_line(a, nd), "undefined_ident", nm)
+        return 0
+    }
+    if k == ND1_CALL && nd_sym(a, nd) != 0 && s1_sym_str(a.pool, nd_sym(a, nd)) == "load" && nd_klen(a, nd) == 2 {
+        let a0 = nd_kid(a, nd, 0)
+        let buf = if nd_kind(a, a0) == ND1_INT && nd_ival(a, a0) == 1 { 1 } else { 0 }
+        let idx_r = t1_ptx_ast(a, nd_kid(a, nd, 1), out, reg_box, loc_names, loc_regs)
+        let res = load64(reg_box, 0); store64(reg_box, 0, res + 1)
+        bytes_push_str(out, f"    mul.wide.u32 %rd_tmp, %r{idx_r}, 4;\n")
+        bytes_push_str(out, f"    add.u64 %rd_addr, %rd_in{buf}, %rd_tmp;\n")
+        bytes_push_str(out, f"    ld.global.u32 %r{res}, [%rd_addr];\n")
+        return res
+    }
+    if k == ND1_BINOP {
+        let ra = t1_ptx_ast(a, nd_a(a, nd), out, reg_box, loc_names, loc_regs)
+        let rb = t1_ptx_ast(a, nd_b(a, nd), out, reg_box, loc_names, loc_regs)
+        let res = load64(reg_box, 0); store64(reg_box, 0, res + 1)
+        let op = nd_op(a, nd)
+        let ins = if op == TK_PLUS { "add.u32" }
+        else if op == TK_MINUS { "sub.u32" }
+        else if op == TK_STAR { "mul.lo.u32" }
+        else if op == TK_SLASH { "div.s32" }
+        else if op == TK_PERCENT { "rem.s32" }
+        else if op == TK_AMP { "and.b32" }
+        else if op == TK_PIPE { "or.b32" }
+        else if op == TK_CARET { "xor.b32" }
+        else if op == TK_SHL { "shl.b32" }
+        else if op == TK_SHR { "shr.u32" }
+        else { "" }
+        if str_len(ins) == 0 {
+            s1_err(a, nd_line(a, nd), "unsupported_op", "unsupported binary operator for ptx")
+            return 0
+        }
+        bytes_push_str(out, f"    {ins} %r{res}, %r{ra}, %r{rb};\n")
+        return res
+    }
+    if k == ND1_QUOTE { return t1_ptx_ast(a, nd_a(a, nd), out, reg_box, loc_names, loc_regs) }
+    if k == ND1_BLOCK {
+        let saved = vec_len(loc_names)
+        mut last_r = 0 - 1
+        mut i = 0
+        while i < nd_klen(a, nd) {
+            let st = nd_kid(a, nd, i)
+            let sk = nd_kind(a, st)
+            if sk == ND1_LET {
+                let lr = t1_ptx_ast(a, nd_a(a, st), out, reg_box, loc_names, loc_regs)
+                vec_push(loc_names, nd_sym(a, st))
+                vec_push(loc_regs, lr)
+            } else if sk == ND1_ASSIGN && nd_kind(a, nd_a(a, st)) == ND1_IDENT {
+                let vr = t1_ptx_ast(a, nd_b(a, st), out, reg_box, loc_names, loc_regs)
+                let sm = nd_sym(a, nd_a(a, st))
+                mut k = vec_len(loc_names) - 1
+                while k >= 0 {
+                    if vec_get(loc_names, k) == sm { vec_set(loc_regs, k, vr); break }
+                    k -= 1
+                }
+            } else if sk == ND1_RETURN {
+                let rr = t1_ptx_ast(a, nd_a(a, st), out, reg_box, loc_names, loc_regs)
+                while vec_len(loc_names) > saved { vec_pop(loc_names); vec_pop(loc_regs) }
+                return rr
+            } else if sk == ND1_EXPR_STMT {
+                last_r = t1_ptx_ast(a, nd_a(a, st), out, reg_box, loc_names, loc_regs)
+            } else {
+                s1_err(a, nd_line(a, st), "unsupported_on_target", "this statement is not supported on ptx yet")
+            }
+            i += 1
+        }
+        while vec_len(loc_names) > saved { vec_pop(loc_names); vec_pop(loc_regs) }
+        if last_r >= 0 { return last_r }
+        let zr = load64(reg_box, 0); store64(reg_box, 0, zr + 1)
+        bytes_push_str(out, f"    mov.u32 %r{zr}, 0;\n")
+        return zr
+    }
+    s1_err(a, nd_line(a, nd), "unsupported_expr", "unsupported expression for ptx")
+    return 0
+}
+
+fn t1_find_kernel(ast: S1Ast, items: ptr) -> i64 {
+    mut knd = 0
+    mut mnd = 0
+    mut i = 0
+    while i < vec_len(items) {
+        let nd = vec_get(items, i)
+        if nd_kind(ast, nd) == ND1_FN {
+            if (nd_flags(ast, nd) & FN1_FLAG_GPU) != 0 { return nd }
+            let nm = s1_sym_str(ast.pool, nd_sym(ast, nd))
+            if nm == "kernel" { knd = nd }
+            else if nm == "main" { mnd = nd }
+        }
+        i += 1
+    }
+    return if knd != 0 { knd } else { mnd }
+}
+
+trusted fn t1_emit_ptx(ast: S1Ast, items: ptr, out_path: str, blackwell: i64) -> i64 {
+    let knd = t1_find_kernel(ast, items)
+    if knd == 0 { s1_err(ast, 1, "missing_kernel", "no @gpu or kernel fn found"); return 0 }
+    let body = bytes_new(512)
+    let rbox = alloc(8)
+    store64(rbox, 0, 1)
+    let res_r = t1_ptx_ast(ast, nd_a(ast, knd), body, rbox, vec_new(), vec_new())
+    if ast.had_err != 0 { return 0 }
+    mut nregs = load64(rbox, 0)
+    if nregs < 2 { nregs = 2 }
+    let out = bytes_new(1024)
+    if blackwell != 0 { bytes_push_str(out, ".version 8.7\n.target sm_120\n.address_size 64\n\n") }
+    else { bytes_push_str(out, ".version 8.0\n.target sm_80\n.address_size 64\n\n") }
+    bytes_push_str(out, ".visible .entry rama_kernel(\n    .param .u64 p_in0,\n    .param .u64 p_in1,\n    .param .u64 p_out,\n    .param .u32 p_n\n) {\n")
+    bytes_push_str(out, f"    .reg .pred %p<2>;\n    .reg .u32 %r<{nregs}>;\n    .reg .u32 %r_tid, %r_bid, %r_bdim, %r_n;\n")
+    bytes_push_str(out, "    .reg .u64 %rd_in0, %rd_in1, %rd_out, %rd_tmp, %rd_addr;\n")
+    bytes_push_str(out, "    ld.param.u64 %rd_in0, [p_in0];\n    ld.param.u64 %rd_in1, [p_in1];\n    ld.param.u64 %rd_out, [p_out];\n    ld.param.u32 %r_n, [p_n];\n")
+    bytes_push_str(out, "    mov.u32 %r_tid, %tid.x;\n    mov.u32 %r_bid, %ctaid.x;\n    mov.u32 %r_bdim, %ntid.x;\n")
+    bytes_push_str(out, "    mad.lo.u32 %r0, %r_bid, %r_bdim, %r_tid;\n    setp.ge.u32 %p0, %r0, %r_n;\n    @%p0 bra DONE;\n")
+    bytes_push_bytes(out, body)
+    bytes_push_str(out, f"    mul.wide.u32 %rd_tmp, %r0, 4;\n    add.u64 %rd_addr, %rd_out, %rd_tmp;\n    st.global.u32 [%rd_addr], %r{res_r};\nDONE:\n    ret;\n}}\n")
+    return if write_file(out_path, out) == bytes_len(out) { 1 } else { 0 }
+}
+
+// --- 4b. NVIDIA Blackwell `f32` PTX 8.7 Compute Kernel (`--target ptx-f32-sm120`) ---
+
+pub fn t1_f64_to_f32_bits(bits: i64) -> i64 {
+    let sign = if bits < 0 { 1 } else { 0 }
+    let s32 = sign << 31
+    let exp = (bits >> 52) & 0x7FF
+    let frac = bits & 0x000FFFFFFFFFFFFF
+    if exp == 2047 {
+        if frac == 0 { return s32 | 0x7F800000 }
+        return s32 | 0x7FC00000 | ((frac >> 29) & 0x7FFFFF)
+    }
+    if exp == 0 { return s32 }
+    mut e32 = exp - 896
+    if e32 >= 255 { return s32 | 0x7F800000 }
+    if e32 <= 0 {
+        let shift = 30 - e32
+        if shift > 53 { return s32 }
+        if shift == 53 {
+            return if frac != 0 { s32 | 1 } else { s32 }
+        }
+        let sig = 0x0010000000000000 | frac
+        mut m = sig >> shift
+        let rem = sig & ((1 << shift) - 1)
+        let half = 1 << (shift - 1)
+        if rem > half || (rem == half && (m & 1) != 0) { m += 1 }
+        return s32 | m
+    }
+    mut m = (frac >> 29) & 0x7FFFFF
+    let rem = frac & 0x1FFFFFFF
+    let half = 0x10000000
+    if rem > half || (rem == half && (m & 1) != 0) {
+        m += 1
+        if m >= 0x800000 {
+            m = 0
+            e32 += 1
+            if e32 >= 255 { return s32 | 0x7F800000 }
+        }
+    }
+    return s32 | (e32 << 23) | m
+}
+
+pub fn t1_push_f32_hex(out: ptr, fb: i64) -> i64 {
+    bytes_push_str(out, "0f")
+    mut sh = 28
+    while sh >= 0 {
+        let d = (fb >> sh) & 15
+        bytes_push(out, if d < 10 { 48 + d } else { 87 + d })
+        sh -= 4
+    }
+    return 0
+}
+
+trusted fn t1_ptx_eval_const_i64(a: S1Ast, nd: i64, depth: i64, out_box: ptr) -> i64 {
+    if nd == 0 || depth > 24 { return 0 }
+    let k = nd_kind(a, nd)
+    if k == ND1_INT || k == ND1_BOOL {
+        store64(out_box, 0, nd_ival(a, nd))
+        return 1
+    }
+    if k == ND1_UNOP && nd_op(a, nd) == TK_MINUS {
+        if t1_ptx_eval_const_i64(a, nd_a(a, nd), depth + 1, out_box) == 0 { return 0 }
+        store64(out_box, 0, 0 - load64(out_box, 0))
+        return 1
+    }
+    if k == ND1_BINOP {
+        let ba = alloc(8)
+        let bb = alloc(8)
+        if t1_ptx_eval_const_i64(a, nd_a(a, nd), depth + 1, ba) == 0 { return 0 }
+        if t1_ptx_eval_const_i64(a, nd_b(a, nd), depth + 1, bb) == 0 { return 0 }
+        let va = load64(ba, 0)
+        let vb = load64(bb, 0)
+        let op = nd_op(a, nd)
+        if op == TK_PLUS { store64(out_box, 0, va + vb); return 1 }
+        if op == TK_MINUS { store64(out_box, 0, va - vb); return 1 }
+        if op == TK_STAR { store64(out_box, 0, va * vb); return 1 }
+        if op == TK_SLASH && vb != 0 { store64(out_box, 0, va / vb); return 1 }
+    }
+    return 0
+}
+
+struct S1PtxF32Ctx {
+    ast: S1Ast,
+    out: ptr,
+    freg_id: i64,
+    rreg_id: i64,
+    lreg_id: i64,
+    lbl_id: i64,
+    loc_syms: ptr,
+    loc_regs: ptr,
+    loc_is_loop: ptr
+}
+
+fn t1_ptx_f32_err(ctx: S1PtxF32Ctx, ln: i64, code: str, msg: str) -> i64 {
+    if ctx.ast.had_err == 0 { s1_err(ctx.ast, ln, code, msg) }
+    return 0
+}
+
+fn t1_ptx_f32_reg_owned(ctx: S1PtxF32Ctx, reg: i64) -> i64 {
+    mut i = 0
+    let n = vec_len(ctx.loc_syms)
+    while i < n {
+        if vec_get(ctx.loc_is_loop, i) == 0 && vec_get(ctx.loc_regs, i) == reg { return 1 }
+        i += 1
+    }
+    return 0
+}
+
+fn t1_ptx_f32_ureg(tag: i64) -> str {
+    if tag < 0 { return f"%rl{0 - (tag + 1)}" }
+    return f"%r{tag}"
+}
+
+fn t1_ptx_f32_u32(ctx: S1PtxF32Ctx, nd: i64) -> i64 {
+    if ctx.ast.had_err != 0 || nd == 0 { return 0 }
+    let a = ctx.ast
+    let k = nd_kind(a, nd)
+    if k == ND1_INT || k == ND1_BOOL {
+        let r = ctx.rreg_id; ctx.rreg_id = r + 1
+        bytes_push_str(ctx.out, f"    mov.u32 %r{r}, {nd_ival(a, nd) & 4294967295};\n")
+        return r
+    }
+    if k == ND1_IDENT {
+        let sm = nd_sym(a, nd)
+        mut i = vec_len(ctx.loc_syms) - 1
+        while i >= 0 {
+            if vec_get(ctx.loc_syms, i) == sm {
+                if vec_get(ctx.loc_is_loop, i) != 0 { return 0 - (vec_get(ctx.loc_regs, i) + 1) }
+                return t1_ptx_f32_err(ctx, nd_line(a, nd), "unsupported_expr", "load index must be an integer expression")
+            }
+            i -= 1
+        }
+        let nm = s1_sym_str(a.pool, sm)
+        if nm == "gid" { return 0 }
+        return t1_ptx_f32_err(ctx, nd_line(a, nd), "undefined_ident", nm)
+    }
+    if k == ND1_BINOP {
+        let ra = t1_ptx_f32_u32(ctx, nd_a(a, nd))
+        let rb = t1_ptx_f32_u32(ctx, nd_b(a, nd))
+        if ctx.ast.had_err != 0 { return 0 }
+        let op = nd_op(a, nd)
+        let ins = if op == TK_PLUS { "add.u32" }
+        else if op == TK_MINUS { "sub.u32" }
+        else if op == TK_STAR { "mul.lo.u32" }
+        else if op == TK_AMP { "and.b32" }
+        else if op == TK_PIPE { "or.b32" }
+        else if op == TK_CARET { "xor.b32" }
+        else if op == TK_SHL { "shl.b32" }
+        else if op == TK_SHR { "shr.u32" }
+        else { "" }
+        if str_len(ins) == 0 {
+            return t1_ptx_f32_err(ctx, nd_line(a, nd), "unsupported_op", "unsupported integer index op for ptx-f32-sm120")
+        }
+        let sa = t1_ptx_f32_ureg(ra)
+        let sb = t1_ptx_f32_ureg(rb)
+        let res = ctx.rreg_id; ctx.rreg_id = res + 1
+        bytes_push_str(ctx.out, f"    {ins} %r{res}, {sa}, {sb};\n")
+        return res
+    }
+    return t1_ptx_f32_err(ctx, nd_line(a, nd), "unsupported_expr", "unsupported integer index expression for ptx-f32-sm120")
+}
+
+fn t1_ptx_f32_call(ctx: S1PtxF32Ctx, nd: i64) -> i64 {
+    let a = ctx.ast
+    let sm = nd_sym(a, nd)
+    if sm == 0 {
+        return t1_ptx_f32_err(ctx, nd_line(a, nd), "unsupported_call", "unsupported call for ptx-f32-sm120")
+    }
+    let cn = s1_sym_str(a.pool, sm)
+    let na = nd_klen(a, nd)
+    if cn == "load" && na == 2 {
+        let a0 = nd_kid(a, nd, 0)
+        let buf = if nd_kind(a, a0) == ND1_INT && nd_ival(a, a0) == 1 { 1 } else { 0 }
+        let idx_tag = t1_ptx_f32_u32(ctx, nd_kid(a, nd, 1))
+        if ctx.ast.had_err != 0 { return 0 }
+        let si = t1_ptx_f32_ureg(idx_tag)
+        let res = ctx.freg_id; ctx.freg_id = res + 1
+        bytes_push_str(ctx.out, f"    mul.wide.u32 %rd_tmp, {si}, 4;\n    add.u64 %rd_addr, %rd_in{buf}, %rd_tmp;\n    ld.global.f32 %f{res}, [%rd_addr];\n")
+        return res
+    }
+    if cn == "to_f64" && na == 1 {
+        return t1_ptx_f32_expr(ctx, nd_kid(a, nd, 0))
+    }
+    if na == 1 {
+        let rx = t1_ptx_f32_expr(ctx, nd_kid(a, nd, 0))
+        if ctx.ast.had_err != 0 { return 0 }
+        if cn == "exp_approx" {
+            let rt = ctx.freg_id; ctx.freg_id = rt + 1
+            let rd = ctx.freg_id; ctx.freg_id = rd + 1
+            bytes_push_str(ctx.out, f"    mul.f32 %f{rt}, %f{rx}, 0f3fb8aa3b;\n    ex2.approx.f32 %f{rd}, %f{rt};\n")
+            return rd
+        }
+        let uop = if cn == "sqrt" { "sqrt.approx.f32" }
+        else if cn == "fabs" { "abs.f32" }
+        else if cn == "exp2_approx" { "ex2.approx.f32" }
+        else if cn == "rsqrt" { "rsqrt.approx.f32" }
+        else { "" }
+        if str_len(uop) > 0 {
+            let rd = ctx.freg_id; ctx.freg_id = rd + 1
+            bytes_push_str(ctx.out, f"    {uop} %f{rd}, %f{rx};\n")
+            return rd
+        }
+    }
+    if na == 2 && (cn == "fmax" || cn == "fmin") {
+        let rx = t1_ptx_f32_expr(ctx, nd_kid(a, nd, 0))
+        let ry = t1_ptx_f32_expr(ctx, nd_kid(a, nd, 1))
+        if ctx.ast.had_err != 0 { return 0 }
+        let rd = ctx.freg_id; ctx.freg_id = rd + 1
+        let ins = if cn == "fmax" { "max.f32" } else { "min.f32" }
+        bytes_push_str(ctx.out, f"    {ins} %f{rd}, %f{rx}, %f{ry};\n")
+        return rd
+    }
+    if na == 3 && cn == "fma_f64" {
+        let rx = t1_ptx_f32_expr(ctx, nd_kid(a, nd, 0))
+        let ry = t1_ptx_f32_expr(ctx, nd_kid(a, nd, 1))
+        let rz = t1_ptx_f32_expr(ctx, nd_kid(a, nd, 2))
+        if ctx.ast.had_err != 0 { return 0 }
+        let rd = ctx.freg_id; ctx.freg_id = rd + 1
+        bytes_push_str(ctx.out, f"    fma.rn.f32 %f{rd}, %f{rx}, %f{ry}, %f{rz};\n")
+        return rd
+    }
+    return t1_ptx_f32_err(ctx, nd_line(a, nd), "unsupported_call", "unsupported call for ptx-f32-sm120")
+}
+
+fn t1_ptx_f32_expr(ctx: S1PtxF32Ctx, nd: i64) -> i64 {
+    if ctx.ast.had_err != 0 { return 0 }
+    if nd == 0 {
+        let r = ctx.freg_id; ctx.freg_id = r + 1
+        bytes_push_str(ctx.out, f"    mov.f32 %f{r}, 0f00000000;\n")
+        return r
+    }
+    let a = ctx.ast
+    let k = nd_kind(a, nd)
+    if k == ND1_FLOAT {
+        let fb = t1_f64_to_f32_bits(nd_ival(a, nd))
+        let r = ctx.freg_id; ctx.freg_id = r + 1
+        bytes_push_str(ctx.out, f"    mov.f32 %f{r}, ")
+        t1_push_f32_hex(ctx.out, fb)
+        bytes_push_str(ctx.out, ";\n")
+        return r
+    }
+    if k == ND1_INT || k == ND1_BOOL {
+        let dbits = f64_bits(to_f64(nd_ival(a, nd)))
+        let fb = t1_f64_to_f32_bits(dbits)
+        let r = ctx.freg_id; ctx.freg_id = r + 1
+        bytes_push_str(ctx.out, f"    mov.f32 %f{r}, ")
+        t1_push_f32_hex(ctx.out, fb)
+        bytes_push_str(ctx.out, ";\n")
+        return r
+    }
+    if k == ND1_IDENT {
+        let sm = nd_sym(a, nd)
+        mut i = vec_len(ctx.loc_syms) - 1
+        while i >= 0 {
+            if vec_get(ctx.loc_syms, i) == sm {
+                if vec_get(ctx.loc_is_loop, i) == 0 { return vec_get(ctx.loc_regs, i) }
+                let r = ctx.freg_id; ctx.freg_id = r + 1
+                bytes_push_str(ctx.out, f"    cvt.rn.f32.u32 %f{r}, %rl{vec_get(ctx.loc_regs, i)};\n")
+                return r
+            }
+            i -= 1
+        }
+        let nm = s1_sym_str(a.pool, sm)
+        if nm == "gid" {
+            let r = ctx.freg_id; ctx.freg_id = r + 1
+            bytes_push_str(ctx.out, f"    cvt.rn.f32.u32 %f{r}, %r0;\n")
+            return r
+        }
+        return t1_ptx_f32_err(ctx, nd_line(a, nd), "undefined_ident", nm)
+    }
+    if k == ND1_UNOP {
+        if nd_op(a, nd) == TK_MINUS {
+            let ra = t1_ptx_f32_expr(ctx, nd_a(a, nd))
+            if ctx.ast.had_err != 0 { return 0 }
+            let res = ctx.freg_id; ctx.freg_id = res + 1
+            bytes_push_str(ctx.out, f"    neg.f32 %f{res}, %f{ra};\n")
+            return res
+        }
+        return t1_ptx_f32_err(ctx, nd_line(a, nd), "unsupported_op", "unsupported unary operator for ptx-f32-sm120")
+    }
+    if k == ND1_BINOP {
+        let ra = t1_ptx_f32_expr(ctx, nd_a(a, nd))
+        let rb = t1_ptx_f32_expr(ctx, nd_b(a, nd))
+        if ctx.ast.had_err != 0 { return 0 }
+        let op = nd_op(a, nd)
+        let ins = if op == TK_PLUS { "add.f32" }
+        else if op == TK_MINUS { "sub.f32" }
+        else if op == TK_STAR { "mul.f32" }
+        else if op == TK_SLASH { "div.approx.f32" }
+        else { "" }
+        if str_len(ins) == 0 {
+            return t1_ptx_f32_err(ctx, nd_line(a, nd), "unsupported_op", "unsupported binary operator for ptx-f32-sm120")
+        }
+        let res = ctx.freg_id; ctx.freg_id = res + 1
+        bytes_push_str(ctx.out, f"    {ins} %f{res}, %f{ra}, %f{rb};\n")
+        return res
+    }
+    if k == ND1_CALL { return t1_ptx_f32_call(ctx, nd) }
+    if k == ND1_QUOTE { return t1_ptx_f32_expr(ctx, nd_a(a, nd)) }
+    if k == ND1_BLOCK {
+        let r = t1_ptx_f32_block(ctx, nd)
+        if ctx.ast.had_err != 0 { return 0 }
+        if r >= 0 { return r }
+        let z = ctx.freg_id; ctx.freg_id = z + 1
+        bytes_push_str(ctx.out, f"    mov.f32 %f{z}, 0f00000000;\n")
+        return z
+    }
+    return t1_ptx_f32_err(ctx, nd_line(a, nd), "unsupported_expr", "unsupported expression for ptx-f32-sm120")
+}
+
+trusted fn t1_ptx_f32_for(ctx: S1PtxF32Ctx, nd: i64) -> i64 {
+    let a = ctx.ast
+    if nd_op(a, nd) != 0 {
+        return t1_ptx_f32_err(ctx, nd_line(a, nd), "unsupported_for", "ptx-f32-sm120 only supports constant range for loops")
+    }
+    let blo = alloc(8)
+    let bhi = alloc(8)
+    let ok_lo = t1_ptx_eval_const_i64(a, nd_a(a, nd), 0, blo)
+    let ok_hi = t1_ptx_eval_const_i64(a, nd_b(a, nd), 0, bhi)
+    let lo = load64(blo, 0)
+    let hi = load64(bhi, 0)
+    if ok_lo == 0 || ok_hi == 0 || lo < 0 || hi < 0 || lo > 4294967295 || hi > 4294967295 {
+        return t1_ptx_f32_err(ctx, nd_line(a, nd), "non_const_for_bound", "for loop bounds must be non-negative u32 constants in ptx-f32-sm120")
+    }
+    let lreg = ctx.lreg_id; ctx.lreg_id = lreg + 1
+    let lbl_head = ctx.lbl_id; ctx.lbl_id = lbl_head + 1
+    let lbl_exit = ctx.lbl_id; ctx.lbl_id = lbl_exit + 1
+    bytes_push_str(ctx.out, f"    mov.u32 %rl{lreg}, {lo};\nL{lbl_head}:\n    setp.ge.u32 %p1, %rl{lreg}, {hi};\n    @%p1 bra L{lbl_exit};\n")
+    let saved = vec_len(ctx.loc_syms)
+    if saved >= 128 {
+        return t1_ptx_f32_err(ctx, nd_line(a, nd), "target_limit", "ptx-f32-sm120 supports at most 128 locals")
+    }
+    vec_push(ctx.loc_syms, nd_sym(a, nd))
+    vec_push(ctx.loc_regs, lreg)
+    vec_push(ctx.loc_is_loop, 1)
+    t1_ptx_f32_block(ctx, nd_c(a, nd))
+    while vec_len(ctx.loc_syms) > saved {
+        vec_pop(ctx.loc_syms); vec_pop(ctx.loc_regs); vec_pop(ctx.loc_is_loop)
+    }
+    if ctx.ast.had_err != 0 { return 0 }
+    bytes_push_str(ctx.out, f"    add.u32 %rl{lreg}, %rl{lreg}, 1;\n    bra L{lbl_head};\nL{lbl_exit}:\n")
+    return 0
+}
+
+fn t1_ptx_f32_assign(ctx: S1PtxF32Ctx, st: i64) -> i64 {
+    let a = ctx.ast
+    let lhs = nd_a(a, st)
+    if lhs == 0 || nd_kind(a, lhs) != ND1_IDENT {
+        return t1_ptx_f32_err(ctx, nd_line(a, st), "unsupported_assign", "ptx-f32-sm120 only supports local variable assignments")
+    }
+    let sm = nd_sym(a, lhs)
+    mut dst = 0 - 1
+    mut k = vec_len(ctx.loc_syms) - 1
+    while k >= 0 {
+        if vec_get(ctx.loc_syms, k) == sm && vec_get(ctx.loc_is_loop, k) == 0 {
+            dst = vec_get(ctx.loc_regs, k)
+            break
+        }
+        k -= 1
+    }
+    if dst < 0 {
+        return t1_ptx_f32_err(ctx, nd_line(a, st), "undefined_var", "cannot assign to undeclared float local")
+    }
+    let vr = t1_ptx_f32_expr(ctx, nd_b(a, st))
+    if ctx.ast.had_err != 0 { return 0 }
+    let op = nd_op(a, st)
+    if op == TK_ASSIGN {
+        bytes_push_str(ctx.out, f"    mov.f32 %f{dst}, %f{vr};\n")
+    } else if op == TK_PLUS_EQ {
+        bytes_push_str(ctx.out, f"    add.f32 %f{dst}, %f{dst}, %f{vr};\n")
+    } else if op == TK_MINUS_EQ {
+        bytes_push_str(ctx.out, f"    sub.f32 %f{dst}, %f{dst}, %f{vr};\n")
+    } else if op == TK_STAR {
+        bytes_push_str(ctx.out, f"    mul.f32 %f{dst}, %f{dst}, %f{vr};\n")
+    } else {
+        return t1_ptx_f32_err(ctx, nd_line(a, st), "unsupported_op", "unsupported assignment operator for ptx-f32-sm120")
+    }
+    return 0
+}
+
+fn t1_ptx_f32_block(ctx: S1PtxF32Ctx, nd: i64) -> i64 {
+    if ctx.ast.had_err != 0 || nd == 0 { return 0 - 1 }
+    let a = ctx.ast
+    if nd_kind(a, nd) != ND1_BLOCK { return t1_ptx_f32_expr(ctx, nd) }
+    let saved = vec_len(ctx.loc_syms)
+    mut last_r = 0 - 1
+    mut i = 0
+    while i < nd_klen(a, nd) && ctx.ast.had_err == 0 {
+        let st = nd_kid(a, nd, i)
+        let sk = nd_kind(a, st)
+        if sk == ND1_LET {
+            mut lr = t1_ptx_f32_expr(ctx, nd_a(a, st))
+            if ctx.ast.had_err != 0 { break }
+            if t1_ptx_f32_reg_owned(ctx, lr) != 0 {
+                let dst = ctx.freg_id; ctx.freg_id = dst + 1
+                bytes_push_str(ctx.out, f"    mov.f32 %f{dst}, %f{lr};\n")
+                lr = dst
+            }
+            if vec_len(ctx.loc_syms) >= 128 {
+                t1_ptx_f32_err(ctx, nd_line(a, st), "target_limit", "ptx-f32-sm120 supports at most 128 locals")
+                break
+            }
+            vec_push(ctx.loc_syms, nd_sym(a, st))
+            vec_push(ctx.loc_regs, lr)
+            vec_push(ctx.loc_is_loop, 0)
+        } else if sk == ND1_ASSIGN {
+            t1_ptx_f32_assign(ctx, st)
+        } else if sk == ND1_FOR {
+            t1_ptx_f32_for(ctx, st)
+        } else if sk == ND1_BLOCK {
+            let br = t1_ptx_f32_block(ctx, st)
+            if br >= 0 { last_r = br }
+        } else if sk == ND1_RETURN {
+            let rr = t1_ptx_f32_expr(ctx, nd_a(a, st))
+            while vec_len(ctx.loc_syms) > saved {
+                vec_pop(ctx.loc_syms); vec_pop(ctx.loc_regs); vec_pop(ctx.loc_is_loop)
+            }
+            return rr
+        } else if sk == ND1_EXPR_STMT {
+            last_r = t1_ptx_f32_expr(ctx, nd_a(a, st))
+        } else {
+            t1_ptx_f32_err(ctx, nd_line(a, st), "unsupported_stmt", "unsupported statement for ptx-f32-sm120")
+            break
+        }
+        i += 1
+    }
+    while vec_len(ctx.loc_syms) > saved {
+        vec_pop(ctx.loc_syms); vec_pop(ctx.loc_regs); vec_pop(ctx.loc_is_loop)
+    }
+    return last_r
+}
+
+fn t1_emit_ptx_f32(ast: S1Ast, items: ptr, out_path: str) -> i64 {
+    let knd = t1_find_kernel(ast, items)
+    if knd == 0 { s1_err(ast, 1, "missing_kernel", "no @gpu or kernel fn found"); return 0 }
+    let nparams = nd_klen(ast, knd)
+    if nparams > 2 {
+        s1_err(ast, nd_line(ast, knd), "target_limit", "ptx-f32-sm120 kernel supports at most 2 parameters")
+        return 0
+    }
+    let body = bytes_new(512)
+    let ctx = S1PtxF32Ctx {
+        ast,
+        out: body,
+        freg_id: 1,
+        rreg_id: 1,
+        lreg_id: 0,
+        lbl_id: 0,
+        loc_syms: vec_new(),
+        loc_regs: vec_new(),
+        loc_is_loop: vec_new()
+    }
+    if nparams >= 1 {
+        let p0 = nd_kid(ast, knd, 0)
+        bytes_push_str(body, "    mul.wide.u32 %rd_tmp, %r0, 4;\n    add.u64 %rd_addr, %rd_in0, %rd_tmp;\n    ld.global.f32 %f1, [%rd_addr];\n")
+        vec_push(ctx.loc_syms, nd_sym(ast, p0))
+        vec_push(ctx.loc_regs, 1)
+        vec_push(ctx.loc_is_loop, 0)
+        ctx.freg_id = 2
+    }
+    if nparams >= 2 {
+        let p1 = nd_kid(ast, knd, 1)
+        bytes_push_str(body, "    add.u64 %rd_addr, %rd_in1, %rd_tmp;\n    ld.global.f32 %f2, [%rd_addr];\n")
+        vec_push(ctx.loc_syms, nd_sym(ast, p1))
+        vec_push(ctx.loc_regs, 2)
+        vec_push(ctx.loc_is_loop, 0)
+        ctx.freg_id = 3
+    }
+    mut res_r = t1_ptx_f32_block(ctx, nd_a(ast, knd))
+    if ast.had_err != 0 { return 0 }
+    if res_r < 0 {
+        res_r = ctx.freg_id; ctx.freg_id = res_r + 1
+        bytes_push_str(body, f"    mov.f32 %f{res_r}, 0f00000000;\n")
+    }
+    if ctx.freg_id < 2 { ctx.freg_id = 2 }
+    if ctx.rreg_id < 2 { ctx.rreg_id = 2 }
+    let out = bytes_new(1024)
+    bytes_push_str(out, ".version 8.7\n.target sm_120\n.address_size 64\n\n")
+    bytes_push_str(out, ".visible .entry rama_kernel(\n    .param .u64 p_in0,\n    .param .u64 p_in1,\n    .param .u64 p_out,\n    .param .u32 p_n\n) {\n")
+    bytes_push_str(out, f"    .reg .pred %p<2>;\n    .reg .u32 %r<{ctx.rreg_id}>;\n")
+    if ctx.lreg_id > 0 {
+        bytes_push_str(out, f"    .reg .u32 %rl<{ctx.lreg_id}>;\n")
+    }
+    bytes_push_str(out, f"    .reg .u32 %r_tid, %r_bid, %r_bdim, %r_n;\n    .reg .u64 %rd_in0, %rd_in1, %rd_out, %rd_tmp, %rd_addr;\n    .reg .f32 %f<{ctx.freg_id}>;\n")
+    bytes_push_str(out, "    ld.param.u64 %rd_in0, [p_in0];\n    ld.param.u64 %rd_in1, [p_in1];\n    ld.param.u64 %rd_out, [p_out];\n    ld.param.u32 %r_n, [p_n];\n")
+    bytes_push_str(out, "    mov.u32 %r_tid, %tid.x;\n    mov.u32 %r_bid, %ctaid.x;\n    mov.u32 %r_bdim, %ntid.x;\n")
+    bytes_push_str(out, "    mad.lo.u32 %r0, %r_bid, %r_bdim, %r_tid;\n    setp.ge.u32 %p0, %r0, %r_n;\n    @%p0 bra DONE;\n")
+    bytes_push_bytes(out, body)
+    bytes_push_str(out, f"    mul.wide.u32 %rd_tmp, %r0, 4;\n    add.u64 %rd_addr, %rd_out, %rd_tmp;\n    st.global.f32 [%rd_addr], %f{res_r};\nDONE:\n    ret;\n}}\n")
+    return if write_file(out_path, out) == bytes_len(out) { 1 } else { 0 }
+}
+
+// --- 5. Binary SPIR-V 1.3 Vulkan Compute Shader (`--target spirv`) ---
+
+fn t1_spv_op(buf: ptr, op: i64, wc: i64) -> i64 {
+    bytes_push_u32(buf, (wc << 16) | op)
+    return 0
+}
+
+fn t1_spv_str_words(s: str) -> i64 {
+    return (str_len(s) + 4) / 4
+}
+
+trusted fn t1_spv_push_str(buf: ptr, s: str) -> i64 {
+    let n = str_len(s)
+    let words = (n + 4) / 4
+    mut w = 0
+    while w < words {
+        mut word = 0
+        mut b = 0
+        while b < 4 {
+            let idx = w * 4 + b
+            let ch = if idx < n { load8(s, idx) } else { 0 }
+            word = word | (ch << (b * 8))
+            b += 1
+        }
+        bytes_push_u32(buf, word)
+        w += 1
+    }
+    return 0
+}
+
+trusted fn t1_spv_expr(a: S1Ast, nd: i64, body: ptr, consts: ptr, id_box: ptr, loc_names: ptr, loc_ids: ptr) -> i64 {
+    if nd == 0 { return 12 } // ID_C0 (u32 0)
+    let k = nd_kind(a, nd)
+    if k == ND1_INT || k == ND1_BOOL {
+        let v = nd_ival(a, nd)
+        if v == 0 { return 12 }
+        let id = load64(id_box, 0); store64(id_box, 0, id + 1)
+        t1_spv_op(consts, 43, 4); bytes_push_u32(consts, 3); bytes_push_u32(consts, id); bytes_push_u32(consts, v & 4294967295)
+        return id
+    }
+    if k == ND1_UNOP {
+        if nd_op(a, nd) == TK_MINUS {
+            let ra = t1_spv_expr(a, nd_a(a, nd), body, consts, id_box, loc_names, loc_ids)
+            let rid = load64(id_box, 0); store64(id_box, 0, rid + 1)
+            t1_spv_op(body, 126, 4); bytes_push_u32(body, 3); bytes_push_u32(body, rid); bytes_push_u32(body, ra) // OpSNegate
+            return rid
+        }
+        s1_err(a, nd_line(a, nd), "unsupported_op", "unsupported unary operator for spirv")
+        return 12
+    }
+    if k == ND1_IDENT {
+        let sm = nd_sym(a, nd)
+        mut i = vec_len(loc_names) - 1
+        while i >= 0 {
+            if vec_get(loc_names, i) == sm { return vec_get(loc_ids, i) }
+            i -= 1
+        }
+        let nm = s1_sym_str(a.pool, sm)
+        if nm == "gid" || nm == "i" { return 21 } // ID_GID
+        s1_err(a, nd_line(a, nd), "undefined_ident", nm)
+        return 12
+    }
+    if k == ND1_CALL && nd_sym(a, nd) != 0 && s1_sym_str(a.pool, nd_sym(a, nd)) == "load" && nd_klen(a, nd) == 2 {
+        let a0 = nd_kid(a, nd, 0)
+        let var_id = if nd_kind(a, a0) == ND1_INT && nd_ival(a, a0) == 1 { 15 } else { 14 }
+        let idx_id = t1_spv_expr(a, nd_kid(a, nd, 1), body, consts, id_box, loc_names, loc_ids)
+        let pid = load64(id_box, 0); store64(id_box, 0, pid + 1)
+        t1_spv_op(body, 65, 6); bytes_push_u32(body, 9); bytes_push_u32(body, pid); bytes_push_u32(body, var_id); bytes_push_u32(body, 12); bytes_push_u32(body, idx_id)
+        let vid = load64(id_box, 0); store64(id_box, 0, vid + 1)
+        t1_spv_op(body, 61, 4); bytes_push_u32(body, 3); bytes_push_u32(body, vid); bytes_push_u32(body, pid)
+        return vid
+    }
+    if k == ND1_BINOP {
+        let ra = t1_spv_expr(a, nd_a(a, nd), body, consts, id_box, loc_names, loc_ids)
+        let rb = t1_spv_expr(a, nd_b(a, nd), body, consts, id_box, loc_names, loc_ids)
+        let rid = load64(id_box, 0); store64(id_box, 0, rid + 1)
+        let op = nd_op(a, nd)
+        let sop = if op == TK_PLUS { 128 }
+        else if op == TK_MINUS { 130 }
+        else if op == TK_STAR { 132 }
+        else if op == TK_SLASH { 135 }
+        else if op == TK_PERCENT { 138 }
+        else if op == TK_AMP { 199 }
+        else if op == TK_PIPE { 197 }
+        else if op == TK_CARET { 198 }
+        else { 0 }
+        if sop == 0 {
+            s1_err(a, nd_line(a, nd), "unsupported_op", "unsupported binary operator for spirv")
+            return 12
+        }
+        t1_spv_op(body, sop, 5); bytes_push_u32(body, 3); bytes_push_u32(body, rid); bytes_push_u32(body, ra); bytes_push_u32(body, rb)
+        return rid
+    }
+    if k == ND1_QUOTE { return t1_spv_expr(a, nd_a(a, nd), body, consts, id_box, loc_names, loc_ids) }
+    if k == ND1_BLOCK {
+        let saved = vec_len(loc_names)
+        mut last_id = 12
+        mut i = 0
+        while i < nd_klen(a, nd) {
+            let st = nd_kid(a, nd, i)
+            let sk = nd_kind(a, st)
+            if sk == ND1_LET {
+                let lid = t1_spv_expr(a, nd_a(a, st), body, consts, id_box, loc_names, loc_ids)
+                vec_push(loc_names, nd_sym(a, st))
+                vec_push(loc_ids, lid)
+            } else if sk == ND1_RETURN {
+                let rid = t1_spv_expr(a, nd_a(a, st), body, consts, id_box, loc_names, loc_ids)
+                while vec_len(loc_names) > saved { vec_pop(loc_names); vec_pop(loc_ids) }
+                return rid
+            } else if sk == ND1_EXPR_STMT {
+                last_id = t1_spv_expr(a, nd_a(a, st), body, consts, id_box, loc_names, loc_ids)
+            }
+            i += 1
+        }
+        while vec_len(loc_names) > saved { vec_pop(loc_names); vec_pop(loc_ids) }
+        return last_id
+    }
+    s1_err(a, nd_line(a, nd), "unsupported_expr", "unsupported expression for spirv")
+    return 12
+}
+
+trusted fn t1_emit_spirv(ast: S1Ast, items: ptr, out_path: str) -> i64 {
+    let knd = t1_find_kernel(ast, items)
+    if knd == 0 { s1_err(ast, 1, "missing_kernel", "no @gpu or kernel fn found"); return 0 }
+    // Fixed IDs: 1=void, 2=fn_void, 3=u32, 4=bool, 5=v3u32, 6=ptr_in_v3u32, 7=rt_arr_u32,
+    // 8=buf_struct, 9=ptr_sb_u32, 10=ptr_sb_buf, 11=ptr_in_u32, 12=c0, 13=var_gid,
+    // 14=var_in0, 15=var_in1, 16=var_out, 17=fn_main, 18=lbl_entry, 19=ptr_gid_x, 20=ptr_out_x, 21=gid
+    let consts = bytes_new(128)
+    let body = bytes_new(512)
+    let id_box = alloc(8)
+    store64(id_box, 0, 22)
+    // Load GlobalInvocationId.x -> %21
+    t1_spv_op(body, 65, 5); bytes_push_u32(body, 11); bytes_push_u32(body, 19); bytes_push_u32(body, 13); bytes_push_u32(body, 12)
+    t1_spv_op(body, 61, 4); bytes_push_u32(body, 3); bytes_push_u32(body, 21); bytes_push_u32(body, 19)
+    let res_id = t1_spv_expr(ast, nd_a(ast, knd), body, consts, id_box, vec_new(), vec_new())
+    if ast.had_err != 0 { return 0 }
+    // Store result into out[gid]
+    t1_spv_op(body, 65, 6); bytes_push_u32(body, 9); bytes_push_u32(body, 20); bytes_push_u32(body, 16); bytes_push_u32(body, 12); bytes_push_u32(body, 21)
+    t1_spv_op(body, 62, 3); bytes_push_u32(body, 20); bytes_push_u32(body, res_id)
+    t1_spv_op(body, 253, 1) // OpReturn
+    t1_spv_op(body, 56, 1) // OpFunctionEnd
+
+    let bound = load64(id_box, 0)
+    let out = bytes_new(1024)
+    bytes_push_u32(out, 0x07230203) // SPV_MAGIC
+    bytes_push_u32(out, 0x00010300) // SPIR-V 1.3
+    bytes_push_u32(out, 0x0052414D) // "RAM" generator
+    bytes_push_u32(out, bound)
+    bytes_push_u32(out, 0)
+    t1_spv_op(out, 17, 2); bytes_push_u32(out, 1) // OpCapability Shader
+    t1_spv_op(out, 14, 3); bytes_push_u32(out, 0); bytes_push_u32(out, 1) // OpMemoryModel Logical GLSL450
+    t1_spv_op(out, 15, 4 + t1_spv_str_words("main"))
+    bytes_push_u32(out, 5); bytes_push_u32(out, 17); t1_spv_push_str(out, "main"); bytes_push_u32(out, 13)
+    t1_spv_op(out, 16, 6); bytes_push_u32(out, 17); bytes_push_u32(out, 17); bytes_push_u32(out, 64); bytes_push_u32(out, 1); bytes_push_u32(out, 1)
+    // Decorations
+    t1_spv_op(out, 71, 4); bytes_push_u32(out, 13); bytes_push_u32(out, 11); bytes_push_u32(out, 28) // BuiltIn GlobalInvocationId
+    t1_spv_op(out, 71, 4); bytes_push_u32(out, 7); bytes_push_u32(out, 6); bytes_push_u32(out, 4) // ArrayStride 4
+    t1_spv_op(out, 72, 5); bytes_push_u32(out, 8); bytes_push_u32(out, 0); bytes_push_u32(out, 35); bytes_push_u32(out, 0) // Offset 0
+    t1_spv_op(out, 71, 3); bytes_push_u32(out, 8); bytes_push_u32(out, 2) // Block
+    mut bi = 0
+    while bi < 3 {
+        let vid = 14 + bi
+        t1_spv_op(out, 71, 4); bytes_push_u32(out, vid); bytes_push_u32(out, 34); bytes_push_u32(out, 0) // DescriptorSet 0
+        t1_spv_op(out, 71, 4); bytes_push_u32(out, vid); bytes_push_u32(out, 33); bytes_push_u32(out, bi) // Binding bi
+        bi += 1
+    }
+    // Types & constants
+    t1_spv_op(out, 19, 2); bytes_push_u32(out, 1)
+    t1_spv_op(out, 33, 3); bytes_push_u32(out, 2); bytes_push_u32(out, 1)
+    t1_spv_op(out, 21, 4); bytes_push_u32(out, 3); bytes_push_u32(out, 32); bytes_push_u32(out, 0)
+    t1_spv_op(out, 20, 2); bytes_push_u32(out, 4)
+    t1_spv_op(out, 23, 4); bytes_push_u32(out, 5); bytes_push_u32(out, 3); bytes_push_u32(out, 3)
+    t1_spv_op(out, 32, 4); bytes_push_u32(out, 6); bytes_push_u32(out, 1); bytes_push_u32(out, 5)
+    t1_spv_op(out, 29, 3); bytes_push_u32(out, 7); bytes_push_u32(out, 3)
+    t1_spv_op(out, 30, 3); bytes_push_u32(out, 8); bytes_push_u32(out, 7)
+    t1_spv_op(out, 32, 4); bytes_push_u32(out, 9); bytes_push_u32(out, 12); bytes_push_u32(out, 3)
+    t1_spv_op(out, 32, 4); bytes_push_u32(out, 10); bytes_push_u32(out, 12); bytes_push_u32(out, 8)
+    t1_spv_op(out, 32, 4); bytes_push_u32(out, 11); bytes_push_u32(out, 1); bytes_push_u32(out, 3)
+    t1_spv_op(out, 43, 4); bytes_push_u32(out, 3); bytes_push_u32(out, 12); bytes_push_u32(out, 0)
+    bytes_push_bytes(out, consts)
+    // Variables: GlobalInvocationId + 3 SSBOs
+    t1_spv_op(out, 59, 4); bytes_push_u32(out, 6); bytes_push_u32(out, 13); bytes_push_u32(out, 1)
+    t1_spv_op(out, 59, 4); bytes_push_u32(out, 10); bytes_push_u32(out, 14); bytes_push_u32(out, 12)
+    t1_spv_op(out, 59, 4); bytes_push_u32(out, 10); bytes_push_u32(out, 15); bytes_push_u32(out, 12)
+    t1_spv_op(out, 59, 4); bytes_push_u32(out, 10); bytes_push_u32(out, 16); bytes_push_u32(out, 12)
+    // Function main
+    t1_spv_op(out, 54, 5); bytes_push_u32(out, 1); bytes_push_u32(out, 17); bytes_push_u32(out, 0); bytes_push_u32(out, 2)
+    t1_spv_op(out, 248, 2); bytes_push_u32(out, 18)
+    bytes_push_bytes(out, body)
+    return if write_file(out_path, out) == bytes_len(out) { 1 } else { 0 }
+}
+
+pub fn s1_codegen_target(ast: S1Ast, items: ptr, target: str, out_path: str) -> i64 {
+    match target {
+        "aarch64-linux" | "arm64" => return t1_emit_aarch64_ir(ast, items, out_path)
+        "riscv64-linux" | "riscv64" => return t1_emit_riscv64_linux_ir(ast, items, out_path)
+        "riscv64-embedded" | "embedded" => return t1_emit_riscv64(ast, items, out_path)
+        "wasm32" | "wasm" => return t1_emit_wasm32(ast, items, out_path)
+        "ptx" | "cuda" => return t1_emit_ptx(ast, items, out_path, 0)
+        "ptx-sm120" | "blackwell" => return t1_emit_ptx(ast, items, out_path, 1)
+        "ptx-f32-sm120" | "blackwell-f32" => return t1_emit_ptx_f32(ast, items, out_path)
+        "spirv" => return t1_emit_spirv(ast, items, out_path)
+        _ => {
+            s1_err(ast, 1, "unknown_target", f"unsupported target '{target}' (supported: x86_64-linux, aarch64-linux, riscv64-embedded, wasm32, ptx, ptx-f32-sm120, spirv)")
+            return 0
+        }
+    }
+}

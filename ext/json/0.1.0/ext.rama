@@ -1,0 +1,612 @@
+//! # ext/json@0.1.0: JSON for your own types
+//!
+//! A type with `impl json.Data` is written as JSON with `json.write(hut)` and read with `json.read<Hut>(text)`.
+//! For everything else there are `json!`, which builds JSON with values from your program, and `jq!`, which looks into it.
+//!
+//! | You write | You get |
+//! | --- | --- |
+//! | `json! { "id": hut.id, "tags": ["a", "b"] }` | A `json.Value`. Any Rama expression can be a value, and its type decides how it is written |
+//! | `jq!(doc) { .huts[0].name }` | The part of `doc` at that place, or `Null` |
+//! | `jq!(doc) { .huts[] \\| select(.price < limit) \\| .name }` | The names of all huts that fit |
+//! | `json.write(value)` | The JSON text |
+//! | `json.parse(text)` | A `json.Value`, or a `json.DataError` with line and column |
+//! | `json.read<Hut>(text)` | A `Hut`, or a `json.DataError` that names the field. `json.read<Vec<Hut>>(text)` reads a list |
+//!
+//! Mistakes inside of `json!` and `jq!` are compile errors. Text from your program is always escaped, so no name can
+//! break the JSON or add a field to it.
+//!
+//! ## Examples
+//!
+//! Your own types. One line is enough, and the compiler writes both directions. A field with a default value may be
+//! missing in the text, and unknown fields are ignored:
+//!
+//! ```rama
+//! use ext/json@0.1.0 as json
+//!
+//! struct Hut { id: i64 = 0, name: str, price: f64, tags: Vec<str> = [] }
+//!
+//! impl json.Data for Hut
+//!
+//! test "a hut and back" {
+//!     let hut = json.read<Hut>(r#"{"name": "Reed", "price": 28}"#) else { assert(false); return }
+//!     assert_eq(json.write(hut), r#"{"id":0,"name":"Reed","price":28.0,"tags":[]}"#)
+//! }
+//! ```
+//!
+//! JSON with values from your program. Blocks can contain each other:
+//!
+//! ```rama
+//! use ext/json@0.1.0 as json
+//!
+//! struct Hut { name: str, price: f64 }
+//!
+//! impl json.Data for Hut
+//!
+//! fn overview(huts: Vec<Hut>, limit: f64) -> str {
+//!     return json.write(json! {
+//!         "count": huts.len(),
+//!         "cheap": jq!(huts) { .[] | select(.price < limit) | .name },
+//!         "huts": huts
+//!     })
+//! }
+//!
+//! test "overview" {
+//!     let text = overview([Hut { name: "Reed", price: 28.0 }], 30.0)
+//!     assert_eq(text, r#"{"count":1,"cheap":["Reed"],"huts":[{"name":"Reed","price":28.0}]}"#)
+//! }
+//! ```
+//!
+//! JSON of any shape, and mistakes in it:
+//!
+//! ```rama
+//! use ext/json@0.1.0 as json
+//!
+//! fn first_name(text: str) -> str {
+//!     return match json.parse(text) {
+//!         json.Value as doc => json.write(jq!(doc) { .huts[0].name }),
+//!         json.DataError as e => e.message()
+//!     }
+//! }
+//! ```
+//!
+//! Write the two functions yourself when the JSON should look different from the type:
+//!
+//! ```rama
+//! use ext/json@0.1.0 as json
+//!
+//! struct Hut { id: i64, name: str }
+//!
+//! impl json.Data for Hut {
+//!     fn to_data(self) -> json.Value = json! { "hutId": self.id, "name": self.name }
+//!
+//!     fn from_data(v: json.Value) -> Hut | json.DataError {
+//!         return Hut { id: json.read_field<i64>(v, "hutId")?, name: json.read_field<str>(v, "name")? }
+//!     }
+//! }
+//! ```
+
+use std/data
+use std/float
+
+// --- Write ---
+
+/// The JSON text of a value
+pub fn write<T: Data>(x: T) -> str {
+    mut out = Vec<u8>.with_cap(256)
+    write_value(x.to_data(), out)
+    return out.to_str()
+}
+
+fn write_value(v: Value, mut out: Vec<u8>) {
+    match v {
+        Null => { out.append("null") },
+        Bool(b) => { out.append(if b { "true" } else { "false" }) },
+        Number(n) => { out.append(n) },
+        Text(t) => { write_text(t, mut out) },
+        List(items) => {
+            out.push('[')
+            for i in 0..items.len() {
+                if i > 0 { out.push(',') }
+                write_value(items[i], mut out)
+            }
+            out.push(']')
+        },
+        Record(names, values) => {
+            out.push('{')
+            for i in 0..names.len() {
+                if i > 0 { out.push(',') }
+                write_text(names[i], mut out)
+                out.push(':')
+                write_value(values[i], mut out)
+            }
+            out.push('}')
+        }
+    }
+}
+
+/// `<`, `>`, and `&` are escaped too, so the text is also safe inside of an HTML page.
+fn write_text(text: str, mut out: Vec<u8>) {
+    out.push('"')
+    for c in text {
+        match c {
+            '"' => { out.append("\\\"") },
+            '\\' => { out.append("\\\\") },
+            '\n' => { out.append("\\n") },
+            '\r' => { out.append("\\r") },
+            '\t' => { out.append("\\t") },
+            '<' => { out.append("\\u003c") },
+            '>' => { out.append("\\u003e") },
+            '&' => { out.append("\\u0026") },
+            _ => {
+                if c < 32 { out.append("\\u00").push(HEX[c >> 4]).push(HEX[c & 15]) } else { out.push(c) }
+            }
+        }
+    }
+    out.push('"')
+}
+
+const HEX = "0123456789abcdef"
+
+// --- Read ---
+
+/// Reads a JSON text as a `T`.
+pub fn read<T: Data>(text: str) -> T | DataError = T.from_data(parse(text)?)
+
+/// Where the reader is, and the first problem it found
+// `bytes` is `text` again: a list knows its length, while every `text.len()` and `text[i]` walks the whole text.
+struct Reader { text: str, bytes: Vec<u8>, at: i64 = 0, depth: i64 = 0, problem: str = "", is_many: bool = false }
+
+pub fn parse(text: str) -> Value | DataError {
+    mut r = Reader { text, bytes: text.to_bytes() }
+    let v = read_value(mut r)
+    skip_space(mut r)
+    if r.problem.len() == 0 && r.at < r.bytes.len() { fail(mut r, "there is more text after the value") }
+    if r.problem.len() == 0 { return v }
+    mut (line, column) = (1, 1)
+    for i in 0..r.at { if r.bytes[i] == '\n' { line += 1; column = 1 } else { column += 1 } }
+    return DataError { place: f"line {line}, column {column}", problem: r.problem }
+}
+
+fn fail(mut r: Reader, problem: str) -> Value {
+    if r.problem.len() == 0 { r.problem = problem }
+    return Null
+}
+
+fn peek(r: Reader) -> i64 = if r.at < r.bytes.len() { r.bytes[r.at] } else { -1 }
+
+/// Whether `word` comes next
+fn is_next(r: Reader, word: str) -> bool {
+    for i in 0..word.len() { if r.at + i >= r.bytes.len() || r.bytes[r.at + i] != word[i] { return false } }
+    return true
+}
+
+fn skip_space(mut r: Reader) {
+    loop {
+        let c = peek(r)
+        if c != ' ' && c != '\n' && c != '\t' && c != '\r' { return }
+        r.at += 1
+    }
+}
+
+/// Skips spaces and then `c`, if it is there.
+fn take(mut r: Reader, c: i64) -> bool {
+    skip_space(mut r)
+    if peek(r) != c { return false }
+    r.at += 1
+    return true
+}
+
+fn read_value(mut r: Reader) -> Value {
+    skip_space(mut r)
+    let c = peek(r)
+    if c == '"' { return Text(read_text(mut r)) }
+    if c == '{' || c == '[' {
+        if r.depth == 200 { return fail(mut r, "too many values inside of each other") }
+        r.depth += 1
+        let v = if c == '{' { read_record(mut r) } else { read_items(mut r) }
+        r.depth -= 1
+        return v
+    }
+    if c == '-' || (c >= '0' && c <= '9') { return read_number(mut r) }
+    for word in ["null", "true", "false"] {
+        if is_next(r, word) {
+            r.at += word.len()
+            return match word { "null" => Null, "true" => Bool(true), _ => Bool(false) }
+        }
+    }
+    return fail(mut r, if c < 0 { "the text ends where a value should be" } else { "this is not a JSON value" })
+}
+
+fn read_items(mut r: Reader) -> Value {
+    let items: Vec<Value> = []
+    r.at += 1
+    if take(mut r, ']') { return List(items) }
+    while r.problem.len() == 0 {
+        items.push(read_value(mut r))
+        if take(mut r, ']') { break }
+        if !take(mut r, ',') { fail(mut r, "expected `,` or `]`") }
+    }
+    return List(items)
+}
+
+fn read_record(mut r: Reader) -> Value {
+    let names: Vec<str> = []
+    let values: Vec<Value> = []
+    r.at += 1
+    if take(mut r, '}') { return Record(names, values) }
+    while r.problem.len() == 0 {
+        skip_space(mut r)
+        if peek(r) != '"' { return fail(mut r, "expected a name in double quotes") }
+        names.push(read_text(mut r))
+        if !take(mut r, ':') { return fail(mut r, "expected `:`") }
+        values.push(read_value(mut r))
+        if take(mut r, '}') { break }
+        if !take(mut r, ',') { fail(mut r, "expected `,` or `}`") }
+    }
+    return Record(names, values)
+}
+
+fn skip_digits(mut r: Reader) -> bool {
+    let from = r.at
+    while peek(r) >= '0' && peek(r) <= '9' { r.at += 1 }
+    return r.at > from
+}
+
+fn read_number(mut r: Reader) -> Value {
+    let from = r.at
+    if peek(r) == '-' { r.at += 1 }
+    let has_zero = peek(r) == '0'
+    let start = r.at
+    mut ok = skip_digits(mut r) && (!has_zero || r.at == start + 1)
+    if peek(r) == '.' { r.at += 1; ok = skip_digits(mut r) && ok }
+    if peek(r) == 'e' || peek(r) == 'E' {
+        r.at += 1
+        if peek(r) == '-' || peek(r) == '+' { r.at += 1 }
+        ok = skip_digits(mut r) && ok
+    }
+    return if ok { Number(r.bytes[from..r.at].to_str()) } else { fail(mut r, "this is not a JSON number") }
+}
+
+fn read_text(mut r: Reader) -> str {
+    mut out = Vec<u8>.with_cap(32)
+    r.at += 1
+    loop {
+        let c = peek(r)
+        r.at += 1
+        if c == '"' { return out.to_str() }
+        if c < 32 { r.at -= 1; fail(mut r, if c < 0 { "a text has no end" } else { "a text has a line break or control character" }); return "" }
+        if c != '\\' { out.push(c); continue }
+        let e = peek(r)
+        r.at += 1
+        match e {
+            'n' => { out.push('\n') },
+            't' => { out.push('\t') },
+            'r' => { out.push('\r') },
+            'b' => { out.push(8) },
+            'f' => { out.push(12) },
+            'u' => {
+                let rune = read_rune(mut r)
+                if rune == 0 { fail(mut r, "a text cannot contain `\\u0000`"); return "" }
+                push_rune(mut out, rune)
+            },
+            '"' => { out.push(e) },
+            '\\' => { out.push(e) },
+            '/' => { out.push(e) },
+            _ => { r.at -= 1; fail(mut r, "unknown escape after `\\`"); return "" }
+        }
+    }
+}
+
+/// The four digits after `\u`, or -1
+fn read_hex4(mut r: Reader) -> i64 {
+    mut n = 0
+    for _ in 0..4 {
+        let c = peek(r)
+        let digit = HEX.find_byte(if c >= 'A' && c <= 'F' { c + 32 } else { c })
+        if digit < 0 { fail(mut r, "expected four hexadecimal digits after `\\u`"); return -1 }
+        n = n * 16 + digit
+        r.at += 1
+    }
+    return n
+}
+
+/// Characters above 65535 are written as two halves; a half alone becomes the replacement character.
+fn read_rune(mut r: Reader) -> i64 {
+    let n = read_hex4(mut r)
+    if n < 55296 || n > 57343 { return n }
+    if n > 56319 || !is_next(r, "\\u") { return 65533 }
+    let back = r.at
+    r.at += 2
+    let low = read_hex4(mut r)
+    if low >= 56320 && low <= 57343 { return 65536 + (n - 55296) * 1024 + low - 56320 }
+    r.at = back
+    return 65533
+}
+
+fn push_rune(mut out: Vec<u8>, c: i64) {
+    if c < 0 { return }
+    if c < 128 { out.push(c) }
+    else if c < 2048 { out.push(192 | (c >> 6)).push(128 | (c & 63)) }
+    else if c < 65536 { out.push(224 | (c >> 12)).push(128 | ((c >> 6) & 63)).push(128 | (c & 63)) }
+    else { out.push(240 | (c >> 18)).push(128 | ((c >> 12) & 63)).push(128 | ((c >> 6) & 63)).push(128 | (c & 63)) }
+}
+
+// --- What `jq!` calls ---
+
+// After `.[]`, a filter works on many values, one by one. They are passed on as a list, and `is_many` says so.
+
+/// A step of a filter that gives one value for each
+pub enum Step { Field(str), Item(i64), Length, Keys }
+
+pub fn step(v: Value, is_many: bool, s: Step) -> Value {
+    if !is_many { return one_step(v, s) }
+    let out: Vec<Value> = []
+    match v { List(items) => { for item in items { out.push(one_step(item, s)) } }, _ => { } }
+    return List(out)
+}
+
+fn one_step(v: Value, s: Step) -> Value {
+    return match s {
+        Field(name) => v.get(name),
+        Item(i) => v.at(i),
+        Length => Number(f"{length(v)}"),
+        Keys => keys(v)
+    }
+}
+
+/// Items of a list, fields of a record, or characters of a text
+fn length(v: Value) -> i64 {
+    return match v {
+        Text(t) => {
+            mut n = 0
+            for c in t { if (c & 192) != 128 { n += 1 } }
+            n
+        },
+        _ => v.len()
+    }
+}
+
+/// The names of a record in the order of the alphabet, or the indexes of a list
+fn keys(v: Value) -> Value {
+    let out: Vec<Value> = []
+    match v {
+        Record(names, _values) => {
+            for name in names {
+                mut i = out.len()
+                out.push(Text(name))
+                while i > 0 && compare(out[i], out[i - 1]) < 0 {
+                    out[i], out[i - 1] = out[i - 1], out[i]
+                    i -= 1
+                }
+            }
+        },
+        List(items) => { for i in 0..items.len() { out.push(Number(f"{i}")) } },
+        _ => { }
+    }
+    return List(out)
+}
+
+/// `.[]`: the items of a list or the values of a record
+pub fn each(v: Value, is_many: bool) -> Value {
+    if !is_many { return match v { List(_items) => v, Record(_names, values) => List(values), _ => List([]) } }
+    let out: Vec<Value> = []
+    match v {
+        List(items) => { for item in items { match each(item, false) { List(inner) => { for x in inner { out.push(x) } }, _ => { } } } },
+        _ => { }
+    }
+    return List(out)
+}
+
+/// The values that fit, or `Null` when there is only one and it does not
+pub fn select(v: Value, is_many: bool, path: Vec<str>, op: str, want: Value) -> Value {
+    if !is_many { return if fits(v, path, op, want) { v } else { Null } }
+    let out: Vec<Value> = []
+    match v { List(items) => { for item in items { if fits(item, path, op, want) { out.push(item) } } }, _ => { } }
+    return List(out)
+}
+
+fn fits(v: Value, path: Vec<str>, op: str, want: Value) -> bool {
+    mut x = v
+    for name in path { x = x.get(name) }
+    if op == "==" { return compare(x, want) == 0 }
+    if op == "!=" { return compare(x, want) != 0 }
+    let c = compare(x, want)
+    if c == DIFFERENT { return false }
+    return match op { "<" => c < 0, "<=" => c <= 0, ">" => c > 0, _ => c >= 0 }
+}
+
+const DIFFERENT = 2 // two values without an order, such as a number and a text
+
+/// Below 0, 0, or above 0 as `a` is smaller, equal, or larger, or `DIFFERENT`
+fn compare(a: Value, b: Value) -> i64 {
+    return match a {
+        Number(x) => match b { Number(y) => compare_numbers(x, y), _ => DIFFERENT },
+        Text(x) => match b { Text(y) => if x == y { 0 } else if str_cmp(x, y) < 0 { -1 } else { 1 }, _ => DIFFERENT },
+        Bool(x) => match b { Bool(y) => if x == y { 0 } else { DIFFERENT }, _ => DIFFERENT },
+        _ => if a == b { 0 } else { DIFFERENT }
+    }
+}
+
+fn compare_numbers(a: str, b: str) -> i64 {
+    let x = f64_read(a) else { return DIFFERENT }
+    let y = f64_read(b) else { return DIFFERENT }
+    return if x == y { if a.len() > 15 && b.len() > 15 && a != b { DIFFERENT } else { 0 } } else if x < y { -1 } else { 1 }
+}
+
+// --- Compile time ---
+
+pub comptime fn ext_version() -> str = "0.1.0"
+
+pub comptime fn ext_dsl_name() -> str = "json, jq"
+
+/// Turns `json!` and `jq!` into calls of the functions above.
+pub comptime fn ext_dsl(name: str, body: str) -> str {
+    mut r = Reader { text: body, bytes: body.to_bytes() }
+    let code = if name == "json" { json_code(mut r) } else { jq_code(mut r) }
+    skip_space(mut r)
+    if r.problem.len() == 0 && r.at < body.len() { fail(mut r, "there is more text after the value") }
+    if r.problem.len() == 0 { return code }
+    mut to = r.at
+    while to < body.len() && to < r.at + 24 && body[to] != '\n' { to += 1 }
+    let here = if to > r.at { f" before `{body[r.at..to]}`" } else { " at the end" }
+    return f"ERR:{name}!: {r.problem}{here}\n"
+}
+
+fn json_code(mut r: Reader) -> str {
+    skip_space(mut r)
+    if peek(r) < 0 { return "__ext.Record([], [])" }
+    if peek(r) != '"' { return value_code(mut r) }
+    let from = r.at
+    read_text(mut r)
+    let is_record = take(mut r, ':')
+    r.at = from
+    return if is_record { fields_code(mut r, -1) } else { value_code(mut r) }
+}
+
+// The fields of a record up to the byte `end`, or the end of the text
+fn fields_code(mut r: Reader, end: i64) -> str {
+    let names = Vec<u8>.with_cap(64)
+    let values = Vec<u8>.with_cap(256)
+    while r.problem.len() == 0 {
+        skip_space(mut r)
+        if peek(r) == end { break }
+        if peek(r) != '"' { fail(mut r, "expected a name in double quotes"); break }
+        names.append(if names.len() > 0 { ", " } else { "" }).append(quoted(read_text(mut r)))
+        if !take(mut r, ':') { fail(mut r, "expected `:`"); break }
+        values.append(if values.len() > 0 { ", " } else { "" }).append(value_code(mut r))
+        skip_space(mut r)
+        if peek(r) == end { break }
+        if !take(mut r, ',') { fail(mut r, "expected `,`") }
+    }
+    if end >= 0 { r.at += 1 }
+    if names.len() == 0 { return "__ext.Record([], [])" }
+    return f"__ext.Record([{names.to_str()}], [{values.to_str()}])"
+}
+
+fn quoted(text: str) -> str = f"\"{str_escape_rama(text)}\""
+
+fn value_code(mut r: Reader) -> str {
+    skip_space(mut r)
+    let c = peek(r)
+    if c == '{' { r.at += 1; return fields_code(mut r, '}') }
+    if c == '[' {
+        r.at += 1
+        let items = Vec<u8>.with_cap(128)
+        while r.problem.len() == 0 && !take(mut r, ']') {
+            items.append(if items.len() > 0 { ", " } else { "" }).append(value_code(mut r))
+            skip_space(mut r)
+            if peek(r) != ']' && !take(mut r, ',') { fail(mut r, "expected `,` or `]`") }
+        }
+        return f"__ext.List([{items.to_str()}])"
+    }
+    // A plain JSON value, unless more follows, as in `"a".len()` or `1 + n`
+    let from = r.at
+    let end = expr_end(r)
+    let code = r.text[from..end].trim()
+    if code.len() == 0 { fail(mut r, "expected a value"); return "" }
+    let plain = parse(code)
+    r.at = end
+    if plain is_a DataError { return f"({code}).to_data()" }
+    return match plain {
+        Null => "__ext.Null",
+        Bool(b) => f"__ext.Bool({b})",
+        Number(n) => f"__ext.Number({quoted(n)})",
+        Text(t) => f"__ext.Text({quoted(t)})",
+        _ => ""
+    }
+}
+
+// Where the expression at the reader ends: before `,`, `|`, or a closing bracket that belongs to the outside
+fn expr_end(r: Reader) -> i64 {
+    let (s, n) = (r.text, r.text.len())
+    mut i = r.at
+    while i < n {
+        let c = s[i]
+        if c == '"' { i = str_skip_quoted(s, i); continue }
+        if c == '\'' && i + 2 < n { i += if s[i + 1] == '\\' { 4 } else { 3 }; continue }
+        if c == '(' || c == '[' || c == '{' { i = str_find_matching(s, i, c, match c { '(' => ')', '[' => ']', _ => '}' }); continue }
+        if c == '|' && i + 1 < n && s[i + 1] == '|' { i += 2; continue }
+        if c == ',' || c == ')' || c == ']' || c == '}' || c == '|' { return i }
+        i += 1
+    }
+    return n
+}
+
+// `(doc) | .huts[] | select(.price < 30) | .name`: the compiler puts the value in front of the filter.
+fn jq_code(mut r: Reader) -> str {
+    skip_space(mut r)
+    if peek(r) != '(' { fail(mut r, "write the value in parentheses, as in `jq!(doc) { .name }`,"); return "" }
+    let end = str_find_matching(r.text, r.at, '(', ')')
+    mut code = f"{r.text[r.at..end]}.to_data()"
+    r.at = end
+    if !take(mut r, '|') { fail(mut r, "expected a filter such as `.name`"); return "" }
+    while r.problem.len() == 0 {
+        code = stage_code(mut r, code)
+        if !take(mut r, '|') { break }
+    }
+    return code
+}
+
+fn stage_code(mut r: Reader, input: str) -> str {
+    skip_space(mut r)
+    if peek(r) != '.' {
+        let word = read_word(mut r)
+        if word == "length" { return step_code(r, input, "Length") }
+        if word == "keys" { return step_code(r, input, "Keys") }
+        if word == "select" && take(mut r, '(') { return select_code(mut r, input) }
+        r.at -= word.len()
+        fail(mut r, "expected `.name`, `length`, `keys`, or `select(..)`")
+        return ""
+    }
+    mut code = input
+    loop {
+        if peek(r) == '.' {
+            r.at += 1
+            let name = read_word(mut r)
+            if name.len() > 0 { code = step_code(r, code, f"Field({quoted(name)})") }
+        } else if peek(r) == '[' {
+            r.at += 1
+            if take(mut r, ']') {
+                code = f"__ext.each({code}, {r.is_many})"
+                r.is_many = true
+                continue
+            }
+            let end = expr_end(r)
+            let index = r.text[r.at..end].trim()
+            r.at = end
+            if index.len() == 0 || !take(mut r, ']') { fail(mut r, "expected an index such as `[0]`"); return "" }
+            code = step_code(r, code, f"Item({index})")
+        } else { return code }
+    }
+}
+
+fn step_code(r: Reader, input: str, s: str) -> str = f"__ext.step({input}, {r.is_many}, __ext.{s})"
+
+fn read_word(mut r: Reader) -> str {
+    let from = r.at
+    while is_word(peek(r)) { r.at += 1 }
+    return r.text[from..r.at]
+}
+
+fn is_word(c: i64) -> bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
+
+// The rest of `select(.price < limit)`. `select(.is_open)` stands for `select(.is_open == true)`.
+fn select_code(mut r: Reader, input: str) -> str {
+    skip_space(mut r)
+    let path = Vec<u8>.with_cap(32)
+    while peek(r) == '.' {
+        r.at += 1
+        path.append(if path.len() > 0 { ", " } else { "" }).append(quoted(read_word(mut r)))
+    }
+    if path.len() == 0 { fail(mut r, "expected a field such as `.price`"); return "" }
+    if take(mut r, ')') { return f"__ext.select({input}, {r.is_many}, [{path.to_str()}], \"==\", __ext.Bool(true))" }
+    for op in ["==", "!=", "<=", ">=", "<", ">"] {
+        if !r.text[r.at..].starts_with(op) { continue }
+        r.at += op.len()
+        let want = value_code(mut r)
+        if !take(mut r, ')') { fail(mut r, "expected `)`") }
+        return f"__ext.select({input}, {r.is_many}, [{path.to_str()}], \"{op}\", {want})"
+    }
+    fail(mut r, "expected `==`, `!=`, `<`, `<=`, `>`, or `>=`")
+    return ""
+}

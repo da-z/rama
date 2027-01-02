@@ -1,0 +1,155 @@
+//! Warnings about code that compiles but is probably a mistake.
+//!
+//! `unused_variable`: a variable, parameter, loop variable, or pattern name that nothing reads. A name that
+//! starts with `_` says that this is intended. Assigning to a variable does not count as reading it.
+
+use stage1/parse
+use stage1/lex
+
+struct S1Lint {
+    a: S1Ast,
+    library: str, // directory of the toolchain; its `std` and `ext` are checked only when compiled on their own
+    names: Vec<i64>,
+    lines: Vec<i64>,
+    used: Vec<bool>,
+    found_lines: Vec<i64>,
+    found_names: Vec<i64>
+}
+
+// Names in code that an extension generated are not reported, because nobody can rename them.
+fn lint_declare(l: S1Lint, nd: i64) {
+    mut generated = false
+    for range in l.a.mods.generated { if nd >= range.from && nd < range.to { generated = true } }
+    l.names.push(nd_sym(l.a, nd))
+    l.lines.push(nd_line(l.a, nd))
+    l.used.push(generated)
+}
+
+fn lint_use(l: S1Lint, sm: i64) {
+    mut i = l.names.len() - 1
+    while i >= 0 {
+        if l.names[i] == sm { l.used[i] = true; return }
+        i -= 1
+    }
+}
+
+// Ends a scope: names declared after the first `n` go away, and the unused ones are noted.
+fn lint_close(l: S1Lint, n: i64) {
+    for i in n..l.names.len() {
+        let name = s1_sym_str(l.a.pool, l.names[i])
+        if l.used[i] || name.starts_with("_") || name == "self" { continue }
+        l.found_lines.push(l.lines[i])
+        l.found_names.push(l.names[i])
+    }
+    while l.names.len() > n { l.names.pop(); l.lines.pop(); l.used.pop() }
+}
+
+fn lint_params(l: S1Lint, nd: i64) {
+    for i in 0..nd_klen(l.a, nd) {
+        let p = nd_kid(l.a, nd, i)
+        lint_declare(l, p)
+    }
+}
+
+fn lint_walk(l: S1Lint, nd: i64) {
+    if nd == 0 { return }
+    let a = l.a
+    let n = l.names.len()
+    match nd_kind(a, nd) {
+        ND1_IDENT => { lint_use(l, nd_sym(a, nd)) }
+        ND1_LET => {
+            lint_walk(l, nd_a(a, nd))
+            lint_declare(l, nd)
+            return
+        }
+        ND1_LET_TUPLE => {
+            lint_walk(l, nd_a(a, nd))
+            lint_params(l, nd)
+            return
+        }
+        ND1_ASSIGN => {
+            if nd_kind(a, nd_a(a, nd)) != ND1_IDENT { lint_walk(l, nd_a(a, nd)) }
+            lint_walk(l, nd_b(a, nd))
+            return
+        }
+        ND1_FOR => {
+            lint_walk(l, nd_a(a, nd))
+            lint_walk(l, nd_b(a, nd))
+            lint_declare(l, nd)
+            lint_walk(l, nd_c(a, nd))
+            lint_close(l, n)
+            return
+        }
+        ND1_LAMBDA => {
+            lint_params(l, nd)
+            lint_walk(l, nd_a(a, nd))
+            lint_close(l, n)
+            return
+        }
+        ND1_ARM => { // other patterns of the same arm are in c and have no names
+            lint_params(l, nd)
+            lint_walk(l, nd_b(a, nd))
+            lint_walk(l, nd_a(a, nd))
+            lint_close(l, n)
+            return
+        }
+        ND1_CALL => { if nd_op(a, nd) == 0 { lint_use(l, nd_sym(a, nd)) } }
+        _ => {}
+    }
+    lint_walk(l, nd_a(a, nd))
+    lint_walk(l, nd_b(a, nd))
+    lint_walk(l, nd_c(a, nd))
+    for i in 0..nd_klen(a, nd) { lint_walk(l, nd_kid(a, nd, i)) }
+    if nd_kind(a, nd) == ND1_BLOCK { lint_close(l, n) }
+}
+
+fn lint_fn(l: S1Lint, nd: i64) {
+    if nd_a(l.a, nd) == 0 { return } // only a declaration
+    let path = s1_line_file(l.a, nd_line(l.a, nd))
+    for part in ["std/", "ext/"] {
+        let dir = f"{l.library}{part}"
+        if path.starts_with(dir) && !l.a.filename.starts_with(dir) { return }
+    }
+    lint_params(l, nd)
+    lint_walk(l, nd_b(l.a, nd))
+    lint_walk(l, nd_a(l.a, nd))
+    lint_close(l, 0)
+}
+
+fn lint_items(l: S1Lint, items: Vec<i64>) {
+    for nd in items {
+        match nd_kind(l.a, nd) {
+            ND1_FN => { lint_fn(l, nd) }
+            ND1_IMPL => { for i in 0..nd_klen(l.a, nd) { lint_fn(l, nd_kid(l.a, nd, i)) } }
+            ND1_TEST | ND1_FUZZ => { lint_walk(l, nd_a(l.a, nd)); lint_close(l, 0) }
+            _ => {}
+        }
+    }
+}
+
+/// Prints the warnings of a program, in the order of the source. `prelude` is the path of the standard prelude.
+pub fn s1_lint(a: S1Ast, items: Vec<i64>, prelude: str) {
+    let library = prelude[..len(prelude) - len("std/prelude.rama")]
+    let l = S1Lint {
+        a, library, names: [], lines: [], used: [],
+        found_lines: [], found_names: []
+    }
+    lint_items(l, items)
+    for i in 1..l.found_lines.len() { // a stable insertion sort; warnings are few
+        let (line, name) = (l.found_lines[i], l.found_names[i])
+        mut j = i
+        while j > 0 && l.found_lines[j - 1] > line {
+            l.found_lines[j] = l.found_lines[j - 1]
+            l.found_names[j] = l.found_names[j - 1]
+            j -= 1
+        }
+        l.found_lines[j] = line
+        l.found_names[j] = name
+    }
+    for i in 0..l.found_lines.len() {
+        // An expression inside an f-string is in the tree twice
+        if i > 0 && l.found_lines[i] == l.found_lines[i - 1] && l.found_names[i] == l.found_names[i - 1] { continue }
+        let name = s1_sym_str(a.pool, l.found_names[i])
+        s1_warn(a, l.found_lines[i], "unused_variable", f"'{name}' is never used; write '_{name}' if that is intended")
+    }
+}

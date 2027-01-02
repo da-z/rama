@@ -1,0 +1,82 @@
+namespace bench_graph
+
+fn xs_next(x: u64) -> u64 {
+    let v: u64 = x
+    v = v ^ (v << 13)
+    v = v ^ (v >> 7)
+    v = v ^ (v << 17)
+    return v
+}
+
+fn bfs(src: u64, mut dist: Vec<i32>, head: Vec<i32>, edge_to: Vec<u32>, edge_next: Vec<i32>, mut q: Vec<u32>) -> i64 {
+    q.clear()
+    dist[src] = 0
+    q.push(src.to_u32())
+    let total: i64 = 0
+    let qh: u64 = 0
+    while qh < q.len() {
+        let u = q[qh].to_u64()
+        qh = qh + 1
+        let d = dist[u]
+        total = total + d.to_i64()
+        let cur = head[u]
+        while cur >= 0 {
+            let cu = cur.to_u64()
+            let w = edge_to[cu].to_u64()
+            if dist[w] < 0 {
+                dist[w] = d + 1
+                q.push(w.to_u32())
+            }
+            cur = edge_next[cu]
+        }
+    }
+    return total
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let nv: u64 = 1000000
+    let ne: u64 = nv * 8
+    let dist = Vec<i32>.with_capacity(nv)
+    let head = Vec<i32>.with_capacity(nv)
+    let v: u64 = 0
+    while v < nv {
+        dist.push(-1)
+        head.push(-1)
+        v = v + 1
+    }
+    let edge_to = Vec<u32>.with_capacity(ne)
+    let edge_next = Vec<i32>.with_capacity(ne)
+    let r: u64 = 12345
+    let e: u64 = 0
+    while e < ne {
+        r = xs_next(r)
+        let u = r % nv
+        let w = (r >> 24) % nv
+        edge_to.push(w.to_u32())
+        edge_next.push(head[u])
+        head[u] = e.to_i32()
+        e = e + 1
+    }
+    let q = Vec<u32>.with_capacity(nv)
+    let total: i64 = 0
+    let seed: u64 = 999
+    let s: i64 = 0
+    while s < 4 {
+        seed = xs_next(seed)
+        let src = seed % nv
+        let k: u64 = 0
+        while k < nv {
+            dist[k] = -1
+            k = k + 1
+        }
+        total = total + bfs(src, mut dist, head, edge_to, edge_next, mut q)
+        s = s + 1
+    }
+    let msg = "${nv + ne}\n${total}\n"
+    try {
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())?
+    } catch {
+        std.sys.IoError { .. } => { return 1 },
+    }
+    return 0
+}

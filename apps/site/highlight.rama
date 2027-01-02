@@ -1,0 +1,166 @@
+//! # Colors for code blocks (`apps/site/highlight.rama`)
+//!
+//! Turns Rama source into HTML with one `<span>` per token. The inside of `name! { .. }` blocks is colored by
+//! the extension itself, with the same function that the language server uses; see `spec/ext_syntax.rama`.
+
+use std/syntax
+use ext/html@0.1.0
+use spec/grammar_spec
+use spec/ext_syntax
+
+/// Returns the CSS class of a token kind of the language server, or `""` for plain text.
+fn hl_class(kind: i64) -> str {
+    return match kind {
+        SYN_TYPE => "ty",
+        SYN_PARAM | SYN_PROPERTY => "attr",
+        SYN_KEYWORD => "kw",
+        SYN_FUNCTION => "fn",
+        SYN_COMMENT => "com",
+        SYN_STRING => "str",
+        SYN_NUMBER => "num",
+        _ => ""
+    }
+}
+
+fn hl_span(out: Vec<u8>, class: str, text: str) {
+    if class.len() == 0 { html_into!(out) { <>{text}</> } } else { html_into!(out) { <span class="tok-{class}">{text}</span> } }
+}
+
+/// Writes `body` with the tokens of an extension, one `<line> <column> <length> <kind>` per line.
+fn hl_tokens(out: Vec<u8>, body: str, tokens: str) {
+    mut line = 0
+    mut line_start = 0
+    mut done = 0
+    for t in tokens.split('\n') {
+        let f = t.split(' ')
+        if f.len() != 4 { continue }
+        while line < f[0].to_int() {
+            line_start = body.find_byte_from(line_start, '\n') + 1
+            line += 1
+        }
+        let from = line_start + f[1].to_int()
+        let end = from + f[2].to_int()
+        if from < done || end > body.len() { continue }
+        hl_span(out, "", body[done..from])
+        hl_span(out, hl_class(f[3].to_int()), body[from..end])
+        done = end
+    }
+    hl_span(out, "", body[done..])
+}
+
+fn hl_is_keyword(w: str) -> bool {
+    for list in [grammar_kw_decl(), grammar_kw_control(), grammar_kw_memory(), grammar_kw_proof(), grammar_kw_bools(), "const type test fuzz trusted extern where simp grind with"] {
+        if syntax_has_word(list, w, false) { return true }
+    }
+    return false
+}
+
+fn hl_rama(out: Vec<u8>, s: str) {
+    let n = s.len()
+    mut i = 0
+    mut done = 0 // everything before this is written
+    while i < n {
+        let from = i
+        let c = s[i]
+        mut class = ""
+        mut tokens = "" // of an extension block that starts at `i` after the name
+        mut open = -1
+        if c == '/' && i + 1 < n && s[i + 1] == '/' {
+            while i < n && s[i] != '\n' { i += 1 }
+            class = "com"
+        } else if (c == '@' || c == '#') && i + 1 < n && is_ident_start(s[i + 1]) {
+            i += 1
+            while i < n && is_ident_char(s[i]) { i += 1 }
+            class = "attr"
+        } else if is_digit(c) {
+            while i < n && (is_ident_char(s[i]) || (s[i] == '.' && i + 1 < n && is_digit(s[i + 1]))) { i += 1 }
+            class = "num"
+        } else {
+            let start = if c == 'f' && i + 1 < n && s[i + 1] == '"' { i + 1 } else { i }
+            let next = if start + 1 < n { s[start + 1] } else { 0 }
+            let is_literal = s[start] == '"' || c == '\'' || (c == 'r' && (next == '"' || next == '#' || next == 'f')) || (c == '/' && next == '*')
+            let end = if is_literal { xml2_skip_rama_atom(s, start) } else { start }
+            if end > start {
+                i = end
+                class = "str"
+            } else if is_ident_start(c) {
+                while i < n && is_ident_char(s[i]) { i += 1 }
+                let word = s[from..i]
+                if i < n && s[i] == '!' && !(i + 1 < n && s[i + 1] == '=') {
+                    open = dsl_open(s, i + 1)
+                    i += 1
+                    class = "mac"
+                    if open >= 0 {
+                        let end_b = xml2_find_brace_end(s, open)
+                        tokens = if end_b > 0 { ext_color(word, s[open + 1..end_b]) } else { "" }
+                    }
+                } else if hl_is_keyword(word) { class = "kw" }
+                else if (c >= 'A' && c <= 'Z') || syntax_has_word(grammar_kw_types(), word, false) { class = "ty" }
+            } else { i += 1 }
+        }
+        if class.len() == 0 { continue }
+        hl_span(out, "", s[done..from])
+        hl_span(out, class, s[from..i])
+        done = i
+        if tokens.len() > 0 {
+            let end_b = xml2_find_brace_end(s, open)
+            hl_rama(out, s[i..open + 1])
+            hl_tokens(out, s[open + 1..end_b], tokens)
+            i = end_b
+            done = end_b
+        }
+    }
+    hl_span(out, "", s[done..])
+}
+
+// Returns the position of the `{` after `name!` or `name!(args)`, or -1.
+fn dsl_open(s: str, at: i64) -> i64 {
+    mut i = at
+    while i < s.len() && s[i] == ' ' { i += 1 }
+    if i < s.len() && s[i] == '(' {
+        while i < s.len() && s[i] != '\n' && s[i] != '{' { i += 1 }
+    }
+    return if i < s.len() && s[i] == '{' { i } else { -1 }
+}
+
+// Adds a vertical line for every block to colored `html`, whose lines are those of the code. A block is a line with
+// deeper lines below it. The line is the border of a space, so copied code stays the same.
+fn hl_guides(html: str) -> str {
+    let out = Vec<u8>.with_cap(html.len() * 2)
+    let lines = html.split('\n')
+    let open: Vec<i64> = [] // columns of the blocks around the current line
+    for i in 0..lines.len() {
+        mut next = i // a blank line looks like the next line with text
+        while next < lines.len() && lines[next].trim().len() == 0 { next += 1 }
+        let indent = if next < lines.len() { str_skip_ws(lines[next], 0) } else { 0 }
+        while open.len() > 0 && open[open.len() - 1] >= indent { open.pop() }
+        if i > 0 { out.append("\n") }
+        let line = lines[i]
+        mut at = 0
+        for column in open {
+            if next == i {
+                out.append(line[at..column]).append("<span class=\"guide\">").append(line[column..column + 1]).append("</span>")
+            } else {
+                for _ in at..column { out.append("<span class=\"blank\"></span>") }
+                out.append("<span class=\"blank guide\"></span>")
+            }
+            at = column + 1
+        }
+        if next == i { out.append(line[at..]); open.push(indent) }
+    }
+    return out.to_str()
+}
+
+fn rust_syntax() -> Syntax {
+    return Syntax.new("rust").comment("//").quotes("\"").param("'")
+    .keywords("as async await dyn else enum fn for if impl in let loop match move mut pub ref return struct trait use where while")
+    .types("Arc BoxFuture Client Err Error From Message Mutex Ok Result Self Send Sending String Sync Vec bool i64 str")
+}
+
+/// Returns `code` as HTML with colors and lines along its blocks. `lang` is the language of a Markdown code block: `rama`, `rust`, or the name of an extension block such as `sql`.
+pub fn highlight_code(lang: str, code: str) -> str {
+    let out = Vec<u8>.with_cap(code.len() * 2)
+    let tokens = if lang == "rust" { rust_syntax().highlight(code) } else { ext_color(lang, code) }
+    if lang == "rama" { hl_rama(out, code) } else if tokens.len() > 0 { hl_tokens(out, code, tokens) } else { hl_span(out, "", code) }
+    return if lang == "rama" || tokens.len() > 0 { hl_guides(out.to_str()) } else { out.to_str() }
+}

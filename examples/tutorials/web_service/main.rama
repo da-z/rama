@@ -1,0 +1,54 @@
+//! # Tutorial: A JSON service with `rama-web`
+//!
+//! The program that the tutorial builds: a service that lists mountain huts at `GET /huts` and `GET /huts/:id`, and
+//! takes new ones at `POST /huts`.
+
+use apps/web/web as web
+use ext/json@0.1.0 as json
+
+struct Hut { id: i64 = 0, name: str, area: str, price: f64 }
+
+impl json.Data for Hut // a hut can become JSON, and JSON a hut
+
+fn first_huts() -> Vec<Hut> {
+    return [
+    Hut { id: 1, name: "Falcon Hut", area: "North Ridge", price: 34.5 },
+    Hut { id: 2, name: "Cloud Hut", area: "North Ridge", price: 41.0 },
+    Hut { id: 3, name: "Reed Hut", area: "Lake Valley", price: 28.0 }
+    ]
+}
+
+struct HutsApi { huts: Vec<Hut> }
+
+impl web.HttpHandler for HutsApi {
+    fn handle(self, cx: web.Cx) {
+        cx.security_headers()
+
+        if cx.get("/huts") {
+            cx.json(json! { "count": self.huts.len(), "huts": self.huts })
+        } else if cx.get("/huts/:id") {
+            let id = cx.param_i64("id", 0)
+            for hut in self.huts { if hut.id == id { cx.json(hut); return } }
+            cx.not_found()
+        } else if cx.post("/huts") {
+            match json.read<Hut>(cx.body()) {
+                Hut as hut => {
+                    hut.id = self.huts.len() + 1
+                    self.huts.push(hut)
+                    cx.created(hut)
+                },
+                json.DataError as e => cx.bad_request(e.message())
+            }
+        }
+    }
+}
+
+fn main(args: Vec<str>) -> i64 {
+    let server = web.listen(web.Config.from_args(args, 8081)) else {
+        eprintln("the port is already in use")
+        return 1
+    }
+    println(f"Huts: http://127.0.0.1:{server.port}/huts")
+    web.serve(server, HutsApi { huts: first_huts() })
+    return 0
+}

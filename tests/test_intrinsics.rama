@@ -1,0 +1,77 @@
+//! # Compiler Intrinsics (`tests/test_intrinsics.rama`)
+//!
+//! Checks the behavior that the book's `@` reference documents.
+
+@abortfree
+fn twice(x: i64) -> i64 {
+    return x + x
+}
+
+trusted fn main() {
+    // Integers: offsets are in bytes, and loads zero-extend.
+    let p = #alloc(32)
+    #store64(p, 0, -1)
+    assert_eq(#load8(p, 7), 255)
+    assert_eq(#load16(p, 0), 65_535)
+    assert_eq(#load32(p, 4), 4_294_967_295)
+    assert_eq(#load64(p, 0), -1)
+    #store8(p, 0, 258)
+    assert_eq(#load8(p, 0), 2)
+    #store16(p, 2, 7)
+    #store32(p, 4, 9)
+    assert_eq(#load16(p, 2), 7)
+    assert_eq(#load32(p, 4), 9)
+    assert(#same(p, p))
+    assert(!#same(p, p + 8))
+
+    // The data stack releases everything after a mark at once.
+    let m = #ds_mark()
+    let t = #ds_alloc(16)
+    #store64(t, 8, 3)
+    assert_eq(#load64(t, 8), 3)
+    #ds_reset(m)
+    assert_eq(#ds_mark(), m)
+
+    #bss_set(40, 12)
+    assert_eq(#bss_get(40), 12)
+
+    // getpid (39), close (3) on a bad descriptor, and write (1) to a bad descriptor.
+    assert(#syscall0(39) > 0)
+    assert_eq(#syscall1(3, -1), -9)
+    assert_eq(#syscall3(1, -1, p, 1), -9)
+
+    assert_eq(#popcnt64(255), 8)
+    assert_eq(#clz64(1), 63)
+    assert_eq(#ctz64(8), 3)
+    assert_eq(#clz64(0), 64)
+    assert_eq(#ctz64(0), 64)
+    assert(#fma_f64(2.0, 3.0, 4.0) == 10.0)
+
+    let a = #alloc(80)
+    let b = #alloc(80)
+    for i in 0..10 {
+        #store_f32(a, i * 4, to_f64(i))
+        #store_f32(b, i * 4, 2.0)
+    }
+    assert(#load_f32(a, 12) == 3.0)
+    assert(#simd_f32_sum(a, 10) == 45.0)
+    assert(#simd_f32_dot(a, b, 10) == 90.0)
+    #simd_f32_axpy(b, a, 3.0, 10)
+    assert(#load_f32(b, 36) == 29.0)
+    for i in 0..10 {
+        #store64(a, i * 8, f64_bits(to_f64(i)))
+        #store64(b, i * 8, f64_bits(1.0))
+    }
+    assert(#simd_f64_sum(a, 10) == 45.0)
+    #simd_f64_axpy(b, a, 2.0, 10)
+    assert(#simd_f64_sum(b, 10) == 100.0)
+
+    for i in 0..4 {
+        #store32(a, i * 4, i)
+        #store32(b, i * 4, 10)
+    }
+    #vec_add4(p, a, b)
+    assert_eq(#load32(p, 12), 13)
+    assert_eq(twice(4), 8)
+    println("intrinsics ok")
+}

@@ -1,0 +1,678 @@
+//! # Pure-Rama GFM Markdown and Literate `.rama` Renderer (`apps/site/book_md.rama`)
+//!
+//! Converts GitHub-Flavored Markdown and literate `.rama` (`//!` / `///`) files into
+//! compile-time-validated, auto-escaped HTML5 via `ext/html@0.1.0` (built on
+//! `ext/xml@0.1.0`):
+//! - Unique heading anchors (`<h2 id="slug"><a class="header" href="#slug">...</a></h2>`)
+//! - Fence-length-aware code blocks with sanitized language pill and copy button
+//! - Responsive `.table-wrapper` GFM tables
+//! - Blockquotes and `[!NOTE]` / `[!TIP]` / `[!WARNING]` callouts
+//! - Nested-bracket inline `[links](url)`, `![images](src)`, `code`, `**bold**`, and `*italic*`
+//! - Strict URL allowlist rejecting `javascript:`, `data:`, `//`, and `/\`
+//! - Optional static-site `--base-path` URL rewriting for GitHub Pages export
+
+use apps/web/core
+use ext/html@0.1.0
+use apps/site/highlight
+
+/// Converts a heading title into a lowercase URL anchor slug.
+pub fn bmd_slugify(s: str) -> str {
+    let n = s.len()
+    let out = Vec<u8>.with_cap(n + 8)
+    mut prev_dash = true
+    for i in 0..n {
+        let c = s[i]
+        if is_alnum(c) {
+            out.push(to_lower_ascii(c))
+            prev_dash = false
+        } else if !prev_dash && (c == ' ' || c == '-' || c == '_' || c == '/' || c == '.') {
+            out.push('-')
+            prev_dash = true
+        }
+    }
+    let res = out.to_str()
+    let rn = res.len()
+    if rn > 0 && res[rn - 1] == '-' {
+        return res[..rn - 1]
+    }
+    return if res.len() > 0 { res } else { "section" }
+}
+
+/// Validates a URL against an allowlist and optionally rewrites internal routes for static export.
+/// Returns a raw (unescaped) safe URL because `html!` auto-escapes attribute interpolations.
+pub fn bmd_rewrite_url(url: str, base_path: str, static_mode: bool) -> str {
+    let u = url.trim()
+    let n = u.len()
+    if n == 0 { return "#" }
+    for i in 0..n {
+        let c = u[i]
+        if c < 32 || c == 127 || c == '\\' { return "#" }
+    }
+    if u.starts_with("//") || u.starts_with("/\\") { return "#" }
+    if u.starts_with("#") || u.starts_with_ci("https://") || u.starts_with_ci("http://") {
+        return u
+    }
+    if u.starts_with("/") {
+        if !static_mode { return u }
+        if u == "/" {
+            return if base_path.len() > 0 { f"{base_path}/" } else { "/" }
+        }
+        if u.starts_with("/assets/") || u.starts_with("/art/") {
+            return f"{base_path}{u}"
+        }
+        let q_pos = u.find_byte('?')
+        let h_pos = u.find_byte('#')
+        let cut = if q_pos >= 0 && (h_pos < 0 || q_pos < h_pos) { q_pos } else { h_pos }
+        let path_part = if cut >= 0 { u[..cut] } else { u }
+        let tail_part = if cut >= 0 { u[cut..] } else { "" }
+        let is_file = path_part.ends_with(".json") || path_part.ends_with(".svg") ||
+        path_part.ends_with(".css") || path_part.ends_with(".js") || path_part.ends_with(".html") ||
+        path_part.ends_with(".txt") || path_part.ends_with(".xml")
+        let with_slash = if is_file || path_part.ends_with("/") { path_part } else { f"{path_part}/" }
+        return f"{base_path}{with_slash}{tail_part}"
+    }
+    if u.contains(":") { return "#" }
+    return u
+}
+
+fn bmd_find_matching_bracket(s: str, open_pos: i64) -> i64 {
+    let n = s.len()
+    mut depth = 0
+    mut in_code = false
+    mut i = open_pos
+    while i < n {
+        let c = s[i]
+        if c == '`' { in_code = !in_code; i += 1; continue }
+        if !in_code {
+            if c == '[' { depth += 1 }
+            else if c == ']' {
+                depth -= 1
+                if depth == 0 { return i }
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn bmd_find_matching_paren(s: str, open_pos: i64) -> i64 {
+    let n = s.len()
+    mut depth = 0
+    mut i = open_pos
+    while i < n {
+        let c = s[i]
+        if c == '(' { depth += 1 }
+        else if c == ')' {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+        i += 1
+    }
+    return -1
+}
+
+fn bmd_inline_html(s: str, base_path: str, static_mode: bool) -> str {
+    let n = s.len()
+    let out = Vec<u8>.with_cap(n * 2 + 32)
+    mut i = 0
+    while i < n {
+        let c = s[i]
+        if c == '`' {
+            mut ticks = 0
+            while i + ticks < n && s[i + ticks] == '`' { ticks += 1 }
+            mut j = i + ticks
+            mut found = -1
+            while j + ticks <= n {
+                mut m = 0
+                while m < ticks && s[j + m] == '`' { m += 1 }
+                if m == ticks && (j + ticks == n || s[j + ticks] != '`') {
+                    found = j
+                    break
+                }
+                j += 1
+            }
+            if found >= 0 {
+                let raw_code = s[i + ticks..found]
+                let rn = raw_code.len()
+                let trimmed = if ticks > 1 && rn >= 2 && raw_code[0] == ' ' && raw_code[rn - 1] == ' ' {
+                    raw_code[1..rn - 1]
+                } else {
+                    raw_code
+                }
+                html_into!(out) { <code>{trimmed}</code> }
+                i = found + ticks
+                continue
+            }
+        }
+        if c == '!' && i + 1 < n && s[i + 1] == '[' {
+            let rb = bmd_find_matching_bracket(s, i + 1)
+            if rb > 0 && rb + 1 < n && s[rb + 1] == '(' {
+                let rp = bmd_find_matching_paren(s, rb + 1)
+                if rp > rb + 1 {
+                    let alt = s[i + 2..rb]
+                    let src = bmd_rewrite_url(s[rb + 2..rp], base_path, static_mode)
+                    html_into!(out) { <img src={src} alt={alt} loading="lazy"> }
+                    i = rp + 1
+                    continue
+                }
+            }
+        }
+        if c == '[' {
+            let rb = bmd_find_matching_bracket(s, i)
+            if rb > 0 && rb + 1 < n && s[rb + 1] == '(' {
+                let rp = bmd_find_matching_paren(s, rb + 1)
+                if rp > rb + 1 {
+                    let lbl = bmd_inline_html(s[i + 1..rb], base_path, static_mode)
+                    let href = bmd_rewrite_url(s[rb + 2..rp], base_path, static_mode)
+                    html_into!(out) { <a href={href}>{!lbl}</a> }
+                    i = rp + 1
+                    continue
+                }
+            }
+        }
+        if c == '*' && i + 1 < n && s[i + 1] == '*' {
+            mut j = i + 2
+            while j + 1 < n && !(s[j] == '*' && s[j + 1] == '*') { j += 1 }
+            if j + 1 < n {
+                let inner = bmd_inline_html(s[i + 2..j], base_path, static_mode)
+                html_into!(out) { <strong>{!inner}</strong> }
+                i = j + 2
+                continue
+            }
+        }
+        if c == '*' && i + 1 < n && s[i + 1] != ' ' {
+            mut j = i + 1
+            while j < n && s[j] != '*' { j += 1 }
+            if j < n && j > i + 1 {
+                let inner = bmd_inline_html(s[i + 1..j], base_path, static_mode)
+                html_into!(out) { <em>{!inner}</em> }
+                i = j + 1
+                continue
+            }
+        }
+        if c == '&' { out.append("&amp;") }
+        else if c == '<' { out.append("&lt;") }
+        else if c == '>' { out.append("&gt;") }
+        else if c == '"' { out.append("&quot;") }
+        else { out.push(c) }
+        i += 1
+    }
+    return out.to_str()
+}
+
+fn bmd_split_table_cells(row: str) -> Vec {
+    mut s = row.trim()
+    if s.starts_with("|") { s = s[1..] }
+    if s.ends_with("|") { s = s[..s.len() - 1] }
+    let cells: Vec = []
+    let n = s.len()
+    mut cur = Vec<u8>.with_cap(32)
+    mut i = 0
+    while i < n {
+        let c = s[i]
+        if c == '\\' && i + 1 < n && s[i + 1] == '|' {
+            cur.push('|')
+            i += 2
+            continue
+        }
+        if c == '|' {
+            cells.push(cur.to_str().trim())
+            cur = Vec<u8>.with_cap(32)
+            i += 1
+            continue
+        }
+        cur.push(c)
+        i += 1
+    }
+    cells.push(cur.to_str().trim())
+    return cells
+}
+
+fn bmd_is_table_sep(line: str) -> bool {
+    let t = line.trim()
+    if !t.starts_with("|") || !t.contains("-") { return false }
+    for i in 0..t.len() {
+        let c = t[i]
+        if c != '|' && c != '-' && c != ':' && c != ' ' && c != '\t' { return false }
+    }
+    return true
+}
+
+fn bmd_is_ol_item(t: str) -> i64 {
+    let n = t.len()
+    mut i = 0
+    while i < n && is_digit(t[i]) { i += 1 }
+    if i > 0 && i + 1 < n && t[i] == '.' && t[i + 1] == ' ' {
+        return i + 2
+    }
+    return 0
+}
+
+fn bmd_heading_level(t: str) -> i64 {
+    let n = t.len()
+    mut h = 0
+    while h < n && h < 6 && t[h] == '#' { h += 1 }
+    if h >= 1 && h <= 6 && h < n && t[h] == ' ' { return h }
+    return 0
+}
+
+fn bmd_fence_ticks(line: str) -> i64 {
+    let n = line.len()
+    mut i = 0
+    while i < n && i < 3 && line[i] == ' ' { i += 1 }
+    mut ticks = 0
+    while i + ticks < n && line[i + ticks] == '`' { ticks += 1 }
+    return if ticks >= 3 { ticks } else { 0 }
+}
+
+fn bmd_is_fence_close(line: str, min_ticks: i64) -> bool {
+    let n = line.len()
+    mut i = 0
+    while i < n && i < 3 && line[i] == ' ' { i += 1 }
+    mut ticks = 0
+    while i + ticks < n && line[i + ticks] == '`' { ticks += 1 }
+    if ticks < min_ticks { return false }
+    mut j = i + ticks
+    while j < n {
+        let c = line[j]
+        if c != ' ' && c != '\t' && c != '\r' { return false }
+        j += 1
+    }
+    return true
+}
+
+fn bmd_safe_lang(raw: str) -> str {
+    let t = raw.trim()
+    let n = min(t.len(), 24)
+    let out = Vec<u8>.with_cap(16)
+    for i in 0..n {
+        let c = t[i]
+        if is_alnum(c) || c == '-' || c == '_' {
+            out.push(to_lower_ascii(c))
+        } else {
+            break
+        }
+    }
+    let s = out.to_str()
+    return if s.len() > 0 { s } else { "text" }
+}
+
+fn bmd_is_block_start(lines: Vec, i: i64, n: i64) -> bool {
+    let raw: str = lines[i]
+    let t = raw.trim()
+    if t.len() == 0 { return true }
+    if bmd_fence_ticks(raw) >= 3 { return true }
+    if bmd_heading_level(t) > 0 { return true }
+    if t == "---" || t == "***" { return true }
+    if t.starts_with(">") { return true }
+    if t.starts_with("- ") || t.starts_with("* ") { return true }
+    if bmd_is_ol_item(t) > 0 { return true }
+    if t.starts_with("|") && i + 1 < n && bmd_is_table_sep(lines[i + 1]) { return true }
+    return false
+}
+
+fn bmd_unique_id(seen: Map, prefix: str, title: str) -> str {
+    let base0 = bmd_slugify(title)
+    let base = if prefix.len() > 0 { f"{prefix}-{base0}" } else { base0 }
+    if !seen.has(base) {
+        seen.set_i64(base, 1)
+        return base
+    }
+    let cnt = seen.get_i64(base, 1) + 1
+    seen.set_i64(base, cnt)
+    return f"{base}-{cnt}"
+}
+
+fn bmd_emit_heading(out: Vec<u8>, h: i64, id: str, body: str) -> i64 {
+    let anchor = f"#{id}"
+    if h == 1 {
+        html_into!(out) { <h1 id={id}><a class="header" href={anchor}>{!body}</a></h1> }
+    } else if h == 2 {
+        html_into!(out) { <h2 id={id}><a class="header" href={anchor}>{!body}</a></h2> }
+    } else if h == 3 {
+        html_into!(out) { <h3 id={id}><a class="header" href={anchor}>{!body}</a></h3> }
+    } else if h == 4 {
+        html_into!(out) { <h4 id={id}><a class="header" href={anchor}>{!body}</a></h4> }
+    } else if h == 5 {
+        html_into!(out) { <h5 id={id}><a class="header" href={anchor}>{!body}</a></h5> }
+    } else {
+        html_into!(out) { <h6 id={id}><a class="header" href={anchor}>{!body}</a></h6> }
+    }
+    out.push('\n')
+    return 0
+}
+
+fn bmd_emit_table(out: Vec<u8>, lines: Vec, start: i64, n: i64, base_path: str, static_mode: bool) -> i64 {
+    let hdrs = bmd_split_table_cells(lines[start])
+    let th_buf = Vec<u8>.with_cap(128)
+    for c in 0..hdrs.len() {
+        let cell = bmd_inline_html(hdrs[c], base_path, static_mode)
+        html_into!(th_buf) { <th>{!cell}</th> }
+    }
+    let tb_buf = Vec<u8>.with_cap(256)
+    mut i = start + 2
+    while i < n {
+        let raw_line: str = lines[i]
+        let rt = raw_line.trim()
+        if !rt.starts_with("|") { break }
+        let row = bmd_split_table_cells(rt)
+        let td_buf = Vec<u8>.with_cap(128)
+        for c in 0..row.len() {
+            let cell = bmd_inline_html(row[c], base_path, static_mode)
+            html_into!(td_buf) { <td>{!cell}</td> }
+        }
+        html_into!(tb_buf) { <tr>{!td_buf.to_str()}</tr> }
+        tb_buf.push('\n')
+        i += 1
+    }
+    html_into!(out) {
+        <div class="table-wrapper">
+            <table>
+                <thead><tr>{!th_buf.to_str()}</tr></thead>
+                <tbody>{!tb_buf.to_str()}</tbody>
+            </table>
+        </div>
+    }
+    out.push('\n')
+    return i
+}
+
+fn bmd_emit_quote(out: Vec<u8>, lines: Vec, start: i64, n: i64, base_path: str, static_mode: bool) -> i64 {
+    let qbuf = Vec<u8>.with_cap(128)
+    mut kind = ""
+    mut i = start
+    while i < n {
+        let raw_q: str = lines[i]
+        let qt = raw_q.trim()
+        if !qt.starts_with(">") { break }
+        mut qbody = qt[1..]
+        if qbody.starts_with(" ") { qbody = qbody[1..] }
+        if qbuf.len() == 0 && qbody.starts_with("[!") {
+            if qbody.starts_with("[!NOTE]") {
+                kind = "note"
+                qbody = qbody[7..].trim()
+            } else if qbody.starts_with("[!TIP]") {
+                kind = "tip"
+                qbody = qbody[6..].trim()
+            } else if qbody.starts_with("[!WARNING]") {
+                kind = "warning"
+                qbody = qbody[10..].trim()
+            }
+        }
+        if qbody.len() > 0 {
+            if qbuf.len() > 0 { qbuf.push(' ') }
+            qbuf.append(qbody)
+        }
+        i += 1
+    }
+    let body_html = bmd_inline_html(qbuf.to_str(), base_path, static_mode)
+    if kind.len() > 0 {
+        let lbl = if kind == "tip" { "Tip" } else if kind == "warning" { "Warning" } else { "Note" }
+        let cls = f"callout callout-{kind}"
+        html_into!(out) {
+            <aside class={cls}>
+                <div class="callout-title">{lbl}</div>
+                <p>{!body_html}</p>
+            </aside>
+        }
+    } else {
+        html_into!(out) { <blockquote><p>{!body_html}</p></blockquote> }
+    }
+    out.push('\n')
+    return i
+}
+
+fn bmd_emit_list_item(items_buf: Vec<u8>, lines: Vec, start: i64, n: i64, first_text: str, base_path: str, static_mode: bool) -> i64 {
+    let ibuf = Vec<u8>.with_cap(128).append(first_text)
+    mut i = start + 1
+    while i < n {
+        let nl: str = lines[i]
+        let nt = nl.trim()
+        if nt.len() == 0 || bmd_is_block_start(lines, i, n) { break }
+        if !(nl.starts_with("  ") || nl.starts_with("\t")) { break }
+        ibuf.push(' ').append(nt)
+        i += 1
+    }
+    let li_body = bmd_inline_html(ibuf.to_str(), base_path, static_mode)
+    html_into!(items_buf) { <li>{!li_body}</li> }
+    items_buf.push('\n')
+    return i
+}
+
+fn bmd_flush_list(out: Vec<u8>, list_kind: i64, list_buf: Vec<u8>) -> i64 {
+    if list_kind == 1 {
+        html_into!(out) { <ul>{!list_buf.to_str()}</ul> }
+        out.push('\n')
+    } else if list_kind == 2 {
+        html_into!(out) { <ol>{!list_buf.to_str()}</ol> }
+        out.push('\n')
+    }
+    list_buf.clear()
+    return 0
+}
+
+fn bmd_emit_code_block(out: Vec<u8>, lang: str, code_body: str) -> i64 {
+    let lang_cls = f"language-{lang}"
+    html_into!(out) {
+        <div class="code-block">
+            <div class="code-toolbar">
+                <span class="code-lang">{lang}</span>
+                <button class="copy-btn" type="button" aria-label="Copy code">Copy</button>
+            </div>
+            <pre><code class={lang_cls}>{!highlight_code(lang, code_body)}</code></pre>
+        </div>
+    }
+    out.push('\n')
+    return 0
+}
+
+/// Converts a GitHub-Flavored Markdown document to compile-time-validated HTML5 with
+/// unique heading anchors and optional static-site base-path URL rewriting.
+pub fn bmd_to_html_ex(md: str, id_prefix: str, base_path: str, static_mode: bool) -> str {
+    let lines = md.split('\n')
+    let n = lines.len()
+    let out = Vec<u8>.with_cap(md.len() * 2 + 256)
+    let seen_ids = Map.new()
+    let list_buf = Vec<u8>.with_cap(256)
+    let code_buf = Vec<u8>.with_cap(256)
+    mut in_code = false
+    mut code_lang = "text"
+    mut fence_len = 0
+    mut list_kind = 0 // 0 = none, 1 = ul, 2 = ol
+    mut i = 0
+
+    while i < n {
+        let line: str = lines[i]
+        let t = line.trim()
+
+        if in_code {
+            if bmd_is_fence_close(line, fence_len) {
+                bmd_emit_code_block(out, code_lang, code_buf.to_str())
+                code_buf.clear()
+                in_code = false
+                fence_len = 0
+            } else {
+                code_buf.append(line).push('\n')
+            }
+            i += 1
+            continue
+        }
+
+        let ft = bmd_fence_ticks(line)
+        if ft >= 3 {
+            if list_kind != 0 { list_kind = bmd_flush_list(out, list_kind, list_buf) }
+            mut fpos = 0
+            while fpos < line.len() && line[fpos] == ' ' { fpos += 1 }
+            code_lang = bmd_safe_lang(line[fpos + ft..])
+            code_buf.clear()
+            in_code = true
+            fence_len = ft
+            i += 1
+            continue
+        }
+
+        if t.len() == 0 {
+            if list_kind != 0 { list_kind = bmd_flush_list(out, list_kind, list_buf) }
+            i += 1
+            continue
+        }
+
+        if t.starts_with("|") && i + 1 < n && bmd_is_table_sep(lines[i + 1]) {
+            if list_kind != 0 { list_kind = bmd_flush_list(out, list_kind, list_buf) }
+            i = bmd_emit_table(out, lines, i, n, base_path, static_mode)
+            continue
+        }
+
+        let h = bmd_heading_level(t)
+        if h > 0 {
+            if list_kind != 0 { list_kind = bmd_flush_list(out, list_kind, list_buf) }
+            let title_raw = t[h + 1..].trim()
+            let id = bmd_unique_id(seen_ids, id_prefix, title_raw)
+            let body = bmd_inline_html(title_raw, base_path, static_mode)
+            bmd_emit_heading(out, h, id, body)
+            i += 1
+            continue
+        }
+
+        if t == "---" || t == "***" {
+            if list_kind != 0 { list_kind = bmd_flush_list(out, list_kind, list_buf) }
+            html_into!(out) { <hr> }
+            out.push('\n')
+            i += 1
+            continue
+        }
+
+        if t.starts_with(">") {
+            if list_kind != 0 { list_kind = bmd_flush_list(out, list_kind, list_buf) }
+            i = bmd_emit_quote(out, lines, i, n, base_path, static_mode)
+            continue
+        }
+
+        if t.starts_with("- ") || t.starts_with("* ") {
+            if list_kind == 2 { list_kind = bmd_flush_list(out, list_kind, list_buf) }
+            list_kind = 1
+            i = bmd_emit_list_item(list_buf, lines, i, n, t[2..], base_path, static_mode)
+            continue
+        }
+
+        let ol_off = bmd_is_ol_item(t)
+        if ol_off > 0 {
+            if list_kind == 1 { list_kind = bmd_flush_list(out, list_kind, list_buf) }
+            list_kind = 2
+            i = bmd_emit_list_item(list_buf, lines, i, n, t[ol_off..], base_path, static_mode)
+            continue
+        }
+
+        if list_kind != 0 { list_kind = bmd_flush_list(out, list_kind, list_buf) }
+        let pbuf = Vec<u8>.with_cap(128)
+        while i < n {
+            if pbuf.len() > 0 && bmd_is_block_start(lines, i, n) { break }
+            let raw_pl: str = lines[i]
+            let pl = raw_pl.trim()
+            if pbuf.len() > 0 { pbuf.push(' ') }
+            pbuf.append(pl)
+            i += 1
+        }
+        let p_html = bmd_inline_html(pbuf.to_str(), base_path, static_mode)
+        html_into!(out) { <p>{!p_html}</p> }
+        out.push('\n')
+    }
+
+    if in_code {
+        bmd_emit_code_block(out, code_lang, code_buf.to_str())
+    }
+    if list_kind != 0 {
+        let _ = bmd_flush_list(out, list_kind, list_buf)
+    }
+    return out.to_str()
+}
+
+/// Converts a GitHub-Flavored Markdown document to semantic HTML with unique heading anchors.
+pub fn bmd_to_html_prefixed(md: str, id_prefix: str) -> str = bmd_to_html_ex(md, id_prefix, "", false)
+
+/// Converts a GitHub-Flavored Markdown document to semantic HTML.
+pub fn bmd_to_html(md: str) -> str = bmd_to_html_ex(md, "", "", false)
+
+fn bmd_clean_decl_heading(t: str) -> str {
+    mut s = t.trim()
+    let n = s.len()
+    if n > 0 && s[n - 1] == '{' {
+        s = s[..n - 1].trim()
+    }
+    return s
+}
+
+/// Extracts literate `//!` prose and `///` item docs from raw `.rama` source text.
+pub fn bmd_extract_literate_str(raw: str) -> str {
+    let lines = raw.split('\n')
+    let out = Vec<u8>.with_cap(4096)
+    let item_doc = Vec<u8>.with_cap(512)
+    for i in 0..lines.len() {
+        let line: str = lines[i]
+        let t = line.trim()
+        if t.starts_with("//!") {
+            mut body = t[3..]
+            if body.starts_with(" ") { body = body[1..] }
+            out.append(body).push('\n')
+            continue
+        }
+        if t.starts_with("///") {
+            mut body = t[3..]
+            if body.starts_with(" ") { body = body[1..] }
+            item_doc.append(body).push('\n')
+            continue
+        }
+        if t.len() == 0 {
+            item_doc.clear()
+            continue
+        }
+        let is_decl = t.starts_with("pub fn ") || t.starts_with("fn ") ||
+        t.starts_with("total fn ") || t.starts_with("pub total fn ") ||
+        t.starts_with("proof ") || t.starts_with("pub proof ") ||
+        t.starts_with("struct ") || t.starts_with("pub struct ") ||
+        t.starts_with("enum ") || t.starts_with("pub enum ") ||
+        t.starts_with("inductive ") || t.starts_with("pub inductive ") ||
+        t.starts_with("pub comptime fn ") || t.starts_with("comptime fn ") ||
+        t.starts_with("pub const ") || t.starts_with("const ") ||
+        t.starts_with("checkfree fn ") || t.starts_with("pub checkfree fn ") ||
+        t.starts_with("trusted fn ") || t.starts_with("pub trusted fn ") ||
+        t.starts_with("proto ") || t.starts_with("pub proto ") ||
+        t.starts_with("impl ") || t.starts_with("extern ")
+        if is_decl {
+            if item_doc.len() > 0 {
+                let sig = bmd_clean_decl_heading(t)
+                if sig.contains("`") {
+                    out.append(f"\n### `` {sig} ``\n\n")
+                } else {
+                    out.append(f"\n### `{sig}`\n\n")
+                }
+                out.append(item_doc.to_str()).push('\n')
+            }
+            item_doc.clear()
+        }
+    }
+    return out.to_str()
+}
+
+/// Builds a clean UTF-8-safe single-line snippet centered around byte offset `hit` in `md`.
+pub fn bmd_make_snippet(md: str, hit: i64) -> str {
+    let n = md.len()
+    mut lo = if hit > 55 { hit - 55 } else { 0 }
+    while lo < n && (md[lo] & 192) == 128 { lo += 1 }
+    mut hi = if hit + 115 < n { hit + 115 } else { n }
+    while hi > lo && hi < n && (md[hi] & 192) == 128 { hi -= 1 }
+    let out = Vec<u8>.with_cap(hi - lo + 8)
+    if lo > 0 { out.append("...") }
+    mut prev_sp = false
+    for i in lo..hi {
+        let c = md[i]
+        if is_ws(c) {
+            if !prev_sp { out.push(' '); prev_sp = true }
+        } else if c != '#' && c != '`' && c != '*' {
+            out.push(c)
+            prev_sp = false
+        }
+    }
+    if hi < n { out.append("...") }
+    return out.to_str().trim()
+}

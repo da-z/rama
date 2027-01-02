@@ -1,0 +1,171 @@
+//! `rama profile --against OLD.rama NEW.rama`: is the new program faster, and where?
+//!
+//! Both run in turns, so that other programs slow both down. A difference counts only when it is larger than what runs of
+//! the same program differ by.
+
+use stage1/compiler
+use stage1/lex
+use stage1/perf
+use stage1/profile
+
+const COMPARE_LEAST = 3 // runs of each program
+const COMPARE_MOST = 15
+const COMPARE_NS = 20000000000 // no further runs after this time
+const COMPARE_ROWS = 12
+const SUMS = 4 // rows of `Runs` that are not functions
+const SUM_TIME = 0
+const SUM_BUSY = 1
+const SUM_INSTRUCTIONS = 2
+const SUM_PEAK = 3
+
+/// What one run says, one number with its name on each line
+pub fn profile_sums(p: Profile) -> str {
+    let out: Vec<u8> = []
+    let t = p.trace
+    let busy = (t.user_us + t.system_us) * 1000
+    bytes_push_str(out, f"{t.end - t.begin} time\n{busy} busy\n{p.all[SAMPLE_INSTRUCTIONS]} instructions\n{t.peak_kib * 1024} memory\n")
+    let f = p.functions
+    for i in f.order(SAMPLE_CPU) {
+        let share = f.get(i, SAMPLE_CPU) * 1000 / max(1, p.all[SAMPLE_CPU] / 1000) // in millionths
+        bytes_push_str(out, f"{busy / 1000 * share / 1000} {profile_name(p.names[f.keys[i]])}\n")
+    }
+    return bytes_to_str(out)
+}
+
+/// The numbers of all runs of one program
+struct Runs {
+    count: i64,
+    names: Vec<str>,
+    values: Vec<Vec<i64>> // of each name, one value for each run
+}
+
+impl Runs {
+    fn add(self, text: str) {
+        for line in str_split_byte(text, '\n') {
+            let gap = str_find_byte(line, 0, ' ')
+            if gap < 0 { continue }
+            let list: Vec<i64> = self.values[self.find(str_slice(line, gap + 1, str_len(line) - gap - 1))]
+            while list.len() < self.count { list.push(0) } // a function that earlier runs did not have
+            if list.len() == self.count { list.push(str_to_int(line)) } else { list[self.count] = list[self.count] + str_to_int(line) }
+        }
+        self.count += 1
+        for list in self.values { while list.len() < self.count { list.push(0) } }
+    }
+
+    fn find(self, name: str) -> i64 {
+        for i in 0..self.names.len() { if self.names[i] == name { return i } }
+        self.names.push(name)
+        self.values.push([])
+        return self.names.len() - 1
+    }
+
+    /// The values of a name, all 0 when no run had it
+    fn of(self, name: str) -> Vec<i64> {
+        for i in 0..self.names.len() { if self.names[i] == name { return self.values[i] } }
+        return vec_fill(self.count, 0)
+    }
+}
+
+fn compare_median(list: Vec<i64>) -> i64 {
+    let out: Vec<i64> = []
+    for x in list {
+        out.push(x)
+        mut i = out.len() - 1
+        while i > 0 && out[i - 1] > out[i] { out[i - 1] <-> out[i]; i -= 1 }
+    }
+    return if out.len() == 0 { 0 } else { out[out.len() / 2] }
+}
+
+/// Half of the values are closer to the median than this
+fn compare_noise(list: Vec<i64>) -> i64 {
+    let middle = compare_median(list)
+    let off: Vec<i64> = []
+    for x in list { off.push(abs(x - middle)) }
+    return compare_median(off)
+}
+
+/// Two lists of the same number
+struct Change { from: i64, to: i64, noise: i64 }
+
+fn change_of(old: Vec<i64>, new: Vec<i64>) -> Change = Change { from: compare_median(old), to: compare_median(new), noise: compare_noise(old) + compare_noise(new) }
+
+impl Change {
+    /// Medians of a few runs still move by chance, so a difference must be three times the noise and 0.5% of `all`
+    fn is_clear(self, all: i64) -> bool {
+        let d = abs(self.to - self.from)
+        return d > self.noise * 3 && d * 200 > all
+    }
+}
+
+fn compare_number(row: i64, x: i64) -> str {
+    return profile_right(if row == SUM_PEAK { profile_bytes(x) } else if row == SUM_INSTRUCTIONS { f"{x / 1000000} M" } else { profile_time(x) }, 10)
+}
+
+fn compare_row(row: i64, name: str, c: Change) {
+    if c.from == 0 && c.to == 0 { return }
+    let share = str_trim(profile_share(abs(c.to - c.from), c.from))
+    let verdict = if !c.is_clear(c.from) { "no clear difference" } else if c.to < c.from { f"{share} less" } else { f"{share} more" }
+    eprintln(f"  {profile_left(name, 14)} {compare_number(row, c.from)} {compare_number(row, c.to)}  {profile_left(verdict, 20)} noise {str_trim(profile_share(c.noise, c.from))}")
+}
+
+fn compare_print(old: Runs, new: Runs) {
+    eprintln(f"  the middle of {old.count} runs each")
+    eprintln("")
+    eprintln("                        old        new")
+    for i in 0..SUMS { compare_row(i, ["time", "processors", "instructions", "memory"][i], change_of(old.values[i], new.values[i])) }
+
+    let names: Vec<str> = []
+    let changes: Vec<Change> = []
+    for runs in [old, new] {
+        for i in SUMS..runs.names.len() {
+            mut k = 0
+            while k < names.len() && names[k] != runs.names[i] { k += 1 }
+            if k == names.len() { names.push(runs.names[i]); changes.push(change_of(old.of(names[k]), new.of(names[k]))) }
+        }
+    }
+    let all = compare_median(old.values[SUM_BUSY])
+    mut shown = 0
+    while shown < COMPARE_ROWS {
+        mut best = -1
+        for i in 0..names.len() {
+            let c = changes[i]
+            if c.is_clear(all) && (best < 0 || abs(c.to - c.from) > abs(changes[best].to - changes[best].from)) { best = i }
+        }
+        if best < 0 { break }
+        let c = changes[best]
+        if shown == 0 { eprintln(""); eprintln("         old        new     change  function, without the calls in it") }
+        let sign = if c.to < c.from { "-" } else { "+" }
+        let change = profile_right(f"{sign}{profile_time(abs(c.to - c.from))}", 10)
+        eprintln(f"  {compare_number(SUM_BUSY, c.from)} {compare_number(SUM_BUSY, c.to)} {change}  {names[best]}")
+        changes[best] = Change { from: 0, to: 0, noise: 0 }
+        shown += 1
+    }
+    if shown == 0 { eprintln(""); eprintln("  no function differs clearly") }
+}
+
+/// Runs both programs in turns, each through `rama profile`. `before` are options for it, `args` the values for the programs.
+pub fn profile_compare(old: str, new: str, before: Vec<str>, args: Vec<str>) -> i64 {
+    let runs = [Runs { count: 0, names: [], values: [] }, Runs { count: 0, names: [], values: [] }]
+    let files = [old, new]
+    let sums = f"/tmp/rama_sums_{clock_ns()}.sums"
+    let begin = clock_ns()
+    eprintln(f"=== rama profile: {new} against {old} ===")
+    for round in 0..COMPARE_MOST {
+        if round >= COMPARE_LEAST && clock_ns() - begin > COMPARE_NS { break }
+        for i in 0..2 {
+            let side = (i + round) % 2 // the first of a pair has a small disadvantage
+            let all = ["profile", "--cpu", "-o", sums]
+            for x in before { all.push(x) }
+            all.push(files[side])
+            all.push("--")
+            for x in args { all.push(x) }
+            let status = s1_exec_args("/proc/self/exe", all, round > 0)
+            if !file_exists(sums) { return if status == 0 { 1 } else { status } }
+            runs[side].add(bytes_to_str(read_file(sums)))
+            remove_file(sums)
+            if status != 0 { eprintln(f"error: {files[side]} ends with exit code {status}"); return status }
+        }
+    }
+    compare_print(runs[0], runs[1])
+    return 0
+}

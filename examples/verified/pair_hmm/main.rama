@@ -1,0 +1,599 @@
+//! # Verified GATK Pair-HMM Forward Likelihood Engine (`examples/verified/pair_hmm/main.rama`)
+//!
+//! Pure-Rama multi-core GATK HaplotypeCaller Pair-HMM Forward DP (`M`, `I`, `D` states)
+//! with zero C glue:
+//! - 2-row register-blocked `f64` Forward DP using hardware `fma_f64` (`vfmadd213sd`)
+//!   and compact `f32` (`load_f32`/`store_f32`) read emission/transition storage
+//! - `f32` fast-path + verified `2^-93` underflow guard (`phmm_needs_f64`) checked
+//!   against exact `f64` reference including forced underflow on lane 0
+//! - 25 zero-axiom formal proofs covering DP table index bounds, transition probability
+//!   index bounds, Phred quality score bounds `0..93` (FASTQ ASCII `33..126`), 2-row
+//!   blocking bounds, and byte-stride invariants.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid Phred base quality score (`0..93`, mapping to printable FASTQ ASCII `33..126`).
+@pure
+pub total fn phmm_qual_ok(q: i64) -> bool {
+    return q >= 0 && q <= 93
+}
+
+/// Valid Pair-HMM transition probability index (`0=MM, 1=IM, 2=DM, 3=MI, 4=II, 5=MD, 6=DD`).
+@pure
+pub total fn phmm_trans_idx_ok(idx: i64) -> bool {
+    return idx >= 0 && idx <= 6
+}
+
+/// Valid Pair-HMM DP cell coordinate `(i, j)` in `[0..rlen] x [0..hlen]`.
+@pure
+pub total fn phmm_dp_idx_ok(i: i64, j: i64, rlen: i64, hlen: i64) -> bool {
+    return i >= 0 && i <= rlen && j >= 0 && j <= hlen
+}
+
+/// Valid interior DP column index `j in 1..hlen` for a non-empty haplotype `hlen >= 1`.
+@pure
+pub total fn phmm_col_ok(j: i64, hlen: i64) -> bool {
+    return j >= 1 && j <= hlen && hlen >= 1
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof phmm_qual_accepts_zero() : phmm_qual_ok(0) == true { refl }
+proof phmm_qual_accepts_q30() : phmm_qual_ok(30) == true { refl }
+proof phmm_qual_accepts_max() : phmm_qual_ok(93) == true { refl }
+proof phmm_qual_rejects_neg() : phmm_qual_ok(-1) == false { refl }
+proof phmm_qual_rejects_94() : phmm_qual_ok(94) == false { refl }
+
+proof phmm_trans_accepts_mm() : phmm_trans_idx_ok(0) == true { refl }
+proof phmm_trans_accepts_dd() : phmm_trans_idx_ok(6) == true { refl }
+proof phmm_trans_rejects_neg() : phmm_trans_idx_ok(-1) == false { refl }
+proof phmm_trans_rejects_7() : phmm_trans_idx_ok(7) == false { refl }
+
+proof phmm_dp_accepts_origin() : phmm_dp_idx_ok(0, 0, 128, 160) == true { refl }
+proof phmm_dp_accepts_corner() : phmm_dp_idx_ok(128, 160, 128, 160) == true { refl }
+proof phmm_dp_rejects_neg_i() : phmm_dp_idx_ok(-1, 0, 128, 160) == false { refl }
+proof phmm_dp_rejects_oob_i() : phmm_dp_idx_ok(129, 0, 128, 160) == false { refl }
+proof phmm_dp_rejects_neg_j() : phmm_dp_idx_ok(0, -1, 128, 160) == false { refl }
+proof phmm_dp_rejects_oob_j() : phmm_dp_idx_ok(0, 161, 128, 160) == false { refl }
+
+proof phmm_col_accepts_first() : phmm_col_ok(1, 160) == true { refl }
+proof phmm_col_accepts_last() : phmm_col_ok(160, 160) == true { refl }
+proof phmm_col_rejects_zero() : phmm_col_ok(0, 160) == false { refl }
+proof phmm_col_rejects_oob() : phmm_col_ok(161, 160) == false { refl }
+proof phmm_col_rejects_empty() : phmm_col_ok(1, 0) == false { refl }
+
+// --- Universally quantified bounds & stride theorems (`omega` & `ring`) ---
+
+/// FASTQ ASCII encoding `q + 33` stays within printable range `33..126`.
+proof phmm_qual_ascii_lo(q: i64, h0: 0 <= q, h1: q <= 93) : 33 <= q + 33 { omega }
+proof phmm_qual_ascii_hi(q: i64, h0: 0 <= q, h1: q <= 93) : q + 33 <= 126 { omega }
+
+/// Transition index `0..6` is strictly below the 7-slot transition table length.
+proof phmm_trans_lt_seven(idx: i64, h0: 0 <= idx, h1: idx <= 6) : idx < 7 { omega }
+
+/// Interior column `1 <= j <= hlen` guarantees haplotype base index `j - 1` is in `[0, hlen)`.
+proof phmm_hap_idx_lo(j: i64, hlen: i64, h0: 1 <= j, h1: j <= hlen) : 0 <= j - 1 { omega }
+proof phmm_hap_idx_hi(j: i64, hlen: i64, h0: 1 <= j, h1: j <= hlen) : j - 1 < hlen { omega }
+
+/// DP row buffer of length `hlen + 1` safely contains every index `0 <= j <= hlen`.
+proof phmm_row_buf_bound(j: Int, hlen: Int, h0: 0 <= j, h1: j <= hlen) : j < hlen + 1 { omega }
+
+/// 2-row register blocking step `i + 2 <= rlen` keeps `i + 1` strictly in bounds.
+proof phmm_two_row_bound(i: Int, rlen: Int, h0: 0 <= i, h1: i + 2 <= rlen) : i + 1 < rlen { omega }
+
+/// Packed `f32` (4B), `f64` (8B), and 16-haplotype batch stride identities.
+proof phmm_f32_stride(j: i64) : Eq((j + 1) * 4, j * 4 + 4) { ring }
+proof phmm_f64_stride(j: i64) : Eq((j + 1) * 8, j * 8 + 8) { ring }
+proof phmm_batch_stride(b: i64) : Eq((b + 1) * 16, b * 16 + 16) { ring }
+
+// =============================================================================
+// 2. Constants & Core GATK Pair-HMM Recurrence Kernels
+// =============================================================================
+
+const PHMM_RLEN = 128
+const PHMM_HLEN = 160
+const PHMM_POOL_BATCHES = 64
+const PHMM_SEED_TEST = 0x9E3779B97F4A7C15
+const PHMM_SEED_BASE = 0x517CC1B727220A95
+const PHMM_MIX = 0x9E3779B97F4A7C15
+
+// 9 packed f32 parameters per read base: pm, qm, mm, im, dm, mi, ii, md, dd (36 bytes)
+const RB_STRIDE = 36
+
+/// Underflow guard matching GATK `f32` fast path (`2^-93 ~= 1.0097e-28`).
+@pure
+fn phmm_needs_f64(acc: f64) -> bool {
+    let thresh = ((1.0 / 16777216.0) / 16777216.0) / (16777216.0 * 2097152.0)
+    return acc < thresh
+}
+
+/// Base-quality emission prior (`pm` on match, `qm` on mismatch).
+@pure
+fn phmm_prior(r_base: i64, h_base: i64, p_match: f64, p_mis: f64) -> f64 {
+    return if r_base == h_base { p_match } else { p_mis }
+}
+
+/// Fill one active-region batch (1 read x 16 candidate haplotypes) matching `pair_hmm/main.goose`.
+trusted fn fill_region_batch(
+seed: i64,
+rlen: i64,
+hlen: i64,
+force_underflow_lane0: bool,
+read_b: ptr,
+read_f: ptr,
+hap_b: ptr
+) {
+    mut st = seed
+    let err = if force_underflow_lane0 { 0.0001 } else { 0.001 }
+    let pm = 1.0 - err
+    let qm = err / 3.0
+    for i in 0..rlen {
+        st = st ^ (st << 13); st = st ^ (st >> 7); st = st ^ (st << 17)
+        store32(read_b, i << 2, st & 3)
+        let foff = i * RB_STRIDE
+        store_f32(read_f, foff, pm)
+        store_f32(read_f, foff + 4, qm)
+        store_f32(read_f, foff + 8, 0.9998)
+        store_f32(read_f, foff + 12, 0.90)
+        store_f32(read_f, foff + 16, 0.90)
+        store_f32(read_f, foff + 20, 0.0001)
+        store_f32(read_f, foff + 24, 0.10)
+        store_f32(read_f, foff + 28, 0.0001)
+        store_f32(read_f, foff + 32, 0.10)
+    }
+    // Store haplotype bases lane-major (`lane * hlen + j`) for sequential L1 scans
+    for j in 0..hlen {
+        let ridx = if j < rlen - 1 { j } else { rlen - 1 }
+        let rref = load32(read_b, ridx << 2)
+        for l in 0..16 {
+            st = st ^ (st << 13); st = st ^ (st >> 7); st = st ^ (st << 17)
+            let hb = if force_underflow_lane0 && l == 0 {
+                (rref + 1) & 3
+            } else if (st & 15) != 0 {
+                rref
+            } else {
+                (rref + 1) & 3
+            }
+            store32(hap_b, (l * hlen + j) << 2, hb)
+        }
+    }
+}
+
+/// Exact 1-row scalar `f64` Pair-HMM Forward log10-likelihood (reference kernel).
+trusted fn pair_hmm_lane_f64_ref(
+rlen: i64,
+hlen: i64,
+read_b: ptr,
+read_f: ptr,
+hap: ptr,
+rm: ptr,
+ri: ptr,
+rd: ptr
+) -> f64 {
+    let init_d = 1.0e150 / to_f64(hlen)
+    let init_bits = f64_bits(init_d)
+    let zero_bits = f64_bits(0.0)
+    for j in 0..(hlen + 1) {
+        let off = j << 3
+        store64(rm, off, zero_bits)
+        store64(ri, off, zero_bits)
+        store64(rd, off, init_bits)
+    }
+    for i in 0..rlen {
+        let rb = load32(read_b, i << 2)
+        let foff = i * RB_STRIDE
+        let pm = load_f32(read_f, foff)
+        let qm = load_f32(read_f, foff + 4)
+        let mm = load_f32(read_f, foff + 8)
+        let im = load_f32(read_f, foff + 12)
+        let dm = load_f32(read_f, foff + 16)
+        let mi = load_f32(read_f, foff + 20)
+        let ii = load_f32(read_f, foff + 24)
+        let md = load_f32(read_f, foff + 28)
+        let dd = load_f32(read_f, foff + 32)
+        mut md_p = bits_to_f64(load64(rm, 0))
+        mut id_p = bits_to_f64(load64(ri, 0))
+        mut dd_p = bits_to_f64(load64(rd, 0))
+        store64(rm, 0, zero_bits)
+        store64(ri, 0, zero_bits)
+        store64(rd, 0, zero_bits)
+        mut ml = 0.0
+        mut dl = 0.0
+        for j in 1..(hlen + 1) {
+            let off = j << 3
+            let up_m = bits_to_f64(load64(rm, off))
+            let up_i = bits_to_f64(load64(ri, off))
+            let up_d = bits_to_f64(load64(rd, off))
+            let pr = if rb == load32(hap, (j - 1) << 2) { pm } else { qm }
+            let nm = pr * fma_f64(dm, dd_p, fma_f64(im, id_p, mm * md_p))
+            let ni = fma_f64(ii, up_i, mi * up_m)
+            let nd = fma_f64(dd, dl, md * ml)
+            md_p = up_m
+            id_p = up_i
+            dd_p = up_d
+            ml = nm
+            dl = nd
+            store64(rm, off, f64_bits(nm))
+            store64(ri, off, f64_bits(ni))
+            store64(rd, off, f64_bits(nd))
+        }
+    }
+    mut acc = 0.0
+    for j in 1..(hlen + 1) {
+        let off = j << 3
+        acc = acc + bits_to_f64(load64(rm, off)) + bits_to_f64(load64(ri, off))
+    }
+    return log10_f64(acc) - 150.0
+}
+
+/// `f32`-storage Pair-HMM Forward raw scaled sum (`INIT_F32 = 2^120`) to verify underflow fallback.
+trusted fn pair_hmm_lane_f32_raw(
+rlen: i64,
+hlen: i64,
+read_b: ptr,
+read_f: ptr,
+hap: ptr,
+rm32: ptr,
+ri32: ptr,
+rd32: ptr
+) -> f64 {
+    let init_d = 1.3292279957849159e36 / to_f64(hlen)
+    for j in 0..(hlen + 1) {
+        let off = j << 2
+        store_f32(rm32, off, 0.0)
+        store_f32(ri32, off, 0.0)
+        store_f32(rd32, off, init_d)
+    }
+    for i in 0..rlen {
+        let rb = load32(read_b, i << 2)
+        let foff = i * RB_STRIDE
+        let pm = load_f32(read_f, foff)
+        let qm = load_f32(read_f, foff + 4)
+        let mm = load_f32(read_f, foff + 8)
+        let im = load_f32(read_f, foff + 12)
+        let dm = load_f32(read_f, foff + 16)
+        let mi = load_f32(read_f, foff + 20)
+        let ii = load_f32(read_f, foff + 24)
+        let md = load_f32(read_f, foff + 28)
+        let dd = load_f32(read_f, foff + 32)
+        mut md_p = load_f32(rm32, 0)
+        mut id_p = load_f32(ri32, 0)
+        mut dd_p = load_f32(rd32, 0)
+        store_f32(rm32, 0, 0.0)
+        store_f32(ri32, 0, 0.0)
+        store_f32(rd32, 0, 0.0)
+        mut ml = 0.0
+        mut dl = 0.0
+        for j in 1..(hlen + 1) {
+            let off = j << 2
+            let up_m = load_f32(rm32, off)
+            let up_i = load_f32(ri32, off)
+            let up_d = load_f32(rd32, off)
+            let pr = if rb == load32(hap, (j - 1) << 2) { pm } else { qm }
+            let nm = pr * fma_f64(dm, dd_p, fma_f64(im, id_p, mm * md_p))
+            let ni = fma_f64(ii, up_i, mi * up_m)
+            let nd = fma_f64(dd, dl, md * ml)
+            store_f32(rm32, off, nm)
+            store_f32(ri32, off, ni)
+            store_f32(rd32, off, nd)
+            md_p = up_m
+            id_p = up_i
+            dd_p = up_d
+            ml = load_f32(rm32, off)
+            dl = load_f32(rd32, off)
+        }
+    }
+    mut acc = 0.0
+    for j in 1..(hlen + 1) {
+        let off = j << 2
+        acc = acc + load_f32(rm32, off) + load_f32(ri32, off)
+    }
+    return acc
+}
+
+/// Single-row tail helper for odd read lengths (keeps 2-row kernel regalloc clean).
+trusted fn pair_hmm_row1_f64(
+rb: i64,
+read_f: ptr,
+f0: i64,
+hlen: i64,
+hap: ptr,
+dp: ptr
+) {
+    let pm = load_f32(read_f, f0)
+    let qm = load_f32(read_f, f0 + 4)
+    let mm = load_f32(read_f, f0 + 8)
+    let im = load_f32(read_f, f0 + 12)
+    let dm = load_f32(read_f, f0 + 16)
+    let mi = load_f32(read_f, f0 + 20)
+    let ii = load_f32(read_f, f0 + 24)
+    let md = load_f32(read_f, f0 + 28)
+    let dd = load_f32(read_f, f0 + 32)
+    mut md_p = bits_to_f64(load64(dp, 0))
+    mut id_p = bits_to_f64(load64(dp, 8))
+    mut dd_p = bits_to_f64(load64(dp, 16))
+    let zero_bits = f64_bits(0.0)
+    store64(dp, 0, zero_bits)
+    store64(dp, 8, zero_bits)
+    store64(dp, 16, zero_bits)
+    mut ml = 0.0
+    mut dl = 0.0
+    mut off = 24
+    for j in 0..hlen {
+        let up_m = bits_to_f64(load64(dp, off))
+        let up_i = bits_to_f64(load64(dp, off + 8))
+        let up_d = bits_to_f64(load64(dp, off + 16))
+        let pr = if rb == load32(hap, j << 2) { pm } else { qm }
+        let nm = pr * (mm * md_p + im * id_p + dm * dd_p)
+        let ni = mi * up_m + ii * up_i
+        let nd = md * ml + dd * dl
+        md_p = up_m
+        id_p = up_i
+        dd_p = up_d
+        ml = nm
+        dl = nd
+        store64(dp, off, f64_bits(nm))
+        store64(dp, off + 8, f64_bits(ni))
+        store64(dp, off + 16, f64_bits(nd))
+        off += 24
+    }
+}
+
+/// High-throughput 2-row register-blocked `f64` Pair-HMM Forward engine over an
+/// interleaved `[M, I, D]` L1 row buffer (`24` bytes/column). Halves DP row memory
+/// traffic, haplotype loads, and stack-spill pressure vs unblocked 3-array DP.
+trusted fn pair_hmm_lane_f64_2row(
+rlen: i64,
+hlen: i64,
+read_b: ptr,
+read_f: ptr,
+hap: ptr,
+dp: ptr
+) -> f64 {
+    let init_d = 1.0e150 / to_f64(hlen)
+    let init_bits = f64_bits(init_d)
+    let zero_bits = f64_bits(0.0)
+    mut zoff = 0
+    for _ in 0..(hlen + 1) {
+        store64(dp, zoff, zero_bits)
+        store64(dp, zoff + 8, zero_bits)
+        store64(dp, zoff + 16, init_bits)
+        zoff += 24
+    }
+    mut i = 0
+    while i + 2 <= rlen {
+        let r0_b = load32(read_b, i << 2)
+        let f0 = i * RB_STRIDE
+        let r0_pm = load_f32(read_f, f0)
+        let r0_qm = load_f32(read_f, f0 + 4)
+        let r0_mm = load_f32(read_f, f0 + 8)
+        let r0_im = load_f32(read_f, f0 + 12)
+        let r0_dm = load_f32(read_f, f0 + 16)
+        let r0_mi = load_f32(read_f, f0 + 20)
+        let r0_ii = load_f32(read_f, f0 + 24)
+        let r0_md = load_f32(read_f, f0 + 28)
+        let r0_dd = load_f32(read_f, f0 + 32)
+
+        let r1_b = load32(read_b, (i + 1) << 2)
+        let f1 = f0 + RB_STRIDE
+        let r1_pm = load_f32(read_f, f1)
+        let r1_qm = load_f32(read_f, f1 + 4)
+        let r1_mm = load_f32(read_f, f1 + 8)
+        let r1_im = load_f32(read_f, f1 + 12)
+        let r1_dm = load_f32(read_f, f1 + 16)
+        let r1_mi = load_f32(read_f, f1 + 20)
+        let r1_ii = load_f32(read_f, f1 + 24)
+        let r1_md = load_f32(read_f, f1 + 28)
+        let r1_dd = load_f32(read_f, f1 + 32)
+
+        mut md_p = bits_to_f64(load64(dp, 0))
+        mut id_p = bits_to_f64(load64(dp, 8))
+        mut dd_p = bits_to_f64(load64(dp, 16))
+        store64(dp, 0, zero_bits)
+        store64(dp, 8, zero_bits)
+        store64(dp, 16, zero_bits)
+
+        mut m0_l = 0.0
+        mut i0_l = 0.0
+        mut d0_l = 0.0
+        mut m1_l = 0.0
+        mut d1_l = 0.0
+        mut off = 24
+
+        for j in 0..hlen {
+            let hb = load32(hap, j << 2)
+            let up_m = bits_to_f64(load64(dp, off))
+            let up_i = bits_to_f64(load64(dp, off + 8))
+            let up_d = bits_to_f64(load64(dp, off + 16))
+
+            let pr0 = if r0_b == hb { r0_pm } else { r0_qm }
+            let nm0 = pr0 * fma_f64(r0_dm, dd_p, fma_f64(r0_im, id_p, r0_mm * md_p))
+            let ni0 = fma_f64(r0_ii, up_i, r0_mi * up_m)
+            let nd0 = fma_f64(r0_dd, d0_l, r0_md * m0_l)
+
+            let pr1 = if r1_b == hb { r1_pm } else { r1_qm }
+            let nm1 = pr1 * fma_f64(r1_dm, d0_l, fma_f64(r1_im, i0_l, r1_mm * m0_l))
+            let ni1 = fma_f64(r1_ii, ni0, r1_mi * nm0)
+            let nd1 = fma_f64(r1_dd, d1_l, r1_md * m1_l)
+
+            md_p = up_m
+            id_p = up_i
+            dd_p = up_d
+            m0_l = nm0
+            i0_l = ni0
+            d0_l = nd0
+            m1_l = nm1
+            d1_l = nd1
+            store64(dp, off, f64_bits(nm1))
+            store64(dp, off + 8, f64_bits(ni1))
+            store64(dp, off + 16, f64_bits(nd1))
+            off += 24
+        }
+        i += 2
+    }
+    if i < rlen {
+        pair_hmm_row1_f64(load32(read_b, i << 2), read_f, i * RB_STRIDE, hlen, hap, dp)
+    }
+    mut acc = 0.0
+    mut aoff = 24
+    for _ in 0..hlen {
+        acc = acc + bits_to_f64(load64(dp, aoff)) + bits_to_f64(load64(dp, aoff + 8))
+        aoff += 24
+    }
+    return log10_f64(acc) - 150.0
+}
+
+// =============================================================================
+// 3. Parallel Worker & Verification Harness
+// =============================================================================
+
+/// Parallel Pair-HMM worker (`ctx`: `[0]=p_rb`, `[8]=p_rf`, `[16]=p_hb`,
+/// `[24]=w_scratch`, `[32]=w_sums`). Zero allocations inside worker.
+trusted fn phmm_bench_worker(r: ParRange) -> i64 {
+    let p_rb = load64(r.ctx, 0)
+    let p_rf = load64(r.ctx, 8)
+    let p_hb = load64(r.ctx, 16)
+    let w_scratch = load64(r.ctx, 24)
+    let w_sums = load64(r.ctx, 32)
+    let dp = w_scratch + r.tid * (PHMM_HLEN + 1) * 24
+    mut local_sum = 0.0
+    for bi in r.start..r.end {
+        let pb = bi & (PHMM_POOL_BATCHES - 1)
+        let rb = p_rb + pb * PHMM_RLEN * 4
+        let rf = p_rf + pb * PHMM_RLEN * RB_STRIDE
+        let hb_batch = p_hb + pb * 16 * PHMM_HLEN * 4
+        for l in 0..16 {
+            let hap = hb_batch + l * PHMM_HLEN * 4
+            local_sum = local_sum + pair_hmm_lane_f64_2row(PHMM_RLEN, PHMM_HLEN, rb, rf, hap, dp)
+        }
+    }
+    store64(w_sums, r.tid << 3, f64_bits(local_sum))
+    return 0
+}
+
+trusted fn verify_pair_hmm() {
+    assert(phmm_qual_ok(30))
+    assert(phmm_trans_idx_ok(0) && phmm_trans_idx_ok(6))
+    assert(phmm_dp_idx_ok(PHMM_RLEN, PHMM_HLEN, PHMM_RLEN, PHMM_HLEN))
+    assert(phmm_prior(2, 2, 0.999, 0.0003) == 0.999)
+    assert(phmm_prior(2, 1, 0.999, 0.0003) == 0.0003)
+    assert(phmm_needs_f64(0.0) && !phmm_needs_f64(1.0))
+
+    // Forced lane-0 underflow test: f32 fast-path + fallback vs exact 1-row & 2-row f64
+    let t_rb = alloc(PHMM_RLEN * 4)
+    let t_rf = alloc(PHMM_RLEN * RB_STRIDE)
+    let t_hb = alloc(16 * PHMM_HLEN * 4)
+    fill_region_batch(PHMM_SEED_TEST, PHMM_RLEN, PHMM_HLEN, true, t_rb, t_rf, t_hb)
+
+    let rm64 = alloc((PHMM_HLEN + 1) * 8)
+    let ri64 = alloc((PHMM_HLEN + 1) * 8)
+    let rd64 = alloc((PHMM_HLEN + 1) * 8)
+    let dp64 = alloc((PHMM_HLEN + 1) * 24)
+    let rm32 = alloc((PHMM_HLEN + 1) * 4)
+    let ri32 = alloc((PHMM_HLEN + 1) * 4)
+    let rd32 = alloc((PHMM_HLEN + 1) * 4)
+
+    let log10_init32 = 120.0 * 0.3010299956639812
+    mut max_err32 = 0.0
+    mut max_err2r = 0.0
+    mut fb_seen = 0
+    for l in 0..16 {
+        let hap = t_hb + l * PHMM_HLEN * 4
+        let ref_ll = pair_hmm_lane_f64_ref(PHMM_RLEN, PHMM_HLEN, t_rb, t_rf, hap, rm64, ri64, rd64)
+        let fast_ll = pair_hmm_lane_f64_2row(PHMM_RLEN, PHMM_HLEN, t_rb, t_rf, hap, dp64)
+        let e2r = fabs(fast_ll - ref_ll)
+        if e2r > max_err2r { max_err2r = e2r }
+
+        let acc32 = pair_hmm_lane_f32_raw(PHMM_RLEN, PHMM_HLEN, t_rb, t_rf, hap, rm32, ri32, rd32)
+        let got32_ll = if phmm_needs_f64(acc32) {
+            fb_seen += 1
+            fast_ll
+        } else {
+            log10_f64(acc32) - log10_init32
+        }
+        let e32 = fabs(got32_ll - ref_ll)
+        if e32 > max_err32 { max_err32 = e32 }
+    }
+    assert(fb_seen >= 1)
+    assert(max_err32 < 1.0e-4)
+    assert(max_err2r < 1.0e-12)
+}
+
+trusted fn run_phmm_pool(
+pool: ParPool,
+threads: i64,
+n_batches: i64,
+p_rb: ptr,
+p_rf: ptr,
+p_hb: ptr,
+w_scratch: ptr,
+w_sums: ptr
+) -> f64 {
+    let ctx = alloc(40)
+    store64(ctx, 0, p_rb)
+    store64(ctx, 8, p_rf)
+    store64(ctx, 16, p_hb)
+    store64(ctx, 24, w_scratch)
+    store64(ctx, 32, w_sums)
+    for t in 0..threads { store64(w_sums, t << 3, f64_bits(0.0)) }
+    pool.run(n_batches, phmm_bench_worker, ctx)
+    mut sum_ll = 0.0
+    for t in 0..threads { sum_ll = sum_ll + bits_to_f64(load64(w_sums, t << 3)) }
+    return sum_ll
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_pair_hmm()
+
+    let bench = bench_is_bench_mode(args)
+    let threads = if bench { bench_detect_threads(args, 1, 16) } else { 4 }
+    // 64 unique batches (1,024 read-haplotype pairs) repeated cleanly across n_batches.
+    // Bench uses 1,024 batches (16,384 pairs x 128 x 160 = 0.336 Gcells) for fast, exact GCUPS.
+    let n_batches = if bench { 1024 } else { 64 }
+    let n_pairs = n_batches * 16
+
+    let p_rb = alloc(PHMM_POOL_BATCHES * PHMM_RLEN * 4)
+    let p_rf = alloc(PHMM_POOL_BATCHES * PHMM_RLEN * RB_STRIDE)
+    let p_hb = alloc(PHMM_POOL_BATCHES * 16 * PHMM_HLEN * 4)
+    for b in 0..PHMM_POOL_BATCHES {
+        fill_region_batch(
+        PHMM_SEED_BASE + b * PHMM_MIX,
+        PHMM_RLEN,
+        PHMM_HLEN,
+        false,
+        p_rb + b * PHMM_RLEN * 4,
+        p_rf + b * PHMM_RLEN * RB_STRIDE,
+        p_hb + b * 16 * PHMM_HLEN * 4
+        )
+    }
+
+    let w_scratch = alloc(threads * (PHMM_HLEN + 1) * 8 * 3)
+    let w_sums = alloc(threads * 8)
+
+    let pool = ParPool.new(threads)
+    let t0 = clock_ns()
+    let checksum = run_phmm_pool(pool, threads, n_batches, p_rb, p_rf, p_hb, w_scratch, w_sums)
+    let t1 = clock_ns()
+
+    if !bench {
+        let pool1 = ParPool.new(1)
+        let chk1 = run_phmm_pool(pool1, 1, n_batches, p_rb, p_rf, p_hb, w_scratch, w_sums)
+        pool1.close()
+        assert(fabs(checksum - chk1) < 1.0e-7)
+        pool.close()
+        println("PASS pair_hmm")
+        return 0
+    }
+
+    pool.close()
+    let elapsed_ns = if t1 > t0 { t1 - t0 } else { 1 }
+    let gcups = to_f64(n_pairs * PHMM_RLEN * PHMM_HLEN) / to_f64(elapsed_ns)
+    bench_emit("pair_hmm", threads, gcups, "GCUPS", elapsed_ns, f"sum={fmt_f64(checksum, 1)}")
+    return 0
+}

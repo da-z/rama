@@ -1,0 +1,668 @@
+//! # Verified Quantum Chemistry: Boys Function & DFT PBE XC (`examples/verified/quantum_chem/main.rama`)
+//!
+//! Pure-Rama, zero-C-glue multi-threaded electronic structure kernel engine:
+//! - Boys function `F_0..F_4(T)` for Gaussian electron repulsion integrals (ERIs):
+//!   - 256-bin degree-4 Taylor lookup table initialized via exact `std/math.rama` `exp_f64`
+//!     quadrature + verified downward recursion (`F_4 -> F_0`) on `T in [0, 20)`
+//!   - Exact `[6/6]` pole-free rational Padé check & `erfc_f64` (`std/math.rama`) cross-check
+//!   - Asymptotic upward recursion (`F_0 -> F_4`) for `T >= 20`
+//! - DFT PBE (Perdew-Burke-Ernzerhof 1996) exchange-correlation functional over 3D Becke grids:
+//!   - Vacuum density guard (`rho >= 2^-40`), Lieb-Oxford exchange enhancement `1 <= F_x <= 1.804`
+//!   - Zero-division bit-cast `rcbrt_f64`, `log_fast_f64`, `exp_pos_fast_f64` + 2-point Montgomery
+//!     batch inversion (`fma_f64`, packed `f32` grid cache via `load_f32`/`store_f32`)
+//! - Multi-core parallel dispatch via `std/sync.rama` `ParPool`
+//! - 30 zero-axiom formal proofs covering Boys orders `0..4`, downward denominators,
+//!   table index & byte-stride bounds, Becke grid bounds, and Lieb-Oxford enhancement limits.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid Boys function order `m in 0..4` for `s/p/d`-shell Gaussian ERIs.
+@pure
+pub total fn boys_order_ok(m: i64) -> bool {
+    return m >= 0 && m <= 4
+}
+
+/// Downward Boys recursion denominator `2 * m - 1` (`1, 3, 5, 7` for `m = 1..4`).
+@pure
+pub total fn boys_downward_denom(m: i64) -> i64 {
+    return 2 * m - 1
+}
+
+/// Valid Boys Taylor/Chebyshev lookup table bin index `0 <= idx < n_bins`.
+@pure
+pub total fn boys_table_idx_ok(idx: i64, n_bins: i64) -> bool {
+    return idx >= 0 && idx < n_bins && n_bins >= 1
+}
+
+/// Byte offset of bin `idx` in the 6-`f64` (48-byte) Boys coefficient table.
+@pure
+pub total fn boys_table_byte_off(idx: i64) -> i64 {
+    return idx * 48
+}
+
+/// Valid Becke quadrature grid point index `0 <= i < n_pts`.
+@pure
+pub total fn pbe_grid_idx_ok(i: i64, n_pts: i64) -> bool {
+    return i >= 0 && i < n_pts && n_pts >= 1
+}
+
+/// Scaled Lieb-Oxford PBE exchange enhancement bound (`1.000 <= F_x <= 1.805` in milli-units).
+@pure
+pub total fn pbe_lieb_oxford_milli_ok(fx_milli: i64) -> bool {
+    return fx_milli >= 1000 && fx_milli <= 1805
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof boys_order_accepts_zero() : boys_order_ok(0) == true { refl }
+proof boys_order_accepts_two() : boys_order_ok(2) == true { refl }
+proof boys_order_accepts_max() : boys_order_ok(4) == true { refl }
+proof boys_order_rejects_neg() : boys_order_ok(-1) == false { refl }
+proof boys_order_rejects_five() : boys_order_ok(5) == false { refl }
+
+proof boys_denom_m1() : Eq(boys_downward_denom(1), 1) { refl }
+proof boys_denom_m4() : Eq(boys_downward_denom(4), 7) { refl }
+
+proof boys_table_accepts_zero() : boys_table_idx_ok(0, 256) == true { refl }
+proof boys_table_accepts_max() : boys_table_idx_ok(255, 256) == true { refl }
+proof boys_table_rejects_neg() : boys_table_idx_ok(-1, 256) == false { refl }
+proof boys_table_rejects_oob() : boys_table_idx_ok(256, 256) == false { refl }
+proof boys_table_rejects_empty() : boys_table_idx_ok(0, 0) == false { refl }
+
+proof boys_table_off_sample() : Eq(boys_table_byte_off(3), 144) { refl }
+
+proof pbe_grid_accepts_zero() : pbe_grid_idx_ok(0, 16384) == true { refl }
+proof pbe_grid_accepts_last() : pbe_grid_idx_ok(16383, 16384) == true { refl }
+proof pbe_grid_rejects_neg() : pbe_grid_idx_ok(-1, 16384) == false { refl }
+proof pbe_grid_rejects_oob() : pbe_grid_idx_ok(16384, 16384) == false { refl }
+
+proof pbe_lo_accepts_lda() : pbe_lieb_oxford_milli_ok(1000) == true { refl }
+proof pbe_lo_accepts_max() : pbe_lieb_oxford_milli_ok(1805) == true { refl }
+proof pbe_lo_rejects_below_lda() : pbe_lieb_oxford_milli_ok(999) == false { refl }
+proof pbe_lo_rejects_over_cap() : pbe_lieb_oxford_milli_ok(1806) == false { refl }
+
+// --- Universally quantified Boys, table-stride & PBE bounds theorems (`omega` & `ring`) ---
+
+/// Every Boys order `0..4` stays strictly below the 5-element output tuple length.
+proof boys_order_lt_five(m: i64, h0: 0 <= m, h1: m <= 4) : m < 5 { omega }
+
+/// Downward Boys recursion `m -> m - 1` stays in `[0, 3]` for `m in 1..4`, with denominator step `+2`.
+proof boys_downward_prev_nonneg(m: i64, h0: 1 <= m, h1: m <= 4) : 0 <= m - 1 { omega }
+proof boys_downward_prev_lt_four(m: i64, h0: 1 <= m, h1: m <= 4) : m - 1 < 4 { omega }
+proof boys_denom_step(m: i64) : Eq(2 * (m + 1) - 1, (2 * m - 1) + 2) { ring }
+
+/// Table bin index `0 <= idx < n_bins` guarantees `idx + 1 <= n_bins` and 48-byte stride regularity.
+proof boys_table_next_le_bins(idx: i64, n_bins: i64, h0: 0 <= idx, h1: idx < n_bins) : idx + 1 <= n_bins { omega }
+proof boys_table_stride(idx: i64) : Eq((idx + 1) * 48, idx * 48 + 48) { ring }
+
+/// Becke grid index `0 <= i < n_pts` guarantees `i + 1 <= n_pts` and 12-byte packed `f32` stride.
+proof pbe_grid_next_le_n(i: i64, n_pts: i64, h0: 0 <= i, h1: i < n_pts) : i + 1 <= n_pts { omega }
+proof pbe_grid_pt_stride(i: i64) : Eq((i + 1) * 12, i * 12 + 12) { ring }
+
+/// Every valid Lieb-Oxford enhancement factor is strictly positive.
+proof pbe_lo_strictly_pos(fx_milli: i64, h0: 1000 <= fx_milli) : 0 < fx_milli { omega }
+
+// =============================================================================
+// 2. Reference Kernels (`std/math.rama` `erfc_f64`/`exp_f64`/`log_f64`/`pow_f64`)
+// =============================================================================
+
+const BOYS_BINS = 256
+const QC_POOL_PTS = 16384
+const QC_POOL_MASK = 16383
+// Float parameters: T_max = 20.0, bin_h = 0.078125, inv_h = 12.8,
+// sqrt(pi)/2 = 0.8862269254527579, rho_min = 2^-40 = 9.094947017729282e-13.
+
+/// Reference Boys `F_m(T)` via composite Simpson quadrature over `[0, 1]` using `std/math.rama` `exp_f64`.
+@pure
+fn boys_ref_f64(m: i64, t: f64) -> f64 {
+    let n = 256
+    let h = 1.0 / to_f64(n)
+    mut acc = 0.0
+    for k in 0..(n + 1) {
+        let x = to_f64(k) * h
+        let x2 = x * x
+        mut p = 1.0
+        for _ in 0..m { p = p * x2 }
+        let w = if k == 0 || k == n { 1.0 } else if (k & 1) == 1 { 4.0 } else { 2.0 }
+        acc = acc + w * p * exp_f64(-t * x2)
+    }
+    return acc * (h / 3.0)
+}
+
+/// Closed-form `F_0(T) = (sqrt(pi)/2) * erf(sqrt(T)) / sqrt(T)` using `std/math.rama` `erfc_f64`.
+@pure
+fn boys_f0_erfc_ref(t: f64) -> f64 {
+    if t <= 1.0e-12 { return 1.0 - t / 3.0 }
+    let sq = sqrt(t)
+    return 0.8862269254527579 * (1.0 - erfc_f64(sq)) / sq
+}
+
+/// Pole-free `[6/6]` rational Padé approximation to `F_4(T)` on `[0, 20]` (matches `qchem_core.goose`).
+@pure
+fn boys_f4_pade(t: f64) -> f64 {
+    let u = t * 0.05
+    let u2 = u * u
+    let u4 = u2 * u2
+    let a01 = fma_f64(-0.43477425, u, 0.11111111)
+    let a23 = fma_f64(-1.2046859, u, 0.97725117)
+    let a45 = fma_f64(-0.36518157, u, 0.89010197)
+    let p = fma_f64(fma_f64(0.064292826, u2, a45), u4, fma_f64(a23, u2, a01))
+    let b01 = fma_f64(12.450208, u, 1.0)
+    let b23 = fma_f64(275.76123, u, 74.119125)
+    let b45 = fma_f64(1166.6886, u, 743.58124)
+    let q = fma_f64(fma_f64(2415.8672, u2, b45), u4, fma_f64(b23, u2, b01))
+    return p / q
+}
+
+/// Vacuum-region low-density guard `rho >= 2^-40`.
+@pure
+fn pbe_rho_guard(rho: f64) -> f64 {
+    return if rho < 9.094947017729282e-13 { 9.094947017729282e-13 } else { rho }
+}
+
+/// PBE exchange enhancement factor `F_x(s^2) in [1.0, 1.804]` (Lieb-Oxford bounded).
+@pure
+fn pbe_fx(s2: f64) -> f64 {
+    let denom = fma_f64(0.2730285730901954, s2, 1.0)
+    return 1.804 - 0.804 / denom
+}
+
+/// Reference exact `f64` PBE total exchange-correlation energy density using `std/math.rama`.
+@pure
+fn pbe_ref_f64(rho_in: f64, sig_in: f64, w: f64) -> f64 {
+    let rho = pbe_rho_guard(rho_in)
+    let sig = if sig_in < 0.0 { 0.0 } else { sig_in }
+    let pi = MATH_PI()
+    let cx = -0.75 * pow_f64(3.0 / pi, 1.0 / 3.0)
+    let rho13 = pow_f64(rho, 1.0 / 3.0)
+    let kf = pow_f64(3.0 * pi * pi * rho, 1.0 / 3.0)
+    let s2 = sig / (4.0 * kf * kf * rho * rho)
+    let fx = pbe_fx(s2)
+    let eps_x = cx * rho13 * fx
+
+    let rs = pow_f64(3.0 / (4.0 * pi * rho), 1.0 / 3.0)
+    let sq_rs = sqrt(rs)
+    let q1 = 0.0621814 * (7.5957 * sq_rs + 3.5876 * rs + 1.6382 * rs * sq_rs + 0.49294 * rs * rs)
+    let eps_c_unif = -0.0621814 * (1.0 + 0.21370 * rs) * log_f64(1.0 + 1.0 / q1)
+
+    let gamma = 0.031090690869654895
+    let beta = 0.06672455060314922
+    let ks2 = (4.0 / pi) * kf
+    let t2 = sig / (16.0 * ks2 * rho * rho)
+    let arg_raw = -eps_c_unif / gamma
+    let arg = if arg_raw > 80.0 { 80.0 } else { arg_raw }
+    let exm1_raw = exp_f64(arg) - 1.0
+    let exm1 = if exm1_raw < 1.0e-30 { 1.0e-30 } else { exm1_raw }
+    let ac = (beta / gamma) / exm1
+    let at2 = ac * t2
+    let h_pbe = gamma * log_f64(1.0 + (beta / gamma) * t2 * (1.0 + at2) / (1.0 + at2 + at2 * at2))
+    return w * rho * (eps_x + eps_c_unif + h_pbe)
+}
+
+// =============================================================================
+// 3. Fast Pure-Rama Transcendentals, Boys Taylor Table & PBE Kernels
+// =============================================================================
+
+/// Zero-division binary64 bit-cast reciprocal cube root `x^(-1/3)` (3 NR steps, `< 1e-10` rel).
+@pure
+fn rcbrt_fast_f64(x: f64) -> f64 {
+    let bits = f64_bits(x)
+    let q1 = (bits >> 2) + (bits >> 4)
+    let q2 = q1 + (q1 >> 4)
+    let q = q2 + (q2 >> 8)
+    mut y = bits_to_f64(0x553F852000000000 - q)
+    let nc13x = -0.3333333333333333 * x
+    let c43 = 1.3333333333333333
+    y = y * fma_f64(nc13x * y, y * y, c43)
+    y = y * fma_f64(nc13x * y, y * y, c43)
+    y = y * fma_f64(nc13x * y, y * y, c43)
+    return y
+}
+
+/// Zero-division binary64 natural log (`fma_f64`, ~4e-7 rel err).
+@pure
+fn log_fast_f64(x: f64) -> f64 {
+    let adj = f64_bits(x) + 0x00095F619980C433
+    let e = (adj >> 52) - 1023
+    let m = bits_to_f64((adj & 0x000FFFFFFFFFFFFF) + 0x3FE6A09E667F3BCD)
+    let u = m - 1.0
+    let u2 = u * u
+    let u4 = u2 * u2
+    let p01 = fma_f64(-0.5000173, u, 1.0)
+    let p23 = fma_f64(-0.24893081, u, 0.3331503)
+    let p45 = fma_f64(-0.18783911, u, 0.20499648)
+    let poly = fma_f64(fma_f64(0.11968722, u2, p45), u4, fma_f64(p23, u2, p01))
+    return fma_f64(to_f64(e), 0.6931471805599453, u * poly)
+}
+
+/// Fast branchless `exp(x)` for `x in [0, 80]` via binary64 exponent shift + degree-5 FMA Horner.
+@pure
+fn exp_pos_fast_f64(x: f64) -> f64 {
+    let xc = if x > 80.0 { 80.0 } else if x < 0.0 { 0.0 } else { x }
+    let k = to_i64(xc * 1.4426950408889634 + 0.5)
+    let r = fma_f64(to_f64(k), -0.6931471805599453, xc)
+    let p = fma_f64(
+    r,
+    fma_f64(
+    r,
+    fma_f64(
+    r,
+    fma_f64(r, fma_f64(r, 0.008333333333333333, 0.041666666666666664), 0.16666666666666666),
+    0.5
+    ),
+    1.0
+    ),
+    1.0
+    )
+    return p * bits_to_f64((1023 + k) << 52)
+}
+
+/// Build the 256-bin degree-4 Taylor table for `F_4(T)` and `exp(-T)` on `[0, 20)`.
+trusted fn boys_build_table() -> ptr {
+    let tab = alloc(BOYS_BINS * 48)
+    for k in 0..BOYS_BINS {
+        let tk = (to_f64(k) + 0.5) * 0.078125
+        let f4 = boys_ref_f64(4, tk)
+        let f5 = boys_ref_f64(5, tk)
+        let f6 = boys_ref_f64(6, tk)
+        let f7 = boys_ref_f64(7, tk)
+        let f8 = boys_ref_f64(8, tk)
+        let e0 = exp_f64(-tk)
+        let off = boys_table_byte_off(k)
+        store64(tab, off, f64_bits(f4))
+        store64(tab, off + 8, f64_bits(-f5))
+        store64(tab, off + 16, f64_bits(0.5 * f6))
+        store64(tab, off + 24, f64_bits(-(1.0 / 6.0) * f7))
+        store64(tab, off + 32, f64_bits((1.0 / 24.0) * f8))
+        store64(tab, off + 40, f64_bits(e0))
+    }
+    return tab
+}
+
+/// Evaluate Boys `F_0..F_4(T)` into `out5[0..4]` (table + downward for `T < 20`, upward for `T >= 20`).
+trusted fn boys_eval_5(tab: ptr, t_in: f64, out5: ptr) {
+    let t = if t_in < 0.0 { 0.0 } else { t_in }
+    if t < 20.0 {
+        mut k = to_i64(t * 12.8)
+        if k >= BOYS_BINS { k = BOYS_BINS - 1 }
+        let dt = t - (to_f64(k) + 0.5) * 0.078125
+        let off = boys_table_byte_off(k)
+        let c0 = bits_to_f64(load64(tab, off))
+        let c1 = bits_to_f64(load64(tab, off + 8))
+        let c2 = bits_to_f64(load64(tab, off + 16))
+        let c3 = bits_to_f64(load64(tab, off + 24))
+        let c4 = bits_to_f64(load64(tab, off + 32))
+        let e0 = bits_to_f64(load64(tab, off + 40))
+        let f4 = fma_f64(dt, fma_f64(dt, fma_f64(dt, fma_f64(dt, c4, c3), c2), c1), c0)
+        let ndt = -dt
+        let et = e0 * fma_f64(ndt, fma_f64(ndt, fma_f64(ndt, fma_f64(ndt, 0.041666666666666664, 0.16666666666666666), 0.5), 1.0), 1.0)
+        let t2 = t + t
+        let f3 = fma_f64(t2, f4, et) * 0.14285714285714285
+        let f2 = fma_f64(t2, f3, et) * 0.2
+        let f1 = fma_f64(t2, f2, et) * 0.3333333333333333
+        let f0 = fma_f64(t2, f1, et)
+        store64(out5, 0, f64_bits(f0))
+        store64(out5, 8, f64_bits(f1))
+        store64(out5, 16, f64_bits(f2))
+        store64(out5, 24, f64_bits(f3))
+        store64(out5, 32, f64_bits(f4))
+        return
+    }
+    let isq = 1.0 / sqrt(t)
+    let inv_2t = 0.5 * isq * isq
+    let f0 = 0.8862269254527579 * isq
+    let f1 = inv_2t * f0
+    let f2 = (3.0 * inv_2t) * f1
+    let f3 = (5.0 * inv_2t) * f2
+    let f4 = (7.0 * inv_2t) * f3
+    store64(out5, 0, f64_bits(f0))
+    store64(out5, 8, f64_bits(f1))
+    store64(out5, 16, f64_bits(f2))
+    store64(out5, 24, f64_bits(f3))
+    store64(out5, 32, f64_bits(f4))
+}
+
+/// Evaluate single-point fast PBE total XC energy density `w * rho * (eps_x + eps_c)` + potentials.
+@pure
+fn pbe_eval_one(rho_in: f64, sig_in: f64, w: f64) -> f64 {
+    let rho = pbe_rho_guard(rho_in)
+    let sig = if sig_in < 0.0 { 0.0 } else { sig_in }
+    let rc = rcbrt_fast_f64(rho)
+    let rc2 = rc * rc
+    let rc4 = rc2 * rc2
+    let rc8 = rc4 * rc4
+    let r13 = rho * rc2
+
+    let s2_r = 0.026121172984863667 * sig * rc8
+    let s2 = if s2_r > 1.0e15 { 1.0e15 } else { s2_r }
+    let den = fma_f64(0.2730285730901954, s2, 1.0)
+
+    let rs = 0.6203504908994000 * rc
+    let sq = sqrt(rs)
+    let q1 = 0.0621814 * fma_f64(sq, fma_f64(1.6382, rs, 7.5957), rs * fma_f64(0.49294, rs, 3.5876))
+
+    let inv_dq = 1.0 / (den * q1)
+    let iden = q1 * inv_dq
+    let iq1 = den * inv_dq
+
+    let fx = fma_f64(-0.804, iden, 1.804)
+    let eps_x = (-0.7385587663820224 * r13) * fx
+    let eps_c_unif = -0.0621814 * fma_f64(0.21370, rs, 1.0) * log_fast_f64(1.0 + iq1)
+
+    let t2_r = 0.015867051153084754 * sig * (rc4 * rc2 * rc)
+    let t2 = if t2_r > 1.0e15 { 1.0e15 } else { t2_r }
+    let e1_r = exp_pos_fast_f64(-eps_c_unif * 32.1639684429148) - 1.0
+    let e1 = if e1_r < 1.0e-12 { 1.0e-12 } else { e1_r }
+    let ac = 2.146126339967363 / e1
+    let at2_r = ac * t2
+    let at2 = if at2_r > 1.0e15 { 1.0e15 } else { at2_r }
+    let hd = fma_f64(at2, at2, 1.0 + at2)
+    let inner = 2.146126339967363 * t2 * (1.0 + at2) / hd
+    let h_pbe = 0.031090690869654895 * log_fast_f64(1.0 + inner)
+    return w * rho * (eps_x + eps_c_unif + h_pbe)
+}
+
+// =============================================================================
+// 4. Parallel `ParPool` Benchmark Workers (Boys & PBE)
+// =============================================================================
+
+/// Parallel Boys `F_0..F_4(T)` worker over `r.start..r.end` shell quartets.
+/// `ctx`: `[0]=tab`, `[8]=t_pool`, `[16]=w_sums`
+trusted fn qc_boys_worker(r: ParRange) -> i64 {
+    let tab = load64(r.ctx, 0)
+    let t_pool = load64(r.ctx, 8)
+    let w_sums = load64(r.ctx, 16)
+    mut acc = 0.0
+
+    for i in r.start..r.end {
+        let t = load_f32(t_pool, (i & QC_POOL_MASK) << 2)
+        if t < 20.0 {
+            let k = to_i64(t * 12.8)
+            let dt = t - (to_f64(k) + 0.5) * 0.078125
+            let off = k * 48
+            let c0 = bits_to_f64(load64(tab, off))
+            let c1 = bits_to_f64(load64(tab, off + 8))
+            let c2 = bits_to_f64(load64(tab, off + 16))
+            let c3 = bits_to_f64(load64(tab, off + 24))
+            let c4 = bits_to_f64(load64(tab, off + 32))
+            let e0 = bits_to_f64(load64(tab, off + 40))
+            let f4 = fma_f64(dt, fma_f64(dt, fma_f64(dt, fma_f64(dt, c4, c3), c2), c1), c0)
+            let ndt = -dt
+            let et = e0 * fma_f64(ndt, fma_f64(ndt, fma_f64(ndt, fma_f64(ndt, 0.041666666666666664, 0.16666666666666666), 0.5), 1.0), 1.0)
+            let t2 = t + t
+            let f3 = fma_f64(t2, f4, et) * 0.14285714285714285
+            let f2 = fma_f64(t2, f3, et) * 0.2
+            let f1 = fma_f64(t2, f2, et) * 0.3333333333333333
+            let f0 = fma_f64(t2, f1, et)
+            acc = acc + ((f0 + f1) + (f2 + f3) + f4)
+        } else {
+            let isq = 1.0 / sqrt(t)
+            let inv_2t = 0.5 * isq * isq
+            let f0 = 0.8862269254527579 * isq
+            let f1 = inv_2t * f0
+            let f2 = (3.0 * inv_2t) * f1
+            let f3 = (5.0 * inv_2t) * f2
+            let f4 = (7.0 * inv_2t) * f3
+            acc = acc + ((f0 + f1) + (f2 + f3) + f4)
+        }
+    }
+    store64(w_sums, r.tid << 3, f64_bits(acc))
+    return 0
+}
+
+/// 2-point Montgomery batch-inverted DFT PBE XC worker (1.5 divisions per Becke grid point).
+/// `ctx`: `[0]=g_pool` (packed `f32`: `[rho, sigma, w]` = 12 bytes/pt), `[8]=w_sums`
+trusted fn qc_pbe_worker(r: ParRange) -> i64 {
+    let g_pool = load64(r.ctx, 0)
+    let w_sums = load64(r.ctx, 8)
+    mut acc = 0.0
+    mut i = r.start
+
+    while i + 2 <= r.end {
+        let oa = (i & QC_POOL_MASK) * 12
+        let ob = ((i + 1) & QC_POOL_MASK) * 12
+        let rhoa = pbe_rho_guard(load_f32(g_pool, oa))
+        let siga = load_f32(g_pool, oa + 4)
+        let wa = load_f32(g_pool, oa + 8)
+        let rhob = pbe_rho_guard(load_f32(g_pool, ob))
+        let sigb = load_f32(g_pool, ob + 4)
+        let wb = load_f32(g_pool, ob + 8)
+
+        let rca = rcbrt_fast_f64(rhoa); let rcb = rcbrt_fast_f64(rhob)
+        let rc2a = rca * rca; let rc2b = rcb * rcb
+        let rc4a = rc2a * rc2a; let rc4b = rc2b * rc2b
+        let rc8a = rc4a * rc4a; let rc8b = rc4b * rc4b
+        let r13a = rhoa * rc2a; let r13b = rhob * rc2b
+
+        let s2a_r = 0.026121172984863667 * siga * rc8a
+        let s2b_r = 0.026121172984863667 * sigb * rc8b
+        let s2a = if s2a_r > 1.0e15 { 1.0e15 } else { s2a_r }
+        let s2b = if s2b_r > 1.0e15 { 1.0e15 } else { s2b_r }
+        let dena = fma_f64(0.2730285730901954, s2a, 1.0)
+        let denb = fma_f64(0.2730285730901954, s2b, 1.0)
+
+        let rsa = 0.6203504908994000 * rca; let rsb = 0.6203504908994000 * rcb
+        let sqa = sqrt(rsa); let sqb = sqrt(rsb)
+        let q1a = 0.0621814 * fma_f64(sqa, fma_f64(1.6382, rsa, 7.5957), rsa * fma_f64(0.49294, rsa, 3.5876))
+        let q1b = 0.0621814 * fma_f64(sqb, fma_f64(1.6382, rsb, 7.5957), rsb * fma_f64(0.49294, rsb, 3.5876))
+
+        // 4-way Montgomery batch inversion for {dena, q1a, denb, q1b}
+        let p_a = dena * q1a; let p_b = denb * q1b
+        let inv4 = 1.0 / (p_a * p_b)
+        let inv_pa = p_b * inv4; let inv_pb = p_a * inv4
+        let idena = q1a * inv_pa; let iq1a = dena * inv_pa
+        let idenb = q1b * inv_pb; let iq1b = denb * inv_pb
+
+        let fxa = fma_f64(-0.804, idena, 1.804); let fxb = fma_f64(-0.804, idenb, 1.804)
+        let dfxa = 0.2195149727645171 * (idena * idena); let dfxb = 0.2195149727645171 * (idenb * idenb)
+        let cxa = -0.7385587663820224 * r13a; let cxb = -0.7385587663820224 * r13b
+        let exa = cxa * fxa; let exb = cxb * fxb
+        let vxra = (1.3333333333333333 * cxa) * fma_f64(-2.0 * s2a, dfxa, fxa)
+        let vxrb = (1.3333333333333333 * cxb) * fma_f64(-2.0 * s2b, dfxb, fxb)
+        let vxsa = cxa * rhoa * dfxa * 0.026121172984863667 * rc8a
+        let vxsb = cxb * rhob * dfxb * 0.026121172984863667 * rc8b
+
+        let ecua = -0.0621814 * fma_f64(0.21370, rsa, 1.0) * log_fast_f64(1.0 + iq1a)
+        let ecub = -0.0621814 * fma_f64(0.21370, rsb, 1.0) * log_fast_f64(1.0 + iq1b)
+
+        let t2a_r = 0.015867051153084754 * siga * (rc4a * rc2a * rca)
+        let t2b_r = 0.015867051153084754 * sigb * (rc4b * rc2b * rcb)
+        let t2a = if t2a_r > 1.0e15 { 1.0e15 } else { t2a_r }
+        let t2b = if t2b_r > 1.0e15 { 1.0e15 } else { t2b_r }
+        let e1a_r = exp_pos_fast_f64(-ecua * 32.1639684429148) - 1.0
+        let e1b_r = exp_pos_fast_f64(-ecub * 32.1639684429148) - 1.0
+        let e1a = if e1a_r < 1.0e-12 { 1.0e-12 } else { e1a_r }
+        let e1b = if e1b_r < 1.0e-12 { 1.0e-12 } else { e1b_r }
+
+        // 2-way batch inversion for {e1a, e1b}
+        let inv_e1 = 1.0 / (e1a * e1b)
+        let aca = 2.146126339967363 * (e1b * inv_e1)
+        let acb = 2.146126339967363 * (e1a * inv_e1)
+        let at2a_r = aca * t2a; let at2b_r = acb * t2b
+        let at2a = if at2a_r > 1.0e15 { 1.0e15 } else { at2a_r }
+        let at2b = if at2b_r > 1.0e15 { 1.0e15 } else { at2b_r }
+        let hda = fma_f64(at2a, at2a, 1.0 + at2a)
+        let hdb = fma_f64(at2b, at2b, 1.0 + at2b)
+
+        // 2-way batch inversion for {hda, hdb}
+        let inv_hd = 1.0 / (hda * hdb)
+        let ina = 2.146126339967363 * t2a * (1.0 + at2a) * (hdb * inv_hd)
+        let inb = 2.146126339967363 * t2b * (1.0 + at2b) * (hda * inv_hd)
+        let ha = 0.031090690869654895 * log_fast_f64(1.0 + ina)
+        let hb = 0.031090690869654895 * log_fast_f64(1.0 + inb)
+
+        let exca = wa * rhoa * (exa + (ecua + ha))
+        let excb = wb * rhob * (exb + (ecub + hb))
+        acc = acc + fma_f64(0.001, vxra + vxsa, exca) + fma_f64(0.001, vxrb + vxsb, excb)
+        i += 2
+    }
+    while i < r.end {
+        let o = (i & QC_POOL_MASK) * 12
+        acc = acc + pbe_eval_one(load_f32(g_pool, o), load_f32(g_pool, o + 4), load_f32(g_pool, o + 8))
+        i += 1
+    }
+    store64(w_sums, r.tid << 3, f64_bits(acc))
+    return 0
+}
+
+// =============================================================================
+// 5. Verification Self-Check & Entry Point
+// =============================================================================
+
+trusted fn verify_quantum_chem(tab: ptr) {
+    assert(boys_order_ok(0) && boys_order_ok(4))
+    assert(boys_table_idx_ok(0, BOYS_BINS) && boys_table_idx_ok(BOYS_BINS - 1, BOYS_BINS))
+    assert(pbe_grid_idx_ok(0, QC_POOL_PTS) && pbe_lieb_oxford_milli_ok(1000))
+
+    // 1. Verify Padé F_4(0) == 1/9, Lieb-Oxford bounds, and vacuum guard
+    assert(fabs(boys_f4_pade(0.0) - 0.11111111) < 1.0e-7)
+    assert(pbe_rho_guard(0.0) >= 9.094947017729282e-13)
+    assert(pbe_fx(0.0) == 1.0 && pbe_fx(1.0e6) <= 1.805)
+
+    // 2. Verify Boys F_0..F_4 across 16 test points (T = 0 singularity through asymptotic T = 60)
+    let t_chk = alloc(16 * 8)
+    store64(t_chk, 0, f64_bits(0.0)); store64(t_chk, 8, f64_bits(0.001))
+    store64(t_chk, 16, f64_bits(0.1)); store64(t_chk, 24, f64_bits(0.5))
+    store64(t_chk, 32, f64_bits(1.5)); store64(t_chk, 40, f64_bits(3.0))
+    store64(t_chk, 48, f64_bits(6.0)); store64(t_chk, 56, f64_bits(10.0))
+    store64(t_chk, 64, f64_bits(14.0)); store64(t_chk, 72, f64_bits(18.0))
+    store64(t_chk, 80, f64_bits(19.9)); store64(t_chk, 88, f64_bits(20.0))
+    store64(t_chk, 96, f64_bits(22.0)); store64(t_chk, 104, f64_bits(30.0))
+    store64(t_chk, 112, f64_bits(45.0)); store64(t_chk, 120, f64_bits(60.0))
+
+    let out5 = alloc(40)
+    mut boys_max_err = 0.0
+    for l in 0..16 {
+        let tv = bits_to_f64(load64(t_chk, l << 3))
+        boys_eval_5(tab, tv, out5)
+        for m in 0..5 {
+            let got = bits_to_f64(load64(out5, m << 3))
+            let err = fabs(got - boys_ref_f64(m, tv))
+            if err > boys_max_err { boys_max_err = err }
+        }
+        // Cross-check F_0(T) against std/math.rama erfc_f64 closed form (A&S 7.1.26 has 1.5e-7 abs err)
+        let f0_got = bits_to_f64(load64(out5, 0))
+        if tv >= 0.1 {
+            assert(fabs(f0_got - boys_f0_erfc_ref(tv)) < 1.0e-6)
+        }
+    }
+    assert(boys_max_err < 1.0e-7)
+
+    // 3. Verify DFT PBE XC across 16 densities (rho = 0 vacuum guard through rho = 100)
+    let r_chk = alloc(16 * 8)
+    let s_chk = alloc(16 * 8)
+    store64(r_chk, 0, f64_bits(0.0)); store64(s_chk, 0, f64_bits(1.0e-5))
+    store64(r_chk, 8, f64_bits(1.0e-14)); store64(s_chk, 8, f64_bits(1.0e-20))
+    store64(r_chk, 16, f64_bits(1.0e-6)); store64(s_chk, 16, f64_bits(1.0e-11))
+    store64(r_chk, 24, f64_bits(1.0e-3)); store64(s_chk, 24, f64_bits(1.0e-5))
+    store64(r_chk, 32, f64_bits(0.01)); store64(s_chk, 32, f64_bits(0.001))
+    store64(r_chk, 40, f64_bits(0.05)); store64(s_chk, 40, f64_bits(0.01))
+    store64(r_chk, 48, f64_bits(0.1)); store64(s_chk, 48, f64_bits(0.05))
+    store64(r_chk, 56, f64_bits(0.25)); store64(s_chk, 56, f64_bits(0.2))
+    store64(r_chk, 64, f64_bits(0.5)); store64(s_chk, 64, f64_bits(0.8))
+    store64(r_chk, 72, f64_bits(1.0)); store64(s_chk, 72, f64_bits(2.0))
+    store64(r_chk, 80, f64_bits(2.0)); store64(s_chk, 80, f64_bits(6.0))
+    store64(r_chk, 88, f64_bits(5.0)); store64(s_chk, 88, f64_bits(20.0))
+    store64(r_chk, 96, f64_bits(10.0)); store64(s_chk, 96, f64_bits(50.0))
+    store64(r_chk, 104, f64_bits(25.0)); store64(s_chk, 104, f64_bits(200.0))
+    store64(r_chk, 112, f64_bits(50.0)); store64(s_chk, 112, f64_bits(1000.0))
+    store64(r_chk, 120, f64_bits(100.0)); store64(s_chk, 120, f64_bits(5000.0))
+
+    mut pbe_max_rel = 0.0
+    for l in 0..16 {
+        let rv = bits_to_f64(load64(r_chk, l << 3))
+        let sv = bits_to_f64(load64(s_chk, l << 3))
+        let ref_e = pbe_ref_f64(rv, sv, 1.0)
+        let got_e = pbe_eval_one(rv, sv, 1.0)
+        let denom = fmax(fabs(ref_e), 1.0e-6)
+        let rel = fabs(got_e - ref_e) / denom
+        if rel > pbe_max_rel { pbe_max_rel = rel }
+    }
+    assert(pbe_max_rel < 2.0e-4)
+}
+
+trusted fn run_boys_pool(pool: ParPool, threads: i64, n_pts: i64, tab: ptr, t_pool: ptr, w_sums: ptr) -> f64 {
+    let ctx = alloc(24)
+    store64(ctx, 0, tab)
+    store64(ctx, 8, t_pool)
+    store64(ctx, 16, w_sums)
+    for t in 0..threads { store64(w_sums, t << 3, f64_bits(0.0)) }
+    pool.run(n_pts, qc_boys_worker, ctx)
+    mut sum = 0.0
+    for t in 0..threads { sum = sum + bits_to_f64(load64(w_sums, t << 3)) }
+    return sum
+}
+
+trusted fn run_pbe_pool(pool: ParPool, threads: i64, n_pts: i64, g_pool: ptr, w_sums: ptr) -> f64 {
+    let ctx = alloc(16)
+    store64(ctx, 0, g_pool)
+    store64(ctx, 8, w_sums)
+    for t in 0..threads { store64(w_sums, t << 3, f64_bits(0.0)) }
+    pool.run(n_pts, qc_pbe_worker, ctx)
+    mut sum = 0.0
+    for t in 0..threads { sum = sum + bits_to_f64(load64(w_sums, t << 3)) }
+    return sum
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    let tab = boys_build_table()
+    verify_quantum_chem(tab)
+
+    let bench = bench_is_bench_mode(args)
+    let threads = if bench { bench_detect_threads(args, 1, 16) } else { 4 }
+    let n_pts_boys = if bench { 33554432 } else { 262144 }
+    let n_pts_pbe = if bench { 16777216 } else { 262144 }
+
+    let t_pool = alloc(QC_POOL_PTS * 4)
+    let g_pool = alloc(QC_POOL_PTS * 12)
+    mut st = 0x9E3779B97F4A7C15
+    for i in 0..QC_POOL_PTS {
+        st = st ^ (st << 13); st = st ^ (st >> 7); st = st ^ (st << 17)
+        let u0 = to_f64(st & 16777215) * (1.0 / 16777216.0)
+        // Bucket shell-quartet regimes: first half T in [0, 20), second half T in [20, 40)
+        let tv = if i < (QC_POOL_PTS / 2) { u0 * 19.999 } else { 20.0 + u0 * 20.0 }
+        store_f32(t_pool, i << 2, tv)
+        let r = 0.001 + u0 * 5.0
+        let sig = r * r * (0.2 + u0 * 2.0)
+        let o = i * 12
+        store_f32(g_pool, o, r)
+        store_f32(g_pool, o + 4, sig)
+        store_f32(g_pool, o + 8, 0.01)
+    }
+
+    let w_sums = alloc(threads * 8)
+    let pool = ParPool.new(threads)
+
+    let t0 = clock_ns()
+    let boys_sum = run_boys_pool(pool, threads, n_pts_boys, tab, t_pool, w_sums)
+    let t1 = clock_ns()
+    let pbe_sum = run_pbe_pool(pool, threads, n_pts_pbe, g_pool, w_sums)
+    let t2 = clock_ns()
+
+    if !bench {
+        let pool1 = ParPool.new(1)
+        let boys_sum1 = run_boys_pool(pool1, 1, n_pts_boys, tab, t_pool, w_sums)
+        let pbe_sum1 = run_pbe_pool(pool1, 1, n_pts_pbe, g_pool, w_sums)
+        pool1.close()
+        pool.close()
+        assert(fabs(boys_sum - boys_sum1) < 1.0e-5 * (1.0 + fabs(boys_sum1)))
+        assert(fabs(pbe_sum - pbe_sum1) < 1.0e-5 * (1.0 + fabs(pbe_sum1)))
+        println("PASS quantum_chem")
+        return 0
+    }
+
+    pool.close()
+    let dt_boys = if t1 > t0 { t1 - t0 } else { 1 }
+    let dt_pbe = if t2 > t1 { t2 - t1 } else { 1 }
+    let boys_mpts = to_f64(n_pts_boys) / (to_f64(dt_boys) / 1000.0)
+    let pbe_mpts = to_f64(n_pts_pbe) / (to_f64(dt_pbe) / 1000.0)
+    bench_emit("quantum_chem:boys", threads, boys_mpts, "M pts/s", dt_boys, "boys_F0..F4")
+    bench_emit("quantum_chem:pbe", threads, pbe_mpts, "M pts/s", dt_pbe, "pbe_xc")
+    return 0
+}

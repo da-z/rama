@@ -1,0 +1,896 @@
+//! # Verified 3D Geometric Multigrid V-Cycle Poisson Solver (`examples/verified/multigrid_3d/main.rama`)
+//!
+//! Pure-Rama (zero C glue, zero axioms) `O(N)` 6-level 3D Geometric Multigrid `V(1,1)`
+//! Poisson solver matching `goose-antt-examples/examples/multigrid_3d`:
+//! - Split Red-Black memory layout (`u_red`, `u_blk`, `f_red`, `f_blk`) with 100% contiguous
+//!   AVX2+FMA `simd_f32_axpy` Red-Black Gauss-Seidel smoothing, fused 8-point cell-centered
+//!   residual restriction, and separable odd-reflection trilinear prolongation
+//! - Persistent `ParPool` Z-slab parallelism on fine levels (`32^3` 4-level smoke,
+//!   `128^3` 6-level bench with `5` V-cycles)
+//! - Exact manufactured Dirichlet Poisson verification + zero-axiom formal proofs covering
+//!   level grid halving `nc = nf / 2`, interior 3D stencil bounds, red-black parity bounds,
+//!   split-RB stride identities, and coarse-to-fine child bounds.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Multigrid level halving invariant (`nc >= 2`, `nf == 2 * nc`, `nf <= 128`).
+@pure
+pub total fn mg_halving_ok(nf: i64, nc: i64) -> bool {
+    return nc >= 2 && nf == 2 * nc && nf <= 128
+}
+
+/// 3D interior stencil coordinate guard (`1 <= x, y, z <= n - 2`, `n >= 4`).
+@pure
+pub total fn mg_interior_ok(x: i64, y: i64, z: i64, n: i64) -> bool {
+    return x >= 1 && x <= n - 2 && y >= 1 && y <= n - 2 && z >= 1 && z <= n - 2 && n >= 4
+}
+
+/// Red-Black checkerboard color guard (`0` = Red, `1` = Black).
+@pure
+pub total fn mg_rb_color_ok(c: i64) -> bool {
+    return c >= 0 && c <= 1
+}
+
+/// Red-Black complementary color flip (`0 <-> 1`).
+@pure
+pub total fn mg_rb_other_color(c: i64) -> i64 {
+    return 1 - c
+}
+
+/// Split Red-Black flat cell index `(z * n + y) * half + k`.
+@pure
+pub total fn mg_rb_idx(k: i64, y: i64, z: i64, n: i64, half: i64) -> i64 {
+    return (z * n + y) * half + k
+}
+
+/// Coarse-to-fine 2x child index bound (`0 <= xc <= nc - 1` and `2 * xc + 1 <= nf - 1`).
+@pure
+pub total fn mg_coarse_child_ok(xc: i64, nc: i64, nf: i64) -> bool {
+    return xc >= 0 && xc <= nc - 1 && 2 * xc + 1 <= nf - 1 && nc >= 2
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof mg_halving_accepts_128() : mg_halving_ok(128, 64) == true { refl }
+proof mg_halving_accepts_64() : mg_halving_ok(64, 32) == true { refl }
+proof mg_halving_accepts_min() : mg_halving_ok(4, 2) == true { refl }
+proof mg_halving_rejects_nc1() : mg_halving_ok(2, 1) == false { refl }
+proof mg_halving_rejects_mismatch() : mg_halving_ok(128, 63) == false { refl }
+proof mg_halving_rejects_over() : mg_halving_ok(256, 128) == false { refl }
+
+proof mg_interior_accepts_min() : mg_interior_ok(1, 1, 1, 128) == true { refl }
+proof mg_interior_accepts_max() : mg_interior_ok(126, 126, 126, 128) == true { refl }
+proof mg_interior_rejects_x0() : mg_interior_ok(0, 1, 1, 128) == false { refl }
+proof mg_interior_rejects_xhi() : mg_interior_ok(127, 1, 1, 128) == false { refl }
+proof mg_interior_rejects_y0() : mg_interior_ok(1, 0, 1, 128) == false { refl }
+proof mg_interior_rejects_yhi() : mg_interior_ok(1, 127, 1, 128) == false { refl }
+proof mg_interior_rejects_z0() : mg_interior_ok(1, 1, 0, 128) == false { refl }
+proof mg_interior_rejects_zhi() : mg_interior_ok(1, 1, 127, 128) == false { refl }
+proof mg_interior_rejects_tiny_n() : mg_interior_ok(1, 1, 1, 3) == false { refl }
+
+proof mg_rb_accepts_red() : mg_rb_color_ok(0) == true { refl }
+proof mg_rb_accepts_blk() : mg_rb_color_ok(1) == true { refl }
+proof mg_rb_rejects_neg() : mg_rb_color_ok(-1) == false { refl }
+proof mg_rb_rejects_two() : mg_rb_color_ok(2) == false { refl }
+proof mg_rb_other_0() : Eq(mg_rb_other_color(0), 1) { refl }
+proof mg_rb_other_1() : Eq(mg_rb_other_color(1), 0) { refl }
+
+proof mg_rb_idx_sample() : Eq(mg_rb_idx(3, 5, 7, 16, 8), 939) { refl }
+
+proof mg_child_accepts_min() : mg_coarse_child_ok(0, 64, 128) == true { refl }
+proof mg_child_accepts_max() : mg_coarse_child_ok(63, 64, 128) == true { refl }
+proof mg_child_rejects_neg() : mg_coarse_child_ok(-1, 64, 128) == false { refl }
+proof mg_child_rejects_over_nc() : mg_coarse_child_ok(64, 64, 128) == false { refl }
+proof mg_child_rejects_over_nc_wide() : mg_coarse_child_ok(64, 64, 130) == false { refl }
+proof mg_child_rejects_over_nf() : mg_coarse_child_ok(63, 64, 127) == false { refl }
+proof mg_child_rejects_tiny_nc() : mg_coarse_child_ok(0, 1, 4) == false { refl }
+
+// --- Universally quantified halving, stencil, parity & algebraic theorems ---
+
+/// Grid halving `nc <= nf - 2` with `nc >= 2` guarantees strict coarsening, `nf >= 4`, and valid 2x children.
+proof mg_halving_strict_shrink(nf: Int, nc: Int, h0: 2 <= nc, h1: nc <= nf - 2) : nc < nf { omega }
+proof mg_halving_fine_ge4(nf: Int, nc: Int, h0: 2 <= nc, h1: nc <= nf - 2) : 4 <= nf { omega }
+proof mg_fine_child_lt(x0: Int, nf: Int, h0: 0 <= x0, h1: x0 <= nf - 2) : x0 + 1 < nf { omega }
+proof mg_halving_even_ident(nc: i64) : Eq(2 * (nc - 1) + 1 + 1, 2 * nc) { ring }
+proof mg_coarsen_step_ident(xc: i64) : Eq(2 * (xc + 1), 2 * xc + 2) { ring }
+
+/// Interior 3D stencil coordinates `1 <= c <= n - 2` keep 6-point neighbors in `[0, n)`.
+proof mg_stencil_xm_valid(x: i64, n: i64, h0: 1 <= x, h1: x <= n - 2) : 0 <= x - 1 { omega }
+proof mg_stencil_xp_valid(x: Int, n: Int, h0: 1 <= x, h1: x <= n - 2) : x + 1 < n { omega }
+proof mg_stencil_ym_valid(y: i64, n: i64, h0: 1 <= y, h1: y <= n - 2) : 0 <= y - 1 { omega }
+proof mg_stencil_yp_valid(y: Int, n: Int, h0: 1 <= y, h1: y <= n - 2) : y + 1 < n { omega }
+proof mg_stencil_zm_valid(z: i64, n: i64, h0: 1 <= z, h1: z <= n - 2) : 0 <= z - 1 { omega }
+proof mg_stencil_zp_valid(z: Int, n: Int, h0: 1 <= z, h1: z <= n - 2) : z + 1 < n { omega }
+
+/// Red-Black parity involution, partition of unity, and `[0, 1]` closure.
+proof mg_rb_involution(c: i64) : Eq(1 - (1 - c), c) { ring }
+proof mg_rb_sum(c: i64) : Eq(c + (1 - c), 1) { ring }
+proof mg_rb_other_lo(c: i64, h0: 0 <= c, h1: c <= 1) : 0 <= 1 - c { omega }
+proof mg_rb_other_hi(c: i64, h0: 0 <= c, h1: c <= 1) : 1 - c <= 1 { omega }
+
+/// Split Red-Black stride identities, exact half-grid volume, trilinear weights, and harmonic zero.
+proof mg_rb_stride_y(k: i64, y: i64, z: i64, n: i64, half: i64) : Eq((z * n + (y + 1)) * half + k, (z * n + y) * half + k + half) { ring }
+proof mg_rb_stride_z(k: i64, y: i64, z: i64, n: i64, half: i64) : Eq(((z + 1) * n + y) * half + k, (z * n + y) * half + k + n * half) { ring }
+proof mg_rb_max_vol(n: i64, half: i64) : Eq(((n - 1) * n + (n - 1)) * half + (half - 1) + 1, n * n * half) { ring }
+proof mg_trilin_weights_sum() : Eq(9 + 3 + 3 + 1, 16) { refl }
+proof mg_harmonic_zero(u: i64) : Eq(6 * u - (u + u + u + u + u + u), 0) { ring }
+
+// =============================================================================
+// 2. Core Multigrid Scalar Kernels (matching `mg_core.goose`)
+// =============================================================================
+
+@pure
+fn mg_rbgs_step(u_nb_sum: f64, f_val: f64, h2: f64, inv6: f64) -> f64 {
+    return fma_f64(h2, f_val, u_nb_sum) * inv6
+}
+
+@pure
+fn mg_residual_7pt(u_c: f64, u_nb_sum: f64, f_val: f64, h2: f64) -> f64 {
+    return h2 * f_val - (6.0 * u_c - u_nb_sum)
+}
+
+@pure
+fn mg_restrict_8pt(
+r000: f64,
+r001: f64,
+r010: f64,
+r011: f64,
+r100: f64,
+r101: f64,
+r110: f64,
+r111: f64
+) -> f64 {
+    return (((r000 + r001) + (r010 + r011)) + ((r100 + r101) + (r110 + r111))) * 0.125
+}
+
+@pure
+fn mg_prolong_add(u_fine: f64, e_coarse: f64) -> f64 {
+    return u_fine + e_coarse
+}
+
+@pure
+fn mg_trilin_blend(c0: f64, c1: f64) -> f64 {
+    let r = fma_f64(0.75, c0, 0.25 * c1)
+    return r
+}
+
+@pure
+fn mg_res_sq(r: f64) -> f64 {
+    return r * r
+}
+
+@pure
+fn mg_converged(res_norm_sq: f64, tol_sq: f64) -> bool {
+    return res_norm_sq <= tol_sq
+}
+
+// =============================================================================
+// 3. AVX2+FMA Split Red-Black Smoother, Restriction & Prolongation (`ParPool`)
+// =============================================================================
+
+trusted fn mg_zero_f32_buf(buf: ptr, n: i64) {
+    let words = n >> 1
+    for i in 0..words {
+        store64(buf, i << 3, 0)
+    }
+    if (n & 1) != 0 {
+        store_f32(buf, (n - 1) << 2, 0.0)
+    }
+}
+
+// Shared worker context layout (8-byte slots, 88 bytes):
+//   [0]=n (or nf), [8]=color, [16]=h2_bits, [24]=inv6_bits,
+//   [32]=p0, [40]=p1, [48]=p2, [56]=p3, [64]=p4, [72]=p5, [80]=w_scratch_ptrs.
+
+/// Smooths one Red-Black color half-sweep over Z-slices `z0..z1` with AVX2 `simd_f32_axpy`.
+trusted fn mg_rbgs_slab(
+dst: ptr,
+src: ptr,
+f_col: ptr,
+n: i64,
+h2: f64,
+inv6: f64,
+color: i64,
+z0: i64,
+z1: i64
+) {
+    let half = n >> 1
+    let half_m1 = half - 1
+    let row_b = half << 2
+    let plane_b = (n * half) << 2
+    let h2_inv6 = h2 * inv6
+    let words = half >> 1
+
+    for z in z0..z1 {
+        let z_off = z * plane_b
+        let has_zm = z > 0
+        let has_zp = z + 1 < n
+        for y in 0..n {
+            let r_off = z_off + y * row_b
+            let d_row = dst + r_off
+            let s_row = src + r_off
+            let shift = (y + z + color) & 1
+
+            for k in 0..words {
+                store64(d_row, k << 3, 0)
+            }
+            if (half & 1) != 0 {
+                store_f32(d_row, (half - 1) << 2, 0.0)
+            }
+
+            simd_f32_axpy(d_row, f_col + r_off, h2_inv6, half)
+            simd_f32_axpy(d_row, s_row, inv6, half)
+            if shift == 0 {
+                simd_f32_axpy(d_row + 4, s_row, inv6, half_m1)
+            } else {
+                simd_f32_axpy(d_row, s_row + 4, inv6, half_m1)
+            }
+            if y > 0 {
+                simd_f32_axpy(d_row, s_row - row_b, inv6, half)
+            }
+            if y + 1 < n {
+                simd_f32_axpy(d_row, s_row + row_b, inv6, half)
+            }
+            if has_zm {
+                simd_f32_axpy(d_row, s_row - plane_b, inv6, half)
+            }
+            if has_zp {
+                simd_f32_axpy(d_row, s_row + plane_b, inv6, half)
+            }
+        }
+    }
+}
+
+trusted fn mg_rbgs_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let n = load64(ctx, 0)
+    let color = load64(ctx, 8)
+    let h2 = bits_to_f64(load64(ctx, 16))
+    let inv6 = bits_to_f64(load64(ctx, 24))
+    let dst = load64(ctx, 32)
+    let src = load64(ctx, 40)
+    let f_col = load64(ctx, 48)
+    mg_rbgs_slab(dst, src, f_col, n, h2, inv6, color, r.start, r.end)
+    return 0
+}
+
+trusted fn mg_smooth_level(
+pool: ParPool,
+ctx: ptr,
+u_red: ptr,
+u_blk: ptr,
+f_red: ptr,
+f_blk: ptr,
+n: i64,
+h2: f64,
+inv6: f64,
+sweeps: i64,
+n_threads: i64
+) {
+    let use_par = n_threads > 1 && n >= 64
+    for _ in 0..sweeps {
+        if !use_par {
+            mg_rbgs_slab(u_red, u_blk, f_red, n, h2, inv6, 0, 0, n)
+            mg_rbgs_slab(u_blk, u_red, f_blk, n, h2, inv6, 1, 0, n)
+        } else {
+            store64(ctx, 0, n)
+            store64(ctx, 16, f64_bits(h2))
+            store64(ctx, 24, f64_bits(inv6))
+
+            store64(ctx, 8, 0)
+            store64(ctx, 32, u_red)
+            store64(ctx, 40, u_blk)
+            store64(ctx, 48, f_red)
+            pool.run(n, mg_rbgs_worker, ctx)
+
+            store64(ctx, 8, 1)
+            store64(ctx, 32, u_blk)
+            store64(ctx, 40, u_red)
+            store64(ctx, 48, f_blk)
+            pool.run(n, mg_rbgs_worker, ctx)
+        }
+    }
+}
+
+/// Accumulates one fine color row's scaled residual (`0.125 * f - 0.75/h2 * u + 0.125/h2 * nb`)
+/// directly into L1-resident `c_buf[0..hf]` using AVX2 `simd_f32_axpy`.
+trusted fn mg_accum_row_res(
+c_buf: ptr,
+u_c: ptr,
+src_c: ptr,
+f_c: ptr,
+row_b: i64,
+plane_b: i64,
+hf: i64,
+shift: i64,
+has_ym: bool,
+has_yp: bool,
+has_zm: bool,
+has_zp: bool,
+s_u: f64,
+s_nb: f64
+) {
+    let hf_m1 = hf - 1
+    simd_f32_axpy(c_buf, f_c, 0.125, hf)
+    simd_f32_axpy(c_buf, u_c, s_u, hf)
+    simd_f32_axpy(c_buf, src_c, s_nb, hf)
+    if shift == 0 {
+        simd_f32_axpy(c_buf + 4, src_c, s_nb, hf_m1)
+    } else {
+        simd_f32_axpy(c_buf, src_c + 4, s_nb, hf_m1)
+    }
+    if has_ym {
+        simd_f32_axpy(c_buf, src_c - row_b, s_nb, hf)
+    }
+    if has_yp {
+        simd_f32_axpy(c_buf, src_c + row_b, s_nb, hf)
+    }
+    if has_zm {
+        simd_f32_axpy(c_buf, src_c - plane_b, s_nb, hf)
+    }
+    if has_zp {
+        simd_f32_axpy(c_buf, src_c + plane_b, s_nb, hf)
+    }
+}
+
+/// Fused 3D residual + 8-point cell-centered restriction over coarse Z-slices `zc0..zc1`.
+trusted fn mg_restrict_slab(
+fc_red: ptr,
+fc_blk: ptr,
+u_red: ptr,
+u_blk: ptr,
+f_red: ptr,
+f_blk: ptr,
+nf: i64,
+h2: f64,
+zc0: i64,
+zc1: i64,
+c_buf: ptr
+) {
+    let nc = nf >> 1
+    let hf = nc
+    let hc = nc >> 1
+    let row_b = hf << 2
+    let plane_b = (nf * hf) << 2
+    let pc_b = (nc * hc) << 2
+    let rc_b = hc << 2
+    let inv_h2 = 1.0 / h2
+    let s_nb = 0.125 * inv_h2
+    let s_u = -6.0 * s_nb
+    let words = hf >> 1
+
+    for zc in zc0..zc1 {
+        let z0 = zc << 1
+        let z1 = z0 + 1
+        let has_z0m = z0 > 0
+        let has_z1p = z1 + 1 < nf
+        let z0_off = z0 * plane_b
+        let z1_off = z1 * plane_b
+
+        for yc in 0..nc {
+            let y0 = yc << 1
+            let y1 = y0 + 1
+            let has_y0m = y0 > 0
+            let has_y1p = y1 + 1 < nf
+            let o00 = z0_off + y0 * row_b
+            let o01 = z0_off + y1 * row_b
+            let o10 = z1_off + y0 * row_b
+            let o11 = z1_off + y1 * row_b
+            let s00 = (y0 + z0) & 1
+            let s01 = (y1 + z0) & 1
+            let s10 = (y0 + z1) & 1
+            let s11 = (y1 + z1) & 1
+
+            for k in 0..words {
+                store64(c_buf, k << 3, 0)
+            }
+            if (hf & 1) != 0 {
+                store_f32(c_buf, (hf - 1) << 2, 0.0)
+            }
+
+            // Accumulate all 8 fine sub-rows (4 (y,z) rows x 2 colors) directly into `c_buf`
+            mg_accum_row_res(c_buf, u_red + o00, u_blk + o00, f_red + o00, row_b, plane_b, hf, s00, has_y0m, true, has_z0m, true, s_u, s_nb)
+            mg_accum_row_res(c_buf, u_blk + o00, u_red + o00, f_blk + o00, row_b, plane_b, hf, 1 - s00, has_y0m, true, has_z0m, true, s_u, s_nb)
+            mg_accum_row_res(c_buf, u_red + o01, u_blk + o01, f_red + o01, row_b, plane_b, hf, s01, true, has_y1p, has_z0m, true, s_u, s_nb)
+            mg_accum_row_res(c_buf, u_blk + o01, u_red + o01, f_blk + o01, row_b, plane_b, hf, 1 - s01, true, has_y1p, has_z0m, true, s_u, s_nb)
+            mg_accum_row_res(c_buf, u_red + o10, u_blk + o10, f_red + o10, row_b, plane_b, hf, s10, has_y0m, true, true, has_z1p, s_u, s_nb)
+            mg_accum_row_res(c_buf, u_blk + o10, u_red + o10, f_blk + o10, row_b, plane_b, hf, 1 - s10, has_y0m, true, true, has_z1p, s_u, s_nb)
+            mg_accum_row_res(c_buf, u_red + o11, u_blk + o11, f_red + o11, row_b, plane_b, hf, s11, true, has_y1p, true, has_z1p, s_u, s_nb)
+            mg_accum_row_res(c_buf, u_blk + o11, u_red + o11, f_blk + o11, row_b, plane_b, hf, 1 - s11, true, has_y1p, true, has_z1p, s_u, s_nb)
+
+            let c_row = zc * pc_b + yc * rc_b
+            let c_par = (yc + zc) & 1
+            let dst_even = if c_par == 0 { fc_red + c_row } else { fc_blk + c_row }
+            let dst_odd = if c_par == 0 { fc_blk + c_row } else { fc_red + c_row }
+            for kc in 0..hc {
+                let ko = kc << 2
+                let co = kc << 3
+                store32(dst_even, ko, load32(c_buf, co))
+                store32(dst_odd, ko, load32(c_buf, co + 4))
+            }
+        }
+    }
+}
+
+trusted fn mg_restrict_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let nf = load64(ctx, 0)
+    let h2 = bits_to_f64(load64(ctx, 16))
+    let fc_red = load64(ctx, 32)
+    let fc_blk = load64(ctx, 40)
+    let u_red = load64(ctx, 48)
+    let u_blk = load64(ctx, 56)
+    let f_red = load64(ctx, 64)
+    let f_blk = load64(ctx, 72)
+    let c_buf = load64(load64(ctx, 80), r.tid << 3)
+    mg_restrict_slab(fc_red, fc_blk, u_red, u_blk, f_red, f_blk, nf, h2, r.start, r.end, c_buf)
+    return 0
+}
+
+trusted fn mg_restrict_level(
+pool: ParPool,
+ctx: ptr,
+fc_red: ptr,
+fc_blk: ptr,
+u_red: ptr,
+u_blk: ptr,
+f_red: ptr,
+f_blk: ptr,
+nf: i64,
+h2: f64,
+n_threads: i64,
+scratch0: ptr
+) {
+    let nc = nf >> 1
+    if n_threads <= 1 || nc < 32 {
+        mg_restrict_slab(fc_red, fc_blk, u_red, u_blk, f_red, f_blk, nf, h2, 0, nc, scratch0)
+    } else {
+        store64(ctx, 0, nf)
+        store64(ctx, 16, f64_bits(h2))
+        store64(ctx, 32, fc_red)
+        store64(ctx, 40, fc_blk)
+        store64(ctx, 48, u_red)
+        store64(ctx, 56, u_blk)
+        store64(ctx, 64, f_red)
+        store64(ctx, 72, f_blk)
+        pool.run(nc, mg_restrict_worker, ctx)
+    }
+}
+
+/// Unpacks one split-RB coarse row `(zc_in, yc_in)` into contiguous `out[0..nc]` with odd Dirichlet reflection.
+trusted fn mg_unpack_coarse_row(
+out: ptr,
+ec_red: ptr,
+ec_blk: ptr,
+nc: i64,
+zc_in: i64,
+yc_in: i64
+) {
+    mut neg = 0
+    mut zc = zc_in
+    mut yc = yc_in
+    if zc < 0 { zc = 0; neg = 1 - neg } else if zc >= nc { zc = nc - 1; neg = 1 - neg }
+    if yc < 0 { yc = 0; neg = 1 - neg } else if yc >= nc { yc = nc - 1; neg = 1 - neg }
+    let hc = nc >> 1
+    let base = ((zc * nc + yc) * hc) << 2
+    let c_par = (yc + zc) & 1
+    let src_even = if c_par == 0 { ec_red + base } else { ec_blk + base }
+    let src_odd = if c_par == 0 { ec_blk + base } else { ec_red + base }
+    if neg == 0 {
+        for k in 0..hc {
+            let ko = k << 2
+            let oo = k << 3
+            store32(out, oo, load32(src_even, ko))
+            store32(out, oo + 4, load32(src_odd, ko))
+        }
+    } else {
+        for k in 0..hc {
+            let ko = k << 2
+            let oo = k << 3
+            store_f32(out, oo, -load_f32(src_even, ko))
+            store_f32(out, oo + 4, -load_f32(src_odd, ko))
+        }
+    }
+}
+
+/// Separable odd-reflection trilinear prolongation over fine Z-slices `zf0..zf1` using AVX2 `simd_f32_axpy`.
+trusted fn mg_prolong_slab(
+uf_red: ptr,
+uf_blk: ptr,
+ec_red: ptr,
+ec_blk: ptr,
+nf: i64,
+zf0: i64,
+zf1: i64,
+scratch: ptr
+) {
+    let nc = nf >> 1
+    let nc_m1 = nc - 1
+    let hf = nc
+    let row_b = hf << 2
+    let plane_b = (nf * hf) << 2
+    let last_b = nc_m1 << 2
+    let words = nc >> 1
+
+    let r00 = scratch
+    let r01 = scratch + 256
+    let r10 = scratch + 512
+    let r11 = scratch + 768
+    let cyz = scratch + 1024
+
+    for zf in zf0..zf1 {
+        let zc0 = zf >> 1
+        let zc1 = if (zf & 1) == 0 { zc0 - 1 } else { zc0 + 1 }
+        let z_off = zf * plane_b
+        for yf in 0..nf {
+            let yc0 = yf >> 1
+            let yc1 = if (yf & 1) == 0 { yc0 - 1 } else { yc0 + 1 }
+            mg_unpack_coarse_row(r00, ec_red, ec_blk, nc, zc0, yc0)
+            mg_unpack_coarse_row(r01, ec_red, ec_blk, nc, zc0, yc1)
+            mg_unpack_coarse_row(r10, ec_red, ec_blk, nc, zc1, yc0)
+            mg_unpack_coarse_row(r11, ec_red, ec_blk, nc, zc1, yc1)
+
+            for k in 0..words {
+                store64(cyz, k << 3, 0)
+            }
+            if (nc & 1) != 0 {
+                store_f32(cyz, last_b, 0.0)
+            }
+            simd_f32_axpy(cyz, r00, 0.5625, nc)
+            simd_f32_axpy(cyz, r01, 0.1875, nc)
+            simd_f32_axpy(cyz, r10, 0.1875, nc)
+            simd_f32_axpy(cyz, r11, 0.0625, nc)
+
+            let d_row = z_off + yf * row_b
+            let sh_r = (yf + zf) & 1
+            let u_even = if sh_r == 0 { uf_red + d_row } else { uf_blk + d_row }
+            let u_odd = if sh_r == 0 { uf_blk + d_row } else { uf_red + d_row }
+
+            simd_f32_axpy(u_even, cyz, 0.75, nc)
+            simd_f32_axpy(u_even + 4, cyz, 0.25, nc_m1)
+            store_f32(u_even, 0, fma_f64(-0.25, load_f32(cyz, 0), load_f32(u_even, 0)))
+
+            simd_f32_axpy(u_odd, cyz, 0.75, nc)
+            simd_f32_axpy(u_odd, cyz + 4, 0.25, nc_m1)
+            store_f32(u_odd, last_b, fma_f64(-0.25, load_f32(cyz, last_b), load_f32(u_odd, last_b)))
+        }
+    }
+}
+
+trusted fn mg_prolong_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let nf = load64(ctx, 0)
+    let uf_red = load64(ctx, 32)
+    let uf_blk = load64(ctx, 40)
+    let ec_red = load64(ctx, 48)
+    let ec_blk = load64(ctx, 56)
+    let scratch = load64(load64(ctx, 80), r.tid << 3)
+    mg_prolong_slab(uf_red, uf_blk, ec_red, ec_blk, nf, r.start, r.end, scratch)
+    return 0
+}
+
+trusted fn mg_prolong_level(
+pool: ParPool,
+ctx: ptr,
+uf_red: ptr,
+uf_blk: ptr,
+ec_red: ptr,
+ec_blk: ptr,
+nf: i64,
+n_threads: i64,
+scratch0: ptr
+) {
+    if n_threads <= 1 || nf < 64 {
+        mg_prolong_slab(uf_red, uf_blk, ec_red, ec_blk, nf, 0, nf, scratch0)
+    } else {
+        store64(ctx, 0, nf)
+        store64(ctx, 32, uf_red)
+        store64(ctx, 40, uf_blk)
+        store64(ctx, 48, ec_red)
+        store64(ctx, 56, ec_blk)
+        pool.run(nf, mg_prolong_worker, ctx)
+    }
+}
+
+/// Computes global squared L2 residual norm `||f - A u||_2^2` over the split-RB fine grid.
+trusted fn mg_compute_res_norm_sq(
+u_red: ptr,
+u_blk: ptr,
+f_red: ptr,
+f_blk: ptr,
+n: i64,
+h2: f64
+) -> f64 {
+    let half = n >> 1
+    let pf = n * half
+    let inv_h2 = 1.0 / h2
+    let inv_h4 = inv_h2 * inv_h2
+    mut sum_sq = 0.0
+    for z in 0..n {
+        let z_off = z * pf
+        for y in 0..n {
+            let r_off = z_off + y * half
+            let sh_r = (y + z) & 1
+            let sh_b = 1 - sh_r
+            for k in 0..half {
+                let idx = r_off + k
+                let bo = idx << 2
+                let r_west = if sh_r == 0 { (if k > 0 { load_f32(u_blk, (idx - 1) << 2) } else { 0.0 }) } else { load_f32(u_blk, bo) }
+                let r_east = if sh_r == 0 { load_f32(u_blk, bo) } else { (if k + 1 < half { load_f32(u_blk, (idx + 1) << 2) } else { 0.0 }) }
+                let rym = if y > 0 { load_f32(u_blk, (idx - half) << 2) } else { 0.0 }
+                let ryp = if y + 1 < n { load_f32(u_blk, (idx + half) << 2) } else { 0.0 }
+                let rzm = if z > 0 { load_f32(u_blk, (idx - pf) << 2) } else { 0.0 }
+                let rzp = if z + 1 < n { load_f32(u_blk, (idx + pf) << 2) } else { 0.0 }
+                let rr = mg_residual_7pt(load_f32(u_red, bo), (r_west + r_east) + (rym + ryp) + (rzm + rzp), load_f32(f_red, bo), h2)
+                sum_sq = fma_f64(mg_res_sq(rr), inv_h4, sum_sq)
+
+                let b_west = if sh_b == 0 { (if k > 0 { load_f32(u_red, (idx - 1) << 2) } else { 0.0 }) } else { load_f32(u_red, bo) }
+                let b_east = if sh_b == 0 { load_f32(u_red, bo) } else { (if k + 1 < half { load_f32(u_red, (idx + 1) << 2) } else { 0.0 }) }
+                let bym = if y > 0 { load_f32(u_red, (idx - half) << 2) } else { 0.0 }
+                let byp = if y + 1 < n { load_f32(u_red, (idx + half) << 2) } else { 0.0 }
+                let bzm = if z > 0 { load_f32(u_red, (idx - pf) << 2) } else { 0.0 }
+                let bzp = if z + 1 < n { load_f32(u_red, (idx + pf) << 2) } else { 0.0 }
+                let rb = mg_residual_7pt(load_f32(u_blk, bo), (b_west + b_east) + (bym + byp) + (bzm + bzp), load_f32(f_blk, bo), h2)
+                sum_sq = fma_f64(mg_res_sq(rb), inv_h4, sum_sq)
+            }
+        }
+    }
+    return sum_sq
+}
+
+/// Initializes manufactured Dirichlet solution `u_ex` and discrete RHS `f0 = A u_ex`, returning `||f0||_2^2`.
+trusted fn mg_init_problem(
+u_ex_r: ptr,
+u_ex_b: ptr,
+f0_r: ptr,
+f0_b: ptr,
+n0: i64,
+h2_0: f64
+) -> f64 {
+    let pi = MATH_PI()
+    let h0 = 1.0 / to_f64(n0 + 1)
+    let half0 = n0 >> 1
+    let pf0 = n0 * half0
+    for z in 0..n0 {
+        let zz = to_f64(z + 1) * h0
+        let sz1 = sin_f64(pi * zz)
+        let sz2 = sin_f64(2.0 * pi * zz)
+        for y in 0..n0 {
+            let yy = to_f64(y + 1) * h0
+            let sy1 = sin_f64(pi * yy)
+            let sy2 = sin_f64(2.0 * pi * yy)
+            let row = (z * n0 + y) * half0
+            for x in 0..n0 {
+                let xx = to_f64(x + 1) * h0
+                let uv = sin_f64(pi * xx) * sy1 * sz1 + 0.25 * sin_f64(3.0 * pi * xx) * sy2 * sz2
+                let bo = (row + (x >> 1)) << 2
+                if ((x + y + z) & 1) == 0 {
+                    store_f32(u_ex_r, bo, uv)
+                } else {
+                    store_f32(u_ex_b, bo, uv)
+                }
+            }
+        }
+    }
+
+    let inv_h2_0 = 1.0 / h2_0
+    mut f_norm_sq = 0.0
+    for z in 0..n0 {
+        let z_off = z * pf0
+        for y in 0..n0 {
+            let r_off = z_off + y * half0
+            let sh_r = (y + z) & 1
+            let sh_b = 1 - sh_r
+            for k in 0..half0 {
+                let idx = r_off + k
+                let bo = idx << 2
+                let r_west = if sh_r == 0 { (if k > 0 { load_f32(u_ex_b, (idx - 1) << 2) } else { 0.0 }) } else { load_f32(u_ex_b, bo) }
+                let r_east = if sh_r == 0 { load_f32(u_ex_b, bo) } else { (if k + 1 < half0 { load_f32(u_ex_b, (idx + 1) << 2) } else { 0.0 }) }
+                let rym = if y > 0 { load_f32(u_ex_b, (idx - half0) << 2) } else { 0.0 }
+                let ryp = if y + 1 < n0 { load_f32(u_ex_b, (idx + half0) << 2) } else { 0.0 }
+                let rzm = if z > 0 { load_f32(u_ex_b, (idx - pf0) << 2) } else { 0.0 }
+                let rzp = if z + 1 < n0 { load_f32(u_ex_b, (idx + pf0) << 2) } else { 0.0 }
+                let fr = (6.0 * load_f32(u_ex_r, bo) - ((r_west + r_east) + (rym + ryp) + (rzm + rzp))) * inv_h2_0
+                store_f32(f0_r, bo, fr)
+                f_norm_sq = fma_f64(fr, fr, f_norm_sq)
+
+                let b_west = if sh_b == 0 { (if k > 0 { load_f32(u_ex_r, (idx - 1) << 2) } else { 0.0 }) } else { load_f32(u_ex_r, bo) }
+                let b_east = if sh_b == 0 { load_f32(u_ex_r, bo) } else { (if k + 1 < half0 { load_f32(u_ex_r, (idx + 1) << 2) } else { 0.0 }) }
+                let bym = if y > 0 { load_f32(u_ex_r, (idx - half0) << 2) } else { 0.0 }
+                let byp = if y + 1 < n0 { load_f32(u_ex_r, (idx + half0) << 2) } else { 0.0 }
+                let bzm = if z > 0 { load_f32(u_ex_r, (idx - pf0) << 2) } else { 0.0 }
+                let bzp = if z + 1 < n0 { load_f32(u_ex_r, (idx + pf0) << 2) } else { 0.0 }
+                let fb = (6.0 * load_f32(u_ex_b, bo) - ((b_west + b_east) + (bym + byp) + (bzm + bzp))) * inv_h2_0
+                store_f32(f0_b, bo, fb)
+                f_norm_sq = fma_f64(fb, fb, f_norm_sq)
+            }
+        }
+    }
+    return f_norm_sq
+}
+
+/// Runs one `V(1,1)` multigrid cycle across up to 6 levels (`u_r_lvls`, `u_b_lvls`, `f_r_lvls`, `f_b_lvls`).
+trusted fn mg_vcycle_rec(
+pool: ParPool,
+ctx: ptr,
+lvl: i64,
+max_lvl: i64,
+u_r_lvls: ptr,
+u_b_lvls: ptr,
+f_r_lvls: ptr,
+f_b_lvls: ptr,
+n_lvls: ptr,
+h2_lvls: ptr,
+sz_lvls: ptr,
+inv6: f64,
+n_threads: i64,
+scratch0: ptr
+) {
+    let lo = lvl << 3
+    let ur = load64(u_r_lvls, lo)
+    let ub = load64(u_b_lvls, lo)
+    let fr = load64(f_r_lvls, lo)
+    let fb = load64(f_b_lvls, lo)
+    let n = load64(n_lvls, lo)
+    let h2 = bits_to_f64(load64(h2_lvls, lo))
+
+    if lvl == max_lvl {
+        mg_smooth_level(pool, ctx, ur, ub, fr, fb, n, h2, inv6, 16, 1)
+        return
+    }
+
+    let lv_threads = if lvl <= 1 { n_threads } else { 1 }
+    mg_smooth_level(pool, ctx, ur, ub, fr, fb, n, h2, inv6, 1, lv_threads)
+
+    let co = (lvl + 1) << 3
+    let cur = load64(u_r_lvls, co)
+    let cub = load64(u_b_lvls, co)
+    let cfr = load64(f_r_lvls, co)
+    let cfb = load64(f_b_lvls, co)
+    let csz = load64(sz_lvls, co)
+    mg_restrict_level(pool, ctx, cfr, cfb, ur, ub, fr, fb, n, h2, lv_threads, scratch0)
+    mg_zero_f32_buf(cur, csz)
+    mg_zero_f32_buf(cub, csz)
+
+    mg_vcycle_rec(
+    pool, ctx, lvl + 1, max_lvl,
+    u_r_lvls, u_b_lvls, f_r_lvls, f_b_lvls,
+    n_lvls, h2_lvls, sz_lvls, inv6, n_threads, scratch0
+    )
+
+    mg_prolong_level(pool, ctx, ur, ub, cur, cub, n, lv_threads, scratch0)
+    mg_smooth_level(pool, ctx, ur, ub, fr, fb, n, h2, inv6, 1, lv_threads)
+}
+
+// =============================================================================
+// 4. Verification Harness & Benchmark Main
+// =============================================================================
+
+fn verify_kernels() {
+    assert(mg_halving_ok(128, 64) && mg_halving_ok(64, 32) && !mg_halving_ok(2, 1))
+    assert(mg_interior_ok(1, 1, 1, 128) && mg_interior_ok(126, 126, 126, 128))
+    assert(mg_rb_color_ok(0) && mg_rb_color_ok(1))
+    assert_eq(mg_rb_other_color(mg_rb_other_color(0)), 0)
+    assert_eq(mg_rb_idx(3, 5, 7, 16, 8), 939)
+    assert(mg_coarse_child_ok(63, 64, 128))
+
+    let inv6 = 1.0 / 6.0
+    assert(mg_rbgs_step(0.0, 0.0, 0.0625, inv6) == 0.0)
+    assert(mg_residual_7pt(0.0, 0.0, 0.0, 0.0625) == 0.0)
+    assert(mg_restrict_8pt(1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0, 1.0) == 1.0)
+    assert(mg_prolong_add(2.0, 0.0) == 2.0)
+    assert(mg_trilin_blend(4.0, 0.0) == 3.0)
+    assert(mg_res_sq(0.5) == 0.25)
+    assert(mg_converged(0.25, 1.0))
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+
+    let bench = bench_is_bench_mode(args)
+    let n_threads = if bench { bench_detect_threads(args, 16, 64) } else { 2 }
+    let n0 = if bench { 128 } else { 32 }
+    let max_lvl = if bench { 5 } else { 3 }
+    let n_lvls_cnt = max_lvl + 1
+    let inv6 = 1.0 / 6.0
+
+    let u_r_lvls = alloc(n_lvls_cnt * 8)
+    let u_b_lvls = alloc(n_lvls_cnt * 8)
+    let f_r_lvls = alloc(n_lvls_cnt * 8)
+    let f_b_lvls = alloc(n_lvls_cnt * 8)
+    let n_lvls = alloc(n_lvls_cnt * 8)
+    let h2_lvls = alloc(n_lvls_cnt * 8)
+    let sz_lvls = alloc(n_lvls_cnt * 8)
+
+    mut cur_n = n0
+    for lv in 0..n_lvls_cnt {
+        let lo = lv << 3
+        let sz = (cur_n * cur_n * cur_n) >> 1
+        let h = 1.0 / to_f64(cur_n + 1)
+        let ur = alloc(sz * 4)
+        let ub = alloc(sz * 4)
+        let fr = alloc(sz * 4)
+        let fb = alloc(sz * 4)
+        mg_zero_f32_buf(ur, sz)
+        mg_zero_f32_buf(ub, sz)
+        mg_zero_f32_buf(fr, sz)
+        mg_zero_f32_buf(fb, sz)
+        store64(u_r_lvls, lo, ur)
+        store64(u_b_lvls, lo, ub)
+        store64(f_r_lvls, lo, fr)
+        store64(f_b_lvls, lo, fb)
+        store64(n_lvls, lo, cur_n)
+        store64(h2_lvls, lo, f64_bits(h * h))
+        store64(sz_lvls, lo, sz)
+        cur_n = cur_n >> 1
+    }
+
+    let sz0 = load64(sz_lvls, 0)
+    let h2_0 = bits_to_f64(load64(h2_lvls, 0))
+    let u0_r = load64(u_r_lvls, 0)
+    let u0_b = load64(u_b_lvls, 0)
+    let f0_r = load64(f_r_lvls, 0)
+    let f0_b = load64(f_b_lvls, 0)
+
+    let u_ex_r = alloc(sz0 * 4)
+    let u_ex_b = alloc(sz0 * 4)
+    let f_norm_sq = mg_init_problem(u_ex_r, u_ex_b, f0_r, f0_b, n0, h2_0)
+
+    let w_scratch_ptrs = alloc(n_threads * 8)
+    for t in 0..n_threads {
+        store64(w_scratch_ptrs, t << 3, alloc(1280))
+    }
+    let scratch0 = load64(w_scratch_ptrs, 0)
+
+    let ctx = alloc(88)
+    store64(ctx, 80, w_scratch_ptrs)
+
+    let n_vcycles = 5
+    let pool = ParPool.new(n_threads)
+    let t0 = clock_ns()
+    for _ in 0..n_vcycles {
+        mg_vcycle_rec(
+        pool, ctx, 0, max_lvl,
+        u_r_lvls, u_b_lvls, f_r_lvls, f_b_lvls,
+        n_lvls, h2_lvls, sz_lvls, inv6, n_threads, scratch0
+        )
+    }
+    let t1 = clock_ns()
+    pool.close()
+
+    let res_norm_sq = mg_compute_res_norm_sq(u0_r, u0_b, f0_r, f0_b, n0, h2_0)
+    let rel_res_sq = res_norm_sq / f_norm_sq
+    assert(mg_converged(rel_res_sq, 1.0e-3))
+
+    mut max_err = 0.0
+    mut u_sum = 0.0
+    for i in 0..sz0 {
+        let bo = i << 2
+        let urv = load_f32(u0_r, bo)
+        let ubv = load_f32(u0_b, bo)
+        let aer = fabs(urv - load_f32(u_ex_r, bo))
+        let aeb = fabs(ubv - load_f32(u_ex_b, bo))
+        if aer > max_err { max_err = aer }
+        if aeb > max_err { max_err = aeb }
+        u_sum += urv + ubv
+    }
+    assert(max_err < 0.01)
+
+    if bench {
+        let dt_ns = t1 - t0
+        let eq_sweeps = 200.0
+        let g_eff = (eq_sweeps * to_f64(n0 * n0 * n0)) / to_f64(dt_ns)
+        let rr_s = fmt_f64(sqrt(rel_res_sq), 6)
+        let us_s = fmt_f64(u_sum, 4)
+        bench_emit("multigrid_3d", n_threads, g_eff, "G eff-vox-steps/s", dt_ns, f"rel_res={rr_s},u_sum={us_s}")
+    } else {
+        println("PASS multigrid_3d")
+    }
+    return 0
+}

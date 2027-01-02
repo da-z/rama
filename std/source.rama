@@ -1,0 +1,119 @@
+//! Finds where the texts, characters, and blocks of Rama code end.
+//!
+//! The compiler, the formatter, the editors, and the colors of web pages share these rules. `s` is the code, `n` its
+//! length, and `at` the place of the first byte.
+//!
+//! ## Examples
+//!
+//! ```rama
+//! use std/source
+//!
+//! fn main() {
+//!     let code = "f\"{names.join(\", \")}\" + x"
+//!     println(code[..literal_end(code, code.len(), 0)]) // f"{names.join(", ")}"
+//! }
+//! ```
+
+/// The place after the text or character that starts at `at`. It is `at` when none starts there, and -1 when it has no end.
+pub fn literal_end(s: str, n: i64, at: i64) -> i64 {
+    let c = byte(s, at)
+    if c == '\'' { return char_end(s, n, at) }
+    if c != '"' && c != 'r' && c != 'f' { return at }
+    mut i = at
+    let is_raw = c == 'r'
+    mut has_holes = c == 'f'
+    if c != '"' {
+        if at > 0 && is_word_byte(byte(s, at - 1)) { return at }
+        i += 1
+        if is_raw && i < n && byte(s, i) == 'f' { has_holes = true; i += 1 }
+    }
+    let hash = i
+    while i < n && byte(s, i) == '#' { i += 1 }
+    let hashes = i - hash
+    if i >= n || byte(s, i) != '"' { return at }
+    let quotes = if i + 2 < n && byte(s, i + 1) == '"' && byte(s, i + 2) == '"' { 3 } else { 1 }
+    i += quotes
+    while i < n {
+        let b = byte(s, i)
+        if b == '"' && is_closing(s, n, i, quotes, hashes) { return i + quotes + hashes }
+        if b == '{' && has_holes {
+            if i + 1 < n && byte(s, i + 1) == '{' { i += 2; continue }
+            let end = hole_end(s, n, i, quotes == 1)
+            if end > 0 { i = end; continue }
+        }
+        i += if b == '\\' && !is_raw { 2 } else { 1 }
+    }
+    return -1
+}
+
+/// The place after the `}` that closes the `{` at `at` in an f-string, or -1 when there is none. `one_line` stops at the
+/// end of the line. A `\` outside of texts stops too: `{f(\"a\")}` is the old way to write `{f("a")}`.
+pub fn hole_end(s: str, n: i64, at: i64, one_line: bool) -> i64 {
+    mut depth = 0
+    mut i = at
+    while i < n {
+        let b = byte(s, i)
+        if b == '\\' || (b == '\n' && one_line) { return -1 }
+        let end = literal_end(s, n, i)
+        if end < 0 { return -1 }
+        if end > i {
+            if one_line { for k in i..end { if byte(s, k) == '\n' { return -1 } } }
+            i = end
+            continue
+        }
+        if b == '{' { depth += 1 }
+        if b == '}' {
+            depth -= 1
+            if depth == 0 { return i + 1 }
+        }
+        i += 1
+    }
+    return -1
+}
+
+/// The place of the `}` that closes the `{` at `at`, or -1. Braces in texts, characters, and `//` comments do not count.
+pub fn block_end(s: str, n: i64, at: i64) -> i64 {
+    mut depth = 0
+    mut i = at
+    while i < n {
+        let b = byte(s, i)
+        let end = literal_end(s, n, i)
+        if end < 0 { return -1 }
+        if end > i { i = end; continue }
+        if b == '/' && i + 1 < n && byte(s, i + 1) == '/' {
+            while i < n && byte(s, i) != '\n' { i += 1 }
+            continue
+        }
+        if b == '{' { depth += 1 }
+        if b == '}' {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+        i += 1
+    }
+    return -1
+}
+
+// `'x'`, `'é'`, `'\n'`, `'\x1b'`, or `'\u{1F600}'`. Other languages in a block use `'` in their own ways.
+fn char_end(s: str, n: i64, at: i64) -> i64 {
+    if at + 2 >= n || byte(s, at + 1) == '\'' || byte(s, at + 1) == '\n' { return at }
+    if byte(s, at + 1) < 128 && byte(s, at + 1) != '\\' { return if byte(s, at + 2) == '\'' { at + 3 } else { at } }
+    let last = if at + 12 < n { at + 12 } else { n - 1 }
+    for i in at + 3..last + 1 {
+        if byte(s, i) == '\'' { return i + 1 }
+        if byte(s, i) == '\n' || byte(s, i) == '"' { return at }
+    }
+    return at
+}
+
+fn is_closing(s: str, n: i64, at: i64, quotes: i64, hashes: i64) -> bool {
+    if at + quotes + hashes > n { return false }
+    for i in 0..quotes { if byte(s, at + i) != '"' { return false } }
+    for i in 0..hashes { if byte(s, at + quotes + i) != '#' { return false } }
+    return true
+}
+
+fn is_word_byte(b: i64) -> bool = b == '_' || is_alnum(b)
+
+/// `s[i]` would measure all of `s` first. The callers know its length.
+trusted fn byte(s: str, i: i64) -> i64 = #load8(s, i)

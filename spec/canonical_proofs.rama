@@ -1,0 +1,308 @@
+//! # Canonical Lean 4 and Rocq Benchmark Proofs in Rama (`spec/canonical_proofs.rama`)
+//!
+//! Benchmarks Rama's built-in dependent proof kernel (`refl`, `omega`, `ring`, `rw`, `sym`,
+//! `absurd`, and structural induction) directly against canonical theorems from:
+//! - Classical Geometry & Algebra: Pythagoras (`a² + b² = c²`), Euclid's triples, Brahmagupta-Fibonacci
+//! - Lean 4 Natural Number Game: Peano `add_comm`, `add_assoc`, `mul_add`, `mul_comm`, `mul_assoc`
+//! - Rocq Software Foundations (`Lists`): `app_nil_r`, `app_assoc`, `len_app`, `rev_app`, `rev_involutive`, `rev_len`
+//! - Boolean Algebra & Constructive Logic: De Morgan's laws, involution, ex falso
+
+// =============================================================================
+// 1. Classical Geometry & Ring Algebra (Pythagorean Theorem: a² + b² = c²)
+// =============================================================================
+
+/// Pythagorean theorem via outer square dissection:
+/// Four congruent right triangles with legs `a`, `b` and hypotenuse `c` surround an inner
+/// square of side `c` inside an outer square of side `a + b`, giving `(a + b)² = c² + 2ab`.
+proof pythagoras_square_dissection(a: i64, b: i64, c: i64, area_eq: Eq((a + b) * (a + b), c * c + 2 * a * b)) :
+Eq(a * a + b * b, c * c) {
+    ring
+}
+
+/// Pythagorean theorem via Bhaskara's inner square dissection:
+/// Four congruent right triangles inside a square of side `c` leave a center square of side `a - b`,
+/// giving `c² = (a - b)² + 2ab`.
+proof pythagoras_bhaskara(a: i64, b: i64, c: i64, area_eq: Eq(c * c, (a - b) * (a - b) + 2 * a * b)) :
+Eq(a * a + b * b, c * c) {
+    ring
+}
+
+/// Euclid's general formula for Pythagorean triples holds for ALL integers `m` and `n`:
+/// `(m² - n²)² + (2mn)² = (m² + n²)²`.
+proof euclid_pythagorean_triples(m: i64, n: i64) :
+Eq((m * m - n * n) * (m * m - n * n) + (2 * m * n) * (2 * m * n), (m * m + n * n) * (m * m + n * n)) {
+    ring
+}
+
+/// Brahmagupta-Fibonacci two-square identity (closure of sums of two squares under multiplication).
+proof brahmagupta_fibonacci(a: i64, b: i64, c: i64, d: i64) :
+Eq((a * a + b * b) * (c * c + d * d), (a * c - b * d) * (a * c - b * d) + (a * d + b * c) * (a * d + b * c)) {
+    ring
+}
+
+/// Binomial square, difference of squares, and difference of cubes.
+proof ring_binomial_square(a: i64, b: i64) : Eq((a + b) * (a + b), a * a + 2 * a * b + b * b) { ring }
+proof ring_diff_of_squares(a: i64, b: i64) : Eq(a * a - b * b, (a - b) * (a + b)) { ring }
+proof ring_diff_of_cubes(a: i64, b: i64) : Eq(a * a * a - b * b * b, (a - b) * (a * a + a * b + b * b)) { ring }
+
+/// Concrete Pythagorean triples.
+proof pyth_3_4_5() : Eq(3 * 3 + 4 * 4, 5 * 5) { ring }
+proof pyth_5_12_13() : Eq(5 * 5 + 12 * 12, 13 * 13) { ring }
+proof pyth_8_15_17() : Eq(8 * 8 + 15 * 15, 17 * 17) { ring }
+
+// =============================================================================
+// 2. Lean 4 Natural Number Game (Peano Arithmetic: Commutative Semiring)
+// =============================================================================
+
+inductive Nat {
+    Z,
+    S(n: Nat)
+}
+
+total fn nadd(a: Nat, b: Nat) -> Nat {
+    match a {
+        Z => b,
+        S(k) => S(nadd(k, b))
+    }
+}
+
+total fn nmul(a: Nat, b: Nat) -> Nat {
+    match a {
+        Z => Z,
+        S(k) => nadd(b, nmul(k, b))
+    }
+}
+
+proof nat_zero_add(a: Nat) : Eq(nadd(Z, a), a) {
+    refl
+}
+
+proof nat_add_zero(a: Nat) : Eq(nadd(a, Z), a) {
+    match a {
+        Z => refl,
+        S(k) => rw(nat_add_zero(k), refl)
+    }
+}
+
+proof nat_add_succ(a: Nat, b: Nat) : Eq(nadd(a, S(b)), S(nadd(a, b))) {
+    match a {
+        Z => refl,
+        S(k) => rw(nat_add_succ(k, b), refl)
+    }
+}
+
+proof nat_add_comm(a: Nat, b: Nat) : Eq(nadd(a, b), nadd(b, a)) {
+    match a {
+        Z => rw(nat_add_zero(b), refl),
+        S(k) => rw(nat_add_succ(b, k), rw(nat_add_comm(k, b), refl))
+    }
+}
+
+proof nat_add_assoc(a: Nat, b: Nat, c: Nat) : Eq(nadd(nadd(a, b), c), nadd(a, nadd(b, c))) {
+    match a {
+        Z => refl,
+        S(k) => rw(nat_add_assoc(k, b, c), refl)
+    }
+}
+
+proof nat_zero_mul(a: Nat) : Eq(nmul(Z, a), Z) {
+    refl
+}
+
+proof nat_mul_zero(a: Nat) : Eq(nmul(a, Z), Z) {
+    match a {
+        Z => refl,
+        S(k) => rw(nat_mul_zero(k), refl)
+    }
+}
+
+proof nat_mul_one(a: Nat) : Eq(nmul(a, S(Z)), a) {
+    match a {
+        Z => refl,
+        S(k) => rw(nat_mul_one(k), refl)
+    }
+}
+
+proof nat_mul_succ(a: Nat, b: Nat) : Eq(nmul(a, S(b)), nadd(a, nmul(a, b))) {
+    match a {
+        Z => refl,
+        S(k) => {
+            let h1 = nat_mul_succ(k, b)
+            let h2 = nat_add_assoc(b, k, nmul(k, b))
+            let h3 = nat_add_comm(b, k)
+            let h4 = nat_add_assoc(k, b, nmul(k, b))
+            rw(h1, rw(sym(h2), rw(h3, rw(h4, refl))))
+        }
+    }
+}
+
+proof nat_mul_comm(a: Nat, b: Nat) : Eq(nmul(a, b), nmul(b, a)) {
+    match a {
+        Z => rw(nat_mul_zero(b), refl),
+        S(k) => rw(nat_mul_succ(b, k), rw(nat_mul_comm(k, b), refl))
+    }
+}
+
+proof nat_right_distrib(a: Nat, b: Nat, c: Nat) : Eq(nmul(nadd(a, b), c), nadd(nmul(a, c), nmul(b, c))) {
+    match a {
+        Z => refl,
+        S(k) => rw(nat_right_distrib(k, b, c), rw(nat_add_assoc(c, nmul(k, c), nmul(b, c)), refl))
+    }
+}
+
+proof nat_mul_assoc(a: Nat, b: Nat, c: Nat) : Eq(nmul(nmul(a, b), c), nmul(a, nmul(b, c))) {
+    match a {
+        Z => refl,
+        S(k) => rw(nat_right_distrib(b, nmul(k, b), c), rw(nat_mul_assoc(k, b, c), refl))
+    }
+}
+
+// =============================================================================
+// 3. Rocq Software Foundations (`Lists`: App, Length, Reverse Involution)
+// =============================================================================
+
+inductive IList {
+    LNil,
+    LCons(hd: i64, tl: IList)
+}
+
+total fn lapp(xs: IList, ys: IList) -> IList {
+    match xs {
+        LNil => ys,
+        LCons(h, t) => LCons(h, lapp(t, ys))
+    }
+}
+
+total fn llen(xs: IList) -> Nat {
+    match xs {
+        LNil => Z,
+        LCons(h, t) => S(llen(t))
+    }
+}
+
+total fn lrev(xs: IList) -> IList {
+    match xs {
+        LNil => LNil,
+        LCons(h, t) => lapp(lrev(t), LCons(h, LNil))
+    }
+}
+
+proof list_app_nil_r(xs: IList) : Eq(lapp(xs, LNil), xs) {
+    match xs {
+        LNil => refl,
+        LCons(h, t) => rw(list_app_nil_r(t), refl)
+    }
+}
+
+proof list_app_assoc(xs: IList, ys: IList, zs: IList) : Eq(lapp(lapp(xs, ys), zs), lapp(xs, lapp(ys, zs))) {
+    match xs {
+        LNil => refl,
+        LCons(h, t) => rw(list_app_assoc(t, ys, zs), refl)
+    }
+}
+
+proof list_len_app(xs: IList, ys: IList) : Eq(llen(lapp(xs, ys)), nadd(llen(xs), llen(ys))) {
+    match xs {
+        LNil => refl,
+        LCons(h, t) => rw(list_len_app(t, ys), refl)
+    }
+}
+
+proof list_rev_app(xs: IList, ys: IList) : Eq(lrev(lapp(xs, ys)), lapp(lrev(ys), lrev(xs))) {
+    match xs {
+        LNil => rw(list_app_nil_r(lrev(ys)), refl),
+        LCons(h, t) => rw(list_rev_app(t, ys), rw(list_app_assoc(lrev(ys), lrev(t), LCons(h, LNil)), refl))
+    }
+}
+
+/// Classic Lean 4 / Rocq theorem: reversing a list twice recovers the original list.
+proof list_rev_involutive(xs: IList) : Eq(lrev(lrev(xs)), xs) {
+    match xs {
+        LNil => refl,
+        LCons(h, t) => rw(list_rev_app(lrev(t), LCons(h, LNil)), rw(list_rev_involutive(t), refl))
+    }
+}
+
+proof list_rev_len(xs: IList) : Eq(llen(lrev(xs)), llen(xs)) {
+    match xs {
+        LNil => refl,
+        LCons(h, t) => rw(list_len_app(lrev(t), LCons(h, LNil)), rw(list_rev_len(t), rw(nat_add_succ(llen(t), Z), rw(nat_add_zero(llen(t)), refl))))
+    }
+}
+
+// =============================================================================
+// 4. Boolean Algebra & Constructive Logic (De Morgan, Involution, Ex Falso)
+// =============================================================================
+
+inductive Bit {
+    B0,
+    B1
+}
+
+total fn bnot(x: Bit) -> Bit {
+    match x {
+        B0 => B1,
+        B1 => B0
+    }
+}
+
+total fn band(x: Bit, y: Bit) -> Bit {
+    match x {
+        B0 => B0,
+        B1 => y
+    }
+}
+
+total fn bor(x: Bit, y: Bit) -> Bit {
+    match x {
+        B0 => y,
+        B1 => B1
+    }
+}
+
+proof bit_not_involutive(x: Bit) : Eq(bnot(bnot(x)), x) {
+    match x { B0 => refl, B1 => refl }
+}
+
+proof bit_and_comm(x: Bit, y: Bit) : Eq(band(x, y), band(y, x)) {
+    match x {
+        B0 => match y { B0 => refl, B1 => refl },
+        B1 => match y { B0 => refl, B1 => refl }
+    }
+}
+
+proof bit_or_comm(x: Bit, y: Bit) : Eq(bor(x, y), bor(y, x)) {
+    match x {
+        B0 => match y { B0 => refl, B1 => refl },
+        B1 => match y { B0 => refl, B1 => refl }
+    }
+}
+
+proof bit_de_morgan_and(x: Bit, y: Bit) : Eq(bnot(band(x, y)), bor(bnot(x), bnot(y))) {
+    match x {
+        B0 => match y { B0 => refl, B1 => refl },
+        B1 => match y { B0 => refl, B1 => refl }
+    }
+}
+
+proof bit_de_morgan_or(x: Bit, y: Bit) : Eq(bnot(bor(x, y)), band(bnot(x), bnot(y))) {
+    match x {
+        B0 => match y { B0 => refl, B1 => refl },
+        B1 => match y { B0 => refl, B1 => refl }
+    }
+}
+
+proof prop_ex_falso(h: False, a: i64, b: i64) : Eq(a, b) {
+    absurd(h)
+}
+
+// =============================================================================
+// 5. -O2 Codegen Algebraic Identities & Strength-Reduction Soundness
+// =============================================================================
+
+proof opt_add_zero_r(x: i64) : Eq(x + 0, x) { ring }
+proof opt_sub_zero_r(x: i64) : Eq(x - 0, x) { ring }
+proof opt_mul_zero_r(x: i64) : Eq(x * 0, 0) { ring }
+proof opt_mul_one_r(x: i64) : Eq(x * 1, x) { ring }
+proof opt_mul_pow2_step(x: i64) : Eq(x * 2, x + x) { ring }
+proof opt_mul_eight_scaled(x: i64) : Eq(x * 8, (x * 4) + (x * 4)) { ring }

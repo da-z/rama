@@ -1,0 +1,1274 @@
+// =============================================================================
+// Rama Self-Hosted Language Server (`stage1/lsp.rama` -> `rama lsp`)
+// Pure Rama, zero libc, stdio JSON-RPC 2.0 (positionEncoding: utf-8):
+// - Live compiler + proof diagnostics (`textDocument/publishDiagnostics`)
+// - File-scoped dynamic extension syntax highlighting (`textDocument/semanticTokens/full`)
+//   via optional `pub comptime fn ext_highlight(body: str) -> str`
+// - Hover (`///` docs + signatures), Go-to-Definition, Document Symbols, Formatting
+// =============================================================================
+
+use stage1/compiler
+use stage1/ext
+use stage1/fmt
+use stage1/lex
+use stage1/lint
+use stage1/modules
+use stage1/parse
+use stage1/proof
+use stage1/sema
+use std/source
+
+trusted fn lsp_write_all(s: str) -> i64 {
+    let n = str_len(s)
+    mut done = 0
+    while done < n {
+        let w = syscall3(1, 1, s + done, n - done)
+        if w == -4 { continue }
+        if w <= 0 { break }
+        done += w
+    }
+    return done
+}
+
+fn lsp_send_msg(json_body: str) -> i64 {
+    let hdr = f"Content-Length: {str_len(json_body)}\r\n\r\n"
+    lsp_write_all(hdr)
+    lsp_write_all(json_body)
+    return 0
+}
+
+trusted fn lsp_read_line_stdin(buf: ptr, cap: i64) -> i64 {
+    mut n = 0
+    let ch = alloc(4)
+    loop {
+        let r = syscall3(0, 0, ch, 1)
+        if r == -4 { continue }
+        if r <= 0 {
+            if n == 0 { return -1 }
+            break
+        }
+        let b = load8(ch, 0)
+        if n < cap - 1 {
+            store8(buf, n, b)
+            n += 1
+        }
+        if b == '\n' { break }
+    }
+    store8(buf, n, 0)
+    return n
+}
+
+fn lsp_parse_content_len(vs: str) -> i64 {
+    let n = str_len(vs)
+    if n == 0 || n > 8 { return -1 }
+    mut acc = 0
+    mut i = 0
+    while i < n {
+        let d = str_byte(vs, i) - '0'
+        if d < 0 || d > 9 { return -1 }
+        acc = acc * 10 + d
+        i += 1
+    }
+    if acc < 0 || acc > 33554432 { return -1 }
+    return acc
+}
+
+/// Read one framed JSON-RPC message; returns `"__EOF__"` on EOF, `""` on empty body.
+trusted fn lsp_read_msg() -> str {
+    let lbuf = alloc(1024)
+    mut clen = -1
+    loop {
+        let n = lsp_read_line_stdin(lbuf, 1024)
+        if n < 0 { return "__EOF__" }
+        let ln = str_trim(str_slice(lbuf, 0, n))
+        if str_len(ln) == 0 {
+            if clen >= 0 { break }
+            continue
+        }
+        let colon = str_find_byte(ln, 0, ':')
+        if colon > 0 {
+            let k = str_trim(str_slice(ln, 0, colon))
+            if str_eq_ci(k, "Content-Length") {
+                clen = lsp_parse_content_len(str_trim(str_slice(ln, colon + 1, str_len(ln) - colon - 1)))
+            }
+        }
+    }
+    if clen < 0 { return "__EOF__" }
+    if clen == 0 { return "" }
+    let body = alloc(clen + 1)
+    mut got = 0
+    while got < clen {
+        let r = syscall3(0, 0, body + got, clen - got)
+        if r == -4 { continue }
+        if r <= 0 { return "__EOF__" }
+        got += r
+    }
+    store8(body, clen, 0)
+    return body
+}
+
+// --- RFC 8259 JSON Helpers ---
+
+fn lsp_hex_char(v: i64) -> i64 {
+    let d = v & 15
+    return if d < 10 { '0' + d } else { 'a' + (d - 10) }
+}
+
+fn lsp_hex_val(c: i64) -> i64 {
+    if c >= '0' && c <= '9' { return c - '0' }
+    if c >= 'a' && c <= 'f' { return 10 + (c - 'a') }
+    if c >= 'A' && c <= 'F' { return 10 + (c - 'A') }
+    return -1
+}
+
+fn lsp_json_esc(s: str) -> str {
+    let n = str_len(s)
+    let out = bytes_new(n + 32)
+    mut i = 0
+    while i < n {
+        let c = str_byte(s, i)
+        if c == '"' { bytes_push_str(out, "\\\"") }
+        else if c == '\\' { bytes_push_str(out, "\\\\") }
+        else if c == '\n' { bytes_push_str(out, "\\n") }
+        else if c == '\r' { bytes_push_str(out, "\\r") }
+        else if c == '\t' { bytes_push_str(out, "\\t") }
+        else if c < 32 {
+            bytes_push_str(out, "\\u00")
+            bytes_push(out, lsp_hex_char(c >> 4))
+            bytes_push(out, lsp_hex_char(c))
+        } else {
+            bytes_push(out, c)
+        }
+        i += 1
+    }
+    return bytes_to_str(out)
+}
+
+fn lsp_json_skip_str(s: str, pos: i64) -> i64 {
+    let n = str_len(s)
+    if pos >= n || str_byte(s, pos) != '"' { return pos }
+    mut i = pos + 1
+    while i < n {
+        let c = str_byte(s, i)
+        if c == '\\' { i += 2; continue }
+        if c == '"' { return i + 1 }
+        i += 1
+    }
+    return n
+}
+
+fn lsp_push_utf8(out: ptr, cp: i64) -> i64 {
+    if cp <= 0 { return 0 }
+    if cp < 128 {
+        bytes_push(out, cp)
+    } else if cp < 2048 {
+        bytes_push(out, 192 | (cp >> 6))
+        bytes_push(out, 128 | (cp & 63))
+    } else if cp < 65536 {
+        bytes_push(out, 224 | (cp >> 12))
+        bytes_push(out, 128 | ((cp >> 6) & 63))
+        bytes_push(out, 128 | (cp & 63))
+    } else {
+        bytes_push(out, 240 | (cp >> 18))
+        bytes_push(out, 128 | ((cp >> 12) & 63))
+        bytes_push(out, 128 | ((cp >> 6) & 63))
+        bytes_push(out, 128 | (cp & 63))
+    }
+    return 0
+}
+
+fn lsp_parse_u4(s: str, p: i64) -> i64 {
+    if p + 4 > str_len(s) { return -1 }
+    let d0 = lsp_hex_val(str_byte(s, p))
+    let d1 = lsp_hex_val(str_byte(s, p + 1))
+    let d2 = lsp_hex_val(str_byte(s, p + 2))
+    let d3 = lsp_hex_val(str_byte(s, p + 3))
+    if d0 < 0 || d1 < 0 || d2 < 0 || d3 < 0 { return -1 }
+    return (d0 << 12) | (d1 << 8) | (d2 << 4) | d3
+}
+
+fn lsp_json_unescape(s: str, qpos: i64) -> str {
+    let n = str_len(s)
+    if qpos >= n || str_byte(s, qpos) != '"' { return "" }
+    let out = bytes_new(64)
+    mut i = qpos + 1
+    while i < n {
+        let c = str_byte(s, i)
+        if c == '"' { break }
+        if c == '\\' && i + 1 < n {
+            let nx = str_byte(s, i + 1)
+            if nx == '"' || nx == '\\' || nx == '/' { bytes_push(out, nx); i += 2; continue }
+            if nx == 'n' { bytes_push(out, '\n'); i += 2; continue }
+            if nx == 'r' { bytes_push(out, '\r'); i += 2; continue }
+            if nx == 't' { bytes_push(out, '\t'); i += 2; continue }
+            if nx == 'b' { bytes_push(out, 8); i += 2; continue }
+            if nx == 'f' { bytes_push(out, 12); i += 2; continue }
+            if nx == 'u' {
+                let u1 = lsp_parse_u4(s, i + 2)
+                if u1 >= 0 {
+                    if u1 >= 55296 && u1 <= 56319 && i + 11 < n && str_byte(s, i + 6) == '\\' && str_byte(s, i + 7) == 'u' {
+                        let u2 = lsp_parse_u4(s, i + 8)
+                        if u2 >= 56320 && u2 <= 57343 {
+                            lsp_push_utf8(out, 65536 + ((u1 - 55296) << 10) + (u2 - 56320))
+                            i += 12
+                            continue
+                        }
+                    }
+                    lsp_push_utf8(out, u1)
+                    i += 6
+                    continue
+                }
+            }
+            bytes_push(out, nx)
+            i += 2
+            continue
+        }
+        bytes_push(out, c)
+        i += 1
+    }
+    return bytes_to_str(out)
+}
+
+fn lsp_json_skip_val(s: str, pos: i64) -> i64 {
+    let n = str_len(s)
+    mut i = str_skip_ws(s, pos)
+    if i >= n { return n }
+    let c = str_byte(s, i)
+    if c == '"' { return lsp_json_skip_str(s, i) }
+    if c == '{' || c == '[' {
+        let open = c
+        let close = if c == '{' { '}' } else { ']' }
+        mut depth = 1
+        i += 1
+        while i < n && depth > 0 {
+            let ch = str_byte(s, i)
+            if ch == '"' { i = lsp_json_skip_str(s, i); continue }
+            if ch == open { depth += 1 }
+            else if ch == close { depth -= 1 }
+            i += 1
+        }
+        return i
+    }
+    while i < n {
+        let ch = str_byte(s, i)
+        if ch == ',' || ch == '}' || ch == ']' || ch == ' ' || ch == '\t' || ch == '\r' || ch == '\n' { break }
+        i += 1
+    }
+    return i
+}
+
+fn lsp_json_get_raw(obj: str, key: str) -> str {
+    let n = str_len(obj)
+    mut i = str_skip_ws(obj, 0)
+    if i >= n || str_byte(obj, i) != '{' { return "" }
+    i += 1
+    while i < n {
+        i = str_skip_ws(obj, i)
+        if i >= n || str_byte(obj, i) == '}' { break }
+        if str_byte(obj, i) == ',' { i += 1; continue }
+        if str_byte(obj, i) != '"' { break }
+        let k = lsp_json_unescape(obj, i)
+        i = str_skip_ws(obj, lsp_json_skip_str(obj, i))
+        if i >= n || str_byte(obj, i) != ':' { break }
+        let vstart = str_skip_ws(obj, i + 1)
+        let vend = lsp_json_skip_val(obj, vstart)
+        if str_eq(k, key) { return str_slice(obj, vstart, vend - vstart) }
+        i = vend
+    }
+    return ""
+}
+
+fn lsp_json_get_str(obj: str, key: str) -> str {
+    let raw = lsp_json_get_raw(obj, key)
+    if str_len(raw) >= 2 && str_byte(raw, 0) == '"' { return lsp_json_unescape(raw, 0) }
+    return ""
+}
+
+fn lsp_json_get_int(obj: str, key: str, def_v: i64) -> i64 {
+    let raw = str_trim(lsp_json_get_raw(obj, key))
+    if str_len(raw) == 0 { return def_v }
+    let c0 = str_byte(raw, 0)
+    if !is_digit(c0) && c0 != '-' { return def_v }
+    return str_to_int(raw)
+}
+
+fn lsp_json_last_elem(arr: str) -> str {
+    let n = str_len(arr)
+    mut i = str_skip_ws(arr, 0)
+    if i >= n || str_byte(arr, i) != '[' { return "" }
+    i += 1
+    mut last = ""
+    while i < n {
+        i = str_skip_ws(arr, i)
+        if i >= n || str_byte(arr, i) == ']' { break }
+        if str_byte(arr, i) == ',' { i += 1; continue }
+        let vend = lsp_json_skip_val(arr, i)
+        last = str_slice(arr, i, vend - i)
+        i = vend
+    }
+    return last
+}
+
+fn lsp_uri_to_path(uri: str) -> str {
+    mut raw = uri
+    if str_starts_with(raw, "file://") { raw = str_slice(raw, 7, str_len(raw) - 7) }
+    let n = str_len(raw)
+    let out = bytes_new(n + 8)
+    mut i = 0
+    while i < n {
+        let c = str_byte(raw, i)
+        if c == '%' && i + 2 < n {
+            let h1 = lsp_hex_val(str_byte(raw, i + 1))
+            let h2 = lsp_hex_val(str_byte(raw, i + 2))
+            if h1 >= 0 && h2 >= 0 { bytes_push(out, (h1 << 4) | h2); i += 3; continue }
+        }
+        bytes_push(out, c)
+        i += 1
+    }
+    return bytes_to_str(out)
+}
+
+fn lsp_path_to_uri(path: str) -> str {
+    if str_starts_with(path, "file://") { return path }
+    let out = bytes_new(str_len(path) + 16)
+    bytes_push_str(out, if str_len(path) > 0 && str_byte(path, 0) == '/' { "file://" } else { "file:///" })
+    mut i = 0
+    while i < str_len(path) {
+        let c = str_byte(path, i)
+        if c == ' ' || c == '%' || c == '#' || c == '?' {
+            bytes_push(out, '%')
+            bytes_push(out, lsp_hex_char(c >> 4))
+            bytes_push(out, lsp_hex_char(c))
+        } else {
+            bytes_push(out, c)
+        }
+        i += 1
+    }
+    return bytes_to_str(out)
+}
+
+// --- Document & Symbol Index ---
+
+struct LspState {
+    uris: ptr,
+    paths: ptr,
+    texts: ptr,
+    open_flags: ptr,
+    shutdown: i64
+}
+
+fn lsp_state_new() -> LspState {
+    return LspState {
+        uris: vec_new(),
+        paths: vec_new(),
+        texts: vec_new(),
+        open_flags: vec_new(),
+        shutdown: 0
+    }
+}
+
+fn lsp_find_doc(st: LspState, uri: str) -> i64 {
+    mut i = 0
+    while i < vec_len(st.uris) {
+        if vec_get(st.open_flags, i) != 0 && str_eq(vec_get(st.uris, i), uri) { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn lsp_set_doc(st: LspState, uri: str, text: str) -> i64 {
+    mut i = 0
+    while i < vec_len(st.uris) {
+        if str_eq(vec_get(st.uris, i), uri) {
+            vec_set(st.texts, i, text)
+            vec_set(st.open_flags, i, 1)
+            return i
+        }
+        i += 1
+    }
+    vec_push(st.uris, uri)
+    vec_push(st.paths, lsp_uri_to_path(uri))
+    vec_push(st.texts, text)
+    vec_push(st.open_flags, 1)
+    return vec_len(st.uris) - 1
+}
+
+fn lsp_remove_doc(st: LspState, uri: str) -> i64 {
+    let idx = lsp_find_doc(st, uri)
+    if idx >= 0 {
+        vec_set(st.texts, idx, "")
+        vec_set(st.open_flags, idx, 0)
+    }
+    return 0
+}
+
+struct LspSymTab {
+    names: ptr,
+    kinds: ptr,
+    lines: ptr,
+    cols: ptr,
+    end_cols: ptr,
+    sigs: ptr,
+    docs: ptr,
+    uris: ptr
+}
+
+fn lsp_symtab_new() -> LspSymTab {
+    return LspSymTab {
+        names: vec_new(), kinds: vec_new(), lines: vec_new(), cols: vec_new(),
+        end_cols: vec_new(), sigs: vec_new(), docs: vec_new(), uris: vec_new()
+    }
+}
+
+fn lsp_is_kw(w: str) -> bool {
+    return str_eq(w, "fn") || str_eq(w, "let") || str_eq(w, "mut") || str_eq(w, "if") ||
+    str_eq(w, "else") || str_eq(w, "while") || str_eq(w, "for") || str_eq(w, "in") ||
+    str_eq(w, "loop") || str_eq(w, "return") || str_eq(w, "break") || str_eq(w, "continue") ||
+    str_eq(w, "match") || str_eq(w, "struct") || str_eq(w, "enum") || str_eq(w, "inductive") ||
+    str_eq(w, "proof") || str_eq(w, "total") || str_eq(w, "comptime") || str_eq(w, "pub") ||
+    str_eq(w, "use") || str_eq(w, "needs") || str_eq(w, "provide") ||
+    str_eq(w, "region") || str_eq(w, "requires") || str_eq(w, "ensures") ||
+    str_eq(w, "checkfree") || str_eq(w, "true") || str_eq(w, "false") || str_eq(w, "axiom") ||
+    str_eq(w, "ring") || str_eq(w, "omega") || str_eq(w, "refl") || str_eq(w, "rw") ||
+    str_eq(w, "rw_rev") || str_eq(w, "sym") || str_eq(w, "trans") || str_eq(w, "cong") ||
+    str_eq(w, "absurd") || str_eq(w, "decide") || str_eq(w, "sorry") || str_eq(w, "as") ||
+    str_eq(w, "proto") || str_eq(w, "is_a") || str_eq(w, "is_not_a") || str_eq(w, "impl") || str_eq(w, "mod") ||
+    str_eq(w, "own") || str_eq(w, "move") || str_eq(w, "ghost") || str_eq(w, "And") ||
+    str_eq(w, "Or") || str_eq(w, "Not") || str_eq(w, "fact") || str_eq(w, "rule") || str_eq(w, "query")
+}
+
+fn lsp_is_prim_ty(w: str) -> bool {
+    return str_eq(w, "i64") || str_eq(w, "i32") || str_eq(w, "u8") || str_eq(w, "f64") ||
+    str_eq(w, "bool") || str_eq(w, "str") || str_eq(w, "ptr") || str_eq(w, "void") ||
+    str_eq(w, "Eq") || str_eq(w, "False")
+}
+
+trusted fn lsp_decl_kind_at(tr: str, out_name_pos: ptr) -> i64 {
+    let tn = str_len(tr)
+    mut p = 0
+    mut kind = 0
+    while p < tn {
+        if str_byte(tr, p) == '@' {
+            p += 1
+            let an = str_read_ident(tr, p)
+            if str_len(an) == 0 { break }
+            p = str_skip_ws(tr, p + str_len(an))
+            continue
+        }
+        let w = str_read_ident(tr, p)
+        if str_len(w) == 0 { break }
+        p = str_skip_ws(tr, p + str_len(w))
+        if str_eq(w, "pub") || str_eq(w, "total") || str_eq(w, "comptime") || str_eq(w, "checkfree") || w == "trusted" { continue }
+        if str_eq(w, "fn") { kind = 1; break }
+        if str_eq(w, "struct") { kind = 2; break }
+        if str_eq(w, "enum") { kind = 3; break }
+        if str_eq(w, "inductive") { kind = 4; break }
+        if str_eq(w, "proof") { kind = 5; break }
+        if str_eq(w, "proto") { kind = 6; break }
+        if str_eq(w, "impl") { kind = 7; break }
+        if str_eq(w, "const") { kind = 8; break }
+        break
+    }
+    store64(out_name_pos, 0, p)
+    return kind
+}
+
+trusted fn lsp_collect_symbols(text: str, uri: str, tab: LspSymTab) -> i64 {
+    let lines = str_split_byte(text, '\n')
+    mut doc_buf = bytes_new(128)
+    let pbox = alloc(8)
+    mut in_ml_str = false
+    mut in_blk_cmt = false
+    mut cur_impl = ""
+    mut impl_depth = 0
+    mut i = 0
+    while i < vec_len(lines) {
+        let raw: str = vec_get(lines, i)
+        let tr = str_trim(raw)
+        if in_blk_cmt {
+            if str_contains(tr, "*/") { in_blk_cmt = false }
+            i += 1; continue
+        }
+        if in_ml_str {
+            if str_contains(tr, "\"\"\"") { in_ml_str = false }
+            i += 1; continue
+        }
+        if str_starts_with(tr, "/*") && !str_contains(tr, "*/") { in_blk_cmt = true; i += 1; continue }
+        if str_starts_with(tr, "///") {
+            mut body = str_slice(tr, 3, str_len(tr) - 3)
+            if str_len(body) > 0 && str_byte(body, 0) == ' ' { body = str_slice(body, 1, str_len(body) - 1) }
+            bytes_push_str(doc_buf, body); bytes_push(doc_buf, '\n')
+            i += 1; continue
+        }
+        let kind = lsp_decl_kind_at(tr, pbox)
+        if kind == 7 {
+            let np = load64(pbox, 0)
+            let w1 = str_read_ident(tr, np)
+            mut p2 = str_skip_ws(tr, np + str_len(w1))
+            mut target = w1
+            let w2 = str_read_ident(tr, p2)
+            if str_eq(w2, "for") {
+                p2 = str_skip_ws(tr, p2 + str_len(w2))
+                target = str_read_ident(tr, p2)
+            }
+            if str_len(target) > 0 {
+                cur_impl = target
+                impl_depth = 0
+                let lead = str_skip_ws(raw, 0)
+                mut sig = tr
+                let ob = str_find_byte(sig, 0, '{')
+                if ob >= 0 { sig = str_trim(str_slice(sig, 0, ob)) }
+                vec_push(tab.names, target); vec_push(tab.kinds, 2)
+                vec_push(tab.lines, i); vec_push(tab.cols, lead + np)
+                vec_push(tab.end_cols, str_len(raw))
+                vec_push(tab.sigs, sig); vec_push(tab.docs, str_trim(bytes_to_str(doc_buf)))
+                vec_push(tab.uris, uri)
+            }
+        } else if kind > 0 {
+            let np = load64(pbox, 0)
+            let nm0 = str_read_ident(tr, np)
+            if str_len(nm0) > 0 {
+                let nm = if kind == 1 && str_len(cur_impl) > 0 && impl_depth == 1 { str_concat3(cur_impl, ".", nm0) } else { nm0 }
+                let lead = str_skip_ws(raw, 0)
+                let col = lead + np
+                mut sig = tr
+                let ob = str_find_byte(sig, 0, '{')
+                if ob >= 0 { sig = str_trim(str_slice(sig, 0, ob)) }
+                vec_push(tab.names, nm); vec_push(tab.kinds, kind)
+                vec_push(tab.lines, i); vec_push(tab.cols, col)
+                vec_push(tab.end_cols, str_len(raw))
+                vec_push(tab.sigs, sig); vec_push(tab.docs, str_trim(bytes_to_str(doc_buf)))
+                vec_push(tab.uris, uri)
+            }
+        } else if str_starts_with(tr, "test \"") || str_starts_with(tr, "fuzz \"") {
+            let q0 = str_find_byte(tr, 0, '"')
+            mut q1 = 0 - 1
+            if q0 >= 0 {
+                mut qi = q0 + 1
+                while qi < str_len(tr) {
+                    let ch = str_byte(tr, qi)
+                    if ch == '\\' { qi += 2; continue }
+                    if ch == '"' { q1 = qi; break }
+                    qi += 1
+                }
+            }
+            if q1 > q0 {
+                let tnm = str_slice(tr, q0 + 1, q1 - q0 - 1)
+                let lead = str_skip_ws(raw, 0)
+                mut sig = tr
+                let ob = str_find_byte(sig, 0, '{')
+                if ob >= 0 { sig = str_trim(str_slice(sig, 0, ob)) }
+                vec_push(tab.names, tnm); vec_push(tab.kinds, 1)
+                vec_push(tab.lines, i); vec_push(tab.cols, lead + q0 + 1)
+                vec_push(tab.end_cols, str_len(raw))
+                vec_push(tab.sigs, sig); vec_push(tab.docs, str_trim(bytes_to_str(doc_buf)))
+                vec_push(tab.uris, uri)
+            }
+        }
+        if str_len(cur_impl) > 0 {
+            mut bi = 0
+            while bi < str_len(tr) {
+                let bc = str_byte(tr, bi)
+                if bc == '{' { impl_depth += 1 }
+                else if bc == '}' {
+                    impl_depth -= 1
+                    if impl_depth <= 0 { cur_impl = ""; impl_depth = 0; break }
+                }
+                bi += 1
+            }
+        }
+        if str_len(tr) > 0 { doc_buf = bytes_new(128) }
+        // Track odd count of `"""` toggling multiline string state
+        mut tq = str_find(raw, 0, "\"\"\"")
+        while tq >= 0 {
+            in_ml_str = !in_ml_str
+            tq = str_find(raw, tq + 3, "\"\"\"")
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn lsp_symtab_find_kind(tab: LspSymTab, name: str) -> i64 {
+    mut i = 0
+    while i < vec_len(tab.names) {
+        if str_eq(vec_get(tab.names, i), name) { return vec_get(tab.kinds, i) }
+        i += 1
+    }
+    return 0
+}
+
+fn lsp_word_at(text: str, target_line: i64, target_col: i64) -> str {
+    let lines = str_split_byte(text, '\n')
+    if target_line < 0 || target_line >= vec_len(lines) { return "" }
+    let ln: str = vec_get(lines, target_line)
+    let n = str_len(ln)
+    if n == 0 { return "" }
+    mut c = target_col
+    if c >= n { c = n - 1 }
+    if c < 0 { return "" }
+    if !is_ident_char(str_byte(ln, c)) && c > 0 && is_ident_char(str_byte(ln, c - 1)) { c -= 1 }
+    if !is_ident_char(str_byte(ln, c)) { return "" }
+    mut s = c
+    while s > 0 && is_ident_char(str_byte(ln, s - 1)) { s -= 1 }
+    mut e = c
+    while e < n && is_ident_char(str_byte(ln, e)) { e += 1 }
+    return str_slice(ln, s, e - s)
+}
+
+// --- File-Scoped, Trust-Bounded Extension Loading ---
+
+fn lsp_ext_is_trusted(full: str) -> bool {
+    if str_eq(env_get("RAMA_LSP_TRUST_EXT"), "1") { return true }
+    let home = s1_rama_home()
+    if str_len(home) > 0 && str_starts_with(full, str_concat(home, "/ext/")) { return true }
+    if str_starts_with(full, "ext/") && file_exists("stage1/compiler.rama") { return true }
+    return false
+}
+
+trusted fn lsp_load_buffer_exts(reg: S1ExtReg, path: str, text: str) -> i64 {
+    let dir = path_dirname(path)
+    let lines = str_split_byte(text, '\n')
+    let rver_box = alloc(8)
+    let dummy_ast = s1_ast_new(s1_pool_new())
+    dummy_ast.capture_diags = 1
+    dummy_ast.mods.main_dir = dir
+    mut in_ml = false
+    mut i = 0
+    while i < vec_len(lines) {
+        let raw: str = vec_get(lines, i)
+        if !in_ml {
+            let tr = str_trim(raw)
+            mut spec = ""
+            if str_starts_with(tr, "use ") { spec = str_trim(str_slice(tr, 4, str_len(tr) - 4)) }
+            else if str_starts_with(tr, "pub use ") { spec = str_trim(str_slice(tr, 8, str_len(tr) - 8)) }
+            if str_len(spec) > 0 && str_starts_with(spec, "ext/") {
+                let sp = str_find_byte(spec, 0, ' ')
+                if sp > 0 { spec = str_slice(spec, 0, sp) }
+                let full = s1_resolve_use_path(spec, dir, dir, rver_box)
+                let req_ver: str = load64(rver_box, 0)
+                if str_len(full) > 0 && file_exists(full) && lsp_ext_is_trusted(full) {
+                    s1_ext_register(reg, full, spec, req_ver, dummy_ast, i + 1)
+                }
+            }
+        }
+        mut tq = str_find(raw, 0, "\"\"\"")
+        while tq >= 0 { in_ml = !in_ml; tq = str_find(raw, tq + 3, "\"\"\"") }
+        i += 1
+    }
+    return 0
+}
+
+// --- Semantic Tokens Engine (Core Rama + Dynamic Extension Highlighting) ---
+
+struct LspTokList {
+    lines: ptr,
+    cols: ptr,
+    lens: ptr,
+    types: ptr,
+    mods: ptr
+}
+
+fn lsp_toklist_new() -> LspTokList {
+    return LspTokList { lines: vec_new(), cols: vec_new(), lens: vec_new(), types: vec_new(), mods: vec_new() }
+}
+
+fn lsp_tok_push(tl: LspTokList, ln: i64, col: i64, length: i64, ttype: i64, tmod: i64) -> i64 {
+    if length <= 0 || ln < 0 || col < 0 { return 0 }
+    vec_push(tl.lines, ln); vec_push(tl.cols, col)
+    vec_push(tl.lens, length); vec_push(tl.types, ttype); vec_push(tl.mods, tmod)
+    return 0
+}
+
+fn lsp_emit_multiline_span(tl: LspTokList, s: str, start_i: i64, end_i: i64, start_ln: i64, start_col: i64, ttype: i64, tmod: i64) -> i64 {
+    mut ln = start_ln
+    mut col = start_col
+    mut seg_col = start_col
+    mut seg_len = 0
+    mut i = start_i
+    while i < end_i {
+        if str_byte(s, i) == '\n' {
+            if seg_len > 0 { lsp_tok_push(tl, ln, seg_col, seg_len, ttype, tmod) }
+            ln += 1; col = 0; seg_col = 0; seg_len = 0
+        } else {
+            if seg_len == 0 { seg_col = col }
+            seg_len += 1; col += 1
+        }
+        i += 1
+    }
+    if seg_len > 0 { lsp_tok_push(tl, ln, seg_col, seg_len, ttype, tmod) }
+    return 0
+}
+
+fn lsp_default_dsl_tokens(tl: LspTokList, body: str, base_ln: i64, base_col: i64) -> i64 {
+    let n = str_len(body)
+    mut rl = 0; mut rc = 0; mut i = 0
+    while i < n {
+        let c = str_byte(body, i)
+        if c == '\n' { rl += 1; rc = 0; i += 1; continue }
+        if c == ' ' || c == '\t' || c == '\r' { rc += 1; i += 1; continue }
+        let doc_ln = base_ln + rl
+        let doc_col = if rl == 0 { base_col + rc } else { rc }
+        if (c == '/' && i + 1 < n && str_byte(body, i + 1) == '/') || (c == '-' && i + 1 < n && str_byte(body, i + 1) == '-') {
+            mut l = 0
+            while i < n && str_byte(body, i) != '\n' { i += 1; rc += 1; l += 1 }
+            lsp_tok_push(tl, doc_ln, doc_col, l, 9, 0); continue
+        }
+        if c == '"' || c == '\'' {
+            let q = c; mut l = 1; i += 1; rc += 1
+            while i < n && str_byte(body, i) != q && str_byte(body, i) != '\n' {
+                if str_byte(body, i) == '\\' && i + 1 < n && str_byte(body, i + 1) != '\n' { i += 2; rc += 2; l += 2 }
+                else { i += 1; rc += 1; l += 1 }
+            }
+            if i < n && str_byte(body, i) == q { i += 1; rc += 1; l += 1 }
+            lsp_tok_push(tl, doc_ln, doc_col, l, 10, 0); continue
+        }
+        if c == '#' && i + 6 < n && lsp_hex_val(str_byte(body, i + 1)) >= 0 {
+            mut l = 1; i += 1; rc += 1
+            while i < n && lsp_hex_val(str_byte(body, i)) >= 0 { i += 1; rc += 1; l += 1 }
+            lsp_tok_push(tl, doc_ln, doc_col, l, 10, 0); continue
+        }
+        if is_digit(c) {
+            mut l = 0
+            while i < n && is_digit(str_byte(body, i)) { i += 1; rc += 1; l += 1 }
+            lsp_tok_push(tl, doc_ln, doc_col, l, 11, 0); continue
+        }
+        if is_ident_start(c) {
+            let st = i
+            while i < n && is_ident_char(str_byte(body, i)) { i += 1; rc += 1 }
+            let w = str_slice(body, st, i - st)
+            let tt = if lsp_is_kw(w) { 8 } else if str_byte(w, 0) >= 'A' && str_byte(w, 0) <= 'Z' { 1 } else { 6 }
+            lsp_tok_push(tl, doc_ln, doc_col, i - st, tt, 0); continue
+        }
+        if c == '+' || c == '-' || c == '*' || c == '/' || c == '=' || c == '<' || c == '>' || c == '|' {
+            lsp_tok_push(tl, doc_ln, doc_col, 1, 12, 0)
+        }
+        i += 1; rc += 1
+    }
+    return 0
+}
+
+fn lsp_apply_ext_hl(tl: LspTokList, hl_out: str, base_ln: i64, base_col: i64, max_ln: i64) -> i64 {
+    let lines = str_split_byte(hl_out, '\n')
+    mut i = 0
+    while i < vec_len(lines) {
+        let ln = str_trim(vec_get(lines, i))
+        if str_len(ln) > 0 {
+            let parts = str_split_byte(ln, ' ')
+            if vec_len(parts) >= 4 {
+                let rl = str_to_int(vec_get(parts, 0))
+                let rc = str_to_int(vec_get(parts, 1))
+                let len = str_to_int(vec_get(parts, 2))
+                let tt = str_to_int(vec_get(parts, 3))
+                let doc_ln = base_ln + rl
+                let doc_col = if rl == 0 { base_col + rc } else { rc }
+                if rl >= 0 && rc >= 0 && len > 0 && doc_ln <= max_ln && tt >= 0 && tt <= 14 {
+                    lsp_tok_push(tl, doc_ln, doc_col, len, tt, 0)
+                }
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+// Advances state [0]=i, [1]=ln, [2]=col across any Rama string literal
+trusted fn lsp_scan_string(text: str, st: ptr, tl: LspTokList) -> i64 {
+    let n = str_len(text)
+    mut i = load64(st, 0); mut ln = load64(st, 8); mut col = load64(st, 16)
+    let st_i = i; let st_ln = ln; let st_c = col
+    let end = literal_end(text, n, i)
+    while i < (if end < 0 { n } else { end }) {
+        if text[i] == '\n' { ln += 1; col = 0 } else { col += 1 }
+        i += 1
+    }
+    lsp_emit_multiline_span(tl, text, st_i, i, st_ln, st_c, 10, 0)
+    store64(st, 0, i); store64(st, 8, ln); store64(st, 16, col)
+    return 0
+}
+
+trusted fn lsp_scan_dsl_block(text: str, word: str, open_k: i64, open_ln: i64, open_c: i64, reg: S1ExtReg, tl: LspTokList, out_st: ptr) -> i64 {
+    let n = str_len(text)
+    let body_start = open_k + 1
+    let body_ln = open_ln
+    let body_col = open_c + 1
+    let end = block_end(text, n, open_k)
+    let k = if end < 0 { n } else { end }
+    mut kl = open_ln; mut kc = body_col
+    for i in body_start..k { if text[i] == '\n' { kl += 1; kc = 0 } else { kc += 1 } }
+    let body_str = str_slice(text, body_start, k - body_start)
+    let ei = s1_ext_find_dsl(reg, word)
+    mut used_ext = false
+    if ei >= 0 && ei < vec_len(reg.has_hls) && vec_get(reg.has_hls, ei) != 0 {
+        let hl = s1_ext_invoke_highlight(reg, ei, body_str)
+        if str_len(hl) > 0 { lsp_apply_ext_hl(tl, hl, body_ln, body_col, kl); used_ext = true }
+    }
+    if !used_ext { lsp_default_dsl_tokens(tl, body_str, body_ln, body_col) }
+    store64(out_st, 0, if k < n { k + 1 } else { n })
+    store64(out_st, 8, kl)
+    store64(out_st, 16, kc + 1)
+    return 0
+}
+
+trusted fn lsp_scan_semantic_tokens(path: str, text: str, syms: LspSymTab) -> LspTokList {
+    let reg = s1_ext_reg_new()
+    lsp_load_buffer_exts(reg, path, text)
+    let tl = lsp_toklist_new()
+    let n = str_len(text)
+    let cur = alloc(24)
+    mut ln = 0; mut col = 0; mut i = 0
+    mut dsl_open = -1
+    mut dsl_word = ""
+    while i < n {
+        if i == dsl_open {
+            lsp_scan_dsl_block(text, dsl_word, i, ln, col, reg, tl, cur)
+            dsl_open = -1
+            i = load64(cur, 0); ln = load64(cur, 8); col = load64(cur, 16)
+            continue
+        }
+        let c = str_byte(text, i)
+        if c == '\n' { ln += 1; col = 0; i += 1; continue }
+        if c == ' ' || c == '\t' || c == '\r' { col += 1; i += 1; continue }
+        if c == '/' && i + 1 < n && str_byte(text, i + 1) == '/' {
+            let start_c = col
+            let is_doc = i + 2 < n && (str_byte(text, i + 2) == '/' || str_byte(text, i + 2) == '!')
+            mut l = 0
+            while i < n && str_byte(text, i) != '\n' { i += 1; col += 1; l += 1 }
+            lsp_tok_push(tl, ln, start_c, l, 9, if is_doc { 8 } else { 0 }); continue
+        }
+        if c == '/' && i + 1 < n && str_byte(text, i + 1) == '*' {
+            let st_i = i; let st_ln = ln; let st_c = col; i += 2; col += 2
+            while i < n {
+                if i + 1 < n && str_byte(text, i) == '*' && str_byte(text, i + 1) == '/' { i += 2; col += 2; break }
+                if str_byte(text, i) == '\n' { ln += 1; col = 0 } else { col += 1 }
+                i += 1
+            }
+            lsp_emit_multiline_span(tl, text, st_i, i, st_ln, st_c, 9, 0); continue
+        }
+        if c != '\'' && literal_end(text, n, i) != i {
+            store64(cur, 0, i); store64(cur, 8, ln); store64(cur, 16, col)
+            lsp_scan_string(text, cur, tl)
+            i = load64(cur, 0); ln = load64(cur, 8); col = load64(cur, 16); continue
+        }
+        if c == '\'' {
+            let st_c = col; mut l = 1; i += 1; col += 1
+            if i < n && str_byte(text, i) == '\\' && i + 1 < n && str_byte(text, i + 1) != '\n' { i += 2; col += 2; l += 2 }
+            else if i < n && str_byte(text, i) != '\n' { i += 1; col += 1; l += 1 }
+            if i < n && str_byte(text, i) == '\'' { i += 1; col += 1; l += 1 }
+            lsp_tok_push(tl, ln, st_c, l, 10, 0); continue
+        }
+        if is_digit(c) {
+            let st_c = col; mut l = 0
+            while i < n && (is_ident_char(str_byte(text, i)) || str_byte(text, i) == '.') {
+                if str_byte(text, i) == '.' && i + 1 < n && str_byte(text, i + 1) == '.' { break }
+                i += 1; col += 1; l += 1
+            }
+            lsp_tok_push(tl, ln, st_c, l, 11, 0); continue
+        }
+        if is_ident_start(c) {
+            let st_i = i; let st_c = col; let st_ln = ln
+            while i < n && is_ident_char(str_byte(text, i)) { i += 1; col += 1 }
+            let word = str_slice(text, st_i, i - st_i)
+            if i < n && str_byte(text, i) == '!' {
+                let k = dsl_brace_pos(text, n, i + 1)
+                if k >= 0 {
+                    lsp_tok_push(tl, st_ln, st_c, i - st_i + 1, 13, 0)
+                    // Any `(args)` are ordinary code: keep scanning until the block's `{`.
+                    dsl_open = k
+                    dsl_word = word
+                    i += 1; col += 1
+                    continue
+                }
+            }
+            mut tt = 6
+            if lsp_is_kw(word) { tt = 8 }
+            else if lsp_is_prim_ty(word) { tt = 1 }
+            else {
+                let sk = lsp_symtab_find_kind(syms, word)
+                if sk == 1 || sk == 5 { tt = 4 }
+                else if sk == 2 { tt = 3 }
+                else if sk == 3 || sk == 4 { tt = 2 }
+                else if sk == 6 { tt = 1 }
+                else if i < n && str_byte(text, i) == '(' { tt = 4 }
+                else if str_byte(word, 0) >= 'A' && str_byte(word, 0) <= 'Z' { tt = 1 }
+            }
+            lsp_tok_push(tl, st_ln, st_c, i - st_i, tt, 0); continue
+        }
+        if c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '=' || c == '!' || c == '<' || c == '>' || c == '&' || c == '|' || c == '^' {
+            let st_c = col; mut l = 1
+            if i + 1 < n {
+                let nx = str_byte(text, i + 1)
+                if (c == '-' && nx == '>') || (c == '=' && (nx == '=' || nx == '>')) || (c == '!' && nx == '=') ||
+                (c == '<' && (nx == '=' || nx == '<')) || (c == '>' && (nx == '=' || nx == '>')) ||
+                (c == '&' && nx == '&') || (c == '|' && (nx == '|' || nx == '>')) ||
+                ((c == '+' || c == '-' || c == '*' || c == '/') && nx == '=') { l = 2 }
+            }
+            lsp_tok_push(tl, ln, st_c, l, 12, 0); i += l; col += l; continue
+        }
+        i += 1; col += 1
+    }
+    return tl
+}
+
+fn lsp_encode_semantic_tokens(tl: LspTokList) -> str {
+    let out = bytes_new(2048)
+    bytes_push_str(out, "{\"data\":[")
+    let n = vec_len(tl.lines)
+    mut prev_ln = 0; mut prev_col = 0; mut first = true; mut i = 0
+    while i < n {
+        let ln = vec_get(tl.lines, i); let col = vec_get(tl.cols, i)
+        if ln > prev_ln || (ln == prev_ln && col >= prev_col) {
+            let dln = ln - prev_ln
+            let dcol = if dln == 0 { col - prev_col } else { col }
+            if !first { bytes_push(out, ',') }
+            bytes_push_str(out, f"{dln},{dcol},{vec_get(tl.lens, i)},{vec_get(tl.types, i)},{vec_get(tl.mods, i)}")
+            prev_ln = ln; prev_col = col; first = false
+        }
+        i += 1
+    }
+    bytes_push_str(out, "]}")
+    return bytes_to_str(out)
+}
+
+// --- Live File-Scoped Diagnostics, Hover, Definition, Symbols, Formatting ---
+
+fn lsp_has_proof_items(ast: S1Ast, items: ptr) -> bool {
+    mut i = 0
+    while i < vec_len(items) {
+        let nd = vec_get(items, i)
+        let k = nd_kind(ast, nd)
+        if k == ND1_PROOF || k == ND1_INDUCTIVE || (k == ND1_FN && (nd_flags(ast, nd) & FN1_FLAG_TOTAL) != 0) {
+            return true
+        }
+        i += 1
+    }
+    return false
+}
+
+trusted fn lsp_publish_diagnostics(uri: str, path: str, text: str) -> i64 {
+    let pool = s1_pool_new()
+    let ast = s1_ast_new(pool)
+    ast.capture_diags = 1
+    let reg = s1_ext_reg_new()
+    mut items = vec_new()
+    let pre = s1_find_prelude_path(path)
+    if str_len(pre) > 0 { load_file_into(ast, pre, items) }
+    let mi = s1_module_of(ast, path)
+    let m = s1_module(ast, mi)
+    m.loaded = 1
+    ast.mods.main = mi
+
+    let tb = str_to_bytes(text)
+    let toks = s1_lex(bytes_ptr(tb), bytes_len(tb), pool)
+    let raw = vec_new()
+    if s1_lex_ok(ast, toks) {
+        if toks.had_err != 0 { s1_err(ast, 1, "lex_error", "lexer error in buffer") }
+        m.from = vec_len(ast.nodes)
+        s1_parse_items(ast, toks, raw)
+        m.to = vec_len(ast.nodes)
+    }
+    mut mine = vec_new()
+    mut runs_ext = false
+    for nd in raw {
+        if nd_kind(ast, nd) != ND1_USE { vec_push(mine, nd); continue }
+        let target = s1_load_use(ast, mi, nd, items)
+        if target < 0 || s1_module(ast, target).is_ext == 0 { continue }
+        if lsp_ext_is_trusted(s1_module(ast, target).path) { vec_push(mine, nd); runs_ext = true }
+    }
+    if ast.had_err == 0 && runs_ext { mine = s1_ext_process_all(reg, ast, mi, mine, text) }
+    m.items = mine
+    for nd in mine { vec_push(items, nd) }
+    if ast.had_err == 0 { s1_modules_resolve(ast, items) }
+    if ast.had_err == 0 { s1_lint(ast, mine, pre) }
+    if ast.had_err == 0 { s1_sema_run(ast, items) }
+    if ast.had_err == 0 && lsp_has_proof_items(ast, items) {
+        let pstats = alloc(24)
+        s1_proof_run(ast, items, 1, pstats)
+    }
+
+    let out = bytes_new(512)
+    bytes_push_str(out, f"{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{lsp_json_esc(uri)}\",\"diagnostics\":[")
+    mut d = 0
+    while d < vec_len(ast.diag_lines) {
+        mut dln = vec_get(ast.diag_lines, d) - 1
+        if dln < 0 { dln = 0 }
+        let code: str = vec_get(ast.diag_codes, d)
+        let msg: str = vec_get(ast.diag_msgs, d)
+        let severity = if code.starts_with("unused") { 2 } else { 1 }
+        if d > 0 { bytes_push(out, ',') }
+        bytes_push_str(out, f"{{\"range\":{{\"start\":{{\"line\":{dln},\"character\":0}},\"end\":{{\"line\":{dln},\"character\":80}}}},\"severity\":{severity},\"code\":\"{lsp_json_esc(code)}\",\"source\":\"rama\",\"message\":\"{lsp_json_esc(msg)}\"}}")
+        d += 1
+    }
+    bytes_push_str(out, "]}}")
+    lsp_send_msg(bytes_to_str(out))
+    return 0
+}
+
+struct LspUse {
+    path: str,
+    prefix: str // the word after `as`, or ""
+}
+
+// The `use` lines of a file
+trusted fn lsp_uses(path: str, text: str) -> Vec<LspUse> {
+    let out: Vec<LspUse> = []
+    let rver_box = alloc(8)
+    for line in text.split('\n') {
+        let words: Vec<str> = []
+        for w in line.split(' ') { if w.trim().len() > 0 && !(w == "pub" && words.len() == 0) { words.push(w.trim()) } }
+        if words.len() < 2 || words[0] != "use" { continue }
+        let spec: str = words[1]
+        let full = s1_resolve_use_path(spec, path_dirname(path), path_dirname(path), rver_box)
+        if full == "" || !file_exists(full) { continue }
+        out.push(LspUse { path: full, prefix: if words.len() >= 4 && words[2] == "as" { words[3] } else { "" } })
+    }
+    return out
+}
+
+// Collects the names of a file, and of the modules that it uses without a prefix.
+fn lsp_collect_module(path: str, text: str, uri: str, tab: LspSymTab, seen: Vec<str>) {
+    lsp_collect_symbols(text, uri, tab)
+    for u in lsp_uses(path, text) {
+        let e: LspUse = u
+        mut is_new = e.prefix == ""
+        for p in seen { if p == e.path { is_new = false } }
+        if !is_new { continue }
+        seen.push(e.path)
+        let fb = read_file(e.path)
+        if fb != 0 { lsp_collect_module(e.path, bytes_to_str(fb), lsp_path_to_uri(e.path), tab, seen) }
+    }
+}
+
+fn lsp_build_full_symtab(uri: str, path: str, text: str) -> LspSymTab {
+    let tab = lsp_symtab_new()
+    lsp_collect_module(path, text, uri, tab, [])
+    let pre = s1_find_prelude_path(path)
+    if str_len(pre) > 0 {
+        let pfb = read_file(pre)
+        if pfb != 0 { lsp_collect_symbols(bytes_to_str(pfb), lsp_path_to_uri(pre), tab) }
+    }
+    return tab
+}
+
+// The file behind `prefix` in this text, or ""
+fn lsp_prefix_path(path: str, text: str, prefix: str) -> str {
+    for u in lsp_uses(path, text) {
+        let e: LspUse = u
+        if prefix != "" && e.prefix == prefix { return e.path }
+    }
+    return ""
+}
+
+// The word before the dot before column `col`: `json` when `col` is in `escape` of `json.escape`
+fn lsp_prefix_at(text: str, line: i64, col: i64) -> str {
+    let lines = text.split('\n')
+    if line < 0 || line >= lines.len() { return "" }
+    let ln: str = lines[line]
+    mut dot = if col > ln.len() { ln.len() } else { col }
+    while dot > 0 && is_ident_char(ln[dot - 1]) { dot -= 1 }
+    if dot == 0 || ln[dot - 1] != '.' { return "" }
+    mut from = dot - 1
+    while from > 0 && is_ident_char(ln[from - 1]) { from -= 1 }
+    return if from > 0 && ln[from - 1] == '.' { "" } else { ln[from..dot - 1] }
+}
+
+// The names that the word at a position can mean. After the prefix of a module, these are the names of that module.
+fn lsp_symtab_at(uri: str, path: str, text: str, line: i64, col: i64) -> LspSymTab {
+    let full = lsp_prefix_path(path, text, lsp_prefix_at(text, line, col))
+    let fb: ptr = if full != "" { read_file(full) } else { 0 }
+    if fb == 0 { return lsp_build_full_symtab(uri, path, text) }
+    let tab = lsp_symtab_new()
+    lsp_collect_module(full, bytes_to_str(fb), lsp_path_to_uri(full), tab, [])
+    return tab
+}
+
+fn lsp_reply(id_raw: str, result: str) { lsp_send_msg(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":{result}}}") }
+
+fn lsp_handle_hover(st: LspState, id_raw: str, params: str) -> i64 {
+    let pos = lsp_json_get_raw(params, "position")
+    let uri = lsp_json_get_str(lsp_json_get_raw(params, "textDocument"), "uri")
+    let di = lsp_find_doc(st, uri)
+    if di < 0 { lsp_reply(id_raw, "null"); return 0 }
+    let text: str = vec_get(st.texts, di)
+    let line = lsp_json_get_int(pos, "line", 0)
+    let col = lsp_json_get_int(pos, "character", 0)
+    let word = lsp_word_at(text, line, col)
+    if str_len(word) == 0 { lsp_reply(id_raw, "null"); return 0 }
+    let tab = lsp_symtab_at(uri, vec_get(st.paths, di), text, line, col)
+    for i in 0..vec_len(tab.names) {
+        if str_eq(vec_get(tab.names, i), word) {
+            let sig: str = vec_get(tab.sigs, i)
+            let doc: str = vec_get(tab.docs, i)
+            let md = if str_len(doc) > 0 { f"```rama\n{sig}\n```\n\n{doc}" } else { f"```rama\n{sig}\n```" }
+            lsp_reply(id_raw, f"{{\"contents\":{{\"kind\":\"markdown\",\"value\":\"{lsp_json_esc(md)}\"}}}}")
+            return 0
+        }
+    }
+    lsp_reply(id_raw, "null")
+    return 0
+}
+
+fn lsp_location(uri: str, line: i64, from: i64, to: i64) -> str {
+    return f"{{\"uri\":\"{lsp_json_esc(uri)}\",\"range\":{{\"start\":{{\"line\":{line},\"character\":{from}}},\"end\":{{\"line\":{line},\"character\":{to}}}}}}}"
+}
+
+fn lsp_handle_definition(st: LspState, id_raw: str, params: str) -> i64 {
+    let pos = lsp_json_get_raw(params, "position")
+    let uri = lsp_json_get_str(lsp_json_get_raw(params, "textDocument"), "uri")
+    let di = lsp_find_doc(st, uri)
+    if di < 0 { lsp_reply(id_raw, "null"); return 0 }
+    let text: str = vec_get(st.texts, di)
+    let line = lsp_json_get_int(pos, "line", 0)
+    let col = lsp_json_get_int(pos, "character", 0)
+    let word = lsp_word_at(text, line, col)
+    if str_len(word) == 0 { lsp_reply(id_raw, "null"); return 0 }
+    let tab = lsp_symtab_at(uri, vec_get(st.paths, di), text, line, col)
+    for i in 0..vec_len(tab.names) {
+        if str_eq(vec_get(tab.names, i), word) {
+            let dcol = vec_get(tab.cols, i)
+            lsp_reply(id_raw, lsp_location(vec_get(tab.uris, i), vec_get(tab.lines, i), dcol, dcol + str_len(word)))
+            return 0
+        }
+    }
+    let full = lsp_prefix_path(vec_get(st.paths, di), text, word) // the prefix itself: the file
+    lsp_reply(id_raw, if full != "" { lsp_location(lsp_path_to_uri(full), 0, 0, 0) } else { "null" })
+    return 0
+}
+
+// The public names of a module, after its prefix and a dot
+fn lsp_handle_completion(st: LspState, id_raw: str, params: str) -> i64 {
+    let pos = lsp_json_get_raw(params, "position")
+    let uri = lsp_json_get_str(lsp_json_get_raw(params, "textDocument"), "uri")
+    let di = lsp_find_doc(st, uri)
+    if di < 0 { lsp_reply(id_raw, "[]"); return 0 }
+    let text: str = vec_get(st.texts, di)
+    let line = lsp_json_get_int(pos, "line", 0)
+    let col = lsp_json_get_int(pos, "character", 0)
+    if lsp_prefix_path(vec_get(st.paths, di), text, lsp_prefix_at(text, line, col)) == "" { lsp_reply(id_raw, "[]"); return 0 }
+    let tab = lsp_symtab_at(uri, vec_get(st.paths, di), text, line, col)
+    let out = Vec<u8>.with_cap(1024)
+    for i in 0..vec_len(tab.names) {
+        let name: str = vec_get(tab.names, i)
+        let sig: str = vec_get(tab.sigs, i)
+        let k = vec_get(tab.kinds, i)
+        let is_shown = ((k == 1 || k == 8) && sig.starts_with("pub ") && !sig.contains("comptime fn")) || (k >= 2 && k <= 6)
+        if !is_shown || name.contains(".") || sig.starts_with("impl") { continue }
+        let lkind = if k == 1 || k == 5 { 3 } else if k == 8 { 21 } else if k == 2 { 22 } else if k == 6 { 8 } else { 13 }
+        if out.len() > 0 { out.push(',') }
+        out.append(f"{{\"label\":\"{name}\",\"kind\":{lkind},\"detail\":\"{lsp_json_esc(sig)}\"}}")
+    }
+    lsp_reply(id_raw, f"[{out.to_str()}]")
+    return 0
+}
+
+fn lsp_handle_symbols(st: LspState, id_raw: str, params: str) -> i64 {
+    let uri = lsp_json_get_str(lsp_json_get_raw(params, "textDocument"), "uri")
+    let di = lsp_find_doc(st, uri)
+    if di < 0 { lsp_send_msg(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":[]}}"); return 0 }
+    let tab = lsp_symtab_new()
+    lsp_collect_symbols(vec_get(st.texts, di), uri, tab)
+    let out = bytes_new(512)
+    bytes_push_str(out, f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":[")
+    mut i = 0
+    while i < vec_len(tab.names) {
+        let nm: str = vec_get(tab.names, i)
+        let k = vec_get(tab.kinds, i)
+        let lkind = if k == 1 { 12 } else if k == 2 { 23 } else if k == 3 { 10 } else if k == 4 { 5 } else if k == 5 || k == 8 { 14 } else { 11 }
+        let dln = vec_get(tab.lines, i); let dcol = vec_get(tab.cols, i)
+        let end_c = vec_get(tab.end_cols, i)
+        let sel_end = dcol + str_len(nm)
+        let rng_end = if end_c > sel_end { end_c } else { sel_end }
+        if i > 0 { bytes_push(out, ',') }
+        bytes_push_str(out, f"{{\"name\":\"{lsp_json_esc(nm)}\",\"kind\":{lkind},\"range\":{{\"start\":{{\"line\":{dln},\"character\":0}},\"end\":{{\"line\":{dln},\"character\":{rng_end}}}}},\"selectionRange\":{{\"start\":{{\"line\":{dln},\"character\":{dcol}}},\"end\":{{\"line\":{dln},\"character\":{sel_end}}}}}}}")
+        i += 1
+    }
+    bytes_push_str(out, "]}")
+    lsp_send_msg(bytes_to_str(out))
+    return 0
+}
+
+fn lsp_handle_formatting(st: LspState, id_raw: str, params: str) -> i64 {
+    let uri = lsp_json_get_str(lsp_json_get_raw(params, "textDocument"), "uri")
+    let di = lsp_find_doc(st, uri)
+    if di < 0 { lsp_send_msg(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":[]}}"); return 0 }
+    let text: str = vec_get(st.texts, di)
+    let tb = str_to_bytes(text)
+    let formatted = bytes_to_str(s1_format_source(bytes_ptr(tb), bytes_len(tb)))
+    if str_eq(text, formatted) { lsp_send_msg(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":[]}}"); return 0 }
+    let last_ln = vec_len(str_split_byte(text, '\n'))
+    lsp_send_msg(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":[{{\"range\":{{\"start\":{{\"line\":0,\"character\":0}},\"end\":{{\"line\":{last_ln},\"character\":0}}}},\"newText\":\"{lsp_json_esc(formatted)}\"}}]}}")
+    return 0
+}
+
+fn lsp_handle_semantic_tokens(st: LspState, id_raw: str, params: str) -> i64 {
+    let uri = lsp_json_get_str(lsp_json_get_raw(params, "textDocument"), "uri")
+    let di = lsp_find_doc(st, uri)
+    if di < 0 { lsp_send_msg(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":{{\"data\":[]}}}}"); return 0 }
+    let text: str = vec_get(st.texts, di)
+    let syms = lsp_symtab_new()
+    lsp_collect_symbols(text, uri, syms)
+    let tl = lsp_scan_semantic_tokens(vec_get(st.paths, di), text, syms)
+    lsp_send_msg(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":{lsp_encode_semantic_tokens(tl)}}}")
+    return 0
+}
+
+pub fn s1_cmd_lsp() -> i64 {
+    let st = lsp_state_new()
+    loop {
+        let msg = lsp_read_msg()
+        if str_eq(msg, "__EOF__") { break }
+        if str_len(msg) == 0 { continue }
+        let method = lsp_json_get_str(msg, "method")
+        let id_raw = lsp_json_get_raw(msg, "id")
+        let params = lsp_json_get_raw(msg, "params")
+
+        if str_eq(method, "initialize") && str_len(id_raw) > 0 {
+            let caps = "{\"capabilities\":{\"positionEncoding\":\"utf-8\",\"textDocumentSync\":1,\"hoverProvider\":true,\"definitionProvider\":true,\"completionProvider\":{\"triggerCharacters\":[\".\"]},\"documentSymbolProvider\":true,\"documentFormattingProvider\":true,\"semanticTokensProvider\":{\"legend\":{\"tokenTypes\":[\"namespace\",\"type\",\"enum\",\"struct\",\"function\",\"parameter\",\"variable\",\"property\",\"keyword\",\"comment\",\"string\",\"number\",\"operator\",\"macro\",\"enumMember\"],\"tokenModifiers\":[\"declaration\",\"readonly\",\"modification\",\"documentation\"]},\"full\":true}},\"serverInfo\":{\"name\":\"rama-lsp\",\"version\":\""
+            lsp_send_msg(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":{caps}{RAMA_VERSION}\"}}}}}}")
+        } else if str_eq(method, "initialized") {
+            continue
+        } else if str_eq(method, "shutdown") && str_len(id_raw) > 0 {
+            st.shutdown = 1
+            lsp_send_msg(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":null}}")
+        } else if str_eq(method, "exit") {
+            return if st.shutdown != 0 { 0 } else { 1 }
+        } else if str_eq(method, "textDocument/didOpen") {
+            let td = lsp_json_get_raw(params, "textDocument")
+            let uri = lsp_json_get_str(td, "uri")
+            let text = lsp_json_get_str(td, "text")
+            let di = lsp_set_doc(st, uri, text)
+            lsp_publish_diagnostics(uri, vec_get(st.paths, di), text)
+        } else if str_eq(method, "textDocument/didChange") {
+            let uri = lsp_json_get_str(lsp_json_get_raw(params, "textDocument"), "uri")
+            let last = lsp_json_last_elem(lsp_json_get_raw(params, "contentChanges"))
+            if str_len(last) > 0 {
+                let text = lsp_json_get_str(last, "text")
+                let di = lsp_set_doc(st, uri, text)
+                lsp_publish_diagnostics(uri, vec_get(st.paths, di), text)
+            }
+        } else if str_eq(method, "textDocument/didSave") {
+            let uri = lsp_json_get_str(lsp_json_get_raw(params, "textDocument"), "uri")
+            let di = lsp_find_doc(st, uri)
+            if di >= 0 { lsp_publish_diagnostics(uri, vec_get(st.paths, di), vec_get(st.texts, di)) }
+        } else if str_eq(method, "textDocument/didClose") {
+            let uri = lsp_json_get_str(lsp_json_get_raw(params, "textDocument"), "uri")
+            lsp_remove_doc(st, uri)
+            lsp_send_msg(f"{{\"jsonrpc\":\"2.0\",\"method\":\"textDocument/publishDiagnostics\",\"params\":{{\"uri\":\"{lsp_json_esc(uri)}\",\"diagnostics\":[]}}}}")
+        } else if str_eq(method, "textDocument/hover") && str_len(id_raw) > 0 {
+            lsp_handle_hover(st, id_raw, params)
+        } else if str_eq(method, "textDocument/definition") && str_len(id_raw) > 0 {
+            lsp_handle_definition(st, id_raw, params)
+        } else if str_eq(method, "textDocument/completion") && str_len(id_raw) > 0 {
+            lsp_handle_completion(st, id_raw, params)
+        } else if str_eq(method, "textDocument/documentSymbol") && str_len(id_raw) > 0 {
+            lsp_handle_symbols(st, id_raw, params)
+        } else if str_eq(method, "textDocument/formatting") && str_len(id_raw) > 0 {
+            lsp_handle_formatting(st, id_raw, params)
+        } else if str_eq(method, "textDocument/semanticTokens/full") && str_len(id_raw) > 0 {
+            lsp_handle_semantic_tokens(st, id_raw, params)
+        } else if str_len(id_raw) > 0 {
+            lsp_send_msg(f"{{\"jsonrpc\":\"2.0\",\"id\":{id_raw},\"result\":null}}")
+        }
+    }
+    return 0
+}

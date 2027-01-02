@@ -1,0 +1,326 @@
+// =============================================================================
+// Rama Stage-1 Self-Hosted Compiler — Persistent Incremental Cache (`cache.rama`)
+// Content-addressed FNV-1a AST/layout/function hashing + binary `.ramacache`
+// + Linux `pwrite64` in-place ELF64 function-slot patching.
+// =============================================================================
+
+use stage1/lex
+use stage1/parse
+
+const S1_CACHE_MAGIC = 5927100180828070706 // 0x52414D4143414332 ("RAMACAC2")
+const S1_CACHE_HDR_BYTES = 80
+const S1_CACHE_MAX_ENTRIES = 1048576
+
+fn s1_fnv_u64(h_in: i64, v: i64) -> i64 {
+    return (h_in ^ v) * 1099511628211
+}
+
+pub trusted fn s1_fnv_str(h_in: i64, s: str) -> i64 {
+    let n = str_len(s)
+    mut h = (h_in ^ n) * 1099511628211
+    mut i = 0
+    while i < n {
+        h = (h ^ load8(s, i)) * 1099511628211
+        i += 1
+    }
+    return h
+}
+
+trusted fn s1_hash_ast(a: S1Ast, nd: i64, h_in: i64) -> i64 {
+    if nd == 0 { return (h_in ^ 0x9E3779B9) * 1099511628211 }
+    let p = nd_ptr(a, nd)
+    mut h = (h_in ^ load64(p, 0)) * 1099511628211 // kind
+    h = (h ^ load64(p, 8)) * 1099511628211 // op
+    h = (h ^ load64(p, 16)) * 1099511628211 // flags
+    h = (h ^ (if load64(p, 0) == ND1_IDENT { 0 } else { load64(p, 48) })) * 1099511628211 // ival, which numbers the variable of a name
+    let sm = load64(p, 32)
+    let sm2 = load64(p, 40)
+    if sm != 0 { h = s1_fnv_str(h, s1_sym_str(a.pool, sm)) } else { h = (h ^ 0x517CC1B7) * 1099511628211 }
+    if sm2 != 0 { h = s1_fnv_str(h, s1_sym_str(a.pool, sm2)) } else { h = (h ^ 0x517CC1B7) * 1099511628211 }
+    let na = load64(p, 56)
+    let nb = load64(p, 64)
+    let nc = load64(p, 72)
+    if na != 0 { h = s1_hash_ast(a, na, h) } else { h = (h ^ 0x9E3779B9) * 1099511628211 }
+    if nb != 0 { h = s1_hash_ast(a, nb, h) } else { h = (h ^ 0x9E3779B9) * 1099511628211 }
+    if nc != 0 { h = s1_hash_ast(a, nc, h) } else { h = (h ^ 0x9E3779B9) * 1099511628211 }
+    let kl = load64(p, 88)
+    h = (h ^ kl) * 1099511628211
+    if kl > 0 {
+        let ko = load64(p, 80)
+        mut i = 0
+        while i < kl {
+            h = s1_hash_ast(a, vec_get(a.kids, ko + i), h)
+            i += 1
+        }
+    }
+    return h
+}
+
+pub fn s1_hash_layouts(a: S1Ast, items: ptr) -> i64 {
+    mut h = 1469598103934665603
+    mut i = 0
+    while i < vec_len(items) {
+        let nd = vec_get(items, i)
+        let k = nd_kind(a, nd)
+        if k == ND1_EXTERN {
+            h = s1_fnv_u64(h, 0xE7E7)
+            if nd_sym(a, nd) != 0 { h = s1_fnv_str(h, s1_sym_str(a.pool, nd_sym(a, nd))) }
+            let nf = nd_klen(a, nd)
+            h = s1_fnv_u64(h, nf)
+            mut m = 0
+            while m < nf {
+                let fnd = nd_kid(a, nd, m)
+                h = s1_fnv_u64(h, nd_flags(a, fnd))
+                if nd_sym(a, fnd) != 0 { h = s1_fnv_str(h, s1_sym_str(a.pool, nd_sym(a, fnd))) }
+                if nd_sym2(a, fnd) != 0 { h = s1_fnv_str(h, s1_sym_str(a.pool, nd_sym2(a, fnd))) }
+                m += 1
+            }
+        } else if k == ND1_IMPL && nd_sym(a, nd) != 0 { // `is_a` depends on it
+            h = s1_fnv_str(s1_fnv_str(h, s1_sym_str(a.pool, nd_sym(a, nd))), s1_sym_str(a.pool, nd_sym2(a, nd)))
+        } else if (k == ND1_STRUCT || k == ND1_ENUM || k == ND1_INDUCTIVE ||
+        k == ND1_PROTO || k == ND1_FACT || k == ND1_RULE) &&
+        !(k == ND1_INDUCTIVE && nd_a(a, nd) != 0) {
+            h = s1_hash_ast(a, nd, h)
+        }
+        i += 1
+    }
+    return h
+}
+
+pub fn s1_hash_fn_sig(a: S1Ast, fnd: i64) -> i64 {
+    mut h = 1469598103934665603
+    h = s1_fnv_u64(h, nd_flags(a, fnd))
+    if nd_sym2(a, fnd) != 0 { h = s1_fnv_str(h, s1_sym_str(a.pool, nd_sym2(a, fnd))) } else { h = s1_fnv_u64(h, 0x517CC1B7) }
+    let kl = nd_klen(a, fnd)
+    h = s1_fnv_u64(h, kl)
+    mut i = 0
+    while i < kl {
+        h = s1_hash_ast(a, nd_kid(a, fnd, i), h)
+        i += 1
+    }
+    h = s1_hash_ast(a, nd_b(a, fnd), h)
+    return h
+}
+
+pub fn s1_hash_fn_body(a: S1Ast, fnd: i64) -> i64 {
+    return s1_hash_ast(a, nd_a(a, fnd), 1469598103934665603)
+}
+
+struct S1Cache {
+    loaded: i64,
+    layout_hash: i64,
+    elf_size: i64,
+    opt_lvl: i64,
+    entry_count: i64,
+    text_file_off: i64,
+    rt_alloc_off: i64,
+    rt_ds_off: i64,
+    ro_rel: i64,
+    str_count: i64,
+    str_hashes: ptr,
+    str_offs: ptr,
+    str_ht: ptr,
+    str_hmask: i64,
+    fn_nh: ptr,
+    fn_sh: ptr,
+    fn_bh: ptr,
+    fn_off: ptr,
+    fn_cap: ptr,
+    fn_len: ptr
+}
+
+pub trusted fn s1_file_size(path: str) -> i64 {
+    let fd = syscall3(2, path, 0, 0)
+    if fd < 0 { return 0 - 1 }
+    let sz = syscall3(8, fd, 0, 2)
+    syscall1(3, fd)
+    return sz
+}
+
+pub trusted fn s1_unlink_file(path: str) -> i64 {
+    return syscall1(87, path)
+}
+
+fn s1_cache_empty() -> S1Cache {
+    return S1Cache {
+        loaded: 0,
+        layout_hash: 0,
+        elf_size: 0,
+        opt_lvl: 0,
+        entry_count: 0,
+        text_file_off: 0,
+        rt_alloc_off: 0,
+        rt_ds_off: 0,
+        ro_rel: 0,
+        str_count: 0,
+        str_hashes: vec_new(),
+        str_offs: vec_new(),
+        str_ht: 0,
+        str_hmask: 0,
+        fn_nh: vec_new(),
+        fn_sh: vec_new(),
+        fn_bh: vec_new(),
+        fn_off: vec_new(),
+        fn_cap: vec_new(),
+        fn_len: vec_new()
+    }
+}
+
+trusted fn s1_cache_build_str_ht(c: S1Cache) -> i64 {
+    let scnt = vec_len(c.str_hashes)
+    mut nb = 64
+    let need = scnt * 2 + 16
+    while nb < need { nb = nb * 2 }
+    let ht = alloc(nb * 8)
+    mut z = 0
+    while z < nb { store64(ht, z * 8, 0); z += 1 }
+    let mask = nb - 1
+    mut i = 0
+    while i < scnt {
+        let sh = vec_get(c.str_hashes, i)
+        mut hi = (sh ^ (sh >> 32)) & mask
+        while load64(ht, hi * 8) != 0 { hi = (hi + 1) & mask }
+        store64(ht, hi * 8, i + 1)
+        i += 1
+    }
+    c.str_ht = ht
+    c.str_hmask = mask
+    return 0
+}
+
+pub trusted fn s1_cache_load(path: str) -> S1Cache {
+    let empty = s1_cache_empty()
+    let fb = read_file(path)
+    if fb == 0 || bytes_len(fb) < S1_CACHE_HDR_BYTES { return empty }
+    let p = bytes_ptr(fb)
+    if load64(p, 0) != S1_CACHE_MAGIC { return empty }
+    let lhash = load64(p, 8)
+    let esize = load64(p, 16)
+    let olvl = load64(p, 24)
+    let ecnt = load64(p, 32)
+    let tfo = load64(p, 40)
+    let rta = load64(p, 48)
+    let rtd = load64(p, 56)
+    let ror = load64(p, 64)
+    let scnt = load64(p, 72)
+    if esize <= 0 || ecnt < 0 || ecnt > S1_CACHE_MAX_ENTRIES || scnt < 0 || scnt > S1_CACHE_MAX_ENTRIES {
+        return empty
+    }
+    if tfo < 0 || tfo > esize || ror < 0 || ror > esize - tfo { return empty }
+    let need = S1_CACHE_HDR_BYTES + scnt * 16 + ecnt * 48
+    if bytes_len(fb) != need { return empty }
+    mut off = S1_CACHE_HDR_BYTES
+    mut s = 0
+    while s < scnt {
+        let sh = load64(p, off)
+        let soff = load64(p, off + 8)
+        if soff < 0 || soff > esize - tfo - ror { return s1_cache_empty() }
+        vec_push(empty.str_hashes, sh)
+        vec_push(empty.str_offs, soff)
+        off += 16
+        s += 1
+    }
+    mut e = 0
+    while e < ecnt {
+        let foff = load64(p, off + 24)
+        let fcap = load64(p, off + 32)
+        let flen = load64(p, off + 40)
+        if foff < 0 || fcap < 0 || flen < 0 || flen > fcap || foff > esize - tfo || fcap > esize - tfo - foff {
+            return s1_cache_empty()
+        }
+        vec_push(empty.fn_nh, load64(p, off))
+        vec_push(empty.fn_sh, load64(p, off + 8))
+        vec_push(empty.fn_bh, load64(p, off + 16))
+        vec_push(empty.fn_off, foff)
+        vec_push(empty.fn_cap, fcap)
+        vec_push(empty.fn_len, flen)
+        off += 48
+        e += 1
+    }
+    empty.loaded = 1
+    empty.layout_hash = lhash
+    empty.elf_size = esize
+    empty.opt_lvl = olvl
+    empty.entry_count = ecnt
+    empty.text_file_off = tfo
+    empty.rt_alloc_off = rta
+    empty.rt_ds_off = rtd
+    empty.ro_rel = ror
+    empty.str_count = scnt
+    s1_cache_build_str_ht(empty)
+    return empty
+}
+
+fn s1_cache_push_u64(buf: ptr, v: i64) -> i64 {
+    bytes_push_u32(buf, v & 4294967295)
+    bytes_push_u32(buf, (v >> 32) & 4294967295)
+    return 0
+}
+
+pub trusted fn s1_cache_save(path: str, c: S1Cache) -> i64 {
+    let scnt = vec_len(c.str_hashes)
+    let ecnt = vec_len(c.fn_nh)
+    let buf = bytes_new(S1_CACHE_HDR_BYTES + scnt * 16 + ecnt * 48 + 16)
+    s1_cache_push_u64(buf, S1_CACHE_MAGIC)
+    s1_cache_push_u64(buf, c.layout_hash)
+    s1_cache_push_u64(buf, c.elf_size)
+    s1_cache_push_u64(buf, c.opt_lvl)
+    s1_cache_push_u64(buf, ecnt)
+    s1_cache_push_u64(buf, c.text_file_off)
+    s1_cache_push_u64(buf, c.rt_alloc_off)
+    s1_cache_push_u64(buf, c.rt_ds_off)
+    s1_cache_push_u64(buf, c.ro_rel)
+    s1_cache_push_u64(buf, scnt)
+    mut s = 0
+    while s < scnt {
+        s1_cache_push_u64(buf, vec_get(c.str_hashes, s))
+        s1_cache_push_u64(buf, vec_get(c.str_offs, s))
+        s += 1
+    }
+    mut e = 0
+    while e < ecnt {
+        s1_cache_push_u64(buf, vec_get(c.fn_nh, e))
+        s1_cache_push_u64(buf, vec_get(c.fn_sh, e))
+        s1_cache_push_u64(buf, vec_get(c.fn_bh, e))
+        s1_cache_push_u64(buf, vec_get(c.fn_off, e))
+        s1_cache_push_u64(buf, vec_get(c.fn_cap, e))
+        s1_cache_push_u64(buf, vec_get(c.fn_len, e))
+        e += 1
+    }
+    let tmp_path = str_concat3(path, ".tmp.", int_to_str(getpid()))
+    let w = write_file(tmp_path, buf)
+    if w != bytes_len(buf) {
+        s1_unlink_file(tmp_path)
+        return 0
+    }
+    if syscall2(82, tmp_path, path) != 0 {
+        s1_unlink_file(tmp_path)
+        return 0
+    }
+    return 1
+}
+
+pub trusted fn s1_cache_find_str_off(c: S1Cache, sh: i64) -> i64 {
+    if c.str_ht == 0 { return 0 - 1 }
+    mut hi = (sh ^ (sh >> 32)) & c.str_hmask
+    loop {
+        let cur = load64(c.str_ht, hi * 8)
+        if cur == 0 { return 0 - 1 }
+        let idx = cur - 1
+        if vec_get(c.str_hashes, idx) == sh { return vec_get(c.str_offs, idx) }
+        hi = (hi + 1) & c.str_hmask
+    }
+    return 0 - 1
+}
+
+/// Patch bytes into an existing file at `file_off` using Linux `pwrite64` (syscall 18).
+pub trusted fn s1_pwrite_slice(fd: i64, data: ptr, len: i64, file_off: i64) -> i64 {
+    mut done = 0
+    while done < len {
+        let w = syscall4(18, fd, data + done, len - done, file_off + done)
+        if w == 0 - 4 { continue }
+        if w <= 0 { return 0 }
+        done += w
+    }
+    return 1
+}

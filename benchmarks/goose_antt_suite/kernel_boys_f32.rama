@@ -1,0 +1,36 @@
+//! # Blackwell `f32` Boys `F_0..F_4(T)` Quantum Chemistry GPU Kernel (`kernel_boys_f32.rama`)
+//!
+//! Evaluates Boys functions `F_0..F_4(T)` on 16,777,216 electron-repulsion points via
+//! `rsqrt`, `exp_approx`, Abramowitz & Stegun 7.1.26 rational Padé `erfc`, and an
+//! unconditionally stable 8-step downward recurrence from `F_12(T)` down to `F_4(T)`.
+
+@gpu
+fn kernel(a: f64, b: f64) -> f64 {
+    let t = fma_f64(a, 3.0, fma_f64(b, 0.8, 0.5))
+    let two_t = 2.0 * t
+    let et = exp_approx(-t)
+    let inv_st = rsqrt(t)
+    let x = t * inv_st
+    let t_as = 1.0 / fma_f64(0.3275911, x, 1.0)
+    let p_as = fma_f64(
+    t_as,
+    fma_f64(
+    t_as,
+    fma_f64(t_as, fma_f64(t_as, 1.0614054, -1.4531520), 1.4214137),
+    -0.28449674
+    ),
+    0.25482959
+    )
+    let erfc_x = (t_as * p_as) * et
+    let f0 = (0.886226925 * inv_st) * (1.0 - erfc_x)
+
+    mut f_cur = et / fma_f64(2.0, t, 25.0)
+    for s in 0..8 {
+        f_cur = fma_f64(two_t, f_cur, et) / fma_f64(-2.0, s, 23.0)
+    }
+    let f4 = f_cur
+    let f3 = fma_f64(two_t, f4, et) * 0.14285714
+    let f2 = fma_f64(two_t, f3, et) * 0.2
+    let f1 = fma_f64(two_t, f2, et) * 0.33333334
+    return f0 + f1 + f2 + f3 + f4
+}

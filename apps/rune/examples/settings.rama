@@ -1,0 +1,257 @@
+//! # Rama-Rune `settings` Example (`apps/rune/examples/settings.rama`)
+//!
+//! Direct pure-Rama port of `anomalyco/rune/examples/settings` (`560x500`):
+//! Appearance (Dark/Light segmented control + 5 Accent color swatches), General switches
+//! (`Launch at login`, `Show in menu bar`, `Play sounds`), Motion (`Animation speed`, `Reduce motion`),
+//! and Font summary.
+
+use apps/rune/rune
+
+const ACT_DARK = 1
+const ACT_LIGHT = 2
+const ACT_ACC_BASE = 10
+const ACT_LOGIN = 20
+const ACT_MENUBAR = 21
+const ACT_SOUNDS = 22
+const ACT_REDUCE = 23
+const ACT_SPD_BASE = 30
+
+struct SettingsState {
+    dark: bool,
+    accent: i64,
+    launch_at_login: bool,
+    menu_bar: bool,
+    sounds: bool,
+    speed_idx: i64, // 0=0.5x, 1=1x, 2=2x
+    reduce_motion: bool
+}
+
+fn settings_default() -> SettingsState {
+    return SettingsState {
+        dark: true,
+        accent: 0,
+        launch_at_login: true,
+        menu_bar: true,
+        sounds: false,
+        speed_idx: 1,
+        reduce_motion: false
+    }
+}
+
+fn accent_col(idx: i64, dark: bool) -> i64 {
+    if idx == 0 { return if dark { rgb(94, 146, 244) } else { rgb(29, 82, 134) } }
+    if idx == 1 { return if dark { rgb(148, 118, 250) } else { rgb(96, 62, 198) } }
+    if idx == 2 { return if dark { rgb(56, 189, 128) } else { rgb(21, 128, 78) } }
+    if idx == 3 { return if dark { rgb(232, 174, 58) } else { rgb(176, 108, 16) } }
+    return if dark { rgb(235, 92, 86) } else { rgb(196, 52, 42) }
+}
+
+fn settings_kit(s: SettingsState) -> Kit {
+    let acc = accent_col(s.accent, s.dark)
+    if s.dark { return kit_from_palette(rgb(17, 19, 25), rgb(236, 239, 246), acc) }
+    return kit_from_palette(rgb(245, 242, 235), rgb(24, 24, 28), acc)
+}
+
+fn settings_apply(s: SettingsState, act: i64) -> bool {
+    if act == ACT_DARK { s.dark = true; return true }
+    if act == ACT_LIGHT { s.dark = false; return true }
+    if act >= ACT_ACC_BASE && act < ACT_ACC_BASE + 5 { s.accent = act - ACT_ACC_BASE; return true }
+    if act == ACT_LOGIN { s.launch_at_login = !s.launch_at_login; return true }
+    if act == ACT_MENUBAR { s.menu_bar = !s.menu_bar; return true }
+    if act == ACT_SOUNDS { s.sounds = !s.sounds; return true }
+    if act == ACT_REDUCE { s.reduce_motion = !s.reduce_motion; return true }
+    if act >= ACT_SPD_BASE && act <= ACT_SPD_BASE + 2 { s.speed_idx = act - ACT_SPD_BASE; return true }
+    return false
+}
+
+fn swatch_dot(k: Kit, idx: i64, sel: bool, dark: bool) -> El {
+    let c = accent_col(idx, dark)
+    return el_on_press(
+    el_stroke(
+    el_fill(
+    el_radius(el_size(el_focusable(el_label(el_role(el_key(el(), f"acc_{idx}"), "button"), f"Accent {idx}"), true), 20, 20), 10),
+    c
+    ),
+    if sel { k.text_base } else { k.border_base }
+    ),
+    ACT_ACC_BASE + idx
+    )
+}
+
+fn set_row(k: Kit, lbl: str, ctrl: El) -> El {
+    return el_child(
+    el_child(el_align_center(el_justify_between(el_w(row(), 480))), el_color(el_font(text(lbl), 13, false), k.text_base)),
+    ctrl
+    )
+}
+
+fn settings_view(s: SettingsState) -> El {
+    let k = settings_kit(s)
+    let seg = el_child(
+    el_child(el_gap(row(), 6), kit_button(k, "btn_dark", "Dark", s.dark, ACT_DARK)),
+    kit_button(k, "btn_light", "Light", !s.dark, ACT_LIGHT)
+    )
+    let sws = el_child(
+    el_child(
+    el_child(
+    el_child(
+    el_child(el_gap(row(), 8), swatch_dot(k, 0, s.accent == 0, s.dark)),
+    swatch_dot(k, 1, s.accent == 1, s.dark)
+    ),
+    swatch_dot(k, 2, s.accent == 2, s.dark)
+    ),
+    swatch_dot(k, 3, s.accent == 3, s.dark)
+    ),
+    swatch_dot(k, 4, s.accent == 4, s.dark)
+    )
+    let app_card = el_child(
+    el_child(
+    el_child(
+    el_child(el_gap(el_w(kit_card(k, 14), 512), 10), el_color(el_font(text("APPEARANCE"), 10, true), k.text_faint)),
+    set_row(k, "Theme", seg)
+    ),
+    kit_divider(k)
+    ),
+    set_row(k, "Accent color", sws)
+    )
+
+    let gen_card = el_child(
+    el_child(
+    el_child(
+    el_child(
+    el_child(
+    el_child(el_gap(el_w(kit_card(k, 14), 512), 10), el_color(el_font(text("GENERAL"), 10, true), k.text_faint)),
+    set_row(k, "Launch at login", kit_switch(k, "sw_login", "Launch at login", s.launch_at_login, ACT_LOGIN))
+    ),
+    kit_divider(k)
+    ),
+    set_row(k, "Show in menu bar", kit_switch(k, "sw_menubar", "Show in menu bar", s.menu_bar, ACT_MENUBAR))
+    ),
+    kit_divider(k)
+    ),
+    set_row(k, "Play sounds", kit_switch(k, "sw_sounds", "Play sounds", s.sounds, ACT_SOUNDS))
+    )
+
+    let spds = el_child(
+    el_child(
+    el_child(el_gap(row(), 6), kit_button(k, "spd_0", "0.5x", s.speed_idx == 0, ACT_SPD_BASE)),
+    kit_button(k, "spd_1", "1x", s.speed_idx == 1, ACT_SPD_BASE + 1)
+    ),
+    kit_button(k, "spd_2", "2x", s.speed_idx == 2, ACT_SPD_BASE + 2)
+    )
+    let mot_card = el_child(
+    el_child(
+    el_child(
+    el_child(el_gap(el_w(kit_card(k, 14), 512), 10), el_color(el_font(text("MOTION & FONTS"), 10, true), k.text_faint)),
+    set_row(k, "Animation speed", spds)
+    ),
+    kit_divider(k)
+    ),
+    set_row(k, "Reduce motion", kit_switch(k, "sw_reduce", "Reduce motion", s.reduce_motion, ACT_REDUCE))
+    )
+
+    let title = el_color(el_font(text("Settings"), 18, true), k.text_base)
+    return el_child(
+    el_child(
+    el_child(
+    el_child(el_fill(el_gap(el_pad(el_h_full(el_w_full(col())), 24), 14), k.page), title),
+    app_card
+    ),
+    gen_card
+    ),
+    mot_card
+    )
+}
+
+fn run_test() -> i64 {
+    let s = settings_default()
+    let rt = rt_new(560, 500, 2)
+    rt_commit(rt, settings_view(s))
+    let k0 = rt_presented_x10(rt, "sw_sounds_knob")
+
+    let lx = rt_find_x(rt, "btn_light"); let ly = rt_find_y(rt, "btn_light")
+    if lx < 0 || !settings_apply(s, rt_hit_action(rt, lx, ly)) { eprintln("FAIL: btn_light hit"); return 1 }
+    let ax = rt_find_x(rt, "acc_2"); let ay = rt_find_y(rt, "acc_2")
+    if ax < 0 || !settings_apply(s, rt_hit_action(rt, ax, ay)) { eprintln("FAIL: acc_2 hit"); return 1 }
+    let sx = rt_find_x(rt, "sw_sounds"); let sy = rt_find_y(rt, "sw_sounds")
+    if sx < 0 || !settings_apply(s, rt_hit_action(rt, sx, sy)) { eprintln("FAIL: sw_sounds hit"); return 1 }
+    rt_commit(rt, settings_view(s))
+    rt_settle(rt, 90)
+    let k1 = rt_presented_x10(rt, "sw_sounds_knob")
+    let kl = settings_kit(s)
+    if s.dark || s.accent != 2 || !s.sounds || (k1 - k0) != 160 || col_contrast_10(kl.text_base, kl.page) < 45 || !rt_is_idle(rt) {
+        eprintln(f"FAIL: settings dark={s.dark} acc={s.accent} sounds={s.sounds} delta={k1 - k0}")
+        return 1
+    }
+    println(f"[settings] PASS Light theme + Emerald accent + sounds knob delta=16.0pt, WCAG>=4.5:1, idle=true")
+    return 0
+}
+
+fn run_gpu_ipc() -> i64 {
+    let s = settings_default()
+    let rt = rt_new(560, 500, 2)
+    rt_commit(rt, settings_view(s))
+    loop {
+        let line = str_trim(rune_read_stdin_line())
+        if str_len(line) == 0 || line == "QUIT" { break }
+        if str_starts_with(line, "CLICK ") {
+            let p = str_split_byte(line, ' ')
+            if vec_len(p) >= 3 && settings_apply(s, rt_hit_action(rt, str_to_int(vec_get(p, 1)), str_to_int(vec_get(p, 2)))) {
+                rt_commit(rt, settings_view(s))
+            }
+        } else if str_starts_with(line, "FRAME ") {
+            rt_frame(rt, str_to_int(str_slice(line, 6, str_len(line) - 6)))
+        } else if str_starts_with(line, "SCENE ") {
+            let sc = str_trim(str_slice(line, 6, str_len(line) - 6))
+            match sc {
+                "light" => { s.dark = false; s.accent = 2 }
+                "default" | "dark" => { s.dark = true; s.accent = 0 }
+                _ => { eprintln(f"[settings] unknown scene '{sc}'"); return 2 }
+            }
+            rt_commit(rt, settings_view(s))
+        }
+        let k = settings_kit(s)
+        if rune_write_bytes_stdout(rt_emit_paint_frame(rt, k.page)) < 0 { break }
+    }
+    return 0
+}
+
+fn main(args: Vec<str>) -> i64 {
+    mut snap = ""; mut tree = ""; mut scene = "dark"
+    mut do_test = false; mut do_gpu = false
+    mut i = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--test" => do_test = true
+            "--gpu-ipc" => do_gpu = true
+            "--snap" => {
+                if i + 1 >= args.len() { eprintln("[settings] missing path after --snap"); return 2 }
+                i += 1; snap = args[i]
+            }
+            "--tree" => {
+                if i + 1 >= args.len() { eprintln("[settings] missing path after --tree"); return 2 }
+                i += 1; tree = args[i]
+            }
+            "--scene" => {
+                if i + 1 >= args.len() { eprintln("[settings] missing value after --scene"); return 2 }
+                i += 1; scene = args[i]
+            }
+            _ => { eprintln(f"[settings] unknown arg: {a}"); return 2 }
+        }
+        i += 1
+    }
+    if do_gpu { return run_gpu_ipc() }
+    if do_test || (str_len(snap) == 0 && str_len(tree) == 0) { return run_test() }
+    if scene != "dark" && scene != "default" && scene != "light" {
+        eprintln(f"[settings] unknown scene '{scene}' (expected 'dark', 'default', or 'light')")
+        return 2
+    }
+    let s = settings_default()
+    if scene == "light" { s.dark = false; s.accent = 2 }
+    let rt = rt_new(560, 500, 2)
+    rt_commit(rt, settings_view(s))
+    if str_len(snap) > 0 && !rune_write_checked("settings", snap, str_to_bytes(rt_render_svg(rt))) { return 1 }
+    if str_len(tree) > 0 && !rune_write_checked("settings", tree, str_to_bytes(rt_dump_tree_json(rt))) { return 1 }
+    return 0
+}

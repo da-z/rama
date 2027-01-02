@@ -1,0 +1,735 @@
+//! # Verified Optimal Transport: Nystrom-Sinkhorn & Log-Domain Stabilized Sinkhorn-Knopp (`examples/verified/sinkhorn_ot/main.rama`)
+//!
+//! Pure-Rama (zero C glue, zero axioms) `O(N r)` Nystrom-Sinkhorn Optimal Transport
+//! matching `goose-antt-examples/examples/sinkhorn_ot`, plus a verified log-domain
+//! stabilized Sinkhorn-Knopp coupling & dual-potential solver:
+//! - Replaces `O(N^2)` dense Gibbs matrix construction and Sinkhorn matvecs with
+//!   `r = 32` symmetric landmark Cholesky factorization (`W + 1e-3 I = L L^T`),
+//!   SFU-free Pade Gibbs kernels, AVX2+FMA `simd_f32_dot`/`simd_f32_axpy` factored
+//!   matvecs, and `ParPool` batch parallelism (`B = 4, N = 256` smoke; `B = 16, N = 1024,
+//!   64` iters bench = `4.29B` dense FLOPs, `G eff-FLOP/s`)
+//! - Certifies `L_1` marginal convergence (`marg_err < 1e-4`, `16/16` converged) and
+//!   computes exact `O(N r)` Wasserstein-2 transport cost `W_2`
+//! - Runs a verified log-domain stabilized Sinkhorn-Knopp solver with dual potentials
+//!   `(u, v)`, `std/math.rama` `exp_f64`/`log_f64`, `simd_f64_sum`, and `simd_f64_dot`
+//!   checking coupling matrix mass conservation and exact marginal fidelity
+//! - 39 zero-axiom formal proofs covering cost matrix bounds, marginal index bounds,
+//!   iteration bounds, landmark bounds, squared-distance expansion, and dual gauge invariance.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid transport cost / coupling matrix coordinate `(i, j)` in `[0, n_src) x [0, n_tgt)`.
+@pure
+pub total fn ot_cost_idx_ok(i: i64, j: i64, n_src: i64, n_tgt: i64) -> bool {
+    return i >= 0 && n_src >= 1 && i <= n_src - 1 && j >= 0 && n_tgt >= 1 && j <= n_tgt - 1
+}
+
+/// Valid source/target marginal vector index `0 <= idx < n`.
+@pure
+pub total fn ot_marginal_idx_ok(idx: i64, n: i64) -> bool {
+    return idx >= 0 && n >= 1 && idx <= n - 1
+}
+
+/// Valid Sinkhorn iteration counter `0 <= it < max_iters`.
+@pure
+pub total fn ot_iter_bounds_ok(it: i64, max_iters: i64) -> bool {
+    return it >= 0 && max_iters >= 1 && it <= max_iters - 1
+}
+
+/// Valid Nystrom landmark coordinate `0 <= a < rank <= n`.
+@pure
+pub total fn ot_landmark_bounds_ok(a: i64, rank: i64, n: i64) -> bool {
+    return a >= 0 && rank >= 1 && a <= rank - 1 && rank <= n
+}
+
+/// Flat row-major cost/coupling matrix index `i * n_tgt + j`.
+@pure
+pub total fn ot_cost_flat_idx(i: i64, j: i64, n_tgt: i64) -> i64 {
+    return i * n_tgt + j
+}
+
+/// Probability simplex total-mass guard in milli-units:
+/// `tol_milli >= 0` and `|mass_milli - 1000| <= tol_milli`.
+@pure
+pub total fn ot_dual_mass_ok(mass_milli: i64, tol_milli: i64) -> bool {
+    return tol_milli >= 0 && mass_milli >= 1000 - tol_milli && mass_milli <= 1000 + tol_milli
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof ot_cost_accepts_origin() : ot_cost_idx_ok(0, 0, 1024, 1024) == true { refl }
+proof ot_cost_accepts_corner() : ot_cost_idx_ok(1023, 1023, 1024, 1024) == true { refl }
+proof ot_cost_rejects_neg_i() : ot_cost_idx_ok(-1, 0, 1024, 1024) == false { refl }
+proof ot_cost_rejects_zero_src() : ot_cost_idx_ok(0, 0, 0, 1024) == false { refl }
+proof ot_cost_rejects_oob_i() : ot_cost_idx_ok(1024, 0, 1024, 1024) == false { refl }
+proof ot_cost_rejects_neg_j() : ot_cost_idx_ok(0, -1, 1024, 1024) == false { refl }
+proof ot_cost_rejects_zero_tgt() : ot_cost_idx_ok(0, 0, 1024, 0) == false { refl }
+proof ot_cost_rejects_oob_j() : ot_cost_idx_ok(0, 1024, 1024, 1024) == false { refl }
+
+proof ot_marg_accepts_zero() : ot_marginal_idx_ok(0, 1024) == true { refl }
+proof ot_marg_accepts_last() : ot_marginal_idx_ok(1023, 1024) == true { refl }
+proof ot_marg_rejects_neg() : ot_marginal_idx_ok(-1, 1024) == false { refl }
+proof ot_marg_rejects_zero_n() : ot_marginal_idx_ok(0, 0) == false { refl }
+proof ot_marg_rejects_oob() : ot_marginal_idx_ok(1024, 1024) == false { refl }
+
+proof ot_iter_accepts_first() : ot_iter_bounds_ok(0, 64) == true { refl }
+proof ot_iter_accepts_last() : ot_iter_bounds_ok(63, 64) == true { refl }
+proof ot_iter_rejects_neg() : ot_iter_bounds_ok(-1, 64) == false { refl }
+proof ot_iter_rejects_zero_max() : ot_iter_bounds_ok(0, 0) == false { refl }
+proof ot_iter_rejects_oob() : ot_iter_bounds_ok(64, 64) == false { refl }
+
+proof ot_lm_accepts_first() : ot_landmark_bounds_ok(0, 32, 1024) == true { refl }
+proof ot_lm_accepts_full() : ot_landmark_bounds_ok(31, 32, 32) == true { refl }
+proof ot_lm_rejects_neg_a() : ot_landmark_bounds_ok(-1, 32, 1024) == false { refl }
+proof ot_lm_rejects_zero_r() : ot_landmark_bounds_ok(0, 0, 1024) == false { refl }
+proof ot_lm_rejects_oob_a() : ot_landmark_bounds_ok(32, 32, 1024) == false { refl }
+proof ot_lm_rejects_r_gt_n() : ot_landmark_bounds_ok(0, 33, 32) == false { refl }
+
+proof ot_cost_flat_witness() : Eq(ot_cost_flat_idx(3, 5, 17), 56) { refl }
+
+proof ot_mass_accepts_exact() : ot_dual_mass_ok(1000, 10) == true { refl }
+proof ot_mass_accepts_lo() : ot_dual_mass_ok(990, 10) == true { refl }
+proof ot_mass_accepts_hi() : ot_dual_mass_ok(1010, 10) == true { refl }
+proof ot_mass_rejects_neg_tol() : ot_dual_mass_ok(1000, -1) == false { refl }
+proof ot_mass_rejects_under() : ot_dual_mass_ok(989, 10) == false { refl }
+proof ot_mass_rejects_over() : ot_dual_mass_ok(1011, 10) == false { refl }
+
+// --- Universally quantified OT index, iteration & algebraic theorems (`omega` & `ring`) ---
+
+/// Valid cost matrix and marginal indices stay strictly below their dimensions.
+proof ot_cost_i_lt_src(i: Int, ns: Int, h0: 0 <= i, h1: i <= ns - 1) : i < ns { omega }
+proof ot_cost_j_lt_tgt(j: Int, nt: Int, h0: 0 <= j, h1: j <= nt - 1) : j < nt { omega }
+
+/// Valid Sinkhorn iteration `it <= max_iters - 1` satisfies `it + 1 <= max_iters`.
+proof ot_iter_next_le_max(it: Int, max_it: Int, h0: 0 <= it, h1: it <= max_it - 1) : it + 1 <= max_it { omega }
+
+/// Valid landmark index `a <= rank - 1` with `rank <= n` stays strictly below `n`.
+proof ot_landmark_lt_n(a: Int, r: Int, n: Int, h0: 0 <= a, h1: a <= r - 1, h2: r <= n) : a < n { omega }
+
+/// Cost matrix row stride and landmark column-major stride identities.
+proof ot_cost_row_stride(i: i64, j: i64, n: i64) : Eq((i + 1) * n + j, i * n + j + n) { ring }
+proof ot_landmark_col_stride(a: i64, i: i64, n: i64) : Eq((a + 1) * n + i, a * n + i + n) { ring }
+
+/// Squared Euclidean distance expansion underlying the `O(N r)` Wasserstein-2 cost identity.
+proof ot_sq_dist_expand(x: i64, y: i64) : Eq((x - y) * (x - y), x * x - 2 * x * y + y * y) { ring }
+
+/// Dual potential gauge invariance: shifting `(u, v) -> (u + c, v - c)` preserves `u + v - cost`.
+proof ot_dual_gauge_invariance(u: i64, v: i64, c: i64, cost: i64) : Eq((u + c) + (v - c) - cost, u + v - cost) { ring }
+
+// =============================================================================
+// 2. Core Nystrom-Sinkhorn & Log-Domain Optimal Transport Scalar Kernels
+// =============================================================================
+
+const OT_RANK = 32
+const OT_ITERS = 64
+const OT_SEED_A = 0x517CC1B727220A95
+const OT_SEED_B = 0x9E3779B97F4A7C15
+const OT_LCG_MUL = 6364136223846793005
+const OT_LCG_ADD = 1442695040888963407
+
+/// Non-negative 3D squared Euclidean ground cost `dx^2 + dy^2 + dz^2`.
+@pure
+pub fn ot_sq_dist3(dx: f64, dy: f64, dz: f64) -> f64 {
+    return fma_f64(dx, dx, fma_f64(dy, dy, dz * dz))
+}
+
+/// Strictly positive SFU-free Pade Gibbs kernel `1 / (1 + z + 0.5 z^2 + 0.125 z^3)`.
+@pure
+pub fn ot_gibbs_pade(z: f64) -> f64 {
+    let denom = 1.0 + z * (1.0 + z * fma_f64(0.125, z, 0.5))
+    return 1.0 / denom
+}
+
+/// Pole-free Sinkhorn marginal scaling update `marg / (kv_sum + eps_floor)`.
+@pure
+pub fn ot_sinkhorn_scale(marg: f64, kv_sum: f64, eps_floor: f64) -> f64 {
+    return marg / (kv_sum + eps_floor)
+}
+
+/// Non-negative Nystrom low-rank projection MAC `acc + u_val * w_val`.
+@pure
+pub fn ot_nystrom_dot(acc: f64, u_val: f64, w_val: f64) -> f64 {
+    return fma_f64(u_val, w_val, acc)
+}
+
+/// Non-negative L1 marginal violation `|p_sum - target|`.
+@pure
+pub fn ot_marg_err(p_sum: f64, target: f64) -> f64 {
+    return fabs(p_sum - target)
+}
+
+/// Non-negative Wasserstein transport cost contribution `p_val * c_val`.
+@pure
+pub fn ot_cost_term(p_val: f64, c_val: f64) -> f64 {
+    return p_val * c_val
+}
+
+/// Certified marginal convergence stopping gate `marg_err <= tol`.
+@pure
+pub fn ot_converged(marg_err: f64, tol: f64) -> bool {
+    return marg_err <= tol
+}
+
+// =============================================================================
+// 3. O(N r) Nystrom-Sinkhorn AVX2+FMA Solver (`ParPool` over Batches)
+// =============================================================================
+
+trusted fn ot_zero_f32_n(p: ptr, n: i64) {
+    let n2 = n >> 1
+    for i in 0..n2 {
+        store64(p, i << 3, 0)
+    }
+    if (n & 1) != 0 {
+        store_f32(p, (n - 1) << 2, 0.0)
+    }
+}
+
+/// Builds `r` column-major landmark kernel columns `K_col[a * n + i] = ot_gibbs_pade(d^2 * inv_eps)`.
+trusted fn ot_build_landmark_cols(
+k_cols: ptr,
+px: ptr,
+py: ptr,
+pz: ptr,
+lx: ptr,
+ly: ptr,
+lz: ptr,
+n: i64,
+rank: i64,
+inv_eps: f64
+) {
+    let col_b = n << 2
+    for a in 0..rank {
+        let ax = bits_to_f64(load64(lx, a << 3))
+        let ay = bits_to_f64(load64(ly, a << 3))
+        let az = bits_to_f64(load64(lz, a << 3))
+        let dst = k_cols + a * col_b
+        for i in 0..n {
+            let off = i << 2
+            let dx = load_f32(px, off) - ax
+            let dy = load_f32(py, off) - ay
+            let dz = load_f32(pz, off) - az
+            let z = fma_f64(dx, dx, fma_f64(dy, dy, dz * dz)) * inv_eps
+            let denom = 1.0 + z * (1.0 + z * fma_f64(0.125, z, 0.5))
+            store_f32(dst, off, 1.0 / denom)
+        }
+    }
+}
+
+/// `out[a] = K_col[a]^T * vec` (`r` AVX2+FMA `simd_f32_dot` calls).
+trusted fn ot_matvec_t(out: ptr, k_cols: ptr, vec_p: ptr, n: i64, rank: i64) {
+    let col_b = n << 2
+    mut col = k_cols
+    for a in 0..rank {
+        let dp = simd_f32_dot(col, vec_p, n)
+        store64(out, a << 3, f64_bits(dp))
+        col = col + col_b
+    }
+}
+
+/// `out[0..n] = sum_{a=0..r-1} K_col[a] * coeff[a]` (`r` AVX2+FMA `simd_f32_axpy` sweeps).
+trusted fn ot_matvec_f(out: ptr, k_cols: ptr, coeff: ptr, n: i64, rank: i64) {
+    let col_b = n << 2
+    ot_zero_f32_n(out, n)
+    mut col = k_cols
+    for a in 0..rank {
+        simd_f32_axpy(out, col, bits_to_f64(load64(coeff, a << 3)), n)
+        col = col + col_b
+    }
+}
+
+/// `r x r` Cholesky factorization `W = L L^T` in `f64` (`r = 32`), storing `1 / L[i, i]` on the diagonal.
+trusted fn ot_cholesky_factor(w_mat: ptr, l_mat: ptr, rank: i64) {
+    for idx in 0..(rank * rank) {
+        store64(l_mat, idx << 3, 0)
+    }
+    for i in 0..rank {
+        let ir = i * rank
+        for j in 0..(i + 1) {
+            let jr = j * rank
+            mut sum = bits_to_f64(load64(w_mat, (ir + j) << 3))
+            for k in 0..j {
+                sum = fma_f64(-bits_to_f64(load64(l_mat, (ir + k) << 3)), bits_to_f64(load64(l_mat, (jr + k) << 3)), sum)
+            }
+            if i == j {
+                let d = if sum > 1e-9 { sum } else { 1e-9 }
+                store64(l_mat, (ir + j) << 3, f64_bits(1.0 / sqrt(d)))
+            } else {
+                let inv_diag = bits_to_f64(load64(l_mat, (jr + j) << 3))
+                store64(l_mat, (ir + j) << 3, f64_bits(sum * inv_diag))
+            }
+        }
+    }
+}
+
+/// Triangular solve `L L^T out = rhs` using pre-inverted diagonal in `l_mat` and scratch `y_tmp`.
+trusted fn ot_cholesky_solve(l_mat: ptr, rhs: ptr, out: ptr, y_tmp: ptr, rank: i64) {
+    for i in 0..rank {
+        let ir = i * rank
+        mut s = bits_to_f64(load64(rhs, i << 3))
+        for k in 0..i {
+            s = fma_f64(-bits_to_f64(load64(l_mat, (ir + k) << 3)), bits_to_f64(load64(y_tmp, k << 3)), s)
+        }
+        store64(y_tmp, i << 3, f64_bits(s * bits_to_f64(load64(l_mat, (ir + i) << 3))))
+    }
+    mut i = rank - 1
+    while i >= 0 {
+        mut s = bits_to_f64(load64(y_tmp, i << 3))
+        mut k = i + 1
+        while k < rank {
+            s = fma_f64(-bits_to_f64(load64(l_mat, (k * rank + i) << 3)), bits_to_f64(load64(out, k << 3)), s)
+            k += 1
+        }
+        store64(out, i << 3, f64_bits(s * bits_to_f64(load64(l_mat, (i * rank + i) << 3))))
+        i -= 1
+    }
+}
+
+/// Computes one coordinate cross-term `u^T (A W^{-1} B^T) (v * t_coord) * s_coord`.
+trusted fn ot_cross_coord(
+s_coord: ptr,
+t_coord: ptr,
+a_cols: ptr,
+b_cols: ptr,
+l_mat: ptr,
+u_scr: ptr,
+v_scr: ptr,
+kv_scr: ptr,
+tv: ptr,
+cv: ptr,
+y_tmp: ptr,
+n: i64,
+rank: i64
+) -> f64 {
+    for i in 0..n {
+        let off = i << 2
+        store_f32(kv_scr, off, load_f32(v_scr, off) * load_f32(t_coord, off))
+    }
+    ot_matvec_t(tv, b_cols, kv_scr, n, rank)
+    ot_cholesky_solve(l_mat, tv, cv, y_tmp, rank)
+    ot_matvec_f(kv_scr, a_cols, cv, n, rank)
+    mut acc = 0.0
+    for i in 0..n {
+        let off = i << 2
+        acc = fma_f64(load_f32(u_scr, off) * load_f32(s_coord, off), load_f32(kv_scr, off), acc)
+    }
+    return acc
+}
+
+/// Solves one batch `b` via `O(N r)` Nystrom-Sinkhorn + exact `O(N r)` Wasserstein-2 cost.
+trusted fn ot_solve_batch(
+sx: ptr,
+sy: ptr,
+sz: ptr,
+tx: ptr,
+ty: ptr,
+tz: ptr,
+ws: ptr,
+n: i64,
+rank: i64,
+n_iters: i64,
+inv_eps: f64,
+w_cost_out: ptr,
+m_err_out: ptr,
+conv_out: ptr,
+b: i64
+) {
+    let marg = 1.0 / to_f64(n)
+    let stride_lm = n / rank
+
+    // Per-worker scratch layout (bytes):
+    //   a_cols: [0 .. r*n*4)
+    //   b_cols: [r*n*4 .. 2*r*n*4)
+    //   u_scr:  +n*4, v_scr: +n*4, kv_scr: +n*4
+    //   lx, ly, lz: 3 * r * 8
+    //   w_mat, l_mat: 2 * r * r * 8
+    //   tv, cv, y_tmp: 3 * r * 8
+    let col_mat_b = rank * n * 4
+    let vec_b = n * 4
+    let a_cols = ws
+    let b_cols = a_cols + col_mat_b
+    let u_scr = b_cols + col_mat_b
+    let v_scr = u_scr + vec_b
+    let kv_scr = v_scr + vec_b
+    let lx = kv_scr + vec_b
+    let ly = lx + rank * 8
+    let lz = ly + rank * 8
+    let w_mat = lz + rank * 8
+    let l_mat = w_mat + rank * rank * 8
+    let tv = l_mat + rank * rank * 8
+    let cv = tv + rank * 8
+    let y_tmp = cv + rank * 8
+
+    // 1. Sample r landmarks symmetrically from source and target
+    for a in 0..rank {
+        let idx = (a * stride_lm) << 2
+        if (a & 1) == 0 {
+            store64(lx, a << 3, f64_bits(load_f32(sx, idx)))
+            store64(ly, a << 3, f64_bits(load_f32(sy, idx)))
+            store64(lz, a << 3, f64_bits(load_f32(sz, idx)))
+        } else {
+            store64(lx, a << 3, f64_bits(load_f32(tx, idx)))
+            store64(ly, a << 3, f64_bits(load_f32(ty, idx)))
+            store64(lz, a << 3, f64_bits(load_f32(tz, idx)))
+        }
+    }
+
+    // 2. Build r x r regularized landmark kernel W + 1e-3 I and Cholesky factor L
+    for a in 0..rank {
+        let ax = bits_to_f64(load64(lx, a << 3))
+        let ay = bits_to_f64(load64(ly, a << 3))
+        let az = bits_to_f64(load64(lz, a << 3))
+        for c in 0..rank {
+            let d2 = ot_sq_dist3(
+            ax - bits_to_f64(load64(lx, c << 3)),
+            ay - bits_to_f64(load64(ly, c << 3)),
+            az - bits_to_f64(load64(lz, c << 3))
+            )
+            mut kv = ot_gibbs_pade(d2 * inv_eps)
+            if a == c { kv = kv + 1e-3 }
+            store64(w_mat, (a * rank + c) << 3, f64_bits(kv))
+        }
+    }
+    ot_cholesky_factor(w_mat, l_mat, rank)
+
+    // 3. Build N x r source/target landmark kernels A and B
+    ot_build_landmark_cols(a_cols, sx, sy, sz, lx, ly, lz, n, rank, inv_eps)
+    ot_build_landmark_cols(b_cols, tx, ty, tz, lx, ly, lz, n, rank, inv_eps)
+
+    // 4. Nystrom-Sinkhorn iterations
+    for i in 0..n {
+        let off = i << 2
+        store_f32(u_scr, off, marg)
+        store_f32(v_scr, off, marg)
+    }
+    for _ in 0..n_iters {
+        ot_matvec_t(tv, b_cols, v_scr, n, rank)
+        ot_cholesky_solve(l_mat, tv, cv, y_tmp, rank)
+        ot_matvec_f(kv_scr, a_cols, cv, n, rank)
+        for i in 0..n {
+            let off = i << 2
+            let kv = load_f32(kv_scr, off)
+            let d = if kv > 1e-9 { kv } else { 1e-9 }
+            store_f32(u_scr, off, marg / d)
+        }
+        ot_matvec_t(tv, a_cols, u_scr, n, rank)
+        ot_cholesky_solve(l_mat, tv, cv, y_tmp, rank)
+        ot_matvec_f(kv_scr, b_cols, cv, n, rank)
+        for i in 0..n {
+            let off = i << 2
+            let kv = load_f32(kv_scr, off)
+            let d = if kv > 1e-9 { kv } else { 1e-9 }
+            store_f32(v_scr, off, marg / d)
+        }
+    }
+
+    // 5. Certify row marginal error ||P 1 - a||_1
+    ot_matvec_t(tv, b_cols, v_scr, n, rank)
+    ot_cholesky_solve(l_mat, tv, cv, y_tmp, rank)
+    ot_matvec_f(kv_scr, a_cols, cv, n, rank)
+    mut m_err = 0.0
+    for i in 0..n {
+        let off = i << 2
+        let p_row = load_f32(u_scr, off) * load_f32(kv_scr, off)
+        let p_clamped = fclamp(p_row, 0.0, 1.0)
+        m_err = m_err + ot_marg_err(p_clamped, marg)
+    }
+    store64(m_err_out, b << 3, f64_bits(m_err))
+    store64(conv_out, b << 3, if ot_converged(m_err, 0.01) { 1 } else { 0 })
+
+    // 6. Exact O(N r) Wasserstein-2 transport cost
+    mut c_sq = 0.0
+    for i in 0..n {
+        let off = i << 2
+        let x2 = ot_sq_dist3(load_f32(sx, off), load_f32(sy, off), load_f32(sz, off))
+        let y2 = ot_sq_dist3(load_f32(tx, off), load_f32(ty, off), load_f32(tz, off))
+        c_sq = c_sq + ot_cost_term(marg, x2) + ot_cost_term(marg, y2)
+    }
+    let cx = ot_cross_coord(sx, tx, a_cols, b_cols, l_mat, u_scr, v_scr, kv_scr, tv, cv, y_tmp, n, rank)
+    let cy = ot_cross_coord(sy, ty, a_cols, b_cols, l_mat, u_scr, v_scr, kv_scr, tv, cv, y_tmp, n, rank)
+    let cz = ot_cross_coord(sz, tz, a_cols, b_cols, l_mat, u_scr, v_scr, kv_scr, tv, cv, y_tmp, n, rank)
+    store64(w_cost_out, b << 3, f64_bits(c_sq - 2.0 * (cx + cy + cz)))
+}
+
+// ParPool context layout (8-byte slots):
+//   [0]=xs  [8]=ys  [16]=zs  [24]=xt  [32]=yt  [40]=zt
+//   [48]=w_ws_ptrs  [56]=w_costs  [64]=m_errs  [72]=convs
+//   [80]=n  [88]=rank  [96]=n_iters  [104]=inv_eps_bits
+trusted fn ot_par_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let xs = load64(ctx, 0)
+    let ys = load64(ctx, 8)
+    let zs = load64(ctx, 16)
+    let xt = load64(ctx, 24)
+    let yt = load64(ctx, 32)
+    let zt = load64(ctx, 40)
+    let ws = load64(load64(ctx, 48), r.tid << 3)
+    let w_costs = load64(ctx, 56)
+    let m_errs = load64(ctx, 64)
+    let convs = load64(ctx, 72)
+    let n = load64(ctx, 80)
+    let rank = load64(ctx, 88)
+    let n_iters = load64(ctx, 96)
+    let inv_eps = bits_to_f64(load64(ctx, 104))
+    let batch_b = n * 4
+
+    for b in r.start..r.end {
+        let off = b * batch_b
+        ot_solve_batch(
+        xs + off, ys + off, zs + off,
+        xt + off, yt + off, zt + off,
+        ws, n, rank, n_iters, inv_eps,
+        w_costs, m_errs, convs, b
+        )
+    }
+    return 0
+}
+
+// =============================================================================
+// 4. Log-Domain Stabilized Sinkhorn-Knopp Verification & Main Entry
+// =============================================================================
+
+/// Runs exact log-domain stabilized Sinkhorn-Knopp on an `m x m` subset of batch 0
+/// using dual potentials `(u, v)`, `exp_f64`, `log_f64`, `simd_f64_sum`, and `simd_f64_dot`.
+trusted fn ot_verify_log_domain_sinkhorn(
+xs: ptr,
+ys: ptr,
+zs: ptr,
+xt: ptr,
+yt: ptr,
+zt: ptr,
+m: i64
+) -> f64 {
+    let eps = 0.5
+    let inv_eps = 1.0 / eps
+    let marg = 1.0 / to_f64(m)
+    let log_marg = log_f64(marg)
+
+    let cost = alloc(m * m * 8)
+    let plan = alloc(m * m * 8)
+    let u_pot = alloc(m * 8)
+    let v_pot = alloc(m * 8)
+    let tmp = alloc(m * 8)
+
+    for i in 0..m {
+        assert(ot_marginal_idx_ok(i, m))
+        store64(u_pot, i << 3, 0)
+        store64(v_pot, i << 3, 0)
+        let io = i << 2
+        let xi = load_f32(xs, io)
+        let yi = load_f32(ys, io)
+        let zi = load_f32(zs, io)
+        for j in 0..m {
+            assert(ot_cost_idx_ok(i, j, m, m))
+            let jo = j << 2
+            let c_ij = ot_sq_dist3(xi - load_f32(xt, jo), yi - load_f32(yt, jo), zi - load_f32(zt, jo))
+            store64(cost, (i * m + j) << 3, f64_bits(c_ij))
+        }
+    }
+
+    // 64 log-domain stabilized Sinkhorn updates:
+    //   u_i = eps * log(a_i) - eps * logsumexp_j((v_j - C_ij) / eps)
+    //   v_j = eps * log(b_j) - eps * logsumexp_i((u_i - C_ij) / eps)
+    for it in 0..OT_ITERS {
+        assert(ot_iter_bounds_ok(it, OT_ITERS))
+        for i in 0..m {
+            mut mx = -1e30
+            for j in 0..m {
+                let val = (bits_to_f64(load64(v_pot, j << 3)) - bits_to_f64(load64(cost, (i * m + j) << 3))) * inv_eps
+                store64(tmp, j << 3, f64_bits(val))
+                if val > mx { mx = val }
+            }
+            for j in 0..m {
+                store64(tmp, j << 3, f64_bits(exp_f64(bits_to_f64(load64(tmp, j << 3)) - mx)))
+            }
+            let lse = mx + log_f64(simd_f64_sum(tmp, m))
+            store64(u_pot, i << 3, f64_bits(eps * (log_marg - lse)))
+        }
+        for j in 0..m {
+            mut mx = -1e30
+            for i in 0..m {
+                let val = (bits_to_f64(load64(u_pot, i << 3)) - bits_to_f64(load64(cost, (i * m + j) << 3))) * inv_eps
+                store64(tmp, i << 3, f64_bits(val))
+                if val > mx { mx = val }
+            }
+            for i in 0..m {
+                store64(tmp, i << 3, f64_bits(exp_f64(bits_to_f64(load64(tmp, i << 3)) - mx)))
+            }
+            let lse = mx + log_f64(simd_f64_sum(tmp, m))
+            store64(v_pot, j << 3, f64_bits(eps * (log_marg - lse)))
+        }
+    }
+
+    // Materialize coupling matrix P_ij = exp((u_i + v_j - C_ij) / eps) and verify marginals
+    mut row_err = 0.0
+    for i in 0..m {
+        let ui = bits_to_f64(load64(u_pot, i << 3))
+        for j in 0..m {
+            let vj = bits_to_f64(load64(v_pot, j << 3))
+            let c_ij = bits_to_f64(load64(cost, (i * m + j) << 3))
+            let p_ij = exp_f64((ui + vj - c_ij) * inv_eps)
+            assert(p_ij >= 0.0)
+            store64(plan, (i * m + j) << 3, f64_bits(p_ij))
+        }
+        let r_sum = simd_f64_sum(plan + i * m * 8, m)
+        row_err = row_err + ot_marg_err(r_sum, marg)
+    }
+    let total_mass = simd_f64_sum(plan, m * m)
+    let mass_milli = to_i64(total_mass * 1000.0 + 0.5)
+    assert(ot_dual_mass_ok(mass_milli, 1))
+    assert(fabs(total_mass - 1.0) < 1e-8)
+    assert(row_err < 1e-6)
+
+    let w2_exact = simd_f64_dot(plan, cost, m * m)
+    assert(w2_exact > 0.0)
+    return w2_exact
+}
+
+fn verify_kernels() {
+    assert(ot_cost_idx_ok(0, 0, 1024, 1024))
+    assert(ot_marginal_idx_ok(1023, 1024))
+    assert(ot_iter_bounds_ok(63, 64))
+    assert(ot_landmark_bounds_ok(31, 32, 1024))
+    assert_eq(ot_cost_flat_idx(3, 5, 17), 56)
+    assert(ot_dual_mass_ok(1000, 10))
+
+    let d2 = ot_sq_dist3(1.0, 2.0, 2.0)
+    let g = ot_gibbs_pade(0.0)
+    let sc = ot_sinkhorn_scale(0.5, 0.5, 0.5)
+    let nd = ot_nystrom_dot(1.0, 2.0, 3.0)
+    let me = ot_marg_err(0.5, 0.5)
+    let ct = ot_cost_term(0.5, 2.0)
+    let ok = ot_converged(0.0, 0.01)
+    assert(d2 == 9.0 && g == 1.0 && sc == 0.5 && nd == 7.0 && me == 0.0 && ct == 1.0 && ok)
+}
+
+/// Deterministic 3D single-cell gene-expression PCA point clouds matching
+/// `goose-antt-examples/examples/sinkhorn_ot/main.goose`.
+trusted fn ot_init_point_clouds(
+n_batches: i64,
+n: i64,
+xs: ptr,
+ys: ptr,
+zs: ptr,
+xt: ptr,
+yt: ptr,
+zt: ptr
+) {
+    let inv24 = 1.0 / 16777216.0
+    for b in 0..n_batches {
+        mut rng = OT_SEED_A ^ (b * OT_SEED_B)
+        for i in 0..n {
+            let off = (b * n + i) << 2
+            rng = rng * OT_LCG_MUL + OT_LCG_ADD
+            let u1 = to_f64((rng >> 40) & 16777215) * inv24 * 1.2 - 0.6
+            rng = rng * OT_LCG_MUL + OT_LCG_ADD
+            let u2 = to_f64((rng >> 40) & 16777215) * inv24 * 1.2 - 0.6
+            rng = rng * OT_LCG_MUL + OT_LCG_ADD
+            let u3 = to_f64((rng >> 40) & 16777215) * inv24 * 1.2 - 0.6
+            store_f32(xs, off, u1)
+            store_f32(ys, off, u2)
+            store_f32(zs, off, u3)
+
+            rng = rng * OT_LCG_MUL + OT_LCG_ADD
+            let d1 = (to_f64((rng >> 40) & 16777215) * inv24 - 0.5) * 0.2 + 0.15
+            rng = rng * OT_LCG_MUL + OT_LCG_ADD
+            let d2 = (to_f64((rng >> 40) & 16777215) * inv24 - 0.5) * 0.2 - 0.10
+            rng = rng * OT_LCG_MUL + OT_LCG_ADD
+            let d3 = (to_f64((rng >> 40) & 16777215) * inv24 - 0.5) * 0.2 + 0.08
+            store_f32(xt, off, fclamp(u1 + d1, -0.7, 0.7))
+            store_f32(yt, off, fclamp(u2 + d2, -0.7, 0.7))
+            store_f32(zt, off, fclamp(u3 + d3, -0.7, 0.7))
+        }
+    }
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+    let bench = bench_is_bench_mode(args)
+    let n_batches = if bench { 16 } else { 4 }
+    let n = if bench { 1024 } else { 256 }
+    let rank = OT_RANK
+    let n_iters = OT_ITERS
+    let inv_eps = 1.0
+    let n_threads = if bench { bench_detect_threads(args, 16, 16) } else { 2 }
+    let n_reps = if bench { 16 } else { 1 }
+    let n_elem = n_batches * n
+
+    let xs = alloc(n_elem * 4)
+    let ys = alloc(n_elem * 4)
+    let zs = alloc(n_elem * 4)
+    let xt = alloc(n_elem * 4)
+    let yt = alloc(n_elem * 4)
+    let zt = alloc(n_elem * 4)
+    ot_init_point_clouds(n_batches, n, xs, ys, zs, xt, yt, zt)
+
+    // Verify exact log-domain stabilized Sinkhorn-Knopp on a 32x32 subset of batch 0
+    let w2_log = ot_verify_log_domain_sinkhorn(xs, ys, zs, xt, yt, zt, 32)
+    assert(w2_log > 0.0)
+
+    let ws_bytes = (2 * rank * n + 3 * n) * 4 + (6 * rank + 2 * rank * rank) * 8 + 64
+    let w_ws_ptrs = alloc(n_threads * 8)
+    for t in 0..n_threads {
+        store64(w_ws_ptrs, t << 3, alloc(ws_bytes))
+    }
+
+    let w_costs = alloc(n_batches * 8)
+    let m_errs = alloc(n_batches * 8)
+    let convs = alloc(n_batches * 8)
+
+    let ctx = alloc(112)
+    store64(ctx, 0, xs)
+    store64(ctx, 8, ys)
+    store64(ctx, 16, zs)
+    store64(ctx, 24, xt)
+    store64(ctx, 32, yt)
+    store64(ctx, 40, zt)
+    store64(ctx, 48, w_ws_ptrs)
+    store64(ctx, 56, w_costs)
+    store64(ctx, 64, m_errs)
+    store64(ctx, 72, convs)
+    store64(ctx, 80, n)
+    store64(ctx, 88, rank)
+    store64(ctx, 96, n_iters)
+    store64(ctx, 104, f64_bits(inv_eps))
+
+    let pool = ParPool.new(n_threads)
+    // Warmup
+    pool.run(n_batches, ot_par_worker, ctx)
+
+    let t0 = clock_ns()
+    for _ in 0..n_reps {
+        pool.run(n_batches, ot_par_worker, ctx)
+    }
+    let t1 = clock_ns()
+    pool.close()
+
+    let w_sum = simd_f64_sum(w_costs, n_batches)
+    mut max_merr = 0.0
+    mut n_conv = 0
+    for b in 0..n_batches {
+        let me = bits_to_f64(load64(m_errs, b << 3))
+        if me > max_merr { max_merr = me }
+        n_conv += load64(convs, b << 3)
+    }
+    assert_eq(n_conv, n_batches)
+    assert(max_merr < 1e-4)
+    assert(w_sum > 0.0)
+
+    if bench {
+        let dt_ns = t1 - t0
+        // Equivalent dense Sinkhorn FLOPs: 4 * B * n_iters * N^2 per rep
+        let dense_flops = to_f64(n_reps) * 4.0 * to_f64(n_batches) * to_f64(n_iters) * to_f64(n * n)
+        let eff_gflops = dense_flops / to_f64(dt_ns)
+        let w_s = fmt_f64(w_sum, 4)
+        bench_emit("sinkhorn_ot", n_threads, eff_gflops, "G eff-FLOP/s", dt_ns, f"w2_sum={w_s}")
+    } else {
+        println("PASS sinkhorn_ot")
+    }
+    return 0
+}

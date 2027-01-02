@@ -1,0 +1,160 @@
+-- Core-Rama: Small-Step Operational Semantics & Goose-Style Data-Stack Memory Safety.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌<◌
+from native.Bool use ltb
+from native.List use get_elem?, length, take
+from native.Nat use le_of_suc-le-suc, not-suc-le-zero
+from rama_spec.Syntax use
+    EAdd, EApp, EBool, EFst, EIf, EInt, ELam, ELt, EMul, EPair, EProof, EQuote, ESnd, ESplice,
+    EUnit, EVar, Expr, Mult, Ty, is-val
+from std.Bool use false, true
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, some
+from std.Path use refl, ◌≡◌
+
+-- De Bruijn shifting at cutoff c (increments all free indices >= c by 1).
+abbrev pub shift-var : ℕ → ℕ → ℕ
+shift-var zero x = suc x
+shift-var (suc c) zero = zero
+shift-var (suc c) (suc x) = suc (shift-var c x)
+
+abbrev pub shift-expr : ℕ → Expr → Expr
+shift-expr c (EVar x) = EVar (shift-var c x)
+shift-expr c (EInt n) = EInt n
+shift-expr c (EBool b) = EBool b
+shift-expr c EUnit = EUnit
+shift-expr c EProof = EProof
+shift-expr c (EAdd a b) = EAdd (shift-expr c a) (shift-expr c b)
+shift-expr c (EMul a b) = EMul (shift-expr c a) (shift-expr c b)
+shift-expr c (ELt a b) = ELt (shift-expr c a) (shift-expr c b)
+shift-expr c (EIf cond t e) = EIf (shift-expr c cond) (shift-expr c t) (shift-expr c e)
+shift-expr c (ELam m ty body) = ELam m ty (shift-expr (suc c) body)
+shift-expr c (EApp m f a) = EApp m (shift-expr c f) (shift-expr c a)
+shift-expr c (EPair m a b) = EPair m (shift-expr c a) (shift-expr c b)
+shift-expr c (EFst p) = EFst (shift-expr c p)
+shift-expr c (ESnd p) = ESnd (shift-expr c p)
+shift-expr c (EQuote e) = EQuote e
+shift-expr c (ESplice e) = ESplice (shift-expr c e)
+
+-- Capture-avoiding single-variable substitution at de Bruijn depth k:
+-- preserves indices < k, substitutes index == k with v, decrements indices > k.
+abbrev pub subst-var : ℕ → ℕ → Expr → Expr
+subst-var zero zero v = v
+subst-var zero (suc x) v = EVar x
+subst-var (suc k) zero v = EVar zero
+subst-var (suc k) (suc x) v = shift-expr zero (subst-var k x v)
+
+abbrev pub subst-expr : ℕ → Expr → Expr → Expr
+subst-expr k v (EVar x) = subst-var k x v
+subst-expr k v (EInt n) = EInt n
+subst-expr k v (EBool b) = EBool b
+subst-expr k v EUnit = EUnit
+subst-expr k v EProof = EProof
+subst-expr k v (EAdd a b) = EAdd (subst-expr k v a) (subst-expr k v b)
+subst-expr k v (EMul a b) = EMul (subst-expr k v a) (subst-expr k v b)
+subst-expr k v (ELt a b) = ELt (subst-expr k v a) (subst-expr k v b)
+subst-expr k v (EIf c t e) = EIf (subst-expr k v c) (subst-expr k v t) (subst-expr k v e)
+subst-expr k v (ELam m ty body) = ELam m ty (subst-expr (suc k) v body)
+subst-expr k v (EApp m f a) = EApp m (subst-expr k v f) (subst-expr k v a)
+subst-expr k v (EPair m a b) = EPair m (subst-expr k v a) (subst-expr k v b)
+subst-expr k v (EFst p) = EFst (subst-expr k v p)
+subst-expr k v (ESnd p) = ESnd (subst-expr k v p)
+subst-expr k v (EQuote e) = EQuote e
+subst-expr k v (ESplice e) = ESplice (subst-expr k v e)
+
+-- Regression lemma verifying bound variables under nested lambdas are preserved:
+-- subst-expr 0 (EInt 42) (\y. \z. EVar 1) == (\y. \z. EVar 1).
+pub subst-preserves-bound-under-lam :
+    (m1 m2 : Mult) (t1 t2 : Ty) →
+    subst-expr zero (EInt 42) (ELam m1 t1 (ELam m2 t2 (EVar (suc zero)))) ≡
+      ELam m1 t1 (ELam m2 t2 (EVar (suc zero)))
+subst-preserves-bound-under-lam m1 m2 t1 t2 = refl
+
+-- Regression lemma verifying a free variable in the substituted term shifts once under one lambda.
+pub subst-shifts-free-var-once :
+    (m1 : Mult) (t1 : Ty) →
+    subst-expr zero (EVar zero) (ELam m1 t1 (EVar (suc zero))) ≡
+      ELam m1 t1 (EVar (suc zero))
+subst-shifts-free-var-once m1 t1 = refl
+
+-- Small-step call-by-value operational semantics of Core-Rama.
+pub data Step : Expr → Expr → Type 0 where
+  s-add-l : {a a' b : Expr} → Step a a' → Step (EAdd a b) (EAdd a' b)
+  s-add-r : {a b b' : Expr} → is-val a ≡ true → Step b b' → Step (EAdd a b) (EAdd a b')
+  s-add-v : {n m : ℕ} → Step (EAdd (EInt n) (EInt m)) (EInt (n + m))
+  s-mul-l : {a a' b : Expr} → Step a a' → Step (EMul a b) (EMul a' b)
+  s-mul-r : {a b b' : Expr} → is-val a ≡ true → Step b b' → Step (EMul a b) (EMul a b')
+  s-mul-v : {n m : ℕ} → Step (EMul (EInt n) (EInt m)) (EInt (n * m))
+  s-lt-l : {a a' b : Expr} → Step a a' → Step (ELt a b) (ELt a' b)
+  s-lt-r : {a b b' : Expr} → is-val a ≡ true → Step b b' → Step (ELt a b) (ELt a b')
+  s-lt-v : {n m : ℕ} → Step (ELt (EInt n) (EInt m)) (EBool (ltb n m))
+  s-if-c : {c c' t e : Expr} → Step c c' → Step (EIf c t e) (EIf c' t e)
+  s-if-t : {t e : Expr} → Step (EIf (EBool true) t e) t
+  s-if-f : {t e : Expr} → Step (EIf (EBool false) t e) e
+  s-app-l : {m : Mult} {f f' a : Expr} → Step f f' → Step (EApp m f a) (EApp m f' a)
+  s-app-r : {m : Mult} {f a a' : Expr} → is-val f ≡ true → Step a a' → Step (EApp m f a) (EApp m f a')
+  s-app-beta :
+      {m : Mult} {ty : Ty} {body v : Expr} →
+      is-val v ≡ true →
+      Step (EApp m (ELam m ty body) v) (subst-expr zero v body)
+  s-pair-l : {m : Mult} {a a' b : Expr} → Step a a' → Step (EPair m a b) (EPair m a' b)
+  s-pair-r : {m : Mult} {a b b' : Expr} → is-val a ≡ true → Step b b' → Step (EPair m a b) (EPair m a b')
+  s-fst-e : {p p' : Expr} → Step p p' → Step (EFst p) (EFst p')
+  s-fst-v : {m : Mult} {v1 v2 : Expr} → is-val v1 ≡ true → is-val v2 ≡ true → Step (EFst (EPair m v1 v2)) v1
+  s-snd-e : {p p' : Expr} → Step p p' → Step (ESnd p) (ESnd p')
+  s-snd-v : {m : Mult} {v1 v2 : Expr} → is-val v1 ≡ true → is-val v2 ≡ true → Step (ESnd (EPair m v1 v2)) v2
+  s-splice-e : {e e' : Expr} → Step e e' → Step (ESplice e) (ESplice e')
+  -- Homoiconic beta law: splicing a quoted expression yields the expression itself.
+  s-splice-quote : {e : Expr} → Step (ESplice (EQuote e)) e
+
+-- =============================================================================
+-- Goose-Style Data-Stack Region Memory Model & Proofs
+-- =============================================================================
+
+abbrev pub DataStack : Type 0
+DataStack = List ℕ
+
+abbrev pub ds-push : DataStack → ℕ → DataStack
+ds-push s v = s ++ (v ∷ [])
+
+abbrev pub ds-reset : DataStack → ℕ → DataStack
+ds-reset s mark = take mark s
+
+abbrev pub ds-read : DataStack → ℕ → Option ℕ
+ds-read s p = get_elem? s p
+
+pub get-append-left :
+    (xs ys : List ℕ) (i : ℕ) → i < length xs → get_elem? (xs ++ ys) i ≡ get_elem? xs i
+get-append-left [] ys i h = absurd (not-suc-le-zero h)
+get-append-left (x ∷ xs) ys zero h = refl
+get-append-left (x ∷ xs) ys (suc i) h = get-append-left xs ys i (le_of_suc-le-suc h)
+
+pub get-take-lt :
+    (xs : List ℕ) (mark i : ℕ) → i < mark → get_elem? (take mark xs) i ≡ get_elem? xs i
+get-take-lt [] zero i h = absurd (not-suc-le-zero h)
+get-take-lt [] (suc m) zero h = refl
+get-take-lt [] (suc m) (suc i) h = refl
+get-take-lt (x ∷ xs) zero i h = absurd (not-suc-le-zero h)
+get-take-lt (x ∷ xs) (suc m) zero h = refl
+get-take-lt (x ∷ xs) (suc m) (suc i) h = get-take-lt xs m i (le_of_suc-le-suc h)
+
+pub get-in-bounds :
+    (xs : List ℕ) (i : ℕ) → i < length xs → (v : ℕ) × (get_elem? xs i ≡ some v)
+get-in-bounds [] i h = absurd (not-suc-le-zero h)
+get-in-bounds (x ∷ xs) zero h = (x, refl)
+get-in-bounds (x ∷ xs) (suc i) h = get-in-bounds xs i (le_of_suc-le-suc h)
+
+-- Theorem 1 (Stable Addresses Across Push):
+pub ds-push-preserves-read :
+    (s : DataStack) (v p : ℕ) → p < length s → ds-read (ds-push s v) p ≡ ds-read s p
+ds-push-preserves-read s v p h = get-append-left s (v ∷ []) p h
+
+-- Theorem 2 (O(1) Scope Watermark Reset Soundness):
+pub ds-reset-preserves-outer :
+    (s : DataStack) (mark p : ℕ) → p < mark → ds-read (ds-reset s mark) p ≡ ds-read s p
+ds-reset-preserves-outer s mark p h = get-take-lt s mark p h
+
+-- Theorem 3 (Bounds-Check Elimination / `checkfree` Soundness):
+pub ds-bce-sound :
+    (s : DataStack) (i : ℕ) → i < length s → (v : ℕ) × (ds-read s i ≡ some v)
+ds-bce-sound s i h = get-in-bounds s i h

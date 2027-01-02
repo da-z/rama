@@ -1,0 +1,191 @@
+{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Rama",
+  "scopeName": "source.rama",
+  "fileTypes": ["rama"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#dsl" },
+    { "include": "#declarations" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#literals" },
+    { "include": "#functions" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.documentation.rama", "match": "^\\s*(///|//!).*$" },
+        { "name": "comment.line.shebang.rama", "match": "^#!.*$" },
+        { "name": "comment.line.double-slash.rama", "match": "//.*$" },
+        { "name": "comment.block.rama", "begin": "/\\*", "end": "\\*/" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        { "name": "string.quoted.triple.raw.rama", "begin": "r#\"\"\"", "end": "\"\"\"#" },
+        { "name": "string.quoted.triple.raw.rama", "begin": "r\"\"\"", "end": "\"\"\"" },
+        { "name": "string.quoted.triple.interpolated.rama", "begin": "f\"\"\"", "end": "\"\"\"" },
+        { "name": "string.quoted.triple.rama", "begin": "\"\"\"", "end": "\"\"\"" },
+        { "name": "string.quoted.double.raw.rama", "begin": "r####\"", "end": "\"####" },
+        { "name": "string.quoted.double.raw.rama", "begin": "r###\"", "end": "\"###" },
+        { "name": "string.quoted.double.raw.rama", "begin": "r##\"", "end": "\"##" },
+        { "name": "string.quoted.double.raw.rama", "begin": "r#\"", "end": "\"#" },
+        { "name": "string.quoted.double.raw.rama", "begin": "r\"", "end": "\"" },
+        {
+          "name": "string.quoted.double.interpolated.rama",
+          "begin": "f\"",
+          "end": "\"",
+          "patterns": [
+            { "name": "constant.character.escape.rama", "match": "\\\\." },
+            { "match": "\\{\\{" },
+            { "name": "meta.embedded.expression.rama", "begin": "\\{(?=[^\"]*\\}|[^}]*\"[^\"]*\"[^}]*\\})", "end": "\\}", "patterns": [{ "include": "#strings" }] }
+          ]
+        },
+        {
+          "name": "string.quoted.double.rama",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [{ "name": "constant.character.escape.rama", "match": "\\\\." }]
+        },
+        { "name": "string.quoted.single.char.rama", "match": "'(?:[^'\\\\]|\\\\.)'" }
+      ]
+    },
+    "dsl": {
+      "patterns": [
+        {
+          "name": "meta.embedded.sql.rama",
+          "begin": "\\b(sql)(!)\\s*(\\(.*?\\))?\\s*(\\{)",
+          "end": "\\}",
+          "beginCaptures": {
+            "1": { "name": "entity.name.function.macro.rama" },
+            "2": { "name": "punctuation.definition.macro.rama" }
+          },
+          "patterns": [
+            { "name": "comment.line.sql.rama", "match": "--.*$" },
+            { "name": "string.quoted.sql.rama", "match": "([\\']).*?(\\1|$)" },
+            { "name": "variable.parameter.sql.rama", "match": "[\\$][A-Za-z0-9_.:]+" },
+            { "name": "constant.numeric.sql.rama", "match": "\\b[0-9]+(\\.[0-9]+)?\\b" },
+            { "name": "keyword.other.sql.rama", "match": "(?i)\\b(SELECT|DISTINCT|ALL|AS|FROM|JOIN|INNER|LEFT|RIGHT|FULL|OUTER|CROSS|NATURAL|ON|USING|WHERE|GROUP|BY|HAVING|ORDER|ASC|DESC|NULLS|FIRST|LAST|LIMIT|OFFSET|FETCH|NEXT|ROWS|ONLY|UNION|INTERSECT|EXCEPT|WITH|RECURSIVE|AND|OR|NOT|IN|IS|NULL|LIKE|ESCAPE|BETWEEN|EXISTS|TRUE|FALSE|CASE|WHEN|THEN|ELSE|END|CAST|OVER|PARTITION|FILTER|INSERT|INTO|VALUES|UPDATE|SET|DELETE|CREATE|ALTER|ADD|COLUMN|DROP|TABLE|INDEX|VIEW|IF|PRIMARY|FOREIGN|KEY|REFERENCES|UNIQUE|CHECK|CONSTRAINT|DEFAULT|SCHEMA|CURRENT_DATE|CURRENT_TIME|CURRENT_TIMESTAMP|AUTOINCREMENT|CONFLICT|DO|NOTHING|RETURNING|REPLACE|IGNORE|ABORT|WITHOUT|ROWID|STRICT|GLOB|PRAGMA|VACUUM|ANALYZE|REINDEX|ATTACH|DETACH|ILIKE|RETURNING|CONFLICT|DO|NOTHING|SERIAL|LATERAL|EXTRACT|GENERATED|ALWAYS|IDENTITY|CASCADE|RESTRICT|EXTENSION|SEQUENCE|MATERIALIZED|CONCURRENTLY|INTERVAL|ANY|SOME|FOR|SKIP|LOCKED|NOWAIT|TRUNCATE|VACUUM|ANALYZE|REINDEX|CLUSTER|GRANT|REVOKE|COMMENT|SET|RESET|LOCK|NOTIFY|LISTEN|UNLISTEN|REFRESH|CHECKPOINT|DISCARD)\\b" },
+            { "name": "support.type.sql.rama", "match": "(?i)\\b(INT|INTEGER|TINYINT|SMALLINT|MEDIUMINT|BIGINT|BOOL|BOOLEAN|REAL|FLOAT|DOUBLE|DECIMAL|NUMERIC|TEXT|VARCHAR|CHAR|NCHAR|NVARCHAR|CHARACTER|CLOB|BLOB|DATE|DATETIME|TIME|TIMESTAMP|I64|BOOL|INT|INTEGER|SMALLINT|BIGINT|INT2|INT4|INT8|SERIAL|SMALLSERIAL|BIGSERIAL|REAL|FLOAT|DOUBLE|DECIMAL|NUMERIC|FLOAT4|FLOAT8|TEXT|VARCHAR|CHAR|CHARACTER|BPCHAR|CITEXT|NAME|UUID|JSON|JSONB|XML|BYTEA|INET|CIDR|MACADDR|MONEY|BIT|TSVECTOR|TSQUERY|INT4RANGE|INT8RANGE|NUMRANGE|DATERANGE|TSRANGE|TSTZRANGE|BOOL|BOOLEAN|DATE|TIME|TIMESTAMP|TIMESTAMPTZ|TIMETZ|INTERVAL)\\b" },
+            { "name": "keyword.operator.sql.rama", "match": "[\\=\\<\\>\\!\\*\\+\\-\\/\\%\\|]" }
+          ]
+        },
+        {
+          "name": "meta.embedded.html.rama",
+          "begin": "\\b(html|html_into|xml|xml_str)(!)\\s*(\\(.*?\\))?\\s*(\\{)",
+          "end": "\\}",
+          "beginCaptures": {
+            "1": { "name": "entity.name.function.macro.rama" },
+            "2": { "name": "punctuation.definition.macro.rama" }
+          },
+          "patterns": [
+            { "include": "text.html.basic" }
+          ]
+        },
+        {
+          "name": "meta.embedded.haml.rama",
+          "begin": "\\b(haml|haml_into)(!)\\s*(\\(.*?\\))?\\s*(\\{)",
+          "end": "\\}",
+          "beginCaptures": {
+            "1": { "name": "entity.name.function.macro.rama" },
+            "2": { "name": "punctuation.definition.macro.rama" }
+          },
+          "patterns": [
+            { "include": "text.haml" }
+          ]
+        },
+        {
+          "name": "meta.embedded.pug.rama",
+          "begin": "\\b(pug|pug_into)(!)\\s*(\\(.*?\\))?\\s*(\\{)",
+          "end": "\\}",
+          "beginCaptures": {
+            "1": { "name": "entity.name.function.macro.rama" },
+            "2": { "name": "punctuation.definition.macro.rama" }
+          },
+          "patterns": [
+            { "include": "text.pug" }
+          ]
+        },
+        {
+          "name": "meta.embedded.clj.rama",
+          "begin": "\\b(clj)(!)\\s*(\\(.*?\\))?\\s*(\\{)",
+          "end": "\\}",
+          "beginCaptures": {
+            "1": { "name": "entity.name.function.macro.rama" },
+            "2": { "name": "punctuation.definition.macro.rama" }
+          },
+          "patterns": [
+            { "name": "comment.line.clj.rama", "match": ";.*$" },
+            { "name": "string.quoted.clj.rama", "match": "([\\\"]).*?(\\1|$)" },
+            { "name": "variable.parameter.clj.rama", "match": "[\\^][A-Za-z0-9_.:]+" },
+            { "name": "constant.numeric.clj.rama", "match": "\\b[0-9]+(\\.[0-9]+)?\\b" },
+            { "name": "keyword.other.clj.rama", "match": "\\b(ns|def|defn|fn|let|if|when|cond|do|loop|recur|doseq|true|false)\\b" },
+            { "name": "keyword.operator.clj.rama", "match": "[\\+\\-\\*\\/\\<\\>\\=]" }
+          ]
+        },
+        {
+          "match": "\\b([a-z_][A-Za-z0-9_]*)(!)(?=\\s*[({])",
+          "captures": {
+            "1": { "name": "entity.name.function.macro.rama" },
+            "2": { "name": "punctuation.definition.macro.rama" }
+          }
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(fn|proof)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.rama" },
+            "2": { "name": "entity.name.function.rama" }
+          }
+        },
+        {
+          "match": "\\b(struct|enum|inductive|proto|impl)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.rama" },
+            "2": { "name": "entity.name.type.rama" }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        { "name": "keyword.declaration.rama", "match": "\\b(fn|struct|enum|inductive|proof|axiom|proto|impl|use|as|pub|mod|comptime|total|checkfree|ghost)\\b" },
+        { "name": "keyword.control.rama", "match": "\\b(let|if|else|match|while|for|in|loop|return|break|continue|is_a|is_not_a)\\b" },
+        { "name": "keyword.other.memory.rama", "match": "\\b(mut|own|move|region|provide|needs|requires|ensures)\\b" },
+        { "name": "keyword.other.proof.rama", "match": "\\b(refl|omega|ring|decide|rw|rw_rev|trans|cong|sym|absurd|sorry|Eq|And|Or|Not|False)\\b" },
+        { "name": "keyword.other.logic.rama", "match": "\\b(fact|rule|query)\\b" }
+      ]
+    },
+    "types": {
+      "patterns": [
+        { "name": "storage.type.primitive.rama", "match": "\\b(i64|i32|u64|u32|u8|f64|f32|bool|str|ptr|void|Code)\\b" },
+        { "name": "entity.name.type.rama", "match": "\\b[A-Z][A-Za-z0-9_]*\\b" }
+      ]
+    },
+    "literals": {
+      "patterns": [
+        { "name": "constant.language.boolean.rama", "match": "\\b(true|false)\\b" },
+        { "name": "constant.numeric.hex.rama", "match": "\\b0[xX][0-9a-fA-F_]+\\b" },
+        { "name": "constant.numeric.decimal.rama", "match": "\\b[0-9][0-9_]*(?:\\.[0-9_]+)?\\b" }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        { "name": "entity.name.function.decorator.rama", "match": "@[a-z_][A-Za-z0-9_]*" },
+        { "name": "support.function.primitive.rama", "match": "#[a-z_][A-Za-z0-9_]*" },
+        { "name": "entity.name.function.call.rama", "match": "\\b([a-z_][A-Za-z0-9_]*)(?=\\s*\\()" }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.rama", "match": "(\\|>|->|=>|:-|\\.\\.|<=|>=|==|!=|&&|\\|\\||<<|>>|\\+=|-=|[+\\-*/%<>=!&|^~@])" }
+      ]
+    }
+  }
+}

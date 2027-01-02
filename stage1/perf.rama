@@ -1,0 +1,534 @@
+//! Watches a program from outside while it runs: samples of its threads through `perf_event_open`, and where they wait.
+//! Nothing is added to the program. Linux only.
+
+use stage1/marks
+use stage1/perf_gpu
+
+const RING_PAGES = 128 // of each processor; the system allows 516 KiB without more rights
+const STACK_BYTES = 2048 // of the stack, copied with each sample
+const LIBRARY_STACK_BYTES = 16384 // the same for programs that use libraries, which do not say where their frames are
+const PAUSE_MS = 2 // between two looks at the buffers
+const LOOK_EVERY = 4 // times, also at the waiting threads
+pub const SAMPLE_CPU = 0 // what `event` of a sample means; the order of `perf_open_all`
+pub const SAMPLE_INSTRUCTIONS = 1
+pub const SAMPLE_CACHE = 2
+pub const SAMPLE_BRANCH = 3
+pub const PERF_EVENTS = 4
+pub const OTHER_PROGRAM = -1000 // and below: instead of an address
+pub const WAITS = 0
+pub const RUNS = 1
+pub const PUSHED_OFF = 2 // another thread gets its processor
+pub const SAMPLE_MEMORY = 4 // the allocator passes a mark
+
+/// What to watch. Each part costs the program some time.
+struct Watch {
+    cpu: bool,
+    memory: bool,
+    gpu: bool,
+    chosen: bool, // only the named parts
+    rate: i64 // samples of each thread in a second
+}
+
+impl Watch {
+    /// Reads an option of the command line. False when it is not one of these.
+    pub fn option(self, name: str, value: str) -> bool {
+        if name == "--rate" && str_to_int(value) > 0 { self.rate = str_to_int(value); return true }
+        if name != "--cpu" && name != "--memory" && name != "--gpu" { return false }
+        if !self.chosen { self.cpu = false; self.memory = false; self.gpu = false; self.chosen = true }
+        if name == "--cpu" { self.cpu = true }
+        if name == "--memory" { self.memory = true }
+        if name == "--gpu" { self.gpu = true }
+        return true
+    }
+}
+
+struct Trace {
+    marks: Marks,
+    // Stacks share their outer calls: each entry is an address and the entry of its caller. Entry 0 is the outside.
+    ups: Vec<i64>,
+    ips: Vec<i64>,
+    table: Vec<i64>,
+    calls: Vec<i64>, // the stack that is being read
+    scratch: ptr,
+    samples: Vec<i64>, // groups of 5: time, thread, event, weight, stack
+    waits: Vec<i64>, // groups of 4: time, thread, number of the system call, stack
+    memory: Vec<i64>, // groups of 6: time, thread, end of the new memory, its size, marks inside of it, stack
+    gpu: GpuTrace,
+    gpu_memory: Vec<i64>, // groups of 5: time, 1 for a new piece, 2 for a free one, or 3 for host memory, address, size, stack
+    switches: Vec<i64>, // groups of 3: time, thread, and one of the next three
+    tids: Vec<i64>,
+    births: Vec<i64>,
+    deaths: Vec<i64>,
+    others: Vec<i64>, // processes that now run another program
+    programs: Vec<str>, // and its name
+    maps: Vec<i64>, // groups of 3: first address, size, offset in the file
+    files: Vec<str>,
+    looks: i64, // how often the waiting threads were looked at
+    lost: i64,
+    stack_bytes: i64,
+    begin: i64,
+    end: i64,
+    clock: bool, // no hardware counters: time instead of cycles
+    status: i64,
+    peak_kib: i64,
+    user_us: i64,
+    system_us: i64
+}
+
+pub trusted fn trace_new(marks: Marks) -> Trace {
+    return Trace {
+        marks, ups: [0], ips: [0], table: vec_fill(1 << 20, 0), calls: [], scratch: #alloc(1 << 17), samples: [], waits: [], memory: [], gpu: gpu_trace_new(), gpu_memory: [], looks: 0, switches: [],
+        tids: [], births: [], deaths: [], others: [], programs: [], maps: [], files: [], lost: 0, stack_bytes: if !marks.has_libraries { STACK_BYTES } else { LIBRARY_STACK_BYTES }, begin: 0, end: 0, clock: false,
+        status: 127, peak_kib: 0, user_us: 0, system_us: 0
+    }
+}
+
+impl Trace {
+    /// The stack made of `up` and a call to the code at `ip`
+    pub fn push(self, up: i64, ip: i64) -> i64 {
+        let mask = self.table.len() - 1
+        mut h = ((ip * 2654435761 + up * 40503) >> 7) & mask
+        loop {
+            let at = self.table[h]
+            if at == 0 { break }
+            if self.ips[at] == ip && self.ups[at] == up { return at }
+            h = (h + 1) & mask
+        }
+        self.ips.push(ip)
+        self.ups.push(up)
+        let out = self.ips.len() - 1
+        if out * 2 < mask { self.table[h] = out } // a full table only costs memory
+        return out
+    }
+
+    /// The code at `ip` as an offset, or -1 when it is not part of the program
+    pub fn offset(self, ip: i64) -> i64 {
+        let at = ip - self.marks.base
+        return if at >= 0 && at < self.marks.code.len() { at } else { -1 }
+    }
+
+    /// The function called by the instruction in front of `ip`: 0 when it is not known, -1 when there is no call
+    fn called(self, ip: i64) -> i64 {
+        let at = self.offset(ip)
+        if at < 5 { return -1 }
+        let c = self.marks.code
+        if c[at - 5] == 0xE8 {
+            let jump = c[at - 4] | c[at - 3] << 8 | c[at - 2] << 16 | c[at - 1] << 24
+            let to = at + (if jump >= 0x80000000 { jump - 0x100000000 } else { jump })
+            return if to >= 0 && to < c.len() { to + self.marks.base } else { -1 }
+        }
+        return if c[at - 2] == 0xFF && (c[at - 1] & 0xF8) == 0xD0 || c[at - 3] == 0xFF && c[at - 2] == 0x55 { 0 } else { -1 }
+    }
+
+    /// Finds the calls around `ip`. `words` is the upper part of the stack, which begins at `sp`. Functions without a frame
+    /// and the first instructions of the others are found through the call in front of each possible return address.
+    /// `chain` continues where `words` ends. The innermost call comes first.
+    fn unwind(self, ip: i64, sp: i64, bp: i64, words: Words, chain: Words) -> Vec<i64> {
+        let out = self.calls
+        out.clear()
+        out.push(ip)
+        mut at = -1
+        mut inner = ip
+        if self.offset(ip) < 0 { // a library: where did the program call it?
+            for i in 0..words.n { if self.called(words.get(i)) == 0 { at = i; break } }
+            if at < 0 { return perf_join(out, chain) }
+            inner = words.get(at)
+            out.push(inner)
+        }
+        loop {
+            let f = self.marks.start_of(self.offset(inner)) + self.marks.base
+            let from = at + 1
+            at = -1
+            mut guess = -1
+            for i in from..min(words.n, from + 64) {
+                let to = self.called(words.get(i))
+                if to == f || to == inner { at = i; break }
+                if to == 0 && guess < 0 { guess = i }
+            }
+            if at < 0 { at = guess }
+            if at < 0 { return perf_join(out, chain) }
+            inner = words.get(at)
+            out.push(inner)
+            if !self.is_runtime(inner) { break } // the allocator has no frame either
+        }
+        mut frame = bp
+        for i in 0..at { if words.get(i) > sp + at * 8 && words.get(i) < sp + 0x1000000 { frame = words.get(i) } }
+        loop {
+            let i = (frame - sp) / 8
+            if frame <= sp + at * 8 || (frame & 7) != 0 { return out }
+            if i + 1 >= words.n { return perf_join(out, chain) }
+            if words.get(i + 1) == 0 || out.len() > 500 { return out }
+            out.push(words.get(i + 1))
+            if words.get(i) <= frame { return out }
+            at = i
+            frame = words.get(i)
+        }
+        return out
+    }
+
+    /// Code of the compiler itself, such as the allocator, and not of a function
+    pub fn is_runtime(self, ip: i64) -> bool {
+        let at = self.offset(ip)
+        let m = self.marks
+        return at >= 0 && m.starts.len() > RUNTIME_PARTS && at < m.starts[RUNTIME_PARTS]
+    }
+
+    fn stack(self, calls: Vec<i64>) -> i64 {
+        mut at = 0
+        mut i = calls.len() - 1
+        while i >= 0 {
+            // A return address is behind the call, which may already be another line
+            if calls[i] >= 0 { at = self.push(at, if i == 0 { calls[0] } else { calls[i] - 1 }) } // others are no addresses
+            i -= 1
+        }
+        return at
+    }
+
+    /// The number of the other program that a process runs, or -1
+    fn other(self, pid: i64) -> i64 {
+        mut i = self.others.len() - 1
+        while i >= 0 && self.others[i] != pid { i -= 1 }
+        return i
+    }
+
+    pub fn thread(self, tid: i64) -> i64 {
+        for i in 0..self.tids.len() { if self.tids[i] == tid { return i } }
+        return -1
+    }
+}
+
+/// Continues `calls` with the outer part of `chain`, from the last call that both have
+fn perf_join(calls: Vec<i64>, chain: Words) -> Vec<i64> {
+    let last = calls[calls.len() - 1]
+    mut from = 1 // the first one is the place itself
+    for i in 0..chain.n { if chain.get(i) == last { from = i + 1; break } }
+    for i in from..chain.n { calls.push(chain.get(i)) }
+    return calls
+}
+
+struct Ring {
+    at: ptr, // the first page tells how far the system has written
+    fd: i64,
+    ids: Vec<i64> // pairs: identifier of a counter, its event
+}
+
+/// Opens one counter for a process and the threads it starts. `cpu` is the only processor it counts on.
+trusted fn perf_open(pid: i64, cpu: i64, kind: i64, which: i64, rate: i64, stacks: i64) -> i64 {
+    let a = #alloc(136)
+    for i in 0..17 { #store64(a, i * 8, 0) }
+    #store32(a, 0, kind)
+    #store32(a, 4, 128)
+    #store64(a, 8, which)
+    #store64(a, 16, rate)
+    let plain = 1 << 16 | 1 | 2 | 4 | 1 << 8 // identifier, address, thread, time, weight
+    #store64(a, 24, if stacks > 0 { plain | 1 << 5 | 1 << 12 | 1 << 13 } else { plain }) // calls, registers, stack
+    // Off until the program starts; its threads too; only the program itself; a rate; the common clock
+    mut flags = 1 | 2 | 1 << 5 | 1 << 6 | 1 << 10 | 1 << 12 | 1 << 18 | 1 << 21 | 1 << 25
+    if stacks > 0 { flags = flags | 1 << 8 | 1 << 13 | 1 << 23 | 1 << 26 } // new files, threads, and when they run
+    #store64(a, 40, flags)
+    #store32(a, 48, 1000000) // the reader looks by itself
+    #store64(a, 80, 1 << 6 | 1 << 7) // rbp and rsp
+    #store32(a, 88, stacks)
+    #store32(a, 92, 1) // CLOCK_MONOTONIC
+    return #syscall5(298, a, pid, cpu, -1, 8)
+}
+
+/// Stops at the instruction at `address` with a breakpoint of the processor. Each thread has four of them.
+trusted fn perf_break(pid: i64, cpu: i64, address: i64) -> i64 {
+    let a = #alloc(136)
+    for i in 0..17 { #store64(a, i * 8, 0) }
+    #store32(a, 0, 5)
+    #store32(a, 4, 128)
+    #store64(a, 16, 1)
+    #store64(a, 24, 1 << 16 | 1 | 2 | 4 | 1 << 8 | 1 << 5 | 1 << 12 | 1 << 13)
+    #store64(a, 40, 1 | 2 | 1 << 5 | 1 << 6 | 1 << 12 | 1 << 18 | 1 << 21 | 1 << 25)
+    #store32(a, 48, 1000000)
+    #store32(a, 52, 4) // when it is executed
+    #store64(a, 56, address)
+    #store64(a, 64, 8)
+    #store64(a, 80, 1 << 2 | 1 << 3 | 1 << 4 | 1 << 5 | 1 << 6 | 1 << 7) // rcx, rdx, rsi, rdi, rbp, rsp
+    #store32(a, 88, 512)
+    #store32(a, 92, 1)
+    return #syscall5(298, a, pid, cpu, -1, 8)
+}
+
+fn perf_cpus() -> Vec<i64> {
+    let out: Vec<i64> = []
+    let text = bytes_to_str(perf_read("/sys/devices/system/cpu/online"))
+    for part in str_trim(text).split(',') {
+        let p: str = part
+        let dash = str_find_byte(p, 0, '-')
+        if dash < 0 { out.push(str_to_int(p)); continue }
+        for c in str_to_int(str_slice(p, 0, dash))..str_to_int(p[dash + 1..]) + 1 { out.push(c) }
+    }
+    return out
+}
+
+/// A small file of the system, whose size is not known before
+trusted fn perf_read(path: str) -> Vec<u8> {
+    let out: Vec<u8> = []
+    let fd = #syscall3(2, path, 0x80000, 0)
+    if fd < 0 { return out }
+    let buf = #alloc(4096)
+    loop {
+        let n = #syscall3(0, fd, buf, 4096)
+        if n <= 0 { break }
+        for i in 0..n { out.push(#load8(buf, i)) }
+    }
+    #syscall1(3, fd)
+    return out
+}
+
+/// Runs `path` and watches it until it ends. False when the system does not allow it.
+pub trusted fn trace_run(t: Trace, path: str, argv: ptr, envp: ptr, watch: Watch) -> bool {
+    let rate = if watch.cpu { watch.rate } else { 1 } // one counter stays, for the events of the other parts
+    let own = perf_peak(0)
+    let gate = #alloc(8)
+    #syscall2(293, gate, 0x80000) // pipe2
+    let pid = #syscall0(57)
+    if pid < 0 { return false }
+    if pid == 0 {
+        #syscall3(0, #load32(gate, 0), gate, 1) // wait until the counters are ready
+        #syscall3(59, path, argv, envp)
+        #syscall1(231, 127)
+    }
+    let rings: Vec<Ring> = []
+    let cpus = perf_cpus()
+    for cpu in cpus {
+        mut fd = -1
+        if !t.clock { fd = perf_open(pid, cpu, 0, 0, rate, t.stack_bytes) }
+        if fd < 0 && rings.len() == 0 {
+            t.clock = true
+            fd = perf_open(pid, cpu, 1, 0, rate, t.stack_bytes)
+        }
+        if fd < 0 { continue }
+        let at = #syscall6(9, 0, (RING_PAGES + 1) * 4096, 3, 1, fd, 0)
+        if at < 0 && at > -4096 { continue }
+        let ids: Vec<i64> = []
+        rings.push(Ring { at, fd, ids })
+        ids.push(perf_id(fd))
+        ids.push(SAMPLE_CPU)
+        let probe = if !watch.memory && t.marks.kernels.len() == 0 { -1 } else { perf_break(pid, cpu, t.marks.base + t.marks.probe) }
+        if probe >= 0 {
+            #syscall3(16, probe, 0x2405, fd)
+            ids.push(perf_id(probe))
+            ids.push(SAMPLE_MEMORY)
+        }
+        if t.clock { continue }
+        for e in 1..PERF_EVENTS {
+            let which = match e { SAMPLE_INSTRUCTIONS => 1, SAMPLE_CACHE => 3, _ => 5 }
+            if !watch.cpu { break }
+            let more = perf_open(pid, cpu, 0, which, rate / 2, 0)
+            if more < 0 { continue }
+            #syscall3(16, more, 0x2405, fd) // into the same buffer
+            ids.push(perf_id(more))
+            ids.push(e)
+        }
+    }
+    if watch.gpu && t.marks.kernels.len() > 0 { t.gpu.watch_sensors(envp) }
+    t.tids.push(pid)
+    t.begin = clock_ns()
+    t.births.push(t.begin)
+    t.deaths.push(0)
+    #syscall3(1, #load32(gate, 4), gate, 1)
+    #syscall1(3, #load32(gate, 4))
+    let st = #alloc(8)
+    let usage = #alloc(256)
+    for i in 0..32 { #store64(usage, i * 8, 0) }
+    #store32(st, 0, 0)
+    let pause = #alloc(16)
+    #store64(pause, 0, 0)
+    #store64(pause, 8, PAUSE_MS * 1000000)
+    mut turn = 0
+    loop {
+        let r = #syscall4(61, pid, st, 1, usage)
+        for ring in rings { perf_drain(t, ring) }
+        t.gpu.drain(pid)
+        t.gpu.read_sensors(clock_ns())
+        if r == pid || r < 0 && r != -4 { break }
+        turn += 1
+        if watch.cpu && turn % LOOK_EVERY == 0 {
+            t.looks += 1
+            t.peak_kib = max(t.peak_kib, perf_peak(pid))
+            for i in 0..t.tids.len() { if t.deaths[i] == 0 && t.other(t.tids[i]) < 0 { perf_look(t, pid, t.tids[i]) } }
+        }
+        #syscall2(35, pause, 0)
+    }
+    t.end = clock_ns()
+    for ring in rings { #syscall1(3, ring.fd) }
+    t.gpu.stop_sensors()
+    let sig = #load32(st, 0) & 127
+    t.status = if sig != 0 { 128 + sig } else { #load32(st, 0) >> 8 & 255 }
+    t.user_us = #load64(usage, 0) * 1000000 + #load64(usage, 8)
+    t.system_us = #load64(usage, 16) * 1000000 + #load64(usage, 24)
+    // The system starts this number with the memory of the process that started the program, which is the profiler
+    if #load64(usage, 32) > own { t.peak_kib = #load64(usage, 32) }
+    return rings.len() > 0
+}
+
+/// The most memory that a process had so far, in KiB; 0 stands for this one
+fn perf_peak(pid: i64) -> i64 {
+    let text = bytes_to_str(perf_read(if pid == 0 { "/proc/self/status" } else { f"/proc/{pid}/status" }))
+    let at = str_find(text, 0, "VmHWM:")
+    return if at < 0 { 0 } else { str_to_int(str_trim(str_slice(text, at + 6, 16))) }
+}
+
+trusted fn perf_id(fd: i64) -> i64 {
+    let id = #alloc(8)
+    #syscall3(16, fd, 0x80082407, id)
+    return #load64(id, 0)
+}
+
+/// A list that belongs to someone else
+struct Words {
+    at: ptr,
+    n: i64
+}
+
+impl Words {
+    trusted fn get(self, i: i64) -> i64 = if i >= 0 && i < self.n { #load64(self.at, i * 8) } else { 0 }
+    fn part(self, from: i64, n: i64) -> Words = Words { at: self.at + from * 8, n: max(0, min(n, self.n - from)) }
+}
+
+/// Takes all records out of the buffer of one processor
+trusted fn perf_drain(t: Trace, ring: Ring) {
+    let size = RING_PAGES * 4096
+    let data = ring.at + 4096
+    let head = #load64(ring.at, 1024)
+    mut tail = #load64(ring.at, 1032)
+    while tail < head {
+        let at = tail & (size - 1)
+        let n = #load64(data, at) >> 48 & 0xFFFF
+        if n == 0 { break }
+        if at + n <= size { perf_record(t, Words { at: data + at, n: n / 8 }, ring.ids) }
+        else { // it goes on at the begin of the buffer
+            for i in 0..n / 8 { #store64(t.scratch, i * 8, #load64(data, (at + i * 8) & (size - 1))) }
+            perf_record(t, Words { at: t.scratch, n: n / 8 }, ring.ids)
+        }
+        tail += n
+    }
+    #store64(ring.at, 1032, tail)
+}
+
+fn perf_record(t: Trace, r: Words, ids: Vec<i64>) {
+    let n = r.n
+    match r.get(0) & 0xFFFFFFFF {
+        9 => perf_sample(t, r, ids)
+        14 => { // a thread starts or stops to run; `tid, time, identifier` end each record
+            t.switches.push(r.get(n - 2))
+            t.switches.push(r.get(n - 3) >> 32 & 0xFFFFFFFF)
+            let how = r.get(0) >> 32
+            t.switches.push(if (how & 0x2000) == 0 { RUNS } else if (how & 0x4000) != 0 { PUSHED_OFF } else { WAITS })
+        }
+        7 => {
+            let tid = r.get(2) & 0xFFFFFFFF
+            if t.thread(tid) < 0 { t.tids.push(tid); t.births.push(r.get(3)); t.deaths.push(0) }
+        }
+        4 => {
+            let i = t.thread(r.get(2) & 0xFFFFFFFF)
+            if i >= 0 { t.deaths[i] = r.get(3) }
+        }
+        2 => { t.lost += r.get(2) }
+        3 => { // a new name; with this bit, because a process starts another program
+            let pid = r.get(1) & 0xFFFFFFFF
+            if (r.get(0) >> 32 & 0x2000) == 0 || pid == t.tids[0] { return }
+            let name: Vec<u8> = []
+            for i in 2..4 { for b in 0..8 { let c = r.get(i) >> (b * 8) & 255; if c == 0 { break }; bytes_push(name, c) } }
+            t.others.push(pid)
+            t.programs.push(bytes_to_str(name))
+        }
+        10 => {
+            t.maps.push(r.get(2))
+            t.maps.push(r.get(3))
+            t.maps.push(r.get(4))
+            let name: Vec<u8> = []
+            for i in 9..n {
+                for b in 0..8 {
+                    let c = r.get(i) >> (b * 8) & 255
+                    if c == 0 { t.files.push(bytes_to_str(name)); return }
+                    bytes_push(name, c)
+                }
+            }
+            t.files.push(bytes_to_str(name))
+        }
+        _ => { }
+    }
+}
+
+fn perf_sample(t: Trace, r: Words, ids: Vec<i64>) {
+    mut event = 0
+    for i in 0..ids.len() / 2 { if ids[i * 2] == r.get(1) { event = ids[i * 2 + 1] } }
+    mut ip = r.get(2) // 0 when the system was entered in the meantime
+    mut stack = 0
+    mut first = 0 // where the registers in front of rbp and rsp are
+    if event == SAMPLE_CPU || event == SAMPLE_MEMORY {
+        let calls = r.get(6)
+        mut skip = 0
+        while skip < calls && r.get(7 + skip) < 0 { skip += 1 } // these are not addresses
+        let chain = r.part(7 + skip, calls - skip)
+        if ip == 0 && chain.n > 0 { ip = chain.get(0) }
+        mut p = 7 + calls
+        mut bp = 0
+        mut sp = 0
+        if r.get(p) != 0 {
+            if event == SAMPLE_MEMORY { first = p + 1; p += 4 }
+            bp = r.get(p + 1)
+            sp = r.get(p + 2)
+            p += 2
+        }
+        let size = r.get(p + 1) / 8
+        let words = r.part(p + 2, if size > 0 { min(size, r.get(p + 2 + size) / 8) } else { 0 })
+        stack = t.stack(t.unwind(ip, sp, bp, words, chain))
+    } else { stack = t.push(0, ip) }
+    let other = t.other(r.get(3) & 0xFFFFFFFF)
+    if other >= 0 {
+        if event == SAMPLE_MEMORY { return }
+        stack = t.push(0, OTHER_PROGRAM - other)
+    }
+    if event == SAMPLE_MEMORY {
+        if first == 0 { return }
+        if r.get(first + 2) == 0 { for x in [r.get(4), r.get(3) >> 32 & 0xFFFFFFFF, r.get(first + 1), r.get(first + 3), r.get(first), stack] { t.memory.push(x) } }
+        else { for x in [r.get(4), r.get(first + 2), r.get(first), r.get(first + 1), stack] { t.gpu_memory.push(x) } }
+        return
+    }
+    for x in [r.get(4), r.get(3) >> 32 & 0xFFFFFFFF, event, r.get(5), stack] { t.samples.push(x) }
+}
+
+/// Where a thread waits, if it does
+trusted fn perf_look(t: Trace, pid: i64, tid: i64) {
+    let fd = #syscall3(2, f"/proc/{pid}/task/{tid}/syscall", 0x80000, 0)
+    if fd < 0 { return }
+    let text = t.scratch
+    let got = #syscall3(0, fd, text, 255)
+    #syscall1(3, fd)
+    if got < 20 || #load8(text, 0) == '-' || #load8(text, 0) == 'r' { return } // running
+    // Nine numbers: the system call in decimal, its six arguments, rsp, and rip
+    mut call = 0
+    mut value = 0
+    mut sp = 0
+    mut word = 0
+    for i in 0..got {
+        let c = #load8(text, i)
+        if c == ' ' || c == '\n' {
+            if word == 0 { call = value }
+            if word == 7 { sp = value }
+            if word == 8 { break }
+            word += 1
+            value = 0
+        } else if c == 'x' { value = 0 } else { value = value * (if word == 0 { 10 } else { 16 }) + hex_val(c) }
+    }
+    let ip = value
+    let io = t.scratch
+    let buf = io + 64
+    #store64(io, 0, buf)
+    #store64(io, 16, sp)
+    mut n = t.stack_bytes
+    for _ in 0..2 {
+        #store64(io, 8, n)
+        #store64(io, 24, n)
+        if #syscall6(310, pid, io, 1, io + 16, 1, 0) >= 0 { break }
+        n = min(n, 4096 - (sp & 4095)) // less than that is left of the stack
+    }
+    let none = Words { at: buf, n: 0 }
+    for x in [clock_ns(), tid, call, t.stack(t.unwind(ip, sp, 0, Words { at: buf, n: n / 8 }, none))] { t.waits.push(x) }
+}

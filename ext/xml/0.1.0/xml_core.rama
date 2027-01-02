@@ -1,0 +1,1235 @@
+//! # Shared XML and HTML5 quasi-quotation compiler and runtime (`ext/xml/0.1.0/xml_core.rama`)
+//!
+//! Shared pure-Rama foundation imported by `ext/xml@0.1.0` (`xml!`, `xml_str!`,
+//! `xml_query!`) and `ext/html@0.1.0` (`html!`, `html_into!`). Provides:
+//! - Auto-escaping streaming runtime (`x2_escape`, `x2_unescape`, `x2_buf_new`, `x2_push_raw`,
+//!   `x2_push_raw_tag`, `x2_push_esc`, `x2_push_url`, `x2_attr`, `x2_attr_opt`, `x2_finish`)
+//! - DOM tree and XPath-like query runtime (`x_elem`, `x_text_node`, `x_parse`, `x_query`, `x_render`)
+//! - Compile-time structural validator and direct-to-`Vec<u8>` compiler (`xml2_compile_markup`)
+//!   with `{expr}` auto-escaping, URL-scheme filtering on HTML `href`/`src`/`action`/`formaction`,
+//!   raw-tag breakout protection for `<script>`/`<style>`, `<pre>`/`<textarea>` whitespace
+//!   preservation, foreign `<svg>`/`<math>` self-closing support, and duplicate-attribute rejection.
+
+use std/source
+use std/syntax
+
+// =============================================================================
+// 1. Auto-Escaping Streaming Runtime (`x2_*`)
+// =============================================================================
+
+/// Escapes `&`, `<`, `>`, `"`, and `'` for XML and HTML text and attribute safety.
+pub fn x2_escape(s: str) -> str {
+    let b = Vec<u8>.with_cap(s.len() + 16)
+    let _ = x2_push_esc(b, s)
+    return b.to_str()
+}
+
+/// Decodes standard XML entities (`&amp;`, `&lt;`, `&gt;`, `&quot;`, `&#39;`, `&apos;`).
+pub fn x2_unescape(s: str) -> str {
+    let n = s.len()
+    let b = Vec<u8>.with_cap(n + 4)
+    mut i = 0
+    while i < n {
+        if s[i] == '&' {
+            if i + 4 < n && s[i..i + 5] == "&amp;" { b.push('&'); i += 5; continue }
+            if i + 3 < n && s[i..i + 4] == "&lt;" { b.push('<'); i += 4; continue }
+            if i + 3 < n && s[i..i + 4] == "&gt;" { b.push('>'); i += 4; continue }
+            if i + 5 < n && s[i..i + 6] == "&quot;" { b.push('"'); i += 6; continue }
+            if i + 4 < n && s[i..i + 5] == "&#39;" { b.push('\''); i += 5; continue }
+            if i + 5 < n && s[i..i + 6] == "&apos;" { b.push('\''); i += 6; continue }
+        }
+        b.push(s[i])
+        i += 1
+    }
+    return b.to_str()
+}
+
+/// Allocates a streaming byte buffer for compiled XML/HTML markup output.
+pub fn x2_buf_new() -> Vec<u8> {
+    return Vec<u8>.with_cap(256)
+}
+
+/// Appends pre-validated static markup or an explicit `{!raw}` fragment to `b`.
+pub fn x2_push_raw(b: Vec<u8>, s: str) -> Vec<u8> {
+    b.append(s)
+    return b
+}
+
+/// Appends dynamic JS or CSS inside `<script>` or `<style>`, neutralizing `</` closing-tag
+/// sequences and `<!--` HTML script-data-escaped transitions, also when they start at the end of `b`.
+pub fn x2_push_raw_tag(b: Vec<u8>, s: str, is_style: bool) -> Vec<u8> {
+    let n = s.len()
+    mut i = 0
+    for start in ["<", "<!", "<!-"] {
+        let at = b.len() - start.len()
+        if at >= 0 && b[at..].to_str() == start && f"{start}{s}".starts_with(if start == "<" && s.starts_with("/") { "</" } else { "<!--" }) { b.push('\\') }
+    }
+    while i < n {
+        let c = s[i]
+        if c == '<' && i + 1 < n && s[i + 1] == '/' {
+            if is_style { b.append("\\3c /") } else { b.append("<\\/") }
+            i += 2
+            continue
+        }
+        if !is_style && c == '<' && i + 3 < n && s[i + 1] == '!' && s[i + 2] == '-' && s[i + 3] == '-' {
+            b.append("<\\!--")
+            i += 4
+            continue
+        }
+        b.push(c)
+        i += 1
+    }
+    return b
+}
+
+/// Appends `s` to `b` after escaping `&`, `<`, `>`, `"`, and `'`.
+pub fn x2_push_esc(b: Vec<u8>, s: str) -> Vec<u8> {
+    let n = s.len()
+    for i in 0..n {
+        let c = s[i]
+        if c == '&' { b.append("&amp;") }
+        else if c == '<' { b.append("&lt;") }
+        else if c == '>' { b.append("&gt;") }
+        else if c == '"' { b.append("&quot;") }
+        else if c == '\'' { b.append("&#39;") }
+        else { b.push(c) }
+    }
+    return b
+}
+
+/// Validates a URL for HTML navigation attributes (`href`, `src`, `action`, `formaction`),
+/// rejecting `javascript:`, `data:`, `vbscript:`, control bytes, `//`, and `/\`, then escapes it.
+pub fn x2_push_url(b: Vec<u8>, raw: str) -> Vec<u8> {
+    let u = raw.trim()
+    let n = u.len()
+    if n == 0 { return x2_push_esc(b, "#") }
+    for i in 0..n {
+        let c = u[i]
+        if c < 32 || c == 127 || c == '\\' { return x2_push_esc(b, "#") }
+    }
+    if u.starts_with("//") || u.starts_with("/\\") { return x2_push_esc(b, "#") }
+    if u.starts_with("/") || u.starts_with("#") ||
+    u.starts_with_ci("https://") || u.starts_with_ci("http://") || u.starts_with_ci("mailto:") {
+        return x2_push_esc(b, u)
+    }
+    if u.contains(":") { return x2_push_esc(b, "#") }
+    return x2_push_esc(b, u)
+}
+
+/// Appends ` name="escaped(val)"` to `b` and returns `b`.
+pub fn x2_attr(b: Vec<u8>, name: str, val: str) -> Vec<u8> {
+    b.push(' ').append(name).append("=\"")
+    let _ = x2_push_esc(b, val)
+    b.push('"')
+    return b
+}
+
+/// Appends ` name="escaped(val)"` to `b` only when `cond` is true.
+pub fn x2_attr_opt(b: Vec<u8>, cond: bool, name: str, val: str) -> Vec<u8> {
+    if cond {
+        let _ = x2_attr(b, name, val)
+    }
+    return b
+}
+
+/// Appends a URL-filtered conditional attribute (`href`, `src`, `action`, `formaction`) when `cond` is true.
+pub fn x2_attr_url_opt(b: Vec<u8>, cond: bool, name: str, val: str) -> Vec<u8> {
+    if cond {
+        b.push(' ').append(name).append("=\"")
+        let _ = x2_push_url(b, val)
+        b.push('"')
+    }
+    return b
+}
+
+/// Appends staged markup bytes `src` into `dst` and returns `dst` (prevents aliasing when splices read `dst`).
+pub fn x2_merge_into(dst: Vec<u8>, src: Vec<u8>) -> Vec<u8> {
+    if dst == 0 || src == 0 { return dst }
+    bytes_push_bytes(dst, src)
+    return dst
+}
+
+/// Finalizes a streaming markup buffer into a `str`.
+pub fn x2_finish(b: Vec<u8>) -> str = b.to_str()
+
+// =============================================================================
+// 2. XML DOM and XPath-Like Query Runtime (`x_*`)
+// =============================================================================
+
+/// Allocates an empty XML element node `{ tag, attrs_map, children_vec, text }`.
+pub trusted fn x_elem(tag: str) -> ptr {
+    let nd = alloc(32)
+    store64(nd, 0, tag)
+    store64(nd, 8, map_new())
+    store64(nd, 16, vec_new())
+    store64(nd, 24, "")
+    return nd
+}
+
+/// Allocates a text node using the sentinel tag `#text`.
+pub trusted fn x_text_node(t: str) -> ptr {
+    let nd = alloc(32)
+    store64(nd, 0, "#text")
+    store64(nd, 8, map_new())
+    store64(nd, 16, vec_new())
+    store64(nd, 24, t)
+    return nd
+}
+
+/// Returns the element tag name, or `""` for a null node.
+pub trusted fn x_tag(nd: ptr) -> str {
+    if nd == 0 { return "" }
+    return load64(nd, 0)
+}
+
+/// Sets attribute `k = v` on element `nd`.
+pub trusted fn x_set_attr(nd: ptr, k: str, v: str) -> i64 {
+    if nd == 0 { return 0 }
+    return map_set(load64(nd, 8), k, v)
+}
+
+/// Appends child node `ch` to element `nd`.
+pub trusted fn x_add_child(nd: ptr, ch: ptr) -> i64 {
+    if nd == 0 || ch == 0 { return 0 }
+    return vec_push(load64(nd, 16), ch)
+}
+
+/// Reads attribute `k` from element `nd`, returning `""` if absent.
+pub trusted fn x_get_attr(nd: ptr, k: str) -> str {
+    if nd == 0 { return "" }
+    return map_get(load64(nd, 8), k)
+}
+
+/// Collects concatenated inner text from `nd` and all descendant nodes.
+pub trusted fn x_inner_text(nd: ptr) -> str {
+    if nd == 0 { return "" }
+    let tag: str = load64(nd, 0)
+    if tag == "#text" { return load64(nd, 24) }
+    let kids: Vec = load64(nd, 16)
+    let out = Vec<u8>.with_cap(64)
+    for i in 0..kids.len() {
+        out.append(x_inner_text(kids[i]))
+    }
+    return out.to_str()
+}
+
+pub trusted fn x_render_into(nd: ptr, out: Vec<u8>) -> i64 {
+    if nd == 0 { return 0 }
+    let tag: str = load64(nd, 0)
+    if tag == "#text" {
+        let _ = x2_push_esc(out, load64(nd, 24))
+        return 0
+    }
+    out.push('<').append(tag)
+    let attrs = load64(nd, 8)
+    for i in 0..map_len(attrs) {
+        let ak = map_key_at(attrs, i)
+        let _ = x2_attr(out, ak, map_val_at(attrs, i))
+    }
+    let kids: Vec = load64(nd, 16)
+    if kids.len() == 0 {
+        out.append("/>")
+        return 0
+    }
+    out.push('>')
+    for i in 0..kids.len() {
+        x_render_into(kids[i], out)
+    }
+    out.append(f"</{tag}>")
+    return 0
+}
+
+/// Serializes an XML DOM tree back into well-formed escaped XML text.
+pub fn x_render(nd: ptr) -> str {
+    let out = Vec<u8>.with_cap(128)
+    x_render_into(nd, out)
+    return out.to_str()
+}
+
+pub fn x2_is_name_char(c: i64) -> bool {
+    return is_ident_char(c) || c == '-' || c == ':' || c == '.'
+}
+
+pub fn x2_read_name(s: str, pos: i64) -> str {
+    let n = s.len()
+    if pos >= n || !is_ident_start(s[pos]) { return "" }
+    mut i = pos + 1
+    while i < n && x2_is_name_char(s[i]) { i += 1 }
+    return s[pos..i]
+}
+
+pub trusted fn x_parse_elem(s: str, pos_box: ptr, err_box: ptr) -> ptr {
+    let n = s.len()
+    mut i = str_skip_ws(s, load64(pos_box, 0))
+    while i + 3 < n && s[i..i + 4] == "<!--" {
+        let end_c = str_find(s, i + 4, "-->")
+        if end_c < 0 { store64(err_box, 0, "unclosed XML comment"); return 0 }
+        i = str_skip_ws(s, end_c + 3)
+    }
+    if i >= n || s[i] != '<' {
+        store64(err_box, 0, "expected '<' to start XML element")
+        return 0
+    }
+    i += 1
+    let tag = x2_read_name(s, i)
+    if tag.len() == 0 {
+        store64(err_box, 0, "missing XML tag name after '<'")
+        return 0
+    }
+    i += tag.len()
+    let el = x_elem(tag)
+    mut self_close = false
+    while i < n {
+        i = str_skip_ws(s, i)
+        if i >= n { store64(err_box, 0, "unclosed XML start tag"); return 0 }
+        let c = s[i]
+        if c == '/' && i + 1 < n && s[i + 1] == '>' {
+            i += 2
+            self_close = true
+            break
+        }
+        if c == '>' { i += 1; break }
+        let aname = x2_read_name(s, i)
+        if aname.len() == 0 { store64(err_box, 0, "invalid XML attribute name"); return 0 }
+        i = str_skip_ws(s, i + aname.len())
+        if i >= n || s[i] != '=' { store64(err_box, 0, "expected '=' after attribute name"); return 0 }
+        i = str_skip_ws(s, i + 1)
+        if i >= n || s[i] != '"' { store64(err_box, 0, "XML attribute value must be double-quoted"); return 0 }
+        let qend = s.find_byte_from(i + 1, '"')
+        if qend < 0 { store64(err_box, 0, "unclosed XML attribute quote"); return 0 }
+        let aval = x2_unescape(s[i + 1..qend])
+        x_set_attr(el, aname, aval)
+        i = qend + 1
+    }
+    if self_close {
+        store64(pos_box, 0, i)
+        return el
+    }
+    loop {
+        if i >= n { store64(err_box, 0, f"unclosed XML element '<{tag}>'"); return 0 }
+        if s[i] == '<' {
+            if i + 3 < n && s[i..i + 4] == "<!--" {
+                let end_c = str_find(s, i + 4, "-->")
+                if end_c < 0 { store64(err_box, 0, "unclosed XML comment"); return 0 }
+                i = end_c + 3
+                continue
+            }
+            if i + 1 < n && s[i + 1] == '/' {
+                i += 2
+                let ctag = x2_read_name(s, i)
+                i = str_skip_ws(s, i + ctag.len())
+                if i >= n || s[i] != '>' { store64(err_box, 0, "expected '>' in closing tag"); return 0 }
+                if ctag != tag {
+                    store64(err_box, 0, f"mismatched XML closing tag '</{ctag}>' for '<{tag}>'")
+                    return 0
+                }
+                store64(pos_box, 0, i + 1)
+                return el
+            }
+            store64(pos_box, 0, i)
+            let ch = x_parse_elem(s, pos_box, err_box)
+            if ch == 0 { return 0 }
+            x_add_child(el, ch)
+            i = load64(pos_box, 0)
+        } else {
+            let st = i
+            while i < n && s[i] != '<' { i += 1 }
+            let txt = x2_unescape(s[st..i]).trim()
+            if txt.len() > 0 { x_add_child(el, x_text_node(txt)) }
+        }
+    }
+    return el
+}
+
+/// Parses an XML document string into a DOM tree, returning `0` on syntax error.
+pub trusted fn x_parse(s: str) -> ptr {
+    let pb = alloc(8)
+    let eb = alloc(8)
+    store64(pb, 0, 0)
+    store64(eb, 0, "")
+    let root = x_parse_elem(s, pb, eb)
+    if root == 0 { return 0 }
+    let rest = str_skip_ws(s, load64(pb, 0))
+    if rest < s.len() { return 0 }
+    return root
+}
+
+pub trusted fn x_nth_child_by_tag(el: ptr, tag: str, want: i64) -> ptr {
+    if el == 0 { return 0 }
+    let kids: Vec = load64(el, 16)
+    mut seen = 0
+    for i in 0..kids.len() {
+        let ch = kids[i]
+        let ct: str = load64(ch, 0)
+        if ct == tag {
+            if seen == want { return ch }
+            seen += 1
+        }
+    }
+    return 0
+}
+
+/// Evaluates an XPath-like query (`child[k]/@attr` or `child/text()`) against DOM node `doc`.
+pub fn x_query(doc: ptr, path: str) -> str {
+    mut cur = doc
+    let segs = path.split('/')
+    for i in 0..segs.len() {
+        if cur == 0 { return "" }
+        let raw_seg: str = segs[i]
+        let seg = raw_seg.trim()
+        if seg.len() == 0 { continue }
+        if seg == "text()" { return x_inner_text(cur) }
+        if seg[0] == '@' {
+            return x_get_attr(cur, seg[1..])
+        }
+        let lb = seg.find_byte('[')
+        if lb > 0 {
+            let tag = seg[..lb].trim()
+            let rb = seg.find_byte_from(lb + 1, ']')
+            let idx = if rb > lb { seg[lb + 1..rb].trim().to_int() } else { 0 }
+            cur = x_nth_child_by_tag(cur, tag, idx)
+        } else {
+            cur = x_nth_child_by_tag(cur, seg, 0)
+        }
+    }
+    return x_inner_text(cur)
+}
+
+// =============================================================================
+// 3. Compile-Time Structural Validator and Streaming Compiler (`xml2_*`)
+// =============================================================================
+
+/// Returns true if `tag` is an HTML5 void element (forbids closing tags and children).
+pub fn xml2_is_html_void(tag: str) -> bool {
+    return tag.eq_ci("area") || tag.eq_ci("base") || tag.eq_ci("br") || tag.eq_ci("col") ||
+    tag.eq_ci("embed") || tag.eq_ci("hr") || tag.eq_ci("img") || tag.eq_ci("input") ||
+    tag.eq_ci("link") || tag.eq_ci("meta") || tag.eq_ci("param") || tag.eq_ci("source") ||
+    tag.eq_ci("track") || tag.eq_ci("wbr")
+}
+
+pub fn xml2_is_url_attr(aname: str) -> bool {
+    return aname.eq_ci("href") || aname.eq_ci("src") || aname.eq_ci("xlink:href") || aname.eq_ci("data") ||
+    aname.eq_ci("action") || aname.eq_ci("formaction")
+}
+
+/// Returns whether escaping is not enough to make a value safe in attribute `aname`, because the browser runs it
+/// as JavaScript (`onclick`) or reads it as a page (`srcdoc`).
+pub fn xml2_is_code_attr(aname: str) -> bool {
+    return aname.eq_ci("srcdoc") || (aname.len() > 4 && aname.starts_with_ci("on") && is_ident_start(aname[2]))
+}
+
+pub fn xml2_code_attr_error(aname: str) -> str = f"values do not work in '{aname}', because escaping does not make them safe there; put them in a 'data-' attribute and read that in a script"
+
+/// Returns whether a URL that starts with the fixed text `prefix` leads to the same place whatever value follows:
+/// `/search?q=` and `https://example.com/` do; `/` does not, because a value may start with another `/`.
+pub fn xml2_is_fixed_url(prefix: str) -> bool {
+    for i in 0..prefix.len() {
+        let c = prefix[i]
+        if c == ':' || c == '?' || c == '#' || (c == '/' && i > 0) { return true }
+    }
+    return prefix.len() > 1 && prefix[0] == '/'
+}
+
+/// Returns code for a string that is made of `parts`: text, code, text, and so on.
+pub fn xml2_join(parts: Vec<str>) -> str {
+    let out = "Vec<u8>.with_cap(64)".to_bytes()
+    for i in 0..parts.len() {
+        if i % 2 == 1 { out.append(f".append({parts[i]})") }
+        else if parts[i].len() > 0 { out.append(f".append(\"{str_escape_rama(parts[i])}\")") }
+    }
+    return out.append(".to_str()").to_str()
+}
+
+fn xml2_is_foreign_root(tag: str) -> bool {
+    return tag.eq_ci("svg") || tag.eq_ci("math")
+}
+
+pub fn xml2_is_ws_preserve_tag(tag: str) -> bool {
+    return tag.eq_ci("pre") || tag.eq_ci("textarea")
+}
+
+/// Skips one Rama literal or comment starting at `pos` inside an embedded `{expr}` splice.
+/// Returns the next byte offset after the skipped atom, or `pos` if `pos` is not a literal/comment.
+pub fn xml2_skip_rama_atom(s: str, pos: i64) -> i64 {
+    let n = s.len()
+    if pos >= n { return pos }
+    let c = s[pos]
+    // Line comment `// ... \n`
+    if c == '/' && pos + 1 < n && s[pos + 1] == '/' {
+        mut i = pos + 2
+        while i < n && s[i] != '\n' { i += 1 }
+        return i
+    }
+    // Block comment `/* ... */`
+    if c == '/' && pos + 1 < n && s[pos + 1] == '*' {
+        let end_c = str_find(s, pos + 2, "*/")
+        return if end_c >= 0 { end_c + 2 } else { n }
+    }
+    let end = literal_end(s, n, pos)
+    return if end < 0 { n } else { end }
+}
+
+/// Finds the matching `}` for an opening `{` at `open_pos`, skipping Rama strings, chars, and comments.
+pub fn xml2_find_brace_end(s: str, open_pos: i64) -> i64 {
+    let n = s.len()
+    mut depth = 0
+    mut i = open_pos
+    while i < n {
+        let next_i = xml2_skip_rama_atom(s, i)
+        if next_i > i { i = next_i; continue }
+        let c = s[i]
+        if c == '{' { depth += 1 }
+        else if c == '}' {
+            depth -= 1
+            if depth == 0 { return i }
+        }
+        i += 1
+    }
+    return -1
+}
+
+/// Finds a top-level `=>` inside a conditional attribute `{?cond => val}`.
+pub fn xml2_find_fat_arrow(s: str) -> i64 {
+    let n = s.len()
+    mut depth = 0
+    mut i = 0
+    while i + 1 < n {
+        let next_i = xml2_skip_rama_atom(s, i)
+        if next_i > i { i = next_i; continue }
+        let c = s[i]
+        if c == '(' || c == '{' || c == '[' { depth += 1; i += 1; continue }
+        if (c == ')' || c == '}' || c == ']') && depth > 0 { depth -= 1; i += 1; continue }
+        if depth == 0 && c == '=' && s[i + 1] == '>' { return i }
+        i += 1
+    }
+    return -1
+}
+
+/// Finds a top-level single `|` separator (not `||`).
+pub fn xml2_find_pipe_sep(s: str) -> i64 {
+    let n = s.len()
+    mut depth = 0
+    mut i = 0
+    while i < n {
+        let next_i = xml2_skip_rama_atom(s, i)
+        if next_i > i { i = next_i; continue }
+        let c = s[i]
+        if c == '(' || c == '{' || c == '[' { depth += 1; i += 1; continue }
+        if (c == ')' || c == '}' || c == ']') && depth > 0 { depth -= 1; i += 1; continue }
+        if depth == 0 && c == '|' {
+            if i + 1 < n && s[i + 1] == '|' { i += 2; continue }
+            return i
+        }
+        i += 1
+    }
+    return -1
+}
+
+/// The compiler hands `name!(out) { body }` to an extension as `(out) | body`. Returns the position of the `|`,
+/// or -1 when no buffer is given in parentheses.
+pub fn xml2_buffer_end(s: str) -> i64 = if s.starts_with("(") && s[str_skip_ws(s, 1)] != ')' { xml2_find_pipe_sep(s) } else { -1 }
+
+/// Finds the first HTML5 raw-text closing tag `</tag` followed by `>`, `/`, or ASCII whitespace.
+pub fn xml2_find_raw_close(s: str, start: i64, tag: str) -> i64 {
+    let n = s.len()
+    let tl = tag.len()
+    mut i = start
+    while i + tl + 2 < n {
+        if s[i] == '<' && s[i + 1] == '/' {
+            if s[i + 2..i + 2 + tl].eq_ci(tag) {
+                let tc = s[i + 2 + tl]
+                if tc == '>' || tc == '/' || is_ws(tc) || tc == 12 { return i }
+            }
+        }
+        i += 1
+    }
+    return -1
+}
+
+pub struct Xml2Gen {
+    s: str,
+    n: i64,
+    pos: i64,
+    html_mode: bool,
+    lit: Vec<u8>,
+    ops_k: Vec<i64>,
+    ops_a: Vec<str>,
+    ops_b: Vec<str>,
+    ops_c: Vec<str>,
+    has_code: bool,
+    err: str
+}
+
+pub fn xml2_flush_lit(g: Xml2Gen) -> i64 {
+    if g.lit.len() > 0 {
+        g.ops_k.push(0)
+        g.ops_a.push(g.lit.to_str())
+        g.ops_b.push("")
+        g.ops_c.push("")
+        g.lit.clear()
+    }
+    return 0
+}
+
+pub fn xml2_emit_lit(g: Xml2Gen, txt: str) -> i64 {
+    g.lit.append(txt)
+    return 0
+}
+
+pub fn xml2_emit_esc(g: Xml2Gen, expr: str) -> i64 {
+    xml2_flush_lit(g)
+    g.ops_k.push(1)
+    g.ops_a.push(expr)
+    g.ops_b.push("")
+    g.ops_c.push("")
+    return 0
+}
+
+pub fn xml2_emit_raw(g: Xml2Gen, expr: str) -> i64 {
+    xml2_flush_lit(g)
+    g.ops_k.push(2)
+    g.ops_a.push(expr)
+    g.ops_b.push("")
+    g.ops_c.push("")
+    return 0
+}
+
+pub fn xml2_emit_attr_opt(g: Xml2Gen, aname: str, cond: str, val_expr: str, is_url: bool) -> i64 {
+    xml2_flush_lit(g)
+    g.ops_k.push(if is_url { 5 } else { 3 })
+    g.ops_a.push(aname)
+    g.ops_b.push(cond)
+    g.ops_c.push(val_expr)
+    return 0
+}
+
+pub fn xml2_emit_url(g: Xml2Gen, expr: str) -> i64 {
+    xml2_flush_lit(g)
+    g.ops_k.push(4)
+    g.ops_a.push(expr)
+    g.ops_b.push("")
+    g.ops_c.push("")
+    return 0
+}
+
+pub fn xml2_emit_raw_tag(g: Xml2Gen, expr: str, is_style: bool) -> i64 {
+    xml2_flush_lit(g)
+    g.ops_k.push(if is_style { 7 } else { 6 })
+    g.ops_a.push(expr)
+    g.ops_b.push("")
+    g.ops_c.push("")
+    return 0
+}
+
+/// Adds Rama code between the pieces of markup, such as `for x in xs {` or `}`.
+pub fn xml2_emit_code(g: Xml2Gen, code: str) {
+    xml2_flush_lit(g)
+    g.has_code = true
+    g.ops_k.push(8)
+    g.ops_a.push(code)
+    g.ops_b.push("")
+    g.ops_c.push("")
+}
+
+/// Starts a compilation of `s`.
+pub fn xml2_gen_new(s: str, html_mode: bool) -> Xml2Gen {
+    return Xml2Gen {
+        s,
+        n: s.len(),
+        pos: 0,
+        html_mode,
+        lit: Vec<u8>.with_cap(256),
+        ops_k: [],
+        ops_a: [],
+        ops_b: [],
+        ops_c: [],
+        has_code: false,
+        err: ""
+    }
+}
+
+/// Returns whether the braces at `pos` hold code with markup in it, as in `{for x in xs { <li>{x}</li> }}`,
+/// or a declaration, as in `{let total = 3}`.
+fn xml2_is_code(s: str, pos: i64) -> bool {
+    return xml2_starts_with_word(s[str_skip_ws(s, pos + 1)..], "let mut") || xml2_has_markup(s, pos)
+}
+
+/// Returns whether a block inside of the braces at `pos` starts with a tag.
+fn xml2_has_markup(s: str, pos: i64) -> bool {
+    mut depth = 0
+    mut i = pos
+    while i < s.len() {
+        let next = xml2_skip_rama_atom(s, i)
+        if next > i { i = next; continue }
+        if s[i] == '{' {
+            let inside = str_skip_ws(s, i + 1)
+            if depth > 0 && inside < s.len() && s[inside] == '<' { return true }
+            depth += 1
+        } else if s[i] == '}' {
+            depth -= 1
+            if depth == 0 { return false }
+        }
+        i += 1
+    }
+    return false
+}
+
+fn xml2_starts_with_word(s: str, words: str) -> bool = syntax_has_word(words, str_read_ident(s, 0), false)
+
+/// Compiles the code in the braces at `g.pos`. Inner braces that start with a tag hold markup.
+fn xml2_parse_code(g: Xml2Gen, in_foreign: bool, preserve_ws: bool) -> i64 {
+    g.pos = str_skip_ws(g.s, g.pos + 1)
+    mut from = g.pos
+    mut depth = 0
+    mut parens = 0
+    let is_let = xml2_starts_with_word(g.s[from..], "let mut")
+    if !is_let && !xml2_starts_with_word(g.s[from..], "for if while match") {
+        g.err = "markup inside of '{ }' works only in the blocks of 'for', 'if', 'while', and 'match'"
+        return -1
+    }
+    let no_markup = "a block next to markup must hold markup too; write a plain value as '{ <>{value}</> }'"
+    while g.pos < g.n {
+        let next = xml2_skip_rama_atom(g.s, g.pos)
+        if next > g.pos { g.pos = next; continue }
+        let c = g.s[g.pos]
+        if c == '{' {
+            let inside = str_skip_ws(g.s, g.pos + 1)
+            if inside < g.n && g.s[inside] == '<' {
+                if is_let { g.err = "markup is not a value of 'let'; write 'html! { .. }' around it"; return -1 }
+                xml2_emit_code(g, g.s[from..g.pos + 1].trim())
+                g.pos = inside
+                if xml2_parse_children(g, "}", in_foreign, preserve_ws) < 0 { return -1 }
+                from = g.pos
+            } else {
+                if !is_let && parens == 0 && inside < g.n && g.s[inside] != '}' && !xml2_has_markup(g.s, g.pos) { g.err = no_markup; return -1 }
+                depth += 1
+            }
+        } else if c == '(' || c == '[' {
+            parens += 1
+        } else if c == ')' || c == ']' {
+            parens -= 1
+        } else if c == '=' && g.pos + 1 < g.n && g.s[g.pos + 1] == '>' && !is_let && parens == 0 {
+            if g.s[str_skip_ws(g.s, g.pos + 2)] != '{' { g.err = no_markup; return -1 }
+        } else if c == '}' {
+            if depth == 0 {
+                xml2_emit_code(g, g.s[from..g.pos].trim())
+                g.pos += 1
+                return 0
+            }
+            depth -= 1
+        }
+        g.pos += 1
+    }
+    g.err = "unclosed '{' around code"
+    return -1
+}
+
+// Compiles `"text {value}"`. A URL is checked as a whole when a value decides where it leads.
+fn xml2_parse_quoted_attr(g: Xml2Gen, aname: str) -> i64 {
+    g.pos += 1 // skip opening '"'
+    mut new_line = false
+    let parts: Vec<str> = [] // text, code, text, and so on
+    let text: Vec<u8> = []
+    while g.pos < g.n && g.s[g.pos] != '"' {
+        let c = g.s[g.pos]
+        if c == '\n' { new_line = true }
+        if g.html_mode && new_line && c == '<' {
+            g.err = "a closing '\"' is missing: an attribute value continues on the next line and contains '<'"
+            return -1
+        }
+        if !g.html_mode && c == '<' {
+            g.err = "unescaped '<' is forbidden inside XML attribute value"
+            return -1
+        }
+        let doubled = g.pos + 1 < g.n && g.s[g.pos + 1] == c
+        if c == '{' && !doubled {
+            let end_b = xml2_find_brace_end(g.s, g.pos)
+            if end_b < 0 { g.err = "unclosed '{' in attribute value"; return -1 }
+            let expr = g.s[g.pos + 1..end_b].trim()
+            if expr.len() == 0 { g.err = "empty '{}' interpolation in attribute"; return -1 }
+            if g.html_mode && xml2_is_code_attr(aname) { g.err = xml2_code_attr_error(aname); return -1 }
+            parts.push(text.to_str())
+            parts.push(expr)
+            text.clear()
+            g.pos = end_b + 1
+            continue
+        }
+        text.push(c)
+        g.pos += if doubled && (c == '{' || c == '}') { 2 } else { 1 }
+    }
+    if g.pos >= g.n { g.err = "unclosed double-quoted attribute value"; return -1 }
+    g.pos += 1
+    parts.push(text.to_str())
+    xml2_emit_lit(g, "\"")
+    if g.html_mode && parts.len() > 1 && xml2_is_url_attr(aname) && !xml2_is_fixed_url(parts[0]) {
+        let plain: Vec<str> = []
+        for i in 0..parts.len() { plain.push(if i % 2 == 0 { x2_unescape(parts[i]) } else { parts[i] }) }
+        xml2_emit_url(g, xml2_join(plain))
+    } else {
+        for i in 0..parts.len() { if i % 2 == 0 { xml2_emit_lit(g, parts[i]) } else { xml2_emit_esc(g, parts[i]) } }
+    }
+    xml2_emit_lit(g, "\"")
+    return 0
+}
+
+fn xml2_parse_attrs(g: Xml2Gen, tag: str) -> i64 {
+    let seen_attrs: Vec<str> = []
+    while g.pos < g.n {
+        g.pos = str_skip_ws(g.s, g.pos)
+        if g.pos >= g.n { g.err = f"unclosed start tag '<{tag}'"; return -1 }
+        let c = g.s[g.pos]
+        if c == '/' && g.pos + 1 < g.n && g.s[g.pos + 1] == '>' {
+            g.pos += 2
+            return 1 // self-closing
+        }
+        if c == '>' {
+            g.pos += 1
+            return 0 // normal open
+        }
+        let aname = x2_read_name(g.s, g.pos)
+        if aname.len() == 0 {
+            g.err = f"invalid attribute name in '<{tag}>'"
+            return -1
+        }
+        for ai in 0..seen_attrs.len() {
+            let dup = if g.html_mode { seen_attrs[ai].eq_ci(aname) } else { seen_attrs[ai] == aname }
+            if dup {
+                g.err = f"duplicate attribute '{aname}' on '<{tag}>'"
+                return -1
+            }
+        }
+        seen_attrs.push(aname)
+        g.pos = str_skip_ws(g.s, g.pos + aname.len())
+        if g.pos >= g.n || g.s[g.pos] != '=' {
+            if !g.html_mode {
+                g.err = f"expected '=' after XML attribute '{aname}'"
+                return -1
+            }
+            xml2_emit_lit(g, " ")
+            xml2_emit_lit(g, aname)
+            continue
+        }
+        g.pos = str_skip_ws(g.s, g.pos + 1)
+        if g.pos >= g.n { g.err = f"missing value for attribute '{aname}'"; return -1 }
+        let vc = g.s[g.pos]
+        if vc == '"' {
+            xml2_emit_lit(g, " ")
+            xml2_emit_lit(g, aname)
+            xml2_emit_lit(g, "=")
+            if xml2_parse_quoted_attr(g, aname) < 0 { return -1 }
+        } else if vc == '{' {
+            let end_b = xml2_find_brace_end(g.s, g.pos)
+            if end_b < 0 { g.err = f"unclosed '{{' in attribute '{aname}'"; return -1 }
+            let inner = g.s[g.pos + 1..end_b].trim()
+            g.pos = end_b + 1
+            if inner.len() == 0 { g.err = f"empty '{{}}' in attribute '{aname}'"; return -1 }
+            if g.html_mode && xml2_is_code_attr(aname) { g.err = xml2_code_attr_error(aname); return -1 }
+            let is_url = g.html_mode && xml2_is_url_attr(aname)
+            if inner[0] == '?' {
+                let arrow = xml2_find_fat_arrow(inner)
+                if arrow < 0 {
+                    g.err = f"conditional attribute '{aname}' expects {{?cond => value}}"
+                    return -1
+                }
+                let cond_e = inner[1..arrow].trim()
+                let val_e = inner[arrow + 2..].trim()
+                if cond_e.len() == 0 || val_e.len() == 0 {
+                    g.err = f"incomplete conditional attribute '{aname}'"
+                    return -1
+                }
+                xml2_emit_attr_opt(g, aname, cond_e, val_e, is_url)
+            } else {
+                xml2_emit_lit(g, " ")
+                xml2_emit_lit(g, aname)
+                xml2_emit_lit(g, "=\"")
+                if is_url { xml2_emit_url(g, inner) } else { xml2_emit_esc(g, inner) }
+                xml2_emit_lit(g, "\"")
+            }
+        } else {
+            g.err = f"attribute '{aname}' value must be double-quoted or {{expr}}"
+            return -1
+        }
+    }
+    g.err = f"unclosed start tag '<{tag}'"
+    return -1
+}
+
+fn xml2_parse_raw_tag_body(g: Xml2Gen, tag: str) -> i64 {
+    let is_style = tag.eq_ci("style")
+    let tl = tag.len()
+    mut i = g.pos
+    mut chunk_st = g.pos
+    while i < g.n {
+        if i + 2 + tl < g.n && g.s[i] == '<' && g.s[i + 1] == '/' &&
+        g.s[i + 2..i + 2 + tl].eq_ci(tag) {
+            let after = g.s[i + 2 + tl]
+            if after == '>' || after == '/' || is_ws(after) {
+                let gt = str_skip_ws(g.s, i + 2 + tl)
+                if gt >= g.n || g.s[gt] != '>' {
+                    g.err = f"malformed closing tag inside raw HTML element '<{tag}>'"
+                    return -1
+                }
+                if i > chunk_st { xml2_emit_lit(g, g.s[chunk_st..i]) }
+                xml2_emit_lit(g, f"</{tag}>")
+                g.pos = gt + 1
+                return 0
+            }
+        }
+        if i + 1 < g.n && g.s[i] == '{' && g.s[i + 1] == '!' {
+            let end_b = xml2_find_brace_end(g.s, i)
+            if end_b < 0 { g.err = f"unclosed '{{!' raw splice in '<{tag}>'"; return -1 }
+            let raw_e = g.s[i + 2..end_b].trim()
+            if raw_e.len() == 0 {
+                g.err = f"empty '{{!}}' raw splice in '<{tag}>'"
+                return -1
+            }
+            if i > chunk_st { xml2_emit_lit(g, g.s[chunk_st..i]) }
+            xml2_emit_raw_tag(g, raw_e, is_style)
+            i = end_b + 1
+            chunk_st = i
+            continue
+        }
+        i += 1
+    }
+    g.err = f"unclosed raw HTML element '<{tag}>'"
+    return -1
+}
+
+fn xml2_parse_node(g: Xml2Gen, in_foreign: bool, preserve_ws: bool) -> i64 {
+    g.pos = str_skip_ws(g.s, g.pos)
+    if g.pos >= g.n || g.s[g.pos] != '<' {
+        g.err = "expected '<' to open element"
+        return -1
+    }
+    // Fragment: `<> ... </>`
+    if g.pos + 1 < g.n && g.s[g.pos + 1] == '>' {
+        g.pos += 2
+        return xml2_parse_children(g, "", in_foreign, preserve_ws)
+    }
+    // Comment: `<!-- ... -->`
+    if g.pos + 3 < g.n && g.s[g.pos..g.pos + 4] == "<!--" {
+        let end_c = str_find(g.s, g.pos + 4, "-->")
+        if end_c < 0 { g.err = "unclosed comment '<!--'"; return -1 }
+        g.pos = end_c + 3
+        return 0
+    }
+    g.pos += 1
+    let tag = x2_read_name(g.s, g.pos)
+    if tag.len() == 0 {
+        g.err = "missing element tag name after '<'"
+        return -1
+    }
+    g.pos += tag.len()
+    xml2_emit_lit(g, "<")
+    xml2_emit_lit(g, tag)
+
+    let sc_res = xml2_parse_attrs(g, tag)
+    if sc_res < 0 { return -1 }
+    let self_close = sc_res == 1
+
+    let child_foreign = in_foreign || (g.html_mode && xml2_is_foreign_root(tag))
+    let is_void = g.html_mode && !child_foreign && xml2_is_html_void(tag)
+    if self_close {
+        if g.html_mode && !is_void && !child_foreign {
+            g.err = f"non-void HTML5 element '<{tag}/>' cannot self-close; use '<{tag}></{tag}>'"
+            return -1
+        }
+        xml2_emit_lit(g, if is_void { ">" } else { "/>" })
+        return 0
+    }
+    xml2_emit_lit(g, ">")
+    if is_void { return 0 }
+
+    if g.html_mode && (tag.eq_ci("script") || tag.eq_ci("style")) {
+        return xml2_parse_raw_tag_body(g, tag)
+    }
+
+    let child_ws = preserve_ws || (g.html_mode && xml2_is_ws_preserve_tag(tag))
+    return xml2_parse_children(g, tag, child_foreign, child_ws)
+}
+
+// Compiles up to the closing tag of `parent_tag`; `""` is a fragment, and `"}"` is markup inside code.
+fn xml2_parse_children(g: Xml2Gen, parent_tag: str, in_foreign: bool, preserve_ws: bool) -> i64 {
+    let in_code = parent_tag == "}"
+    loop {
+        if g.pos >= g.n {
+            g.err = if parent_tag.len() == 0 { "unclosed fragment '<>'" }
+            else if in_code { "unclosed '{' around markup" }
+            else { f"unclosed element '<{parent_tag}>'" }
+            return -1
+        }
+        let c = g.s[g.pos]
+        if in_code && c == '}' { return 0 }
+        if c == '<' {
+            if g.pos + 3 < g.n && g.s[g.pos..g.pos + 4] == "<!--" {
+                let end_c = str_find(g.s, g.pos + 4, "-->")
+                if end_c < 0 { g.err = "unclosed comment '<!--'"; return -1 }
+                g.pos = end_c + 3
+                continue
+            }
+            if g.pos + 1 < g.n && g.s[g.pos + 1] == '/' {
+                g.pos += 2
+                if parent_tag.len() == 0 {
+                    g.pos = str_skip_ws(g.s, g.pos)
+                    if g.pos >= g.n || g.s[g.pos] != '>' {
+                        g.err = "expected '</>' to close fragment"
+                        return -1
+                    }
+                    g.pos += 1
+                    return 0
+                }
+                let ctag = x2_read_name(g.s, g.pos)
+                if in_code {
+                    g.err = f"closing tag '</{ctag}>' inside '{{ }}' has no opening tag there"
+                    return -1
+                }
+                g.pos = str_skip_ws(g.s, g.pos + ctag.len())
+                if g.pos >= g.n || g.s[g.pos] != '>' {
+                    g.err = f"expected '>' in closing tag '</{ctag}'"
+                    return -1
+                }
+                let matched = if g.html_mode && !in_foreign { ctag.eq_ci(parent_tag) } else { ctag == parent_tag }
+                if !matched {
+                    if g.html_mode && !in_foreign && xml2_is_html_void(ctag) {
+                        g.err = f"void HTML element '<{ctag}>' cannot have closing tag '</{ctag}>'"
+                    } else {
+                        g.err = f"mismatched closing tag '</{ctag}>' for '<{parent_tag}>'"
+                    }
+                    return -1
+                }
+                g.pos += 1
+                xml2_emit_lit(g, f"</{parent_tag}>")
+                return 0
+            }
+            if xml2_parse_node(g, in_foreign, preserve_ws) < 0 { return -1 }
+            continue
+        }
+        if c == '{' {
+            if g.pos + 1 < g.n && g.s[g.pos + 1] == '{' {
+                xml2_emit_lit(g, "{")
+                g.pos += 2
+                continue
+            }
+            if xml2_is_code(g.s, g.pos) {
+                if xml2_parse_code(g, in_foreign, preserve_ws) < 0 { return -1 }
+                continue
+            }
+            let end_b = xml2_find_brace_end(g.s, g.pos)
+            if end_b < 0 { g.err = "unclosed '{' interpolation"; return -1 }
+            let inner = g.s[g.pos + 1..end_b].trim()
+            g.pos = end_b + 1
+            if inner.len() == 0 { g.err = "empty '{}' interpolation"; return -1 }
+            if inner[0] == '!' {
+                let raw_e = inner[1..].trim()
+                if raw_e.len() == 0 { g.err = "empty '{!}' raw splice"; return -1 }
+                xml2_emit_raw(g, raw_e)
+            } else {
+                xml2_emit_esc(g, inner)
+            }
+            continue
+        }
+        if c == '}' && g.pos + 1 < g.n && g.s[g.pos + 1] == '}' {
+            xml2_emit_lit(g, "}")
+            g.pos += 2
+            continue
+        }
+        // Text chunk until next `<`, `{`, or `}}`
+        let st = g.pos
+        while g.pos < g.n {
+            let tc = g.s[g.pos]
+            if tc == '<' || tc == '{' || (in_code && tc == '}') { break }
+            if tc == '}' && g.pos + 1 < g.n && g.s[g.pos + 1] == '}' { break }
+            g.pos += 1
+        }
+        let raw_txt = g.s[st..g.pos]
+        if preserve_ws {
+            xml2_emit_lit(g, raw_txt)
+            continue
+        }
+        let trimmed = raw_txt.trim()
+        if trimmed.len() == 0 {
+            let ends_code = in_code && g.pos < g.n && g.s[g.pos] == '}'
+            if !raw_txt.contains("\n") && raw_txt.len() > 0 && !ends_code {
+                xml2_emit_lit(g, " ")
+            }
+        } else {
+            let lead_sp = is_ws(raw_txt[0])
+            let trail_sp = is_ws(raw_txt[raw_txt.len() - 1])
+            if lead_sp { xml2_emit_lit(g, " ") }
+            xml2_emit_lit(g, trimmed)
+            if trail_sp { xml2_emit_lit(g, " ") }
+        }
+    }
+    return 0
+}
+
+fn xml2_skip_html_doctype(g: Xml2Gen) -> i64 {
+    if !g.html_mode || g.pos + 9 >= g.n { return 0 }
+    if !g.s[g.pos..g.pos + 9].eq_ci("<!doctype") { return 0 }
+    let p1 = str_skip_ws(g.s, g.pos + 9)
+    if p1 == g.pos + 9 || p1 + 4 > g.n || !g.s[p1..p1 + 4].eq_ci("html") {
+        g.err = "expected '<!doctype html>'"
+        return -1
+    }
+    let p2 = str_skip_ws(g.s, p1 + 4)
+    if p2 >= g.n || g.s[p2] != '>' {
+        g.err = "expected '>' closing '<!doctype html>'"
+        return -1
+    }
+    xml2_emit_lit(g, "<!doctype html>\n")
+    g.pos = str_skip_ws(g.s, p2 + 1)
+    return 0
+}
+
+/// Validates XML or HTML5 markup at compile time and lowers it to direct streaming Rama code.
+pub fn xml2_compile_markup(body: str, html_mode: bool, target_buf: str) -> str {
+    let trimmed = body.trim()
+    let g = xml2_gen_new(trimmed, html_mode)
+
+    // Skip leading comments before optional `<!doctype html>`
+    while g.pos + 3 < g.n && g.s[g.pos..g.pos + 4] == "<!--" {
+        let end_c = str_find(g.s, g.pos + 4, "-->")
+        if end_c < 0 { return "ERR:unclosed comment '<!--'\n" }
+        g.pos = str_skip_ws(g.s, end_c + 3)
+    }
+
+    if xml2_skip_html_doctype(g) < 0 {
+        return f"ERR:{g.err}\n"
+    }
+
+    while g.pos + 3 < g.n && g.s[g.pos..g.pos + 4] == "<!--" {
+        let end_c = str_find(g.s, g.pos + 4, "-->")
+        if end_c < 0 { return "ERR:unclosed comment '<!--'\n" }
+        g.pos = str_skip_ws(g.s, end_c + 3)
+    }
+
+    if xml2_parse_node(g, false, false) < 0 {
+        return f"ERR:{g.err}\n"
+    }
+
+    // Skip trailing comments and reject trailing tokens
+    g.pos = str_skip_ws(g.s, g.pos)
+    while g.pos + 3 < g.n && g.s[g.pos..g.pos + 4] == "<!--" {
+        let end_c = str_find(g.s, g.pos + 4, "-->")
+        if end_c < 0 { return "ERR:unclosed comment '<!--'\n" }
+        g.pos = str_skip_ws(g.s, end_c + 3)
+    }
+    if g.pos < g.n {
+        if html_mode && g.pos + 2 < g.n && g.s[g.pos] == '<' && g.s[g.pos + 1] == '/' {
+            let ctag = x2_read_name(g.s, g.pos + 2)
+            if xml2_is_html_void(ctag) {
+                return f"ERR:void HTML element '<{ctag}>' cannot have closing tag '</{ctag}>'\n"
+            }
+        }
+        let kind = if html_mode { "HTML" } else { "XML" }
+        return f"ERR:unexpected trailing tokens after {kind} root element\n"
+    }
+    return xml2_lower(g, target_buf)
+}
+
+// Returns the call that appends piece `i` to the buffer `buf`. `__ext` is the extension, whatever names the program uses.
+fn xml2_lower_op(g: Xml2Gen, i: i64, buf: str) -> str {
+    let a = g.ops_a[i]
+    let (cond, value) = (g.ops_b[i], g.ops_c[i])
+    return match g.ops_k[i] {
+        0 => f"__ext.x2_push_raw({buf}, \"{str_escape_rama(a)}\")",
+        1 => f"__ext.x2_push_esc({buf}, {a})",
+        2 => f"__ext.x2_push_raw({buf}, {a})",
+        3 => f"__ext.x2_attr_opt({buf}, {cond}, \"{str_escape_rama(a)}\", {value})",
+        4 => f"__ext.x2_push_url({buf}, {a})",
+        5 => f"__ext.x2_attr_url_opt({buf}, {cond}, \"{str_escape_rama(a)}\", {value})",
+        6 => f"__ext.x2_push_raw_tag({buf}, {a}, false)",
+        _ => f"__ext.x2_push_raw_tag({buf}, {a}, true)"
+    }
+}
+
+// Markup with code in it becomes a block with one statement per piece.
+fn xml2_lower_code(g: Xml2Gen, target_buf: str) -> str {
+    let out = "{ let markup__ = __ext.x2_buf_new()".to_bytes()
+    for i in 0..g.ops_k.len() {
+        let code = if g.ops_k[i] == 8 { g.ops_a[i] } else { xml2_lower_op(g, i, "markup__") }
+        out.append(if code.starts_with("else") { " " } else { "\n" }).append(code)
+    }
+    let value = if target_buf.len() == 0 { "__ext.x2_finish(markup__)" } else { f"__ext.x2_merge_into({target_buf}, markup__)" }
+    return out.append(f"\n{value} }}").to_str()
+}
+
+/// Returns the Rama expression for everything that was emitted into `g`. Its value is a `str`, or `target_buf`
+/// after the markup was appended to it.
+pub fn xml2_lower(g: Xml2Gen, target_buf: str) -> str {
+    xml2_flush_lit(g)
+    let n_ops = g.ops_k.len()
+
+    // Pure static literal fast path: zero temporary allocations
+    if n_ops == 0 {
+        return if target_buf.len() == 0 { "\"\"" } else { target_buf }
+    }
+    if n_ops == 1 && g.ops_k[0] == 0 {
+        let lit_e = f"\"{str_escape_rama(g.ops_a[0])}\""
+        return if target_buf.len() == 0 { lit_e } else { f"__ext.x2_push_raw({target_buf}, {lit_e})" }
+    }
+
+    if g.has_code { return xml2_lower_code(g, target_buf) }
+
+    // Stage dynamic splices into a fresh buffer before merging into `target_buf` so
+    // `target_buf` is evaluated once and splices reading `target_buf` cannot observe partial writes.
+    mut acc = "__ext.x2_buf_new()"
+    for i in 0..n_ops { acc = xml2_lower_op(g, i, acc) }
+    if target_buf.len() == 0 {
+        return f"__ext.x2_finish({acc})"
+    }
+    return f"__ext.x2_merge_into({target_buf}, {acc})"
+}
+
+/// Returns the colors of XML and HTML markup, one `<line> <column> <length> <kind>` per token.
+pub fn xml2_highlight_markup(body: str) -> str {
+    let out = Vec<u8>.with_cap(body.len() * 2 + 64)
+    let code = Syntax.new("").keywords("for in if else while match let mut true false")
+    let n = body.len()
+    mut i = 0
+    mut line = 0
+    mut line_start = 0
+    mut in_tag = false
+    while i < n {
+        let c = body[i]
+        let from = i
+        mut kind = 0
+        if c == '\n' { line += 1; i += 1; line_start = i; continue }
+        if c == '<' && body[i..].starts_with("<!--") {
+            while i < n && body[i] != '\n' && !body[i..].starts_with("-->") { i += 1 }
+            if i < n && body[i] == '-' { i += 3 }
+            kind = SYN_COMMENT
+        } else if c == '<' {
+            i += if i + 1 < n && (body[i + 1] == '/' || body[i + 1] == '!') { 2 } else { 1 }
+            let name = x2_read_name(body, i)
+            i += name.len()
+            in_tag = name.len() > 0
+            if in_tag { kind = SYN_KEYWORD }
+        } else if c == '>' && in_tag {
+            i += 1
+            in_tag = false
+            kind = SYN_KEYWORD
+        } else if c == '"' && in_tag {
+            i += 1
+            while i < n && body[i] != '"' && body[i] != '\n' { i += 1 }
+            if i < n && body[i] == '"' { i += 1 }
+            kind = SYN_STRING
+        } else if in_tag && is_ident_start(c) {
+            i += x2_read_name(body, i).len()
+            kind = SYN_PROPERTY
+        } else if c == '{' && !in_tag && str_skip_ws(body, i + 1) < n && body[str_skip_ws(body, i + 1)] == '<' {
+            i += 1 // markup inside of code
+        } else if c == '{' || (c == '}' && str_skip_ws(body, i + 1) < n && body[str_skip_ws(body, i + 1)..].starts_with("else")) {
+            // A value, or code up to the markup in its braces
+            let end = if c == '{' && !xml2_is_code(body, i) { xml2_find_brace_end(body, i) } else { -1 }
+            i += 1
+            if end > 0 { i = end + 1 } else { while i < n && body[i] != '{' && body[i] != '\n' { i += 1 } }
+            let text = body[from..i]
+            out.append(code.highlight_at(text, line, from - line_start))
+            for k in 0..text.len() { if text[k] == '\n' { line += 1; line_start = from + k + 1 } }
+            continue
+        } else { i += 1 }
+        if kind > 0 { out.append(f"{line} {from - line_start} {i - from} {kind}\n") }
+    }
+    return out.to_str()
+}

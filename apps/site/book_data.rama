@@ -1,0 +1,2013 @@
+//! # The Rama Programming Language: Book Content and Table of Contents (`apps/site/book_data.rama`)
+//!
+//! Defines the complete chapter tree of *The Rama Programming Language* book and
+//! hands-on tutorials, served live by `apps/site/site.rama` on top of `rama-web`.
+
+use apps/site/book_md
+use apps/web/static_fs as web
+
+/// Single entry in the Rama Book navigation tree.
+/// `level`: 0 = standalone front/appendix page, 1 = chapter, 2 = nested section.
+/// `src_path`: when non-empty, loads live literate Markdown from the repository file.
+pub struct BookPage {
+    slug: str,
+    url: str,
+    num: str,
+    title: str,
+    level: i64,
+    part: str,
+    src_path: str,
+    md: str
+}
+
+fn bp(slug: str, url: str, num: str, title: str, level: i64, part: str, src_path: str, md: str) -> BookPage {
+    return BookPage {
+        slug,
+        url,
+        num,
+        title,
+        level,
+        part,
+        src_path,
+        md
+    }
+}
+
+/// Helper used by tutorial and book content modules to append a page entry.
+pub fn book_add(pages: Vec, slug: str, url: str, num: str, title: str, level: i64, part: str, md: str) -> i64 {
+    vec_push(pages, bp(slug, url, num, title, level, part, "", md))
+    return 0
+}
+
+use apps/site/tutorials_data
+
+/// Returns the ordered list of all chapters, sections, live extension chapters, and appendices.
+pub fn book_pages() -> Vec {
+    let pages = vec_new()
+
+    // --- Title Page ---
+    vec_push(pages, bp(
+    "index", "/", "", "The Rama Programming Language", 0, "", "",
+    r#"# The Rama Programming Language
+
+> [!WARNING]
+> **Rama is an alpha project.** Expect bugs, missing pieces, and programs that stop compiling: syntax, type rules, the standard library, proof certificates, and the compiler change without notice. Do not use it in production or for anything you cannot afford to rewrite. Bug reports and ideas are welcome.
+
+Rama wants to be a self-hosted systems programming language that compiles directly to zero-libc static ELF64 binaries, checks ownership and effects at compile time, verifies dependent proofs with an independent certificate checker, and lets ordinary versioned libraries add domain-specific syntax.
+
+This book teaches Rama from installation to verified systems code, parallel dataflow extensions, and web services. Every page you are reading is rendered and served live by `rama-web`, Rama's zero-libc Linux `epoll` web framework.
+
+> [!NOTE]
+> Use the left sidebar to browse tutorials and chapters, press `←` and `→` to move between pages, press `S` or `/` to search the entire book, tutorials, and extensions, or open the theme menu in the top bar to switch between Light, Paper, Coal, Navy, and Ayu themes.
+
+## What makes Rama different
+
+| Pillar | What it gives you | Measured baseline |
+| --- | --- | --- |
+| Small, uniform core | Few keywords, one canonical formatter, inferred local types, and a compact standard library | 30-line Quicksort, against 31 to 46 lines in Rust, Goose, C, and Blood |
+| Formal correctness in proofs | Stratified universes, indexed families, `omega`, `ring`, 64-bit `bv_decide`, `simp`, `grind`, and independent `rama_core` replay | 109-theorem self-hosted QTT metatheory, 0 axioms, 0 holes |
+| Memory safety and effects without a GC | Linear ownership, safe slice bounds checks, `@safe` / `trusted fn`, regions, and algebraic `proto` / `with` effects | No GC pauses; [partly checked today](/book/ch03-04-borrow-checker) |
+| Versioned extensions | File-scoped extensions (`use ext/flow@0.1.0`, `ext/html@0.1.0`, `ext/sql@0.1.0`) with zero core bloat | 18 self-documenting extensions, zero-axiom proofs |
+| Direct native compilation and self-hosting | Writes x86-64 machine code directly, with no libc or LLVM; ARM64, RISC-V, and WebAssembly are partial, and GPU kernels compile to SPIR-V and PTX | 2.6 ms compile, 4.58 ms Quicksort (200k `i64`), 5.4 KiB static ELF64 |
+
+## A quick taste of Rama
+
+```rama
+use ext/flow@0.1.0
+
+// Machine-checked algebraic proof verified before code generation
+proof add_comm(a: Int, b: Int) : Eq(a + b, b + a) {
+    ring
+}
+
+fn main() {
+    // Adds the squares of the first five even numbers. It is one loop, and it ends after the fifth.
+    let squares = flow! {
+        from n in 1..1000000
+        where n % 2 == 0
+        take 5
+        reduce sum(n * n)
+    }
+    println(f"4 + 16 + 36 + 64 + 100 = {squares}")
+}
+```
+
+## How to use this book
+
+If you are new to Rama, start with [Tutorials](/tutorials) for step-by-step projects (including [Storing data in SQLite](/tutorials/database-access) with in-memory SQLite and `sql!`), or read [Introduction](/book/ch00-00-introduction) and Chapters 1 through 5 in order. If you already write Rust, Go, or Zig and want to inspect Rama's verification kernel or DSL extensions directly, jump to [Chapter 5: Formal verification](/book/ch05-00-verification), [Chapter 7: Versioned extensions](/book/ch07-00-extensions), or [Chapter 8: Building web services with rama-web](/book/ch08-00-rama-web).
+"#
+    ))
+
+    vec_push(pages, bp("whats-new", "/whats-new", "", "What is new", 0, "", "CHANGES.md", ""))
+
+    // --- Introduction ---
+    vec_push(pages, bp(
+    "ch00-00-introduction", "/book/ch00-00-introduction", "", "Introduction", 0, "", "",
+    r#"# Introduction
+
+Systems languages usually force a hard split between tools. You write fast code in C or Rust, write mathematical proofs in Lean or Rocq, write SQL or vector graphics in separate ecosystems, and glue them together with external build systems and runtime libraries.
+
+Rama keeps the core language small and self-hosted, then puts four capabilities under one binary:
+
+1. Direct native compilation: the self-hosted compiler (`stage1/rama`) compiles itself to a bit-identical 3-stage static ELF64 fixed point (`ramac2 == ramac3`) with zero libc dependency.
+2. Compile-time safety: ownership tracking, safe slices, `@safe` and `trusted fn` boundaries, and algebraic `proto` and `with` effects prevent data leaks and make side effects explicit.
+3. Built-in dependent verification: `inductive` types, `total fn`, and `proof` declarations live beside production functions and export standalone `.ramacert` certificates checked by the independent `tools/rama_core.rama` verifier.
+4. File-scoped, versioned DSL extensions: domain languages such as `flow!`, `atelier!`, `sql!`, `json!`, `xml!`, and `cubical!` are ordinary `.rama` modules. Two files in the same program can use different versions of an extension, and files that do not import an extension pay zero compile-time or runtime cost.
+
+## Who this book is for
+
+This book assumes you have programmed before in another language, though not necessarily a systems language or a proof assistant. Every chapter introduces one topic with small, complete programs that compile and run with `rama`.
+
+## Conventions used in this book
+
+Shell commands use `rama`, which [Installation](/book/ch01-01-installation) puts on your path:
+
+```sh
+rama new hello
+rama run
+rama run hello.rama
+```
+
+Code blocks include a **Copy** button in the top-right corner. You can also press `S` or `/` at any time to search across all chapters, tutorials, and live extension docs.
+"#
+    ))
+
+    // --- Tutorials ---
+    book_append_tutorials(pages)
+
+    // --- Chapter 1: Getting Started ---
+    vec_push(pages, bp(
+    "ch01-00-getting-started", "/book/ch01-00-getting-started", "1.", "Getting started", 1, "Foundations", "",
+    r#"# Getting started
+
+This chapter walks through building the Rama compiler from its small C23 bootstrap seed, running a 3-stage self-hosted fixed-point build, writing your first program, starting a project, using the built-in formatter and test runner, and finding out what makes a program slow.
+
+- [1.1 Installation and 3-stage bootstrap](/book/ch01-01-installation)
+- [1.2 Hello, World!](/book/ch01-02-hello-world)
+- [1.3 Projects](/book/ch01-03-projects)
+- [1.4 CLI, formatter, and tests](/book/ch01-04-tooling)
+- [1.5 What makes a program slow](/book/ch01-05-profile)
+"#
+    ))
+
+    vec_push(pages, bp(
+    "ch01-01-installation", "/book/ch01-01-installation", "1.1.", "Installation & bootstrap", 2, "", "",
+    r#"# Installation and 3-stage bootstrap
+
+Rama runs on Linux x86-64, which is the only complete target today. The compiler is part of the repository, so getting the repository is enough:
+
+```sh
+git clone --depth 1 https://github.com/da-z/rama ~/.rama
+mkdir -p ~/.local/bin && ln -s ~/.rama/stage1/rama ~/.local/bin/rama
+rama version
+```
+
+`~/.local/bin` must be in your `PATH`. The link is enough: `rama` finds `std` and `ext` next to the real file. `git -C ~/.rama pull` brings a new version.
+
+ARM64 and RISC-V on Linux compile integer code, loops, and system calls so far, and the compiler reports anything it cannot translate yet. GPU kernels compile to SPIR-V and PTX. macOS, the BSDs, and Windows are planned.
+
+## With a coding agent
+
+Give your agent this sentence:
+
+```text
+Set up Rama from https://github.com/da-z/rama and read its skill.
+```
+
+The skill, `skills/rama/SKILL.md`, describes the installation, the language, the standard library, and the tools.
+
+## Building the compiler from nothing
+
+You do not need this to use Rama. It shows that the compiler in the repository comes from its source. It takes `clang` and `make`:
+
+```sh
+make -B -C stage0
+```
+
+This builds `stage0/rama`, a small compiler in C whose only task is to build the real one, which is written in Rama. Stage 0 compiles it to `b1`, `b1` compiles it to `b2`, and `b2` compiles it to `b3`:
+
+```sh
+./stage0/rama build -O2 stage1/compiler.rama -o ./b1
+./b1 build -O2 stage1/compiler.rama -o ./b2
+./b2 build -O2 stage1/compiler.rama -o ./b3
+cmp ./b2 ./b3
+cp ./b2 stage1/rama
+rm -f ./b1 ./b2 ./b3
+```
+
+When `cmp` prints nothing, `b2` and `b3` are the same, byte by byte. `python3 tests/run_tests.py` checks this and everything else.
+"#
+    ))
+
+    vec_push(pages, bp(
+    "ch01-02-hello-world", "/book/ch01-02-hello-world", "1.2.", "Hello, World!", 2, "", "",
+    r##"# Hello, World!
+
+Create a file named `hello.rama`:
+
+```rama
+fn main() {
+    println("Hello, world!")
+}
+```
+
+Run it directly without leaving a binary behind:
+
+```sh
+rama run hello.rama
+```
+
+Or compile an optimized standalone static ELF64 executable:
+
+```sh
+rama build -O2 hello.rama -o hello
+./hello
+```
+
+## Anatomy of a Rama program
+
+- `fn main()` declares the entry point and implicitly returns exit code `0`. You can also write `fn main() -> i64` and return an explicit status code when needed.
+- `fn main(args: Vec<str>)` gets the words of the command line: with `rama run hello.rama -- Ana`, `args[0]` is `"Ana"`, and `args.len()` is 1.
+- `println(...)` writes a line to standard output via the Linux `write` syscall. Rama links against zero C libraries; the resulting static binary is roughly 5 KiB.
+- String interpolation uses `f"..."` (for example `println(f"count = {n}")`), `f"{price:.2}"` writes two digits after the point, `f"{names.get(0, "nobody")}"` may hold texts of its own, and raw strings use `r#"..."#` or `rf#"..."#`.
+- Strings know the escapes `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\'`, `\x1B` for a byte up to `7F`, and `\u{1F600}` for any character. Any other escape is an error.
+- A character in single quotes is its number: `'A'` is 65 and `'€'` is 8364.
+- Statements are separated by newlines or semicolons. Trailing semicolons are optional.
+
+## Quick one-liners
+
+`-e` runs a short script or shows the value of an expression:
+
+```sh
+rama -e 'println(f"6 * 7 = {6 * 7}")'
+rama -e '6 * 7'
+```
+"##
+    ))
+
+    vec_push(pages, bp(
+    "ch01-03-projects", "/book/ch01-03-projects", "1.3.", "Projects", 2, "", "",
+    r##"# Projects
+
+A single file is enough for a small program. For anything larger, let `rama` create a project:
+
+```sh
+rama new huts
+cd huts
+rama run
+```
+
+The last command prints `Hello, world!`. The folder now contains:
+
+```text
+huts/
+    project.rama    what the project is
+    main.rama       the program, with a first test
+    .gitignore      leaves out build/
+```
+
+`rama init` does the same in the current folder and keeps the files that are there.
+
+## The commands
+
+Without a file name, these commands work on the project around the current folder, so they also work from a subfolder:
+
+| Command | What it does |
+| --- | --- |
+| `rama run` | Builds and runs the program. Its arguments follow after `--`, as in `rama run -- --port 9000` |
+| `rama build` | Writes the program to `build/huts` |
+| `rama check` | Looks for mistakes without building |
+| `rama test` | Runs the tests in all files of the project |
+| `rama fmt` | Brings all files into the standard format |
+
+With a file name, they work on that file, and no project is needed: `rama run hello.rama`.
+
+## `project.rama`
+
+The file holds a few constants:
+
+```rama
+const NAME = "huts"
+const VERSION = "0.1.0"
+const RAMA = "0.1.0"
+```
+
+| Constant | Meaning |
+| --- | --- |
+| `NAME` | The name of the program in `build/`. Without it, the name of the folder |
+| `VERSION` | The version of your program |
+| `RAMA` | The version of Rama it was written for. An older `rama` refuses to build it |
+| `MAIN` | The file with `fn main()`, if it is not `main.rama` |
+
+This is ordinary Rama, so the program can use it too. Declare what it uses with `pub`, as in `pub const VERSION = "0.1.0"`:
+
+```text
+use project as project
+
+fn main() {
+    println(f"version {project.VERSION}")
+}
+```
+
+The folder with `project.rama` is also where imports start. See [Modules and imports](/book/ch02-04-modules).
+
+> [!NOTE]
+> Projects cannot download packages from other projects yet. Until then, copy the files into your project.
+"##
+    ))
+
+    vec_push(pages, bp(
+    "ch01-04-tooling", "/book/ch01-04-tooling", "1.4.", "CLI, formatter & tests", 2, "", "",
+    r#"# CLI, formatter, and tests
+
+One program, `rama`, compiles, formats, tests, proves, profiles, and shows documentation. `rama help` lists all commands. Inside a [project](/book/ch01-03-projects), most of them need no file name.
+
+| Command | Purpose |
+| --- | --- |
+| `rama check file.rama` | Parse, expand DSLs, and run semantic checks without emitting a binary |
+| `rama build -O2 file.rama -o out` | Compile a static ELF64 executable (supports `--incremental`, `--target`, and `--static`) |
+| `rama run file.rama -- args` | Compile to memory/temp and execute immediately |
+| `rama fmt --check file.rama` | Verify canonical formatting (`fmt` formats in place) |
+| `rama test file.rama` | Run inline `test "..." { ... }` and shrinking `fuzz` blocks (`--json` supported) |
+| `rama prove file.rama` | Verify `total fn` and `proof` declarations (`--emit-cert=out.ramacert`) |
+| `rama profile file.rama` | Show where time and memory go; see [the next page](/book/ch01-05-profile) |
+| `rama doc ext/flow` | Extract literate Markdown documentation (`--html`, `--serve --port 8080`) |
+
+## C libraries, outside or inside the program
+
+An `extern` block names a C library and its functions:
+
+```rama
+extern "libm.so.6" { fn hypot(x: f64, y: f64) -> f64 }
+
+fn main() {
+    let way = hypot(3.0, 4.0)
+    println(f"The direct way is {way} km long")
+}
+```
+
+The system must have this library when the program runs. `rama build --static` puts the C code into the program instead, so that one file runs on any Linux. For `libshapes.so.1`, it takes the object file `shapes.o` next to the Rama file or in `~/.cache/rama/c`:
+
+```bash
+cc -c -O2 -ffreestanding -fno-pic shapes.c -o shapes.o
+rama build --static main.rama -o main
+```
+
+The object file must hold everything that it uses, since no C library is there to help. [`ext/sqlite`](/extensions/sqlite) brings a script that builds such a file for SQLite.
+
+## Writing inline tests and fuzz targets
+
+Tests live directly beside implementation code and are stripped from normal builds:
+
+```rama
+fn clamp(x: i64, lo: i64, hi: i64) -> i64 {
+    if x < lo { return lo }
+    if x > hi { return hi }
+    return x
+}
+
+test "clamp stays within bounds" {
+    assert_eq(clamp(-5, 0, 10), 0)
+    assert_eq(clamp(4, 0, 10), 4)
+    assert_eq(clamp(99, 0, 10), 10)
+}
+```
+
+Run tests with `rama test file.rama`.
+"#
+    ))
+
+    vec_push(pages, bp(
+    "ch01-05-profile", "/book/ch01-05-profile", "1.5.", "What makes a program slow", 2, "", "",
+    r##"# What makes a program slow
+
+`rama profile` runs a program and shows where its time and memory go. The program needs no changes, and nothing has to be installed. This one counts the huts of a long trip and takes a quarter of a second, which is too much:
+
+```rama
+fn visited(huts: Vec<i64>, hut: i64) -> bool {
+    for h in huts { if h == hut { return true } }
+    return false
+}
+
+fn different_huts(nights: i64) -> i64 {
+    let huts: Vec<i64> = []
+    for night in 0..nights {
+        let hut = night * 7919 % 20011
+        if !visited(huts, hut) { huts.push(hut) }
+    }
+    return huts.len()
+}
+
+fn main() {
+    println(f"{different_huts(40000)} huts")
+}
+```
+
+```bash
+rama profile trips.rama
+```
+
+```text
+  252.9 ms, 0.9 processors busy, 0.0% of it in the system
+  5.5 instructions per cycle, 0.0 cache misses and 0.0 wrong branches per 1,000 instructions
+
+     own  with calls  ins/cycle  misses  branches  function
+  100.0%      100.0%        5.5     0.0       0.0  visited                      trips.rama:1
+
+     own  line
+  100.0%  trips.rama:2                 for h in huts { if h == hut { return true } }
+```
+
+All of the time goes to one line: `visited` looks through the whole list every night. A `Map` or a list of marks, one for each hut, answers at once.
+
+## What the report shows
+
+- **Functions:** the time a function takes by itself (`own`) and together with everything it calls. A function that became part of its caller still has its own row.
+- **Instructions per cycle:** below 1, the processor mostly waits, often for memory. `misses` and `branches` count cache misses and wrongly guessed branches per 1,000 instructions.
+- **Calls:** the same time as a tree, from `main` to the details.
+- **Where threads wait:** for other threads, files, the network, or the GPU.
+- **Who uses memory:** the calls that made the program grow.
+- **Without a processor:** threads that could run, but had to wait for other threads and programs.
+
+## The GPU
+
+Programs with [`@gpu fn`](/book/ch06-02-simd-and-gpu) get more: the time of every kernel and copy, also inside of recorded work, who uses the memory of the GPU when it is fullest, and its power, temperature, and clock. The times of kernels need the CUDA toolkit on the computer where you profile.
+
+```text
+  GPU busy for 551.9 ms (65.5% of the time), 551.9 ms of work in 332 pieces
+    time     total     runs   average    groups  threads  work
+   88.6%  489.0 ms      200    2.4 ms     62500      256  heavy               demo.rama:8
+    8.2%   45.4 ms       40    1.1 ms                     copy GPU to host, 2.3 GiB, 56.2 GB/s
+```
+
+## A page to explore
+
+`rama profile -o report.html trips.rama` writes a page with the run over time, a flame graph of the calls, and the source with the cost of each line. It is one file that you can keep or send to others. `-o report.json` writes the same numbers for other tools.
+
+## Is the new version faster?
+
+`--against` runs two versions in turns and says what changed. Here, `old/` holds an earlier copy of the project:
+
+```
+rama profile --against old/trips.rama trips.rama
+```
+
+Each version runs up to 15 times, or for 20 seconds together, and the middle value counts. A difference that could be chance is shown as `no clear difference`, so you can trust the others, even while other programs run. Below the totals stand the functions that got faster or slower. The number of instructions hardly depends on what else the computer does, which makes it the best number for small changes.
+
+## Measure only one part
+
+Watching costs a little time itself, about 2% for the processor. `--cpu`, `--memory`, and `--gpu` choose what to watch, and `--rate 500` takes fewer samples in a second. Arguments for the program follow after `--`:
+
+```bash
+rama profile --cpu -o report.html server.rama -- --port 8080
+```
+
+> [!NOTE]
+> `rama profile` works on Linux so far. In containers, the system may forbid it; then `sysctl kernel.perf_event_paranoid=2` on the host allows it.
+"##
+    ))
+
+    // --- Chapter 2: Common Concepts ---
+    vec_push(pages, bp(
+    "ch02-00-common-concepts", "/book/ch02-00-common-concepts", "2.", "Common programming concepts", 1, "", "",
+    r#"# Common programming concepts
+
+This chapter covers the core building blocks shared by every Rama program: bindings, primitive and collection types, functions, lambdas, pipelines, loops, and expression-oriented control flow.
+
+- [2.1 Variables, mutability, and types](/book/ch02-01-variables-and-types)
+- [2.2 Functions, lambdas, and pipelines](/book/ch02-02-functions)
+- [2.3 Control flow and pattern matching](/book/ch02-03-control-flow)
+- [2.4 Modules and imports](/book/ch02-04-modules)
+"#
+    ))
+
+    vec_push(pages, bp(
+    "ch02-01-variables-and-types", "/book/ch02-01-variables-and-types", "2.1.", "Variables, mutability & types", 2, "", "",
+    r#"# Variables, mutability, and types
+
+Use `let` for a value that never changes and `mut` for one that does:
+
+```rama
+let limit = 100
+mut count = 0
+count += 1
+```
+
+Top-level compile-time constants use `const`:
+
+```rama
+const PAGE_SIZE = 4096
+const MAX_WORKERS = 64
+```
+
+## Core types
+
+| Type | Representation | Notes |
+| --- | --- | --- |
+| `i64` | 64-bit signed integer | Default integer type for runtime arithmetic and indexing |
+| `Int` | Unbounded mathematical integer | Used in `total fn` and `proof` obligations (`omega`, `ring`) |
+| `f64` | IEEE 754 binary64 float | Supports scalar math (`std/math.rama`) and AVX2/FMA loops |
+| `bool` | Boolean (`true` / `false`) | Required by `if` and `while` conditions |
+| `str` | UTF-8 string (`ptr`, length) | Supports `==`, `!=`, slicing `s[a..b]`, single bytes `s[i]`, and `f"..."` |
+| `Vec<T>` | Growable array | Literal `[1, 2, 3]`, `.push(v)`, `.len()`, bounds-checked `v[i]`, slices `v[a..b]` |
+| `Vec<u8>` | The same array with packed bytes, used to build text and binary data | `let out: Vec<u8> = []`, `.append(s)`, `.push(b)`, `.to_str()` |
+| `Map` | String-keyed hash map | Literal `{"k": "v"}`, `.get(k)`, `.set(k, v)`, `.has(k)` |
+| `(A, B, ...)` | Stack/register tuple | Destructured with `let (a, b) = pair_fn()` |
+
+## Lists
+
+A list takes its type from its items. An empty list has none, so you write the type:
+
+```rama
+fn names() -> Vec<str> = []
+
+fn main() {
+    let codes = [0]           // Vec<i64>
+    let words = ["sun"]       // Vec<str>
+    let out: Vec<u8> = []     // empty, so the type is written
+    codes.push(7)
+    out.append("moon")
+    println(f"{codes.len()} {words[0]} {out.to_str()} {names().len()}")
+}
+```
+
+`[]` also works wherever the type is already given: for a result, a field, or a value passed to a function.
+
+All items have the same type. `[1, "x"]` is an error, unless you ask for a list of several types with `let mixed: Vec<i64 | str> = [1, "x"]`.
+
+When you know how long a list will get, `Vec<str>.with_cap(1000)` sets the space aside at once.
+
+> [!IMPORTANT]
+> In proofs, keep `Int` and `i64` distinct. `omega` and `ring` reason over exact mathematical integers for `Int`, while `i64` in `omega` requires explicit bounds proving no signed 64-bit overflow (or use `bv_decide` for bit-exact two's-complement arithmetic).
+"#
+    ))
+
+    vec_push(pages, bp(
+    "ch02-02-functions", "/book/ch02-02-functions", "2.2.", "Functions, lambdas & pipelines", 2, "", "",
+    r#"# Functions, lambdas, and pipelines
+
+Functions declare typed parameters and a return type with `->`. Short single-expression functions can use `=`:
+
+```rama
+fn square(x: i64) -> i64 = x * x
+
+fn hypot_sq(a: i64, b: i64) -> i64 {
+    return square(a) + square(b)
+}
+```
+
+## Mutable parameters
+
+Pass `mut` at both the definition and the call site so mutation is visible to the reader:
+
+```rama
+fn add_into(mut acc: i64, delta: i64) -> i64 {
+    acc += delta
+    return acc
+}
+
+fn demo_mut() -> i64 {
+    mut acc = 10
+    return add_into(mut acc, 5)
+}
+```
+
+## Lambdas and the `|>` pipeline operator
+
+The pipe operator `|>` feeds the left value as the first argument to the right function or inline lambda:
+
+```rama
+fn double(x: i64) -> i64 = x * 2
+fn add(x: i64, y: i64) -> i64 = x + y
+
+fn compute(n: i64) -> i64 {
+    return n
+        |> double
+        |> add(10)
+        |> |v| v * v
+}
+```
+
+In `compute(3)`, `3 |> double` yields `6`, `|> add(10)` yields `16`, and `|> |v| v * v` returns `256`.
+"#
+    ))
+
+    vec_push(pages, bp(
+    "ch02-03-control-flow", "/book/ch02-03-control-flow", "2.3.", "Control flow & pattern matching", 2, "", "",
+    r#"# Control flow and pattern matching
+
+## `if` expressions
+
+`if` can be used as a statement or as a value-producing expression:
+
+```rama
+let sign = if x < 0 { -1 } else if x > 0 { 1 } else { 0 }
+```
+
+## Loops: `for`, `while`, and `loop`
+
+`for` iterates over half-open integer ranges `lo..hi`, vectors, or string bytes:
+
+```rama
+fn sum_range(n: i64) -> i64 {
+    mut sum = 0
+    for i in 0..n {
+        sum += i
+    }
+    return sum
+}
+```
+
+The same function as a functional one-liner:
+
+```rama
+fn sum_range(n: i64) -> i64 = (0..n).sum()
+```
+
+A range in parentheses also supports `.fold()`, `.map()`, and `.filter()`. For longer pipelines, use the `flow!` extension:
+
+```rama
+use ext/flow@0.1.0
+
+fn sum_range(n: i64) -> i64 = flow! { from i in 0..n reduce sum(i) }
+```
+
+Both one-liners compile to a single loop, with no intermediate vector. `for` also walks the bytes of a string:
+
+```rama
+fn count_spaces(s: str) -> i64 {
+    mut n = 0
+    for b in s {
+        if b == ' ' { n += 1 }
+    }
+    return n
+}
+```
+
+When the loop bound matches `0..v.len()` and `v` is not resized inside the loop, Rama's bounds-check elimination (BCE) verifies the range at compile time and removes redundant runtime bounds checks safely.
+
+## `match` expressions
+
+`match` branches on integers, booleans, or enum variants. Wildcard `_` covers remaining cases:
+
+```rama
+fn http_class(code: i64) -> str {
+    return match code / 100 {
+        2 => "success",
+        3 => "redirect",
+        4 => "client error",
+        5 => "server error",
+        _ => "other"
+    }
+}
+```
+"#
+    ))
+
+    vec_push(pages, bp(
+    "ch02-04-modules", "/book/ch02-04-modules", "2.4.", "Modules & imports", 2, "", "",
+    r#"# Modules and imports
+
+Each `.rama` file is a module. `use` imports another file by its path, without the ending `.rama`:
+
+```rama
+use geometry/shapes
+use std/clock
+use ext/json@0.1.0 as json
+```
+
+The path always starts at the root of the project, no matter in which folder the importing file is. The root is the nearest folder above the file that contains a file named `project.rama`, which may be empty:
+
+```text
+shop/
+    project.rama
+    main.rama
+    geometry/
+        shapes.rama     use geometry/shapes
+        area.rama       use geometry/area
+```
+
+A small program does not need `project.rama`: without one, the folder of the main file is the root. The folders `std` and `ext` belong to Rama and come with the compiler, unless your project has its own.
+
+A plain `use` makes the names of the module visible in the file. With `as`, they are visible only after the prefix:
+
+```rama
+use ext/json@0.1.0 as json
+
+fn main() {
+    let doc = json.parse("[1, 2, 3]") else { return }
+    println(f"{doc.len()} items")
+    for text in ["<a>", "b"].map(json.write) { println(text) }
+}
+```
+
+The prefix works for functions, constants, types, and enum variants, as in `web.Cx` or `web.Config.loopback(8080)`. Methods do not need it, so you write `cx.html(page)`. The prelude is always visible. Functions and constants must be `pub` to be used from another file with a prefix.
+
+A file shows others only the functions and methods marked with `pub`. Calling any other one is an error that names the file where `pub` is missing. Methods that an `impl` defines for a `proto` need no `pub`.
+
+## Modules with the same names
+
+Two modules can both define `parse`. Inside each module, `parse` means its own function. A file that imports both writes `json.parse` and `html.parse`. If it imports them without `as`, the compiler cannot choose:
+
+```text
+main.rama:5: error[ambiguous]: `parse` is defined in json.rama and in html.rama; import modules with `as` and write the prefix
+```
+
+A definition in the file itself is used before an imported one, and a local variable hides a prefix with the same name.
+
+Because the prefix tells readers where a name comes from, give functions short names: `json.parse` is clearer than `json.json_parse`.
+"#
+    ))
+
+    // --- Chapter 3: Ownership & Regions ---
+    vec_push(pages, bp(
+    "ch03-00-ownership", "/book/ch03-00-ownership", "3.", "Memory safety, ownership & regions", 1, "Safety & Architecture", "",
+    r#"# Memory safety, ownership, and regions
+
+Rama wants to be memory safe without a garbage collector and without lifetime annotations. Today it checks moves, indexes, and, in `@safe` functions, slices and raw memory. It does not find every mistake yet: [Compared with the borrow checker of Rust](/book/ch03-04-borrow-checker) lists what is missing.
+
+- [3.1 Linear ownership and move semantics](/book/ch03-01-move-semantics)
+- [3.2 Safe slices, `@safe`, and `trusted fn`](/book/ch03-02-safe-and-trusted)
+- [3.3 Arenas, regions, and `checkfree fn`](/book/ch03-03-regions)
+- [3.4 Compared with the borrow checker of Rust](/book/ch03-04-borrow-checker)
+"#
+    ))
+
+    vec_push(pages, bp(
+    "ch03-01-move-semantics", "/book/ch03-01-move-semantics", "3.1.", "Linear ownership & move semantics", 2, "", "",
+    r#"# Linear ownership and move semantics
+
+A function says in its parameters what it does with a value:
+
+| Parameter | The function | The caller afterwards |
+| --- | --- | --- |
+| `buf: Vec<u8>` | reads it | still has it |
+| `mut buf: Vec<u8>` | changes it | still has it |
+| `own buf: Vec<u8>` | keeps it | cannot use it |
+
+The call shows `mut` and `move`, so you see it without looking at the function:
+
+```rama
+fn mark(mut buf: Vec<u8>) { buf.push('a') }
+
+fn sign(mut buf: Vec<u8>) { buf.push('b') }
+
+fn consume(own buf: Vec<u8>) -> i64 = buf.len()
+
+test "three functions, one buffer" {
+    mut b = Vec<u8>.with_cap(8)
+    mark(mut b)
+    sign(mut b)
+    assert_eq(b.to_str(), "ab")
+    assert_eq(consume(move b), 2)
+    // From here on, reading `b` is an error: use_after_move
+}
+```
+
+During a call, a value lent with `mut` belongs to one parameter only: `both(mut b, mut b)` and `both(mut b, b)` are errors. The compiler does not yet stop a function from changing a value that was lent without `mut`.
+
+Reassigning a moved binding (`b = Vec<u8>.with_cap(32)`) restores it only after checking the right-hand side first, so self-assignment like `b = b` after `move b` is rejected.
+
+## Control-flow precision
+
+Branching joins ownership conservatively across `if` / `else` and `match` arms: moving a variable in one arm does not leak into a sibling arm, and after the branch ends, the variable is considered moved if any reachable arm moved it.
+"#
+    ))
+
+    vec_push(pages, bp(
+    "ch03-02-safe-and-trusted", "/book/ch03-02-safe-and-trusted", "3.2.", "Safe slices, @safe & trusted fn", 2, "", "",
+    r#"# Safe slices, `@safe`, and `trusted fn`
+
+Raw operations work on memory by address or call the operating system: `#alloc`, `#load64`, `#store64`, `#syscall6`, and others. The compiler cannot check them, so they start with `#` and work only in a `trusted fn`. [Appendix C](/book/appendix-at-reference) lists all of them.
+
+Keep a `trusted fn` small, and give its callers a safe function:
+
+```rama
+trusted fn process_id() -> i64 = #syscall0(39)
+
+fn greeting() -> str = f"process {process_id()}"
+```
+
+When memory is damaged, the mistake is in one of the functions marked `trusted`.
+
+Mark a function `@safe` to check its slices as well:
+
+```rama
+@safe
+fn read_second(v: Vec<i64>) -> i64 {
+    let s = v[0..2]
+    // `v.push(4)` here is an error, as `s` is in use: slice_invalidation
+    // `return s` is an error, as `s` is a part of `v`: slice_escape
+    return s[1]
+}
+```
+
+## What is checked
+
+| Error code | What it prevents |
+| --- | --- |
+| `unsafe_op` | A raw operation outside of a `trusted fn` |
+| `slice_escape` (`@safe`) | Returning a borrowed slice `v[a..b]` beyond the lifetime of its owning vector |
+| `slice_invalidation` (`@safe`) | Resizing or mutating `v` while a slice `v[a..b]` is still live |
+| Exit code `104` | An index outside of a list or a text. The program stops and says where: `FAIL trips.rama:12: index 10 is outside of the list, which has 3 items` |
+| Exit code `105` | Asking for memory of a negative size, or for more than there is |
+"#
+    ))
+
+    vec_push(pages, bp(
+    "ch03-03-regions", "/book/ch03-03-regions", "3.3.", "Arenas, regions & checkfree fn", 2, "", "",
+    r#"# Arenas, regions, and `checkfree fn`
+
+Scoped regions allocate temporary data linearly from a fast per-thread data stack via `#ds_alloc` and release the entire region in O(1) when the block exits. Returning a region-allocated pointer past its enclosing `region` block is rejected at compile time (`region_escape`).
+
+```rama
+trusted fn scratch_sum(n: i64) -> i64 {
+    mut sum = 0
+    region {
+        let buf = #ds_alloc(n * 8)
+        for i in 0..n {
+            #store64(buf, i * 8, i * 2)
+        }
+        for i in 0..n {
+            sum += #load64(buf, i * 8)
+        }
+    }
+    return sum
+}
+```
+
+## Zero-heap discipline with `ext/noheap@0.1.0`
+
+When writing real-time loops or hot kernels that must never touch the heap, import `use ext/noheap@0.1.0` and mark functions `checkfree fn`. The extension verifies at compile time that no heap allocation, such as `#alloc`, `[]`, or `[]`, appears inside the function body. See the [ext/noheap@0.1.0 live documentation](/extensions/noheap) for examples and formal proofs.
+"#
+    ))
+
+    vec_push(pages, bp(
+    "ch03-04-borrow-checker", "/book/ch03-04-borrow-checker", "3.4.", "Compared with the borrow checker of Rust", 2, "", "",
+    r#"# Compared with the borrow checker of Rust
+
+Rust proves at compile time that no reference outlives its data and that two threads never change the same value by accident. The price is annotations. Rama has no borrow checker of this kind and no lifetime annotations. Its code is shorter, and today it also checks less.
+
+## A hard case in Rust
+
+This code sends a message and tries again when the connection is closed. The client is shared, sending is asynchronous, and the function that sends is a parameter:
+
+```rust
+// Exists only to tell the compiler that `R` lives as long as `'lt`
+struct Sending<'lt, R: 'lt>(BoxFuture<'lt, Result<R, Error>>);
+
+impl Client {
+    fn send<'a, R: From<String> + Send>(
+        client: Arc<Mutex<Self>>,
+        message: &'a Message,
+    ) -> Sending<'a, R> {
+        Sending(async move {
+            let mut client = client.lock().await;
+            client.tries += 1;
+            if client.tries < 3 { return Err(Error::ConnectionClosed); }
+            Ok(R::from(format!("got {}", message.text)))
+        }.boxed())
+    }
+
+    fn retry<'a, R: 'a + From<String> + Send>(
+        client: Arc<Mutex<Self>>,
+        f: for<'b> fn(Arc<Mutex<Self>>, &'b Message) -> Sending<'b, R>,
+        message: &'a Message,
+    ) -> BoxFuture<'a, Result<R, Error>> {
+        async move {
+            for _ in 0..3 {
+                let sending = f(Arc::clone(&client), message);
+                if let Ok(reply) = sending.0.await { return Ok(reply); }
+            }
+            Err(Error::ConnectionClosed)
+        }.boxed()
+    }
+}
+```
+
+- `Arc<Mutex<Self>>` is a client with several owners, behind a lock.
+- `'a` is the time for which the message must exist.
+- `for<'b> fn(..)` is a function that works for every such time.
+- Without the `Sending` struct, the compiler rejects the call with "one type is more general than the other".
+
+## The same job in Rama
+
+```rama
+use std/sync
+
+struct Message { text: str }
+struct Client { mutex: Mutex, tries: i64 }
+struct ConnectionClosed
+impl Error for ConnectionClosed { fn message(self) -> str = "connection closed" }
+
+impl Client {
+    fn send(self, message: Message) -> str | ConnectionClosed {
+        with self.mutex.lock() {
+            self.tries += 1
+            if self.tries < 3 { return ConnectionClosed }
+            return f"got {message.text}"
+        }
+    }
+
+    fn retry(self, message: Message) -> str | ConnectionClosed {
+        for _ in 0..3 {
+            let reply = self.send(message)
+            if reply is_a str { return reply }
+        }
+        return ConnectionClosed
+    }
+}
+
+fn main() {
+    let client = Client { mutex: Mutex.new(), tries: 0 }
+    println(client.retry(Message { text: "hello" }) else { "gave up" }) // got hello
+}
+```
+
+Both print `got hello`. The Rust version does more: it is asynchronous, and it works for any type of reply and any function that sends. Rust without these two is about as short as Rama and needs no `Arc` and no lifetimes.
+
+## The guarantees are not the same
+
+For this code, the Rust compiler proves more than the Rama compiler does today:
+
+| What could go wrong here | Rust | Rama |
+| --- | --- | --- |
+| A `return` leaves the lock closed for others | Cannot happen | Cannot happen: `with` releases it |
+| The caller ignores `ConnectionClosed` | Warning | Compile error |
+| The message is gone before the reply arrives | Compile error | Cannot happen, as data stays until its thread ends |
+| Code changes `tries` without the lock | Compile error | **Not found** |
+| Two threads share the client without a lock | Compile error | **Not found** |
+
+In Rust, `Mutex<Client>` owns the client, and the only way to it is the lock. In Rama, the mutex stands next to the data, and you have to remember it. A `Mutex<T>` that owns its data is planned.
+
+## What is checked in general
+
+| Mistake | Rust | Rama |
+| --- | --- | --- |
+| Index out of bounds | Stops the program | Stops the program |
+| Use after `move` | Compile error | Compile error |
+| `push` while a slice is in use | Compile error | Compile error in `@safe` functions |
+| Use of ordinary data after it is freed | Compile error | Cannot happen, as the data stays until its thread ends |
+| Use of raw memory after it is released | Needs `unsafe` | Needs a `trusted fn` |
+| Two threads change the same value | Compile error | **Not found** |
+
+Keeping the data until the thread ends costs memory: a program that makes 20 million short lists, one after the other, uses 2.9 GB.
+
+## What is planned
+
+- Every block owns its data and frees it at the end.
+- The compiler infers how long a reference may live, without annotations, and rejects a reference that outlives its data.
+- A value given to another thread is moved, read-only, or inside a `Mutex<T>` that owns it.
+"#
+    ))
+
+    // --- Chapter 4: Structs, Enums & Effects ---
+    vec_push(pages, bp(
+    "ch04-00-structs-and-enums", "/book/ch04-00-structs-and-enums", "4.", "Structs, enums & effects", 1, "", "",
+    r#"# Structs, enums, and algebraic effects
+
+This chapter explains how Rama structures domain data with structs, methods, algebraic enums, protos, and statically checked algebraic effects (`proto`, `with`, `needs`).
+
+- [4.1 Structs, methods, and generics](/book/ch04-01-structs)
+- [4.2 Algebraic enums and exhaustive match](/book/ch04-02-enums)
+- [4.3 Protos and algebraic effects: `proto`, `impl`, `with`, and `needs`](/book/ch04-03-effects)
+- [4.4 Errors: `str | IoError`, `?`, and `else`](/book/ch04-04-errors)
+"#
+    ))
+
+    vec_push(pages, bp(
+    "ch04-01-structs", "/book/ch04-01-structs", "4.1.", "Structs, methods & generics", 2, "", "",
+    r#"# Structs, methods, and generics
+
+Structs group named fields with contiguous 8-byte aligned layout. Attach constructors and methods using `impl`:
+
+```rama
+struct Point {
+    x: i64,
+    y: i64
+}
+
+impl Point {
+    pub fn new(x: i64, y: i64) -> Point {
+        return Point { x, y }
+    }
+
+    pub fn dist_sq(self) -> i64 {
+        return self.x * self.x + self.y * self.y
+    }
+}
+
+test "point methods" {
+    let p = Point.new(3, 4)
+    assert_eq(p.dist_sq(), 25)
+}
+```
+
+When a variable has the name of a field, write it once: `Point { x, y }` is short for `Point { x: x, y: y }`, and `Point3D { x, y, z: 5 }` mixes both forms. `rama fmt` shortens the long form for you.
+
+Put a function that clearly belongs to one type into its `impl`, as a method. A function outside of an `impl` can also be called with a dot, on its first parameter: with `fn describe(p: Point) -> str`, both `describe(p)` and `p.describe()` work. The reverse is not true: a function inside `impl Point` needs the dot, or the name of the type, as in `Point.dist_sq(p)`.
+
+## Constants and groups
+
+An `impl` can hold constants. They are written with the name of the type:
+
+```rama
+struct Hut { beds: i64 }
+
+impl Hut {
+    pub const most_beds = 12
+
+    pub fn is_full(self) -> bool = self.beds >= Hut.most_beds
+}
+
+test "constants of a type" {
+    assert_eq(Hut.most_beds, 12)
+    assert(Hut { beds: 12 }.is_full())
+}
+```
+
+An `impl` with a lowercase name needs no type. It is a group of functions and constants that belong together, and it can go on in other files:
+
+```rama
+impl prices {
+    pub const currency = "EUR"
+
+    pub fn with_tax(price: i64) -> i64 = price * 119 / 100
+}
+
+test "a group" {
+    assert_eq(prices.with_tax(200), 238)
+    assert_eq(prices.currency, "EUR")
+}
+```
+
+## Default values
+
+A struct literal must give every field a value. A field can have a default value for when it is left out:
+
+```rama
+struct Retry {
+    times: i64,
+    wait_ms: i64 = 100,
+    tags: Vec<str> = []
+}
+
+test "default values" {
+    let r = Retry { times: 3 }
+    assert_eq(r.wait_ms, 100)
+    assert_eq(Retry { times: 3, wait_ms: 5 }.wait_ms, 5)
+}
+```
+
+A default value must be known while compiling: a number, text, a `const`, an enum value, a list, or another struct. Every struct gets its own copy of a list.
+
+## Generic functions
+
+Generic functions specialize cleanly at compile time:
+
+```rama
+fn identity<T>(x: T) -> T {
+    return x
+}
+```
+"#
+    ))
+
+    vec_push(pages, bp(
+    "ch04-02-enums", "/book/ch04-02-enums", "4.2.", "Algebraic enums & exhaustive match", 2, "", "",
+    r#"# Algebraic enums and exhaustive match
+
+Enums represent tagged unions whose variants can carry payloads. Matching an enum unpacks payload fields directly:
+
+```rama
+enum Shape {
+    Circle(r: i64),
+    Rect(w: i64, h: i64)
+}
+
+fn area_approx(s: Shape) -> i64 {
+    return match s {
+        Circle(r) => 3 * r * r,
+        Rect(w, h) => w * h
+    }
+}
+```
+
+For mathematical data structures reasoned about by Rama's proof kernel, declare `inductive` types (covered in [Chapter 5](/book/ch05-00-verification)).
+"#
+    ))
+
+    vec_push(pages, bp(
+    "ch04-03-effects", "/book/ch04-03-effects", "4.3.", "Protos and algebraic effects", 2, "", "",
+    r##"# Protos and algebraic effects
+
+A `proto` lists functions, and an `impl` defines them for a type. The type can be one of yours, one from another module, or a built-in type:
+
+```rama
+proto Show {
+    fn show(self) -> str
+}
+
+struct Point { x: i64, y: i64 }
+
+impl Show for Point {
+    fn show(self) -> str = f"({self.x}, {self.y})"
+}
+
+impl Show for bool {
+    fn show(self) -> str = if self { "yes" } else { "no" }
+}
+
+fn twice<T: Show>(x: T) -> str = f"{x.show()} {x.show()}"
+
+test "two types, one proto" {
+    assert_eq(twice(Point { x: 1, y: 2 }), "(1, 2) (1, 2)")
+    assert_eq(true.show(), "yes")
+}
+```
+
+The compiler checks that an `impl` defines exactly the functions of its `proto`, with the same types. All calls are resolved at compile time. Without a `proto`, `impl bool { .. }` adds functions of your own to an existing type.
+
+`T: Show` says that `twice` only takes types with an `impl Show`. A call such as `twice(1.5)` is an error that names the missing `impl`. `T: Show + Size` asks for both.
+
+## One `impl` for every list
+
+`impl<T: Show> Show for Vec<T>` covers lists of every type that has `Show`, and lists of such lists:
+
+```rama
+proto Show { fn show(self) -> str }
+
+impl Show for i64 { fn show(self) -> str = f"{self}" }
+
+impl<T: Show> Show for Vec<T> {
+    fn show(self) -> str {
+        let out: Vec<u8> = []
+        for x in self { out.append(x.show()).append(" ") }
+        return f"[ {out.to_str()}]"
+    }
+}
+
+test "lists of lists" {
+    assert_eq([[1, 2], [3]].show(), "[ [ 1 2 ] [ 3 ] ]")
+}
+```
+
+In a `proto`, `Self` stands for the type that implements it, as in `fn from_data(v: Value) -> Self | DataError`.
+
+## Types as data
+
+`std/data` has one such `proto`, `Data`, which turns a type into data and back. Every format, such as JSON, works with it. The compiler writes the functions for a struct or an enum, so the `impl` needs no body:
+
+```rama
+use ext/json@0.1.0 as json
+
+enum Heating { Cold, Stove(i64) }
+
+struct Hut { name: str, price: f64, heating: Heating = Cold }
+
+impl json.Data for Heating
+impl json.Data for Hut
+
+test "a hut as JSON" {
+    assert_eq(json.write([Hut { name: "Reed", price: 28.0 }]), r#"[{"name":"Reed","price":28.0,"heating":"Cold"}]"#)
+    match json.read<Hut>(r#"{"name": "Reed", "price": "cheap"}"#) {
+        Hut as hut => println(hut.name),
+        json.DataError as e => assert_eq(e.message(), r#"price: expected a number, found "cheap""#)
+    }
+}
+```
+
+A field with a default value may be missing in the JSON. Write the two functions yourself when the data should look different from the type.
+
+## Asking for a type
+
+Inside a generic function, `is_a` asks whether a value has a certain type or an `impl` of a proto, and `is_not_a` asks the opposite:
+
+```rama
+proto Show {
+    fn show(self) -> str
+}
+
+struct Point { x: i64, y: i64 }
+
+impl Show for Point {
+    fn show(self) -> str = f"({self.x}, {self.y})"
+}
+
+fn describe<T>(x: T) -> str {
+    if x is_a Show { return x.show() }
+    if x is_a i64 || x is_a f64 { return "a number" }
+    return "something else"
+}
+
+test "is_a" {
+    assert_eq(describe(Point { x: 1, y: 2 }), "(1, 2)")
+    assert_eq(describe(1.5), "a number")
+    assert_eq(describe("hi"), "something else")
+}
+```
+
+The compiler answers while it compiles and leaves out the branch that does not apply, so `x.show()` is no error for a type without `show`.
+
+## Providing a proto
+
+The functions of a proto do not need `self`. Such a proto describes something that the program needs from outside, such as a clock or a network handler. Code calls it by name, and `with Proto = Type { .. }` decides which type answers inside the block.
+
+This exact pattern powers `rama-web` (which serves this website):
+
+```rama
+proto Clock {
+    fn now_ns() -> i64
+}
+
+struct FixedClock { _tag: i64 }
+
+impl Clock for FixedClock {
+    fn now_ns() -> i64 { return 1_700_000_000_000_000_000 }
+}
+
+fn timestamp_sec() -> i64 {
+    return Clock.now_ns() / 1_000_000_000
+}
+
+test "deterministic clock injection" {
+    with Clock = FixedClock {
+        assert_eq(timestamp_sec(), 1_700_000_000)
+    }
+}
+```
+
+Production code runs inside `with Clock = SystemClock { ... }`, while unit tests swap in `FixedClock` with zero mocking frameworks and zero runtime indirection overhead.
+"##
+    ))
+
+    // --- Chapter 5: Formal Verification ---
+    vec_push(pages, bp(
+    "ch04-04-errors", "/book/ch04-04-errors", "4.4.", "Errors", 2, "", "",
+    r#"# Errors
+
+A function that can fail says so in its result. `str | IoError` is either a text or an `IoError`:
+
+```rama
+struct IoError { path: str }
+struct BadText { line: i64 }
+
+impl Error for IoError {
+    fn message(self) -> str = f"cannot read {self.path}"
+}
+
+impl Error for BadText {
+    fn message(self) -> str = f"line {self.line} is not text"
+}
+
+fn read(path: str) -> str | IoError | BadText {
+    if path == "" { return IoError { path } }
+    if path == "image.png" { return BadText { line: 1 } }
+    return f"text of {path}"
+}
+
+fn describe(path: str) -> str {
+    return match read(path) {
+        str as text => text,
+        IoError => "no file",
+        BadText as e => e.message()
+    }
+}
+
+test "one arm per type" {
+    assert_eq(describe("a.txt"), "text of a.txt")
+    assert_eq(describe(""), "no file")
+    assert_eq(describe("image.png"), "line 1 is not text")
+}
+```
+
+An error is an ordinary struct with an `impl Error`. There is nothing to wrap: the type of the value after `return` decides.
+
+## Errors with and without values
+
+A struct without fields has no braces, and its name alone is the value. A struct with fields takes its values in braces, and a field with a default value can be left out:
+
+```rama
+struct NotFound
+struct ConnectionClosed { http_code: i64 = 503 }
+
+impl Error for NotFound {
+    fn message(self) -> str = "not found"
+}
+
+impl Error for ConnectionClosed {
+    fn message(self) -> str = f"connection closed ({self.http_code})"
+}
+
+fn load(path: str) -> str | NotFound | ConnectionClosed {
+    if path == "/old" { return NotFound }
+    if path == "/slow" { return ConnectionClosed { http_code: 499 } }
+    return "hello"
+}
+
+fn status(path: str) -> i64 {
+    return match load(path) {
+        str => 200,
+        NotFound => 404,
+        ConnectionClosed as e => e.http_code
+    }
+}
+
+test "the code of each answer" {
+    assert_eq(status("/"), 200)
+    assert_eq(status("/old"), 404)
+    assert_eq(status("/slow"), 499)
+}
+```
+
+`ConnectionClosed { }` uses the default value, 503.
+
+## Handling errors
+
+The compiler rejects a program that leaves an error out. There are three ways to deal with one:
+
+```rama
+struct IoError { path: str }
+
+impl Error for IoError {
+    fn message(self) -> str = f"cannot read {self.path}"
+}
+
+fn read(path: str) -> str | IoError {
+    return if path == "" { IoError { path: "nothing" } } else { "abc" }
+}
+
+// `?` passes the error on, so this function must list it too
+fn size(path: str) -> i64 | IoError {
+    return read(path)?.len()
+}
+
+// `else` handles every error in one place, with another value or by leaving
+fn size_or_zero(path: str) -> i64 {
+    let text = read(path) else { return 0 }
+    return text.len()
+}
+
+// `match` looks at each type. `Error` stands for all errors
+fn report(path: str) -> str {
+    return match size(path) { i64 as n => f"{n} bytes", Error as e => e.message() }
+}
+
+test "three ways" {
+    assert_eq(size_or_zero(""), 0)
+    assert_eq(read("") else { "default" }, "default")
+    assert_eq(report("a"), "3 bytes")
+    assert_eq(report(""), "cannot read nothing")
+}
+```
+
+A call whose errors nobody looks at does not compile. To ignore them on purpose, write `save(x) else { }`.
+
+A function without a result of its own gives `() | IoError`. It may end without a `return`.
+
+## Values of several types
+
+The types in such a list do not have to be errors. `is_a` asks which one a value is, and inside of the block the variable has that type:
+
+```rama
+struct NotFound
+
+fn find(id: i64) -> str | NotFound = if id == 1 { "Blue" } else { NotFound }
+
+fn label(id: i64) -> str {
+    let found = find(id)
+    if found is_a NotFound { return "?" } else { return found }
+}
+
+test "found or not" {
+    assert_eq(label(1), "Blue")
+    assert_eq(label(2), "?")
+}
+```"#
+    ))
+
+    vec_push(pages, bp(
+    "ch05-00-verification", "/book/ch05-00-verification", "5.", "Formal verification & proofs", 1, "Verification & Performance", "",
+    r#"# Formal verification and dependent proofs
+
+Rama integrates a dependent type theory proof kernel directly into the compiler (`rama prove`) and pairs it with a separate, zero-tactic certificate checker (`tools/rama_core.rama`). Proofs live beside production code, compile to zero runtime bytes, and require zero axioms or proof holes.
+
+- [5.1 Inductive types and total functions](/book/ch05-01-total-functions)
+- [5.2 Proof tactics: `refl`, `omega`, `ring`, `bv_decide`, `simp`, `grind`](/book/ch05-02-tactics)
+- [5.3 Dependent families, `.ramacert` certificates, and `rama_core`](/book/ch05-03-certificates)
+"#
+    ))
+
+    vec_push(pages, bp(
+    "ch05-01-total-functions", "/book/ch05-01-total-functions", "5.1.", "Inductive types & total functions", 2, "", "",
+    r#"# Inductive types and total functions
+
+A `total fn` is guaranteed by the proof kernel to be pure, type-safe, exhaustive across all pattern arms, free of unguarded division by zero or `-1`, and structurally terminating on a strictly smaller inductive subterm.
+
+```rama
+inductive Nat {
+    Z,
+    S(n: Nat)
+}
+
+total fn nat_add(a: Nat, b: Nat) -> Nat {
+    match a {
+        Z => b,
+        S(k) => S(nat_add(k, b))
+    }
+}
+
+proof nat_add_zero_right(n: Nat) : Eq(nat_add(n, Z), n) {
+    match n {
+        Z => refl,
+        S(k) => rw(nat_add_zero_right(k), refl)
+    }
+}
+```
+
+The same holds after a block that leaves, and in the arms of a `match` on the variable:
+
+```rama
+fn shout(s: str) -> str = f"{s}!"
+
+fn twice(x: str | i64) -> str {
+    if x is_not_a str { return f"{x * 2}" } // here `x` is an `i64`
+    return shout(x) // and from here on a `str`
+}
+
+fn short(x: str | i64) -> str = match x { str => shout(x), i64 => f"{x * 2}" }
+
+test "the type of x" {
+    assert_eq(twice("a"), short("a"))
+    assert_eq(twice(4), "8")
+}
+```
+
+A function that takes only a `str` does not take a `str | i64`, as it may be a number. One that takes `str | i64 | NotFound` does.
+
+## Strict positivity and universe stratification
+
+Inductive declarations are checked for strict positivity (preventing non-terminating self-referential function encodings) and stratified universes (`Prop < Type0 < Type1 < Type2`), rejecting `Type : Type` and computational elimination from `Prop` into `Type`.
+
+Mark large definitions `@opaque total fn` when you want fast proof checking without automatic unfolding, and unfold them locally inside a proof with `unfolding f { ... }`.
+"#
+    ))
+
+    vec_push(pages, bp(
+    "ch05-02-tactics", "/book/ch05-02-tactics", "5.2.", "Proof tactics (omega, ring, bv_decide)", 2, "", "",
+    r#"# Proof tactics
+
+Every automated tactic in Rama emits a checkable low-level proof certificate verified independently by `tools/rama_core.rama`. Tactics are never trusted blindly.
+
+| Tactic | Domain | Certificate emitted |
+| --- | --- | --- |
+| `refl` / `decide` | Definitional equality (WHNF) and concrete inequalities | `(REFL)` / `(DECIDE)` |
+| `omega` | Linear integer arithmetic over `Int` (or overflow-checked `i64`) | Exact 128-bit Farkas + GCD-cut certificate (`OC`) |
+| `ring` | Multivariate polynomial equalities over `Int` | Ideal reduction witness (`RING`) |
+| `bv_decide` | Bit-exact 64-bit two's-complement arithmetic, shifts, and bitwise ops | CDCL SAT RUP refutation (`BV ... (RUP ...)`) |
+| `simp` / `grind` | Equational rewriting and first-order goal splitting | Primitive `(RW ...)`, `(INTRO ...)`, `(OMEGA ...)` terms |
+
+```rama
+proof linear_bound(a: Int, b: Int, h1: 0 <= a, h2: a <= b) : a + a <= b + b {
+    omega
+}
+
+proof pythagorean_identity(m: Int, n: Int)
+: Eq((m * m - n * n) * (m * m - n * n) + (2 * m * n) * (2 * m * n),
+(m * m + n * n) * (m * m + n * n)) {
+    ring
+}
+
+proof xor_involution(x: i64, k: i64) : Eq((x ^ k) ^ k, x) {
+    bv_decide
+}
+```
+"#
+    ))
+
+    vec_push(pages, bp(
+    "ch05-03-certificates", "/book/ch05-03-certificates", "5.3.", "Dependent families & rama_core", 2, "", "",
+    r#"# Dependent families, certificates, and `rama_core`
+
+Rama supports indexed inductive families in `Prop`, so you can formalize full typing judgments, operational semantics, and preservation proofs directly in Rama:
+
+```rama
+inductive Even(n: Nat) : Prop {
+    EvZ() : Even(Z),
+    EvSS(k: Nat, h: Even(k)) : Even(S(S(k)))
+}
+
+proof even_not_one(h: Even(S(Z))) : False {
+    match h {}
+}
+```
+
+Rama's own quantitative type theory metatheory (`spec-self/metatheory.rama`) proves **109 zero-axiom theorems** covering canonical forms, progress, open-context quantitative substitution, full 23-rule preservation, multi-step type safety, erasure, and GPU dispatch equivalence.
+
+## Independent certificate replay
+
+Export a standalone `.ramacert` certificate and verify it with the zero-tactic `tools/rama_core.rama` kernel:
+
+```sh
+rama prove --emit-cert=meta.ramacert spec-self/metatheory.rama
+rama run tools/rama_core.rama -- --cert meta.ramacert
+```
+
+`tools/rama_core.rama` replays every constructor, `total fn`, `IMATCH` inversion, Farkas cut, polynomial ideal witness, and SAT RUP trace from scratch without running any solver. You can also audit proof strength against mutation with:
+
+```sh
+rama run tools/spec_fuzz.rama -- --strict-lint spec-self/metatheory.rama
+```
+"#
+    ))
+
+    // --- Chapter 6: Concurrency, SIMD & GPU ---
+    vec_push(pages, bp(
+    "ch06-00-performance", "/book/ch06-00-performance", "6.", "Concurrency, SIMD & GPU compute", 1, "", "",
+    r#"# Concurrency, SIMD, and GPU compute
+
+Rama targets high-throughput systems and scientific computing directly. It combines OS-thread concurrency and Clojure-style STM with native AVX2/FMA SIMD and zero-nvcc GPU compilation.
+
+- [6.1 Parallel tasks, STM, and persistent structures](/book/ch06-01-concurrency)
+- [6.2 AVX2/FMA SIMD and Blackwell PTX / SPIR-V GPUs](/book/ch06-02-simd-and-gpu)
+"#
+    ))
+
+    vec_push(pages, bp(
+    "ch06-01-concurrency", "/book/ch06-01-concurrency", "6.1.", "Tasks, STM & persistent structures", 2, "", "",
+    r#"# Parallel tasks, STM, and persistent structures
+
+The standard library provides zero-libc concurrency and immutable data modules:
+
+- `std/sync.rama`: OS-thread `Task.spawn` and `join`, `Scope`, `ParPool`, and `par_for` built directly on Linux `clone` and `futex`, with a private arena for each thread. Linux only for now.
+- `std/stm.rama`: Clojure-style Software Transactional Memory (`StmRef`, `stm_transfer`) with 10 formally proved conservation invariants.
+- `std/pds.rama`: Arena-backed persistent `PVec` and collision-chained `PMap` with structural sharing and 13 formal proofs.
+- `ext/flow@0.1.0`: Declarative `par N [chunk C]` pipelines with kernel-verified monoids and lock-free `mmap`-backed parallel `foldcat` (see [Section 7.1](/extensions/flow)).
+
+```rama
+use std/pds
+
+fn snapshot_demo() -> i64 {
+    let ar = PdsArena.new(4096)
+    let m1 = PMap.empty(ar).set(101, 777)
+    let m2 = m1.set(101, 999).set(202, 555)
+    // m1 is unchanged; structural sharing avoids full copies
+    return m1.get_or(101, 0) + m2.get_or(101, 0)
+}
+```
+"#
+    ))
+
+    vec_push(pages, bp(
+    "ch06-02-simd-and-gpu", "/book/ch06-02-simd-and-gpu", "6.2.", "AVX2 SIMD & GPU kernels", 2, "", "",
+    r#"# AVX2/FMA SIMD and GPU kernels
+
+Rama compiles vectorized loops directly into AVX2/FMA x86-64 instructions and compiles `@gpu` kernels directly to Vulkan SPIR-V or NVIDIA CUDA Blackwell PTX (`--target ptx-sm120`) without needing `nvcc` or LLVM.
+
+```rama
+@gpu
+fn affine_kernel() -> i64 {
+    let a = load(0, gid)
+    let b = load(1, gid)
+    return a * 2 + b
+}
+```
+
+Inside a `@gpu` kernel, `gid` gives the 1D global invocation index, `load(buf, idx)` reads an input storage buffer, and the returned expression writes the output element at `gid`. Compile directly to Blackwell PTX or Vulkan SPIR-V:
+
+```sh
+rama build --target ptx-sm120 kernel.rama -o kernel.ptx
+rama build --target spirv kernel.rama -o kernel.spv
+```
+
+The repository includes 51 formally verified scientific computing packages under `examples/verified/` spanning FlashAttention, 3D multigrid, molecular dynamics, quantum Chebyshev propagation, and alignment kernels.
+"#
+    ))
+
+    // --- Chapter 7: Versioned Pure-Rama Extensions ---
+    vec_push(pages, bp(
+    "ch07-00-extensions", "/book/ch07-00-extensions", "7.", "Versioned pure-Rama extensions", 1, "Extensions & Web", "",
+    r#"# Versioned pure-Rama extensions
+
+Language extensions in Rama are ordinary pure-Rama modules imported per file with explicit semantic versions (`use ext/flow@0.1.0`, `use ext/atelier@0.1.0`, `use ext/sql@0.1.0`). Because extensions are file-scoped:
+
+- Files that do not import an extension pay zero compile-time or runtime overhead.
+- Two files of one program can use different versions of the same extension, such as `@0.1.0` and `@0.2.0`.
+- Every extension can register custom DSL syntax (`ext_dsl`), compile-time static checks (`ext_check`), LSP semantic token highlighting (`ext_highlight`), and zero-axiom formal proofs.
+- Every extension is self-documenting: the pages below are extracted live directly from each extension's `.rama` source file.
+
+## Blocks and arguments
+
+An extension block is written `name! { ... }`. Values the block works on go in parentheses on the same line, as in `sql!(db) { ... }`, `html_into!(out) { ... }`, or `jq!(doc) { ... }`.
+
+## Syntax highlighting
+
+An extension describes its language once, and every highlighter uses that description:
+
+```rama
+use ext/sql/0.1.0/syntax
+
+pub comptime fn ext_highlight(body: str) -> str {
+    return sql_syntax().named("ledger").keywords("POST VOID").highlight(body)
+}
+```
+
+- The language server calls `ext_highlight` and sends the colors to editors as standard semantic tokens, for exactly the extension version the file imports.
+- Languages listed in `spec/ext_syntax.rama` also get a TextMate grammar, and this website colors its code with the same functions.
+- This example builds on the SQL definition and adds two keywords. See `std/syntax.rama` for all the options.
+
+## Literate extensions
+
+| Extension | DSL / Hook | Purpose |
+| --- | --- | --- |
+| [`ext/flow@0.1.0`](/extensions/flow) | `flow!` | CPS stream fusion, Clojure Reducers `par`/`chunk`/`foldcat`, verified `monoid`, event-sourced `service` |
+| [`ext/atelier@0.1.0`](/extensions/atelier) | `atelier!` | Declarative vector graphics, named palettes, scoped `layer`, cubic and quadratic Bézier paths |
+| [`ext/prover@0.1.0`](/extensions/prover) | `cubical!` | De Morgan interval lattice, `PathEq`, algebraic path normalizer, zero-trust theorem elaborator |
+| [`ext/sql@0.1.0`](/extensions/sql) | `sql!(db)` / `sql!` | SQL that the compiler checks, for code that works with any database |
+| [`ext/sqlite@0.1.0`](/extensions/sqlite) | `sql!(db)` / `sql!` | The same with the dialect and the driver of SQLite, and `with db.begin() as tx` transactions |
+| [`ext/postgres@0.1.0`](/extensions/postgres) | `sql!(db)` / `sql!` | PostgreSQL: its dialect, and a driver in Rama that needs no library |
+| [`ext/html@0.1.0`](/extensions/html) | `html!` / `html_into!` | HTML with checked tags, automatic escaping, and `for`, `if`, and `match` inside of the markup |
+| [`ext/haml@0.1.0`](/extensions/haml) | `haml!` / `haml_into!` | The same checks for templates in the style of Ruby's Haml |
+| [`ext/pug@0.1.0`](/extensions/pug) | `pug!` / `pug_into!` | The same checks for templates in the style of Pug |
+| [`ext/xml@0.1.0`](/extensions/xml) | `xml!` / `xml_str!` / `xml_query!` | Quasi-quoted XML DSL with `{expr}` auto-escaping, fragments, DOM, and XPath-like queries |
+| [`ext/json@0.1.0`](/extensions/json) | `json!` / `jq!` | JSON for your own types, and JSON built and queried with Rama expressions |
+| [`ext/clj@0.1.0`](/extensions/clj) | `clj!` | Clojure functions in a Rama file: `defn`, `let`, `loop`, `->>`, `map`, `filter`, `reduce` |
+| [`ext/ml@0.1.0`](/extensions/ml) | `ml!` | OCaml / Haskell functional dialect (`let rec`, `match ... with`, `|>`) |
+| [`ext/blood_traits@0.1.0`](/extensions/blood_traits) | `ext_check` | Trait completeness and effect-boundary verification |
+| [`ext/noheap@0.1.0`](/extensions/noheap) | `ext_check` | Zero-heap discipline inside `checkfree fn` |
+"#
+    ))
+
+    vec_push(pages, bp(
+    "ext-flow", "/extensions/flow", "7.1.", "ext/flow@0.1.0: Dataflow & Reducers", 2, "",
+    "ext/flow/0.1.0/ext.rama", ""
+    ))
+    vec_push(pages, bp(
+    "ext-atelier", "/extensions/atelier", "7.2.", "ext/atelier@0.1.0: Vector graphics", 2, "",
+    "ext/atelier/0.1.0/ext.rama", ""
+    ))
+    vec_push(pages, bp(
+    "ext-sql", "/extensions/sql", "7.3.", "ext/sql@0.1.0: SQL for any database", 2, "",
+    "ext/sql/0.1.0/ext.rama", ""
+    ))
+    vec_push(pages, bp(
+    "ext-sqlite", "/extensions/sqlite", "7.4.", "ext/sqlite@0.1.0: SQLite", 2, "",
+    "ext/sqlite/0.1.0/ext.rama", ""
+    ))
+    vec_push(pages, bp(
+    "ext-postgres", "/extensions/postgres", "7.5.", "ext/postgres@0.1.0: PostgreSQL", 2, "",
+    "ext/postgres/0.1.0/ext.rama", ""
+    ))
+    vec_push(pages, bp(
+    "ext-html", "/extensions/html", "7.6.", "ext/html@0.1.0: HTML5 DSL (on xml!)", 2, "",
+    "ext/html/0.1.0/ext.rama", ""
+    ))
+    vec_push(pages, bp(
+    "ext-haml", "/extensions/haml", "7.7.", "ext/haml@0.1.0: HTML as an outline (Haml)", 2, "",
+    "ext/haml/0.1.0/ext.rama", ""
+    ))
+    vec_push(pages, bp(
+    "ext-pug", "/extensions/pug", "7.8.", "ext/pug@0.1.0: HTML as an outline (Pug)", 2, "",
+    "ext/pug/0.1.0/ext.rama", ""
+    ))
+    vec_push(pages, bp(
+    "ext-prover", "/extensions/prover", "7.9.", "ext/prover@0.1.0: Cubical prover", 2, "",
+    "ext/prover/0.1.0/ext.rama", ""
+    ))
+    vec_push(pages, bp(
+    "ch07-06-data-and-languages", "/book/ch07-06-data-and-languages", "7.10.", "XML, JSON, Clojure, ML & checkers", 2, "", "",
+    r#"# Data, dialect, and static-checker extensions
+
+Beyond `flow!`, `atelier!`, `sql!`, `html!`, and `cubical!`, Rama ships additional self-documenting extensions covering structured data, polyglot syntax, and static discipline. Click any link below to read its live literate documentation and runnable examples:
+
+- [ext/xml@0.1.0: Quasi-quoted XML DSL, auto-escaping `xml_str!`, and `xml_query!`](/extensions/xml)
+- [ext/json@0.1.0: JSON for your own types, `json!`, and `jq!`](/extensions/json)
+- [ext/clj@0.1.0: Clojure in Rama](/extensions/clj)
+- [ext/ml@0.1.0: OCaml and Haskell ML dialect](/extensions/ml)
+- [ext/blood_traits@0.1.0: Trait and effect-boundary checker](/extensions/blood_traits)
+- [ext/noheap@0.1.0: Zero-heap `checkfree fn` verifier](/extensions/noheap)
+
+## Polyglot single-file interop
+
+Extensions can be imported together inside one `.rama` source file:
+
+```rama
+use ext/json@0.1.0 as json
+use ext/xml@0.1.0
+use ext/flow@0.1.0
+
+fn main() {
+    let doc = json! { "name": "Rama", "stars": 42 }
+    let xml_doc = xml! { <project lang="rama"><core>verified</core></project> }
+    let sum = flow! { from i in 1..11 reduce sum(i) }
+    println(f"{json.write(jq!(doc) { .name })} | {xml_query! { xml_doc / core[0] / text() }} | {sum}")
+}
+```
+"#
+    ))
+
+    // --- Chapter 8: rama-web ---
+    vec_push(pages, bp(
+    "ch08-00-rama-web", "/book/ch08-00-rama-web", "8.", "Building web services with rama-web", 1, "", "",
+    r##"# Building web services with `rama-web`
+
+This entire website is a compiled static ELF64 binary written in pure Rama on top of `apps/web/web.rama` (`rama-web`), linking against zero C libraries.
+
+## What `rama-web` includes
+
+| Module | Capability | Security / verification |
+| --- | --- | --- |
+| `apps/web/core.rama` | 11 public functions (9 `total fn` predicates, an HTML escaper, and a header check) | 34 zero-axiom proofs (`http_frame_ok`, `path_seg_safe`, `html_raw_safe`) |
+| `apps/web/http.rama` | HTTP/1.1 parser & fluent `Cx` | RFC 9112 §6.3 smuggling rejection (no TE/dual-CL, no bare CR/LF, no NUL in headers) |
+| `apps/web/net.rama` | Linux `epoll` keep-alive server | Non-blocking `accept4`, `EPOLLOUT` partial-write flush, per-connection deadlines |
+| `apps/web/static_fs.rama` | Static file serving | Per-segment `openat(O_NOFOLLOW)` + `fstat(S_ISREG)` symlink and traversal jail |
+| `apps/web/minijinja.rama` | Jinja2 template engine | `{% extends %}`, `{% block %}`, filters, automatic HTML XSS escaping |
+| `apps/web/radix.rama` | Compressed Radix Trie router | `:param` and `*wild` route dispatch |
+| `apps/web/jwt.rama` | SHA-256 / SHA-384 + HS256 / HS384 JWT | Constant-time verification with injectable `Clock` |
+
+## Minimal `rama-web` application with `html!`
+
+```rama
+use apps/web/web as web
+use ext/html@0.1.0
+use ext/json@0.1.0 as json
+
+struct HelloApp
+
+impl web.HttpHandler for HelloApp {
+    fn handle(self, cx: web.Cx) {
+        cx.security_headers()
+
+        if cx.get("/") {
+            let who = "rama-web"
+            cx.html(html! {
+                <!doctype html>
+                <html lang="en">
+                    <body><h1>Hello from {who}</h1></body>
+                </html>
+            })
+        } else if cx.get("/api/hello/:name") {
+            cx.json(json! { "hello": cx.param("name") })
+        } else if cx.get("/assets/*file") {
+            cx.send_static("public", cx.param("file"), 1_048_576)
+        }
+    }
+}
+
+fn main() {
+    let server = web.listen(web.Config.loopback(8080)) else { return }
+    web.serve(server, HelloApp)
+}
+```
+
+An app that has to remember something keeps it in its fields, as the [tutorial](/tutorials/web-service-rama-web) shows.
+
+## Running or statically exporting this website
+
+```sh
+rama build -O2 apps/site/site.rama -o ./rama-site
+./rama-site --port 8080
+
+# Or export a self-contained static bundle (for GitHub Pages or any CDN):
+./rama-site --export ./dist --base-path /rama
+```
+
+Visit `http://127.0.0.1:8080/` to browse the book and tutorials live, open `/print` for the single-page printable edition, or export static HTML plus `search-index.json` with `--export`. Every page template in `apps/site/site.rama` and `apps/site/book_md.rama` is written with compile-time-validated `html!` and `html_into!` (`ext/html@0.1.0`), built on top of `ext/xml@0.1.0`.
+"##
+    ))
+
+    // --- Appendices ---
+    vec_push(pages, bp(
+    "spec", "/spec", "A.", "Appendix A: Language specification", 1, "Appendices",
+    "spec/rama_spec.rama", ""
+    ))
+
+    vec_push(pages, bp(
+    "appendix-benchmarks", "/book/appendix-benchmarks", "B.", "Appendix B: Benchmarks & architecture", 1, "", "",
+    r#"# Appendix B: Benchmarks and architecture
+
+## Measured Quicksort benchmark (`N = 200,000` `i64` elements)
+
+Reproduce locally with `python3 benchmarks/bench_qsort.py --check`:
+
+| Target | Compile (ms) | Sort (ms) | Peak RSS (KiB) | Binary (KiB) | LOC |
+| --- | --- | --- | --- | --- | --- |
+| **Rama (`-O2`)** | **2.6** | **4.58** | **1,604** | **5.4** | **30** |
+| Goose (v2026.8) | 82.5 | 8.38 | 3,996 | 96.2 | 38 |
+| C (`clang -O3`) | 29.9 | 8.92 | 3,528 | 15.9 | 38 |
+| Blood (`-O3`) | 437.1 | 8.99 | 3,636 | 138.3 | 46 |
+| Rust (`rustc -O`) | 148.7 | 9.26 | 4,048 | 4,397.1 | 31 |
+
+## Repository layout
+
+| Directory | Contents |
+| --- | --- |
+| `stage0/` | Small C compiler that only builds `stage1/` |
+| `stage1/` | Self-hosted pure-Rama compiler, formatter, profiler, LSP, and `rama doc` |
+| `std/` | Zero-libc standard library (`prelude`, `sys`, `encoding`, `math`, `linalg`, `sync`, `stm`, `pds`, `gpu`, `cli`, `clock`) |
+| `ext/` | 18 self-documenting versioned pure-Rama extensions (`flow`, `atelier`, `prover`, `sql`, `html`, `haml`, `pug`, `xml`, `json`, `clj`, `ml`, `blood_traits`, `noheap`) |
+| `tools/` | Independent `rama_core.rama` proof rechecker, `spec_fuzz.rama` mutation auditor, and `syntax_gen.rama` editor grammar generator |
+| `spec/` & `spec-self/` | Literate language specification, canonical proofs, and 109-theorem self-hosted QTT metatheory |
+| `examples/tutorials/` | Runnable companion programs for the Tutorials section (`database_access`, `web_service`) |
+| `apps/` | `apps/web` (`rama-web`), `apps/site` (this website), `apps/git`, `apps/forge`, `apps/pkg`, `apps/rune`, `apps/sql`, `apps/notebook` |
+"#
+    ))
+
+    vec_push(pages, bp(
+    "appendix-at-reference", "/book/appendix-at-reference", "C.", "Appendix C: Annotations and primitives", 1, "", "",
+    r#"# Appendix C: Annotations and primitives
+
+Two signs mark names that belong to the compiler:
+
+- **`#` marks a primitive**, a function that the compiler turns directly into machine code, such as `#load64(p, 0)`.
+- **`@` marks an annotation**, which goes above a function and adds a rule that the compiler checks, such as `@safe`.
+
+Most programs need no primitives. Use `Vec`, `Vec<u8>`, `str`, and the `std` modules instead. Primitives are for writing libraries and drivers.
+
+> [!WARNING]
+> Unless noted otherwise, primitives do not check pointers, offsets, or lengths. A wrong value can crash the program or corrupt its memory.
+
+## Memory
+
+Offsets are always in bytes.
+
+| Primitive | What it does | In `@safe` code |
+| --- | --- | --- |
+| `#alloc(size)` | Returns `size` bytes that stay valid until the program ends. Stops with exit code `105` when memory runs out or `size` is negative | No |
+| `#load8(p, offset)`, `#load16`, `#load32` | Read an unsigned 8, 16, or 32-bit integer | No |
+| `#load64(p, offset)` | Reads a 64-bit integer or pointer | No |
+| `#store8(p, offset, value)`, `#store16`, `#store32`, `#store64` | Write the low 8, 16, 32, or 64 bits of `value` | No |
+| `#load_f32(p, offset)` | Reads a 32-bit float and returns it as `f64` | No |
+| `#store_f32(p, offset, value)` | Rounds an `f64` to 32 bits and writes it | No |
+| `#same(a, b)` | `true` when both names mean the same object in memory | Yes |
+
+```rama
+trusted fn main() {
+    let p = #alloc(16)
+    #store64(p, 0, 42)
+    #store8(p, 8, 255)
+    println(f"{#load64(p, 0)} {#load8(p, 8)}") // 42 255
+}
+```
+
+## Data stack
+
+The data stack holds temporary data. Prefer a [`region` block](/book/ch03-03-regions), which marks and resets the stack for you.
+
+| Primitive | What it does | In `@safe` code |
+| --- | --- | --- |
+| `#ds_alloc(size)` | Returns `size` bytes of temporary memory. The contents are undefined | No |
+| `#ds_mark()` | Returns the current position | No |
+| `#ds_reset(mark)` | Releases everything allocated since `mark` | No |
+
+## Program and system
+
+| Primitive | What it does | In `@safe` code |
+| --- | --- | --- |
+| `#argc()`, `#argv(i)` | The command line as the system gives it, with the name of the program first. `fn main(args: Vec<str>)` is the way for programs | Yes |
+| `#syscall0(number)` to `#syscall6(number, a1, ..., a6)` | Make a Linux system call with 0 to 6 arguments. Errors are negative, such as `-9` for a bad file descriptor | No |
+| `#bss_get(slot)`, `#bss_set(slot, value)` | Read or write one of 496 global 64-bit slots, numbered from 0 and shared by all threads. Libraries use some of them; for example, the mock clock uses slot 63 | No |
+
+Annotate the type when you need a string, as in `let text: str = #load64(list, 0)`.
+
+## Bits and floating point
+
+| Primitive | What it does | In `@safe` code |
+| --- | --- | --- |
+| `#popcnt64(x)` | Counts the bits that are 1 | Yes |
+| `#clz64(x)` | Counts zero bits from the top; `64` for zero | Yes |
+| `#ctz64(x)` | Counts zero bits from the bottom; `64` for zero | Yes |
+| `#fma_f64(a, b, c)` | Computes `a * b + c` with a single rounding | Yes |
+
+## SIMD
+
+These process several numbers at a time and need a processor with AVX2 and FMA. `n` is the number of elements.
+
+| Primitive | What it does | In `@safe` code |
+| --- | --- | --- |
+| `#simd_f64_sum(p, n)`, `#simd_f32_sum(p, n)` | Add up an array | No |
+| `#simd_f32_dot(a, b, n)` | Returns the dot product of two arrays | No |
+| `#simd_f64_axpy(dst, x, scale, n)`, `#simd_f32_axpy(dst, x, scale, n)` | Add `scale * x[i]` to every `dst[i]` | No |
+| `#vec_add4(dst, a, b)` | Adds four 32-bit integers at once | No |
+
+## GPU
+
+These run a quoted kernel, such as `'(a * 2 + b)`. `in0`, `in1`, and `out` point to arrays of 32-bit integers.
+
+| Primitive | What it does | In `@safe` code |
+| --- | --- | --- |
+| `#cpu_dispatch(kernel, n, in0, in1, out)` | Runs the kernel for `n` elements on the CPU | Yes |
+| `#gpu_dispatch(kernel, n, in0, in1, out)` | Runs it on the GPU through Vulkan. Returns `0` when no GPU is available | Yes |
+| `#gpu_device_name()` | Returns the name of the GPU | Yes |
+| `#gpu_code()` | Returns the compiled text of every `@gpu fn` kernel in the program, for `std/gpu` | Yes |
+| `#wait_change(address, old)` | Lets the processor rest until the number at this address changes, for 0.1 ms at most, and returns it; `sync_wait_change` of `std/sync` uses it | Yes |
+| `#probe(what, a, b)` | Tells `rama profile` about an event with two values, such as a new piece of GPU memory. Other builds leave it out | Yes |
+| `#traced(call)` | A call that only programs watched by `rama profile` make, when the library that measures the GPU is there | Yes |
+
+`#gpu_dispatch` and `#gpu_device_name` currently work only in the bootstrap compiler, `stage0`. `#gpu_code` works only in the main compiler.
+
+## Annotations
+
+Write annotations on their own line above the function.
+
+| Annotation | What it promises or changes |
+| --- | --- |
+| `@safe` | Slices cannot outlive their vector or survive a resize. See [Safe slices](/book/ch03-02-safe-and-trusted) |
+| `@pure` | The function has no side effects, needs no capabilities, and calls no C code |
+| `@checkfree` | Every array access is proved in bounds at compile time, so no runtime checks are needed |
+| `@abortfree` | The function cannot stop the program through a failed assertion, contract, or division |
+| `@simd` | The function works on vectors (`f32x16`, `i32x16`, `u8x64`, `i8x64`) and keeps every value in a register; AVX-512 on x86-64 |
+| `@opaque` | Proofs do not look inside the function unless they unfold it by name |
+| `@gpu` | The function is a GPU kernel. See [GPU kernels](/book/ch06-02-simd-and-gpu) |
+
+```rama
+@safe
+@pure
+fn middle(a: i64, b: i64) -> i64 {
+    return (a + b) / 2
+}
+```
+"#
+    ))
+
+    return pages
+}
+
+fn book_is_ext_name(s: str) -> bool {
+    let n = str_len(s)
+    if n == 0 || n > 40 { return false }
+    for i in 0..n {
+        let c = str_byte(s, i)
+        if !((c >= 'a' && c <= 'z') || (c >= '0' && c <= '9') || c == '_') { return false }
+    }
+    return true
+}
+
+fn book_is_ext_ver(s: str) -> bool {
+    let n = str_len(s)
+    if n == 0 || n > 20 { return false }
+    if str_byte(s, 0) == '.' || str_byte(s, n - 1) == '.' { return false }
+    mut prev_dot = false
+    for i in 0..n {
+        let c = str_byte(s, i)
+        if c == '.' {
+            if prev_dot { return false }
+            prev_dot = true
+        } else if c >= '0' && c <= '9' {
+            prev_dot = false
+        } else {
+            return false
+        }
+    }
+    return true
+}
+
+/// Resolves an extension route spec (`flow`, `sql`, `atelier@0.1.0`) strictly against
+/// character allowlists and verifies file presence via `openat(O_NOFOLLOW)`.
+pub fn book_resolve_ext_src(spec: str) -> str {
+    let n = str_len(spec)
+    if n == 0 || n > 64 { return "" }
+    let at_pos = str_find_byte(spec, 0, '@')
+    if at_pos >= 0 {
+        let nm = str_slice(spec, 0, at_pos)
+        let ver = str_slice(spec, at_pos + 1, n - at_pos - 1)
+        if !book_is_ext_name(nm) || !book_is_ext_ver(ver) { return "" }
+        let rel = f"{nm}/{ver}/ext.rama"
+        let fb = web.read_static("ext", rel, 524_288)
+        return if fb != 0 { f"ext/{rel}" } else { "" }
+    }
+    if !book_is_ext_name(spec) { return "" }
+    let rel = f"{spec}/0.1.0/ext.rama"
+    if web.read_static("ext", rel, 524_288) != 0 { return f"ext/{rel}" }
+    return ""
+}
+
+/// Reads an extension or spec `.rama` file via `openat(O_NOFOLLOW)` and extracts literate Markdown.
+pub fn book_extract_repo_md(src_path: str) -> str {
+    if str_starts_with(src_path, "ext/") {
+        let rel = str_slice(src_path, 4, str_len(src_path) - 4)
+        let fb = web.read_static("ext", rel, 524_288)
+        if fb == 0 { return "" }
+        return bmd_extract_literate_str(bytes_to_str(fb))
+    }
+    if src_path == "CHANGES.md" {
+        let fb = web.read_static(".", src_path, 524_288)
+        return if fb != 0 { bytes_to_str(fb) } else { "" }
+    }
+    if str_starts_with(src_path, "spec/") {
+        let rel = str_slice(src_path, 5, str_len(src_path) - 5)
+        let fb = web.read_static("spec", rel, 524_288)
+        if fb == 0 { return "" }
+        return bmd_extract_literate_str(bytes_to_str(fb))
+    }
+    return ""
+}
+
+/// Loads the Markdown text for a `BookPage` (either inline or extracted live from `src_path`).
+pub fn book_page_md(pg: BookPage) -> str {
+    if str_len(pg.src_path) > 0 {
+        let live = book_extract_repo_md(pg.src_path)
+        if str_len(live) > 0 { return live }
+    }
+    return pg.md
+}

@@ -1,0 +1,108 @@
+//! # Reusable Rama Wordmark Generator (`art/wordmark_lib.rama`)
+//!
+//! Single source of truth for the `RAMA` vector wordmark written in the
+//! declarative `atelier!` 2.0 Bézier path DSL (`use ext/atelier@0.1.0`).
+//! Imported by `art/rama_wordmark.rama` and the web UI shell.
+
+use ext/atelier@0.1.0
+
+/// Render the `RAMA` wordmark SVG with custom `bg` (`"none"` for transparent), `ink`, and `accent` colors.
+pub fn render_wordmark_svg_themed(bg: str, ink: str, accent: str) -> str {
+    return atelier! {
+        canvas 800 x 320
+        backdrop bg
+
+        // 1. Cobalt bridges, drawn first so each end tucks under its letters
+        path fill accent {
+            M (198, 234) -- (186, 204) -- (196, 207)
+            .. (205, 214) (216, 213) .. (232, 212)
+            -- (255, 200) -- (266, 198) -- (254, 223)
+            .. (248, 234) (241, 234) .. (232, 234) -- cycle
+        }
+        path fill accent {
+            M (520, 234) -- (522, 227) -- (545, 206) -- (546, 210)
+            .. (554, 213) (562, 213) .. (575, 212)
+            -- (598, 200) -- (609, 198) -- (597, 223)
+            .. (591, 234) (584, 234) .. (575, 234) -- cycle
+        }
+
+        // 2. Unified Letter R (one path: stem, bowl, and leg, with an open gap beside the stem and a rounded inner tip)
+        path fill ink {
+            M (80, 86) -- (155, 86)
+            .. (215, 86) (224, 158) .. (182, 179)
+            -- (214, 234) -- (182, 234) -- (129, 172)
+            .. (124, 166) (126, 160) .. (134, 160)
+            -- (155, 160)
+            .. (191, 160) (191, 110) .. (155, 110)
+            -- (106, 110) -- (106, 234) -- (80, 234) -- cycle
+        }
+
+        // 3. First A (flat-apex geometric A + Bézier-blended left foot + accent dot)
+        path fill ink {
+            M (296, 85) -- (301, 85) -- (377, 234) -- (349, 234)
+            -- (299, 134) -- (266, 198)
+            .. (257, 211) (246, 213) .. (224, 213)
+            .. (231, 209) (235, 203) .. (240, 194) -- cycle
+        }
+        circle (299, 199) r 13 fill accent
+
+        // 4. Letter M (twin peaks + vertical stems + bottom-right miter)
+        path fill ink {
+            M (395, 234) -- (395, 85) -- (400, 85) -- (470, 162)
+            -- (540, 85) -- (546, 85) -- (546, 210) -- (520, 234)
+            -- (520, 143) -- (470, 197) -- (421, 143) -- (421, 234) -- cycle
+        }
+
+        // 5. Second A (first A shifted +343 + accent dot)
+        path fill ink {
+            M (639, 85) -- (644, 85) -- (720, 234) -- (692, 234)
+            -- (642, 134) -- (609, 198)
+            .. (600, 211) (589, 213) .. (567, 213)
+            .. (574, 209) (578, 203) .. (583, 194) -- cycle
+        }
+        circle (642, 199) r 13 fill accent
+    }
+}
+
+/// Render the square `R.` monogram mark SVG derived from the `RAMA` wordmark
+/// (rounded tile + seamless wordmark `R` + signature cobalt accent dot).
+pub fn render_mark_svg_themed(bg: str, border: str, ink: str, accent: str) -> str {
+    return atelier! {
+        canvas 256 x 256
+
+        // Rounded squircle tile (r = 52) so the mark reads crisply on both light and dark chrome
+        path fill bg stroke border 4 {
+            M (56, 4) -- (200, 4)
+            .. (229, 4) (252, 27) .. (252, 56)
+            -- (252, 200)
+            .. (252, 229) (229, 252) .. (200, 252)
+            -- (56, 252)
+            .. (27, 252) (4, 229) .. (4, 200)
+            -- (4, 56)
+            .. (4, 27) (27, 4) .. (56, 4) -- cycle
+        }
+
+        // Unified seamless wordmark R (scale 1.15, optically centered with clean breathing room to accent dot)
+        path fill ink {
+            M (36, 43) -- (122, 43)
+            .. (191, 43) (202, 126) .. (153, 150)
+            -- (190, 213) -- (153, 213) -- (92, 142)
+            .. (87, 135) (89, 128) .. (98, 128)
+            -- (122, 128)
+            .. (164, 128) (164, 71) .. (122, 71)
+            -- (66, 71) -- (66, 213) -- (36, 213) -- cycle
+        }
+
+        // Signature cobalt dot from the wordmark A
+        circle (210, 197) r 16 fill accent
+    }
+}
+
+/// Embed the vector wordmark cleanly inside another SVG at `(x, y)` with size `(w, h)`.
+pub fn render_wordmark_embed(x: i64, y: i64, w: i64, h: i64, ink: str, accent: str) -> str {
+    let raw = render_wordmark_svg_themed("none", ink, accent)
+    let hdr_end = str_find(raw, 0, ">\n")
+    let end = str_find(raw, 0, "</svg>")
+    let inner = if hdr_end >= 0 && end > hdr_end + 2 { str_slice(raw, hdr_end + 2, end - (hdr_end + 2)) } else { "" }
+    return f"<svg x=\"{x}\" y=\"{y}\" width=\"{w}\" height=\"{h}\" viewBox=\"80 84 642 152\">{inner}</svg>"
+}

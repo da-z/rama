@@ -1,0 +1,1320 @@
+// =============================================================================
+// Rama-Git: Verified, Zero-Dependency Git Implementation Written in Pure Rama
+// Compiled by Rama's self-hosted compiler (ramac2) to a standalone static ELF64.
+// Implements:
+//   - RFC 3174 SHA-1 (pure Rama)
+//   - RFC 1950/1951 Zlib stored-block compressor + Adler-32 + inflater (pure Rama)
+//   - Standard Git loose object store (.git/objects/XX/YYYY...)
+//   - Standard Git v2 binary index (.git/index with DIRC header + SHA-1 trailer)
+//   - Canonical Git tree sorting & recursive directory trees (modes 100644/100755/40000)
+//   - Commands: init, hash-object, cat-file, add, write-tree, commit, log, status,
+//               diff, branch, checkout
+// Full wire interoperability with upstream `git fsck --full`, `git status`, `git log`!
+// =============================================================================
+
+// -----------------------------------------------------------------------------
+// 1. RFC 3174 SHA-1 (Pure Rama)
+// -----------------------------------------------------------------------------
+
+fn u32_mask(x: i64) -> i64 { return x & 4294967295 }
+
+fn rotl32(x: i64, s: i64) -> i64 {
+    let v = u32_mask(x)
+    return u32_mask((v << s) | (v >> (32 - s)))
+}
+
+// Computes 20-byte SHA-1 digest of Vec<u8> `msg` into a newly allocated 20-byte buffer.
+trusted fn sha1_raw(msg: ptr) -> ptr {
+    let msg_len = bytes_len(msg)
+    let src = bytes_ptr(msg)
+    let bit_len = msg_len * 8
+
+    // Total padded length: multiple of 64 with at least 9 bytes for 0x80 + 8-byte len
+    let rem = (msg_len + 9) % 64
+    let pad_len = if rem == 0 { msg_len + 9 } else { msg_len + 9 + (64 - rem) }
+    let buf = alloc(pad_len)
+    mut i = 0
+    while i < pad_len { store8(buf, i, 0); i += 1 }
+    mut k = 0
+    while k < msg_len { store8(buf, k, load8(src, k)); k += 1 }
+    store8(buf, msg_len, 128)
+    // 64-bit big-endian bit length at end
+    mut b = 0
+    while b < 8 {
+        store8(buf, pad_len - 1 - b, (bit_len >> (b * 8)) & 255)
+        b += 1
+    }
+
+    mut h0 = 0x67452301
+    mut h1 = 0xEFCDAB89
+    mut h2 = 0x98BADCFE
+    mut h3 = 0x10325476
+    mut h4 = 0xC3D2E1F0
+
+    let w = alloc(80 * 8)
+    mut off = 0
+    while off < pad_len {
+        mut t = 0
+        while t < 16 {
+            let p = off + t * 4
+            let word = (load8(buf, p) << 24) | (load8(buf, p + 1) << 16) |
+            (load8(buf, p + 2) << 8) | load8(buf, p + 3)
+            store64(w, t * 8, word)
+            t += 1
+        }
+        while t < 80 {
+            let x = load64(w, (t - 3) * 8) ^ load64(w, (t - 8) * 8) ^
+            load64(w, (t - 14) * 8) ^ load64(w, (t - 16) * 8)
+            store64(w, t * 8, rotl32(x, 1))
+            t += 1
+        }
+
+        mut a = h0
+        mut bb = h1
+        mut c = h2
+        mut d = h3
+        mut e = h4
+
+        mut r = 0
+        while r < 80 {
+            mut f = 0
+            mut kc = 0
+            if r < 20 {
+                f = (bb & c) | ((bb ^ 4294967295) & d)
+                kc = 0x5A827999
+            } else if r < 40 {
+                f = bb ^ c ^ d
+                kc = 0x6ED9EBA1
+            } else if r < 60 {
+                f = (bb & c) | (bb & d) | (c & d)
+                kc = 0x8F1BBCDC
+            } else {
+                f = bb ^ c ^ d
+                kc = 0xCA62C1D6
+            }
+            let tmp = u32_mask(rotl32(a, 5) + f + e + kc + load64(w, r * 8))
+            e = d
+            d = c
+            c = rotl32(bb, 30)
+            bb = a
+            a = tmp
+            r += 1
+        }
+
+        h0 = u32_mask(h0 + a)
+        h1 = u32_mask(h1 + bb)
+        h2 = u32_mask(h2 + c)
+        h3 = u32_mask(h3 + d)
+        h4 = u32_mask(h4 + e)
+        off += 64
+    }
+
+    let out = alloc(20)
+    let hs = alloc(40)
+    store64(hs, 0, h0); store64(hs, 8, h1); store64(hs, 16, h2)
+    store64(hs, 24, h3); store64(hs, 32, h4)
+    mut hi = 0
+    while hi < 5 {
+        let v = load64(hs, hi * 8)
+        store8(out, hi * 4 + 0, (v >> 24) & 255)
+        store8(out, hi * 4 + 1, (v >> 16) & 255)
+        store8(out, hi * 4 + 2, (v >> 8) & 255)
+        store8(out, hi * 4 + 3, v & 255)
+        hi += 1
+    }
+    return out
+}
+
+fn hex_char(n: i64) -> i64 {
+    if n < 10 { return 48 + n }
+    return 97 + (n - 10)
+}
+
+trusted fn raw20_to_hex(raw: ptr) -> str {
+    let s = alloc(41)
+    mut i = 0
+    while i < 20 {
+        let b = load8(raw, i)
+        store8(s, i * 2, hex_char((b >> 4) & 15))
+        store8(s, i * 2 + 1, hex_char(b & 15))
+        i += 1
+    }
+    store8(s, 40, 0)
+    return s
+}
+
+trusted fn hex_to_raw20(hex: str) -> ptr {
+    let out = alloc(20)
+    mut i = 0
+    while i < 20 {
+        let hi_raw = hex_val(load8(hex, i * 2))
+        let lo_raw = hex_val(load8(hex, i * 2 + 1))
+        let hi = if hi_raw < 0 { 0 } else { hi_raw }
+        let lo = if lo_raw < 0 { 0 } else { lo_raw }
+        store8(out, i, (hi << 4) | lo)
+        i += 1
+    }
+    return out
+}
+
+// -----------------------------------------------------------------------------
+// 2. RFC 1950 / RFC 1951 Zlib Codec (Stored Blocks + Adler-32, Pure Rama)
+// -----------------------------------------------------------------------------
+
+trusted fn adler32(data: ptr, n: i64) -> i64 {
+    mut s1 = 1
+    mut s2 = 0
+    mut i = 0
+    while i < n {
+        s1 = (s1 + load8(data, i)) % 65521
+        s2 = (s2 + s1) % 65521
+        i += 1
+    }
+    return ((s2 & 65535) << 16) | (s1 & 65535)
+}
+
+trusted fn zlib_compress(in_b: ptr) -> ptr {
+    let n = bytes_len(in_b)
+    let p = bytes_ptr(in_b)
+    let out = bytes_new(n + 64)
+    // Zlib header: CMF=0x78 (deflate, 32K window), FLG=0x01 (check: (0x7801 % 31) == 0)
+    bytes_push(out, 0x78)
+    bytes_push(out, 0x01)
+
+    if n == 0 {
+        bytes_push(out, 1) // BFINAL=1, BTYPE=00
+        bytes_push(out, 0); bytes_push(out, 0)
+        bytes_push(out, 255); bytes_push(out, 255)
+    } else {
+        mut off = 0
+        while off < n {
+            mut chunk = n - off
+            if chunk > 65535 { chunk = 65535 }
+            let bfinal = if off + chunk >= n { 1 } else { 0 }
+            let nlen = chunk ^ 65535
+            bytes_push(out, bfinal)
+            bytes_push(out, chunk & 255)
+            bytes_push(out, (chunk >> 8) & 255)
+            bytes_push(out, nlen & 255)
+            bytes_push(out, (nlen >> 8) & 255)
+            mut j = 0
+            while j < chunk {
+                bytes_push(out, load8(p, off + j))
+                j += 1
+            }
+            off += chunk
+        }
+    }
+
+    let ad = adler32(p, n)
+    bytes_push(out, (ad >> 24) & 255)
+    bytes_push(out, (ad >> 16) & 255)
+    bytes_push(out, (ad >> 8) & 255)
+    bytes_push(out, ad & 255)
+    return out
+}
+
+trusted fn zlib_decompress(in_b: ptr) -> ptr {
+    let n = bytes_len(in_b)
+    if n < 6 { return 0 }
+    let p = bytes_ptr(in_b)
+    let cmf = load8(p, 0)
+    let flg = load8(p, 1)
+    if (cmf & 15) != 8 { return 0 } // must be DEFLATE (CM=8)
+    if (flg & 32) != 0 { return 0 } // preset dictionary (FDICT) not supported
+    if ((cmf * 256 + flg) % 31) != 0 { return 0 }
+    let out = bytes_new(n)
+    mut pos = 2
+    mut saw_final = 0
+    loop {
+        if pos >= n - 4 { break }
+        let hdr = load8(p, pos)
+        pos += 1
+        let bfinal = hdr & 1
+        let btype = (hdr >> 1) & 3
+        if btype != 0 { return 0 } // stored blocks only
+        if pos + 4 > n - 4 { return 0 }
+        let ln = load8(p, pos) | (load8(p, pos + 1) << 8)
+        let nlen = load8(p, pos + 2) | (load8(p, pos + 3) << 8)
+        if nlen != (ln ^ 65535) { return 0 }
+        pos += 4
+        if pos + ln > n - 4 { return 0 }
+        mut j = 0
+        while j < ln {
+            bytes_push(out, load8(p, pos))
+            pos += 1
+            j += 1
+        }
+        if bfinal != 0 { saw_final = 1; break }
+    }
+    if saw_final == 0 || pos != n - 4 { return 0 }
+    let exp_ad = read_be32(p, n - 4)
+    let got_ad = adler32(bytes_ptr(out), bytes_len(out))
+    if exp_ad != got_ad { return 0 }
+    return out
+}
+
+// -----------------------------------------------------------------------------
+// 3. Git Loose Object Store (.git/objects/XX/YYYY...)
+// -----------------------------------------------------------------------------
+
+fn git_frame(kind_s: str, payload: ptr) -> ptr {
+    let sz = bytes_len(payload)
+    let b = bytes_new(sz + 32)
+    bytes_push_str(b, kind_s)
+    bytes_push(b, 32)
+    bytes_push_str(b, int_to_str(sz))
+    bytes_push(b, 0)
+    bytes_push_bytes(b, payload)
+    return b
+}
+
+fn git_write_object(kind_s: str, payload: ptr, do_write: i64) -> str {
+    let framed = git_frame(kind_s, payload)
+    let raw = sha1_raw(framed)
+    let hex = raw20_to_hex(raw)
+    if do_write != 0 {
+        let dir = str_concat(".git/objects/", str_slice(hex, 0, 2))
+        let path = str_concat3(dir, "/", str_slice(hex, 2, 38))
+        if !file_exists(path) {
+            mkdir_all(dir)
+            let z = zlib_compress(framed)
+            write_file(path, z)
+        }
+    }
+    return hex
+}
+
+fn git_read_object_raw(hex: str) -> ptr {
+    let path = str_concat3(".git/objects/", str_slice(hex, 0, 2), str_concat("/", str_slice(hex, 2, 38)))
+    let z = read_file(path)
+    if z == 0 { return 0 }
+    return zlib_decompress(z)
+}
+
+trusted fn git_obj_header_nul(framed: ptr) -> i64 {
+    let n = bytes_len(framed)
+    let p = bytes_ptr(framed)
+    mut i = 0
+    while i < n {
+        if load8(p, i) == 0 { return i }
+        i += 1
+    }
+    return 0 - 1
+}
+
+trusted fn git_obj_type(framed: ptr) -> str {
+    let p = bytes_ptr(framed)
+    mut i = 0
+    while i < bytes_len(framed) && load8(p, i) != 32 { i += 1 }
+    return str_slice(p, 0, i)
+}
+
+trusted fn git_obj_payload(framed: ptr) -> ptr {
+    let nul = git_obj_header_nul(framed)
+    if nul < 0 { return bytes_new(0) }
+    let n = bytes_len(framed)
+    let p = bytes_ptr(framed)
+    let out = bytes_new(n - nul)
+    mut i = nul + 1
+    while i < n { bytes_push(out, load8(p, i)); i += 1 }
+    return out
+}
+
+// -----------------------------------------------------------------------------
+// 4. Git Refs & HEAD Helpers
+// -----------------------------------------------------------------------------
+
+trusted fn trim_nl(s: str) -> str {
+    mut n = str_len(s)
+    while n > 0 && (load8(s, n - 1) == 10 || load8(s, n - 1) == 13) { n -= 1 }
+    return str_slice(s, 0, n)
+}
+
+fn git_head_ref() -> str {
+    let b = read_file(".git/HEAD")
+    if b == 0 { return "refs/heads/main" }
+    let s = trim_nl(bytes_to_str(b))
+    if str_starts_with(s, "ref: ") { return str_slice(s, 5, str_len(s) - 5) }
+    return ""
+}
+
+// Returns the commit of a name such as `refs/heads/main`, or "". Git keeps it in a file of its own, or in `packed-refs`.
+fn git_read_ref(name: str) -> str {
+    let own: Vec<u8> = read_file(f".git/{name}")
+    if own != 0 { return trim_nl(own.to_str()) }
+    let packed: Vec<u8> = read_file(".git/packed-refs")
+    if packed == 0 { return "" }
+    for line in packed.to_str().split('\n') {
+        if line.len() > 41 && line[41..] == name { return line[..40] }
+    }
+    return ""
+}
+
+// Returns whether a folder on the way to `path` is a link, so that the file belongs to another place.
+fn is_behind_link(path: str) -> bool {
+    for i in 0..path.len() {
+        if path[i] == '/' && is_link(path[..i]) { return true }
+    }
+    return false
+}
+
+trusted fn is_link(path: str) -> bool {
+    let target = Vec<u8>.with_cap(8)
+    return #syscall3(89, path, target.ptr(), 8) >= 0 // readlink
+}
+
+fn git_resolve_head() -> str {
+    let rf = git_head_ref()
+    if str_len(rf) == 0 {
+        let b = read_file(".git/HEAD")
+        if b == 0 { return "" }
+        return trim_nl(bytes_to_str(b))
+    }
+    return git_read_ref(rf)
+}
+
+trusted fn git_update_head(sha_hex: str) -> i64 {
+    let rf = git_head_ref()
+    let path = if str_len(rf) > 0 { str_concat(".git/", rf) } else { ".git/HEAD" }
+    // Ensure parent dir exists
+    mut last = 0 - 1
+    mut i = 0
+    while i < str_len(path) { if load8(path, i) == 47 { last = i }; i += 1 }
+    if last > 0 { mkdir_all(str_slice(path, 0, last)) }
+    let b = str_to_bytes(str_concat(sha_hex, "\n"))
+    return write_file(path, b)
+}
+
+// -----------------------------------------------------------------------------
+// 5. Git v2 Binary Index (.git/index — 100% compatible with `git status`)
+// -----------------------------------------------------------------------------
+
+struct IdxEntry {
+    path: str,
+    sha_hex: str,
+    mode: i64,
+    size: i64,
+    mtime_s: i64,
+    mtime_ns: i64,
+    ctime_s: i64,
+    ctime_ns: i64,
+    dev: i64,
+    ino: i64,
+    uid: i64,
+    gid: i64
+}
+
+fn push_be32(b: ptr, v: i64) -> i64 {
+    bytes_push(b, (v >> 24) & 255)
+    bytes_push(b, (v >> 16) & 255)
+    bytes_push(b, (v >> 8) & 255)
+    bytes_push(b, v & 255)
+    return 0
+}
+
+trusted fn read_be32(p: ptr, off: i64) -> i64 {
+    return (load8(p, off) << 24) | (load8(p, off + 1) << 16) |
+    (load8(p, off + 2) << 8) | load8(p, off + 3)
+}
+
+trusted fn stat_entry(path: str, sha_hex: str) -> IdxEntry {
+    let st = alloc(160)
+    syscall2(4, path, st)
+    let raw_mode = load32(st, 24)
+    let is_exec = (raw_mode & 64) != 0
+    let git_mode = if is_exec { 0x81ED } else { 0x81A4 } // 0100755 vs 0100644
+    return IdxEntry {
+        path,
+        sha_hex,
+        mode: git_mode,
+        size: load64(st, 48),
+        mtime_s: load64(st, 88),
+        mtime_ns: load64(st, 96),
+        ctime_s: load64(st, 104),
+        ctime_ns: load64(st, 112),
+        dev: load64(st, 0) & 4294967295,
+        ino: load64(st, 8) & 4294967295,
+        uid: load32(st, 28),
+        gid: load32(st, 32)
+    }
+}
+
+trusted fn git_read_index() -> ptr {
+    let entries = vec_new()
+    let b = read_file(".git/index")
+    if b == 0 || bytes_len(b) < 32 { return entries }
+    let total_len = bytes_len(b)
+    let body_end = total_len - 20
+    let p = bytes_ptr(b)
+    // Verify "DIRC" magic and index version 2
+    if load8(p, 0) != 68 || load8(p, 1) != 73 || load8(p, 2) != 82 || load8(p, 3) != 67 {
+        return entries
+    }
+    if read_be32(p, 4) != 2 { return entries }
+    // Verify trailing 20-byte SHA-1 checksum of index header + entries
+    let chk_buf = bytes_new(body_end)
+    mut ci = 0
+    while ci < body_end { bytes_push(chk_buf, load8(p, ci)); ci += 1 }
+    let got_sha = sha1_raw(chk_buf)
+    mut si = 0
+    while si < 20 {
+        if load8(got_sha, si) != load8(p, body_end + si) { return entries }
+        si += 1
+    }
+    let count = read_be32(p, 8)
+    mut off = 12
+    mut i = 0
+    while i < count && off + 62 < body_end {
+        let cs = read_be32(p, off + 0)
+        let cns = read_be32(p, off + 4)
+        let ms = read_be32(p, off + 8)
+        let mns = read_be32(p, off + 12)
+        let dev = read_be32(p, off + 16)
+        let ino = read_be32(p, off + 20)
+        let mode = read_be32(p, off + 24)
+        let uid = read_be32(p, off + 28)
+        let gid = read_be32(p, off + 32)
+        let sz = read_be32(p, off + 36)
+        let hex = raw20_to_hex(p + off + 40)
+        mut nlen = 0
+        while off + 62 + nlen < body_end && load8(p, off + 62 + nlen) != 0 { nlen += 1 }
+        if off + 62 + nlen >= body_end { break }
+        let pth = str_slice(p, off + 62, nlen)
+        let e = IdxEntry {
+            path: pth, sha_hex: hex, mode, size: sz,
+            mtime_s: ms, mtime_ns: mns, ctime_s: cs, ctime_ns: cns,
+            dev, ino, uid, gid
+        }
+        vec_push(entries, e)
+        let rec = ((62 + nlen + 1) + 7) & (0 - 8)
+        off += rec
+        i += 1
+    }
+    return entries
+}
+
+fn sort_index_entries(entries: ptr) -> i64 {
+    let n = vec_len(entries)
+    mut i = 1
+    while i < n {
+        let key: IdxEntry = vec_get(entries, i)
+        mut j = i - 1
+        while j >= 0 {
+            let cur: IdxEntry = vec_get(entries, j)
+            if str_cmp(cur.path, key.path) <= 0 { break }
+            vec_set(entries, j + 1, cur)
+            j -= 1
+        }
+        vec_set(entries, j + 1, key)
+        i += 1
+    }
+    return 0
+}
+
+trusted fn git_write_index(entries: ptr) -> i64 {
+    sort_index_entries(entries)
+    let n = vec_len(entries)
+    let b = bytes_new(n * 96 + 64)
+    // Header: "DIRC", version=2, count=n
+    bytes_push_str(b, "DIRC")
+    push_be32(b, 2)
+    push_be32(b, n)
+    mut i = 0
+    while i < n {
+        let e: IdxEntry = vec_get(entries, i)
+        let start_off = bytes_len(b)
+        push_be32(b, e.ctime_s)
+        push_be32(b, e.ctime_ns)
+        push_be32(b, e.mtime_s)
+        push_be32(b, e.mtime_ns)
+        push_be32(b, e.dev)
+        push_be32(b, e.ino)
+        push_be32(b, e.mode)
+        push_be32(b, e.uid)
+        push_be32(b, e.gid)
+        push_be32(b, e.size)
+        let raw = hex_to_raw20(e.sha_hex)
+        mut r = 0
+        while r < 20 { bytes_push(b, load8(raw, r)); r += 1 }
+        let plen = str_len(e.path)
+        let fl = if plen < 4095 { plen } else { 4095 }
+        bytes_push(b, (fl >> 8) & 255)
+        bytes_push(b, fl & 255)
+        bytes_push_str(b, e.path)
+        bytes_push(b, 0)
+        // Pad entry to 8-byte boundary
+        while ((bytes_len(b) - start_off) & 7) != 0 { bytes_push(b, 0) }
+        i += 1
+    }
+    // Append 20-byte SHA-1 checksum of entire index!
+    let csum = sha1_raw(b)
+    mut c = 0
+    while c < 20 { bytes_push(b, load8(csum, c)); c += 1 }
+    return write_file(".git/index", b)
+}
+
+fn index_remove(entries: Vec<IdxEntry>, path: str) -> bool {
+    for i in 0..entries.len() {
+        if entries[i].path != path { continue }
+        for k in i + 1..entries.len() { entries[k - 1] = entries[k] }
+        entries.pop()
+        return true
+    }
+    return false
+}
+
+fn index_upsert(entries: ptr, e: IdxEntry) -> i64 {
+    mut i = 0
+    while i < vec_len(entries) {
+        let cur: IdxEntry = vec_get(entries, i)
+        if str_eq(cur.path, e.path) {
+            vec_set(entries, i, e)
+            return 0
+        }
+        i += 1
+    }
+    vec_push(entries, e)
+    return 0
+}
+
+// -----------------------------------------------------------------------------
+// 6. Recursive Directory Tree Builder (Canonical Git Tree Sort Order)
+// -----------------------------------------------------------------------------
+
+struct TreeItem {
+    name: str,
+    mode_str: str,
+    sha_hex: str,
+    is_dir: i64
+}
+
+// Git canonical tree comparison: directory names compare with virtual trailing '/'
+fn git_tree_cmp(a: TreeItem, b: TreeItem) -> i64 {
+    let na = if a.is_dir != 0 { str_concat(a.name, "/") } else { a.name }
+    let nb = if b.is_dir != 0 { str_concat(b.name, "/") } else { b.name }
+    return str_cmp(na, nb)
+}
+
+fn sort_tree_items(items: ptr) -> i64 {
+    let n = vec_len(items)
+    mut i = 1
+    while i < n {
+        let key: TreeItem = vec_get(items, i)
+        mut j = i - 1
+        while j >= 0 {
+            let cur: TreeItem = vec_get(items, j)
+            if git_tree_cmp(cur, key) <= 0 { break }
+            vec_set(items, j + 1, cur)
+            j -= 1
+        }
+        vec_set(items, j + 1, key)
+        i += 1
+    }
+    return 0
+}
+
+trusted fn find_slash(s: str) -> i64 {
+    mut i = 0
+    while i < str_len(s) {
+        if load8(s, i) == 47 { return i }
+        i += 1
+    }
+    return 0 - 1
+}
+
+trusted fn build_tree_prefix(entries: ptr, prefix: str) -> str {
+    let items = vec_new()
+    let subdirs = vec_new()
+    let plen = str_len(prefix)
+
+    mut i = 0
+    while i < vec_len(entries) {
+        let e: IdxEntry = vec_get(entries, i)
+        if plen == 0 || str_starts_with(e.path, prefix) {
+            let rest = str_slice(e.path, plen, str_len(e.path) - plen)
+            let sl = find_slash(rest)
+            if sl < 0 {
+                let mstr = if e.mode == 0x81ED { "100755" } else { "100644" }
+                vec_push(items, TreeItem { name: rest, mode_str: mstr, sha_hex: e.sha_hex, is_dir: 0 })
+            } else {
+                let dname = str_slice(rest, 0, sl)
+                mut dup = 0
+                mut k = 0
+                while k < vec_len(subdirs) {
+                    if str_eq(vec_get(subdirs, k), dname) { dup = 1; break }
+                    k += 1
+                }
+                if dup == 0 { vec_push(subdirs, dname) }
+            }
+        }
+        i += 1
+    }
+
+    mut d = 0
+    while d < vec_len(subdirs) {
+        let dname = vec_get(subdirs, d)
+        let sub_pre = str_concat3(prefix, dname, "/")
+        let sub_sha = build_tree_prefix(entries, sub_pre)
+        vec_push(items, TreeItem { name: dname, mode_str: "40000", sha_hex: sub_sha, is_dir: 1 })
+        d += 1
+    }
+
+    sort_tree_items(items)
+    let body = bytes_new(256)
+    mut k = 0
+    while k < vec_len(items) {
+        let it: TreeItem = vec_get(items, k)
+        bytes_push_str(body, it.mode_str)
+        bytes_push(body, 32)
+        bytes_push_str(body, it.name)
+        bytes_push(body, 0)
+        let raw = hex_to_raw20(it.sha_hex)
+        mut r = 0
+        while r < 20 { bytes_push(body, load8(raw, r)); r += 1 }
+        k += 1
+    }
+    return git_write_object("tree", body, 1)
+}
+
+// -----------------------------------------------------------------------------
+// 7. Working-Tree Walker (Respects .git and binary build artifacts)
+// -----------------------------------------------------------------------------
+
+fn should_ignore_name(nm: str) -> bool {
+    if str_eq(nm, ".git") || str_eq(nm, "__pycache__") { return true }
+    if str_eq(nm, "ramac0") || str_eq(nm, "ramac1") || str_eq(nm, "ramac2") || str_eq(nm, "ramac3") { return true }
+    if str_eq(nm, "rama-git") || str_eq(nm, "a.out") { return true }
+    let n = str_len(nm)
+    if n >= 3 && str_eq(str_slice(nm, n - 3, 3), ".so") { return true }
+    if n >= 10 && str_eq(str_slice(nm, n - 10, 10), ".ramacache") { return true }
+    return false
+}
+
+// Normalize a repository-relative path (strips leading ./, collapses //, rejects .., .git, absolute paths).
+// Returns "" on invalid/unsafe path.
+trusted fn normalize_repo_path(raw: str) -> str {
+    let n = str_len(raw)
+    if n == 0 || load8(raw, 0) == 47 { return "" }
+    let out = bytes_new(n + 1)
+    mut i = 0
+    while i < n {
+        while i < n && load8(raw, i) == 47 { i += 1 }
+        if i >= n { break }
+        let st = i
+        while i < n && load8(raw, i) != 47 { i += 1 }
+        let seg = str_slice(raw, st, i - st)
+        if str_eq(seg, ".") { continue }
+        if str_eq(seg, "..") || str_eq(seg, ".git") { return "" }
+        if bytes_len(out) > 0 { bytes_push(out, 47) }
+        bytes_push_str(out, seg)
+    }
+    return bytes_to_str(out)
+}
+
+trusted fn path_parent_dir(p: str) -> str {
+    let n = str_len(p)
+    mut last = 0 - 1
+    mut i = 0
+    while i < n {
+        if load8(p, i) == 47 { last = i }
+        i += 1
+    }
+    if last <= 0 { return "" }
+    return str_slice(p, 0, last)
+}
+
+fn collect_files(dir: str, out: ptr) -> i64 {
+    let names = list_dir(dir)
+    mut i = 0
+    while i < vec_len(names) {
+        let nm = vec_get(names, i)
+        if !should_ignore_name(nm) {
+            let full = if str_eq(dir, ".") { nm } else { str_concat3(dir, "/", nm) }
+            if is_dir(full) {
+                collect_files(full, out)
+            } else {
+                vec_push(out, full)
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+// -----------------------------------------------------------------------------
+// 8. Commands: init, hash-object, cat-file, add, write-tree, commit, log, status,
+//              diff, branch, checkout
+// -----------------------------------------------------------------------------
+
+fn cmd_init() -> i64 {
+    mkdir_all(".git/objects")
+    mkdir_all(".git/refs/heads")
+    write_file(".git/HEAD", str_to_bytes("ref: refs/heads/main\n"))
+    let cfg = "[core]\n\trepositoryformatversion = 0\n\tfilemode = true\n\tbare = false\n"
+    write_file(".git/config", str_to_bytes(cfg))
+    println("Initialized empty Git repository in .git/ (via rama-git)")
+    return 0
+}
+
+fn cmd_hash_object(args: Vec<str>) -> i64 {
+    mut do_w = 0
+    mut path = ""
+    mut i = 1
+    while i < args.len() {
+        let a = args[i]
+        if str_eq(a, "-w") { do_w = 1 }
+        else { path = a }
+        i += 1
+    }
+    let fb = read_file(path)
+    if fb == 0 { eprintln("fatal: cannot read file"); return 1 }
+    println(git_write_object("blob", fb, do_w))
+    return 0
+}
+
+trusted fn cmd_cat_file(args: Vec<str>) -> i64 {
+    if args.len() < 3 { eprintln("usage: rama-git cat-file -t|-p|-s <sha1>"); return 2 }
+    let flag = args[1]
+    let sha = args[2]
+    let framed = git_read_object_raw(sha)
+    if framed == 0 { eprintln("fatal: object not found"); return 1 }
+    if str_eq(flag, "-t") {
+        println(git_obj_type(framed))
+        return 0
+    }
+    let pay = git_obj_payload(framed)
+    if str_eq(flag, "-s") {
+        print_int(bytes_len(pay))
+        return 0
+    }
+    if str_eq(flag, "-p") {
+        let ty = git_obj_type(framed)
+        if str_eq(ty, "tree") {
+            let p = bytes_ptr(pay)
+            let n = bytes_len(pay)
+            mut off = 0
+            while off < n {
+                let st = off
+                while off < n && load8(p, off) != 0 { off += 1 }
+                if off >= n { eprintln("fatal: malformed tree object"); return 1 }
+                let hdr = str_slice(p, st, off - st)
+                off += 1
+                if off + 20 > n { eprintln("fatal: truncated tree object"); return 1 }
+                let hex = raw20_to_hex(p + off)
+                off += 20
+                print(hdr); print("\t"); println(hex)
+            }
+        } else {
+            syscall3(1, 1, bytes_ptr(pay), bytes_len(pay))
+        }
+        return 0
+    }
+    return 1
+}
+
+fn cmd_add(args: Vec<str>) -> i64 {
+    if args.len() < 2 { eprintln("usage: rama-git add <path|.>"); return 2 }
+    let entries = git_read_index()
+    let files = vec_new()
+    mut i = 1
+    while i < args.len() {
+        let target = args[i]
+        if str_eq(target, ".") || str_eq(target, "./") {
+            collect_files(".", files)
+        } else {
+            let norm = normalize_repo_path(target)
+            if str_len(norm) == 0 {
+                eprint("fatal: invalid or disallowed repository path: "); eprintln(target)
+                return 1
+            }
+            if is_behind_link(norm) { eprintln(f"fatal: `{target}` is beyond a symbolic link"); return 1 }
+            if is_dir(norm) { collect_files(norm, files) }
+            else if file_exists(norm) { vec_push(files, norm) }
+            else if !index_remove(entries, norm) { eprintln(f"fatal: pathspec not found: {target}"); return 1 }
+        }
+        i += 1
+    }
+    mut f = 0
+    while f < vec_len(files) {
+        let pth = normalize_repo_path(vec_get(files, f))
+        if str_len(pth) > 0 {
+            let fb = read_file(pth)
+            if fb != 0 {
+                let sha = git_write_object("blob", fb, 1)
+                index_upsert(entries, stat_entry(pth, sha))
+            }
+        }
+        f += 1
+    }
+    git_write_index(entries)
+    return 0
+}
+
+trusted fn cmd_rm(args: Vec<str>) -> i64 {
+    if args.len() < 2 { eprintln("usage: rama-git rm [--cached] <path...>"); return 2 }
+    let entries = git_read_index()
+    let drop_paths = vec_new()
+    mut cached = false
+    mut i = 1
+    while i < args.len() {
+        let a = args[i]
+        if str_eq(a, "--cached") { cached = true }
+        else {
+            let norm = normalize_repo_path(a)
+            if is_behind_link(norm) { eprintln(f"fatal: `{a}` is beyond a symbolic link"); return 1 }
+            if str_len(norm) > 0 { vec_push(drop_paths, norm) }
+        }
+        i += 1
+    }
+    let kept = vec_new()
+    mut ei = 0
+    while ei < vec_len(entries) {
+        let e: IdxEntry = vec_get(entries, ei)
+        mut drop = false
+        mut di = 0
+        while di < vec_len(drop_paths) {
+            if str_eq(e.path, vec_get(drop_paths, di)) { drop = true; break }
+            di += 1
+        }
+        if !drop { vec_push(kept, e) }
+        else if !cached && file_exists(e.path) { syscall1(87, e.path) }
+        ei += 1
+    }
+    git_write_index(kept)
+    return 0
+}
+
+fn cmd_write_tree() -> i64 {
+    let entries = git_read_index()
+    let tsha = build_tree_prefix(entries, "")
+    println(tsha)
+    return 0
+}
+
+trusted fn git_read_config_author() -> str {
+    let cb = read_file(".git/config")
+    if cb == 0 { return "Rama Developer <dev@rama-lang.invalid>" }
+    let s = bytes_to_str(cb)
+    let n = str_len(s)
+    mut uname = ""
+    mut uemail = ""
+    mut in_user = 0
+    mut i = 0
+    while i < n {
+        mut eol = i
+        while eol < n && load8(s, eol) != 10 { eol += 1 }
+        mut st = i
+        while st < eol && (load8(s, st) == 32 || load8(s, st) == 9) { st += 1 }
+        mut en = eol
+        while en > st && (load8(s, en - 1) == 13 || load8(s, en - 1) == 32 || load8(s, en - 1) == 9) { en -= 1 }
+        let line = str_slice(s, st, en - st)
+        if str_len(line) > 0 && load8(line, 0) == 91 {
+            in_user = if str_eq(line, "[user]") { 1 } else { 0 }
+        } else if in_user != 0 {
+            if str_starts_with(line, "name = ") { uname = str_slice(line, 7, str_len(line) - 7) }
+            else if str_starts_with(line, "email = ") { uemail = str_slice(line, 8, str_len(line) - 8) }
+        }
+        i = eol + 1
+    }
+    if str_len(uname) > 0 && str_len(uemail) > 0 {
+        return str_concat(str_concat3(uname, " <", uemail), ">")
+    }
+    return "Rama Developer <dev@rama-lang.invalid>"
+}
+
+fn cmd_commit(args: Vec<str>) -> i64 {
+    mut msg = "commit"
+    mut author = git_read_config_author()
+    mut i = 1
+    while i < args.len() {
+        if args[i] == "-m" && i + 1 < args.len() { i += 1; msg = args[i] }
+        else if args[i] == "--author" && i + 1 < args.len() { i += 1; author = args[i] }
+        i += 1
+    }
+    let entries = git_read_index()
+    if vec_len(entries) == 0 { eprintln("nothing staged to commit"); return 1 }
+    let tree_sha = build_tree_prefix(entries, "")
+    let parent = git_resolve_head()
+    let last = if parent.len() == 40 { git_read_object_raw(parent) } else { 0 }
+    if last != 0 && commit_field(bytes_to_str(git_obj_payload(last)), "tree ") == tree_sha {
+        eprintln("nothing staged to commit")
+        return 1
+    }
+    let ts = int_to_str(unix_time_sec())
+
+    let cb = bytes_new(256)
+    bytes_push_str(cb, "tree "); bytes_push_str(cb, tree_sha); bytes_push(cb, 10)
+    if str_len(parent) == 40 {
+        bytes_push_str(cb, "parent "); bytes_push_str(cb, parent); bytes_push(cb, 10)
+    }
+    bytes_push_str(cb, "author "); bytes_push_str(cb, author); bytes_push(cb, 32); bytes_push_str(cb, ts); bytes_push_str(cb, " +0000\n")
+    bytes_push_str(cb, "committer "); bytes_push_str(cb, author); bytes_push(cb, 32); bytes_push_str(cb, ts); bytes_push_str(cb, " +0000\n\n")
+    bytes_push_str(cb, msg); bytes_push(cb, 10)
+
+    let csha = git_write_object("commit", cb, 1)
+    git_update_head(csha)
+    print("["); print(git_head_ref()); print(" "); print(str_slice(csha, 0, 7)); print("] "); println(msg)
+    return 0
+}
+
+trusted fn commit_field(body: str, key: str) -> str {
+    let n = str_len(body)
+    let klen = str_len(key)
+    mut i = 0
+    while i < n {
+        mut eol = i
+        while eol < n && load8(body, eol) != 10 { eol += 1 }
+        if eol == i { break }
+        if eol - i > klen && str_starts_with(body + i, key) {
+            return str_slice(body, i + klen, eol - (i + klen))
+        }
+        i = eol + 1
+    }
+    return ""
+}
+
+trusted fn commit_message(body: str) -> str {
+    let n = str_len(body)
+    mut i = 0
+    while i + 1 < n {
+        if load8(body, i) == 10 && load8(body, i + 1) == 10 {
+            return trim_nl(str_slice(body, i + 2, n - (i + 2)))
+        }
+        i += 1
+    }
+    return ""
+}
+
+fn cmd_log() -> i64 {
+    mut cur = git_resolve_head()
+    if str_len(cur) != 40 { println("No commits yet."); return 0 }
+    while str_len(cur) == 40 {
+        let fr = git_read_object_raw(cur)
+        if fr == 0 { break }
+        let body = bytes_to_str(git_obj_payload(fr))
+        print("commit "); println(cur)
+        print("Author: "); println(commit_field(body, "author "))
+        print("    "); println(commit_message(body))
+        println("")
+        cur = commit_field(body, "parent ")
+    }
+    return 0
+}
+
+trusted fn collect_tree_blobs(tree_sha: str, prefix: str, out_paths: ptr, out_shas: ptr) -> i64 {
+    let fr = git_read_object_raw(tree_sha)
+    if fr == 0 { return 0 }
+    let pay = git_obj_payload(fr)
+    let p = bytes_ptr(pay)
+    let n = bytes_len(pay)
+    mut off = 0
+    while off < n {
+        let ms = off
+        while off < n && load8(p, off) != 32 { off += 1 }
+        if off >= n { return 0 }
+        let mode_s = str_slice(p, ms, off - ms)
+        off += 1
+        let ns = off
+        while off < n && load8(p, off) != 0 { off += 1 }
+        if off >= n { return 0 }
+        let nm = str_slice(p, ns, off - ns)
+        off += 1
+        if off + 20 > n { return 0 }
+        let hex = raw20_to_hex(p + off)
+        off += 20
+        let full = if str_len(prefix) == 0 { nm } else { str_concat3(prefix, "/", nm) }
+        if str_eq(mode_s, "40000") {
+            collect_tree_blobs(hex, full, out_paths, out_shas)
+        } else {
+            vec_push(out_paths, full)
+            vec_push(out_shas, hex)
+        }
+    }
+    return 0
+}
+
+fn cmd_status() -> i64 {
+    print("On branch "); println(git_head_ref())
+    let entries = git_read_index()
+    let files = vec_new()
+    collect_files(".", files)
+
+    // Compare index against HEAD tree for staged changes
+    let head_paths = vec_new()
+    let head_shas = vec_new()
+    let head_sha = git_resolve_head()
+    if str_len(head_sha) == 40 {
+        let cfr = git_read_object_raw(head_sha)
+        if cfr != 0 {
+            let tsha = commit_field(bytes_to_str(git_obj_payload(cfr)), "tree ")
+            if str_len(tsha) == 40 { collect_tree_blobs(tsha, "", head_paths, head_shas) }
+        }
+    }
+    mut staged = 0
+    mut ei = 0
+    while ei < vec_len(entries) {
+        let e: IdxEntry = vec_get(entries, ei)
+        mut hfound = 0
+        mut hi = 0
+        while hi < vec_len(head_paths) {
+            if str_eq(vec_get(head_paths, hi), e.path) {
+                hfound = 1
+                if !str_eq(vec_get(head_shas, hi), e.sha_hex) {
+                    print("  staged:    "); println(e.path)
+                    staged += 1
+                }
+                break
+            }
+            hi += 1
+        }
+        if hfound == 0 {
+            print("  staged:    "); println(e.path)
+            staged += 1
+        }
+        ei += 1
+    }
+    mut hi2 = 0
+    while hi2 < vec_len(head_paths) {
+        let hp = vec_get(head_paths, hi2)
+        mut in_idx = 0
+        mut ei2 = 0
+        while ei2 < vec_len(entries) {
+            let e: IdxEntry = vec_get(entries, ei2)
+            if str_eq(e.path, hp) { in_idx = 1; break }
+            ei2 += 1
+        }
+        if in_idx == 0 {
+            print("  staged-del: "); println(hp)
+            staged += 1
+        }
+        hi2 += 1
+    }
+
+    // Check tracked index entries for working-tree modifications or deletions
+    mut modified = 0
+    mut deleted = 0
+    mut untracked = 0
+    mut ej = 0
+    while ej < vec_len(entries) {
+        let e: IdxEntry = vec_get(entries, ej)
+        let fb = read_file(e.path)
+        if fb == 0 {
+            print("  deleted:   "); println(e.path)
+            deleted += 1
+        } else {
+            let cur_sha = git_write_object("blob", fb, 0)
+            if !str_eq(cur_sha, e.sha_hex) {
+                print("  modified:  "); println(e.path)
+                modified += 1
+            }
+        }
+        ej += 1
+    }
+
+    // Check working-tree files for untracked files
+    mut i = 0
+    while i < vec_len(files) {
+        let pth = vec_get(files, i)
+        mut found = 0
+        mut j = 0
+        while j < vec_len(entries) {
+            let e: IdxEntry = vec_get(entries, j)
+            if str_eq(e.path, pth) { found = 1; break }
+            j += 1
+        }
+        if found == 0 {
+            print("  untracked: "); println(pth)
+            untracked += 1
+        }
+        i += 1
+    }
+    if staged == 0 && modified == 0 && deleted == 0 && untracked == 0 {
+        print("nothing to commit, working tree clean (")
+        print(int_to_str(vec_len(entries)))
+        println(" tracked files)")
+    }
+    return 0
+}
+
+trusted fn print_prefixed_lines(prefix: str, text: str) -> i64 {
+    let n = str_len(text)
+    mut i = 0
+    while i < n {
+        mut eol = i
+        while eol < n && load8(text, eol) != 10 { eol += 1 }
+        print(prefix)
+        println(str_slice(text, i, eol - i))
+        i = eol + 1
+    }
+    return 0
+}
+
+fn cmd_diff() -> i64 {
+    let entries = git_read_index()
+    mut i = 0
+    while i < vec_len(entries) {
+        let e: IdxEntry = vec_get(entries, i)
+        let fb = read_file(e.path)
+        if fb != 0 {
+            let cur_sha = git_write_object("blob", fb, 0)
+            if !str_eq(cur_sha, e.sha_hex) {
+                print("diff --git a/"); print(e.path); print(" b/"); println(e.path)
+                let old_fr = git_read_object_raw(e.sha_hex)
+                if old_fr != 0 {
+                    print("--- a/"); println(e.path)
+                    print("+++ b/"); println(e.path)
+                    let old_s = bytes_to_str(git_obj_payload(old_fr))
+                    let new_s = bytes_to_str(fb)
+                    print_prefixed_lines("- ", old_s)
+                    print_prefixed_lines("+ ", new_s)
+                }
+            }
+        }
+        i += 1
+    }
+    return 0
+}
+
+fn branch_names() -> Vec<str> {
+    let names: Vec<str> = []
+    for name in list_dir(".git/refs/heads") { names.push(name) }
+    let packed: Vec<u8> = read_file(".git/packed-refs")
+    if packed == 0 { return names }
+    for line in packed.to_str().split('\n') {
+        if line.len() < 53 || !line[41..].starts_with("refs/heads/") { continue }
+        let name = line[52..]
+        if names.filter(|n| n == name).len() == 0 { names.push(name) }
+    }
+    return names
+}
+
+fn cmd_branch(args: Vec<str>) -> i64 {
+    if args.len() >= 2 {
+        let bname = args[1]
+        if str_len(normalize_repo_path(bname)) == 0 {
+            eprintln("fatal: invalid branch name")
+            return 1
+        }
+        let head = git_resolve_head()
+        if str_len(head) != 40 { eprintln("fatal: no commits yet"); return 1 }
+        let rpath = str_concat(".git/refs/heads/", bname)
+        let pdir = path_parent_dir(rpath)
+        if str_len(pdir) > 0 { mkdir_all(pdir) }
+        write_file(rpath, str_to_bytes(str_concat(head, "\n")))
+        return 0
+    }
+    let cur_ref = git_head_ref()
+    for name in branch_names() {
+        let mark = if f"refs/heads/{name}" == cur_ref { "*" } else { " " }
+        println(f"{mark} {name}")
+    }
+    return 0
+}
+
+trusted fn safe_tree_entry_name(nm: str) -> bool {
+    let n = str_len(nm)
+    if n == 0 || str_eq(nm, ".") || str_eq(nm, "..") || str_eq(nm, ".git") { return false }
+    mut i = 0
+    while i < n {
+        if load8(nm, i) == 47 { return false }
+        i += 1
+    }
+    return true
+}
+
+trusted fn restore_tree(tree_sha: str, prefix: str, out_entries: ptr) -> i64 {
+    let fr = git_read_object_raw(tree_sha)
+    if fr == 0 { return 0 }
+    let pay = git_obj_payload(fr)
+    let p = bytes_ptr(pay)
+    let n = bytes_len(pay)
+    mut off = 0
+    while off < n {
+        let ms = off
+        while off < n && load8(p, off) != 32 { off += 1 }
+        if off >= n { return 0 }
+        let mode_s = str_slice(p, ms, off - ms)
+        off += 1
+        let ns = off
+        while off < n && load8(p, off) != 0 { off += 1 }
+        if off >= n { return 0 }
+        let nm = str_slice(p, ns, off - ns)
+        off += 1
+        if off + 20 > n { return 0 }
+        let hex = raw20_to_hex(p + off)
+        off += 20
+        if !safe_tree_entry_name(nm) {
+            eprint("fatal: unsafe tree entry rejected: "); eprintln(nm)
+            return 0
+        }
+        let full = if str_len(prefix) == 0 { nm } else { str_concat3(prefix, "/", nm) }
+        if str_eq(mode_s, "40000") {
+            mkdir_all(full)
+            restore_tree(hex, full, out_entries)
+        } else {
+            let bfr = git_read_object_raw(hex)
+            if bfr != 0 {
+                let bp = git_obj_payload(bfr)
+                let fmode = if str_eq(mode_s, "100755") { 493 } else { 420 }
+                write_file_mode(full, bp, fmode)
+                vec_push(out_entries, stat_entry(full, hex))
+            }
+        }
+    }
+    return 1
+}
+
+trusted fn cmd_checkout(args: Vec<str>) -> i64 {
+    if args.len() < 2 { eprintln("usage: rama-git checkout <branch>"); return 2 }
+    let bname = args[1]
+    let csha = git_read_ref(f"refs/heads/{bname}")
+    if csha.len() != 40 { eprintln("fatal: branch not found"); return 1 }
+    let cfr = git_read_object_raw(csha)
+    if cfr == 0 { eprintln("fatal: commit not found"); return 1 }
+    let tree_sha = commit_field(bytes_to_str(git_obj_payload(cfr)), "tree ")
+    let old_entries = git_read_index()
+    let entries = vec_new()
+    if restore_tree(tree_sha, "", entries) == 0 { return 1 }
+    // Remove previously tracked files that are absent in the target branch tree
+    mut oi = 0
+    while oi < vec_len(old_entries) {
+        let oe: IdxEntry = vec_get(old_entries, oi)
+        mut keep = 0
+        mut ni = 0
+        while ni < vec_len(entries) {
+            let ne: IdxEntry = vec_get(entries, ni)
+            if str_eq(ne.path, oe.path) { keep = 1; break }
+            ni += 1
+        }
+        if keep == 0 { syscall1(87, oe.path) } // SYS_unlink
+        oi += 1
+    }
+    git_write_index(entries)
+    write_file(".git/HEAD", str_to_bytes(str_concat3("ref: refs/heads/", bname, "\n")))
+    print("Switched to branch '"); print(bname); println("'")
+    return 0
+}
+
+fn main(args: Vec<str>) -> i64 {
+    if args.len() < 1 {
+        eprintln("rama-git 0.1.0 (verified Git implementation in Rama)")
+        eprintln("Commands: init, hash-object, cat-file, add, write-tree, commit, log, status, diff, branch, checkout")
+        return 2
+    }
+    let cmd = args[0]
+    if str_eq(cmd, "init") { return cmd_init() }
+    if str_eq(cmd, "hash-object") { return cmd_hash_object(args) }
+    if str_eq(cmd, "cat-file") { return cmd_cat_file(args) }
+    if str_eq(cmd, "add") { return cmd_add(args) }
+    if str_eq(cmd, "rm") { return cmd_rm(args) }
+    if str_eq(cmd, "write-tree") { return cmd_write_tree() }
+    if str_eq(cmd, "commit") { return cmd_commit(args) }
+    if str_eq(cmd, "log") { return cmd_log() }
+    if str_eq(cmd, "status") { return cmd_status() }
+    if str_eq(cmd, "diff") { return cmd_diff() }
+    if str_eq(cmd, "branch") { return cmd_branch(args) }
+    if str_eq(cmd, "checkout") { return cmd_checkout(args) }
+    eprint("rama-git: unknown command: "); eprintln(cmd)
+    return 2
+}

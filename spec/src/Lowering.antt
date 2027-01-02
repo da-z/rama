@@ -1,0 +1,206 @@
+-- Core-Rama: Compiler IR Lowering & Optimization Soundness.
+-- Formalizes the stack-IR lowering and constant-folding optimization used by the Rama
+-- baseline/SSA x86-64 code generator, proving exact semantic preservation.
+
+from Prim.Native.Nat use ℕ, ◌+◌, ◌*◌, ◌-◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use ap, refl, ◌∙◌, ◌≡◌
+
+pub data AExpr : Type 0 where
+  ALit : ℕ → AExpr
+  AAdd : AExpr → AExpr → AExpr
+  ASub : AExpr → AExpr → AExpr
+  AMul : AExpr → AExpr → AExpr
+
+abbrev pub aeval : AExpr → ℕ
+aeval (ALit n) = n
+aeval (AAdd a b) = aeval a + aeval b
+aeval (ASub a b) = aeval a - aeval b
+aeval (AMul a b) = aeval a * aeval b
+
+abbrev pub cfold : AExpr → AExpr
+cfold (ALit n) = ALit n
+cfold (AAdd a b) =
+    elim (cfold a)
+      [ ALit n ↦
+          elim (cfold b)
+            [ ALit m ↦ ALit (n + m)
+            | AAdd x y ↦ AAdd (ALit n) (AAdd x y)
+            | ASub x y ↦ AAdd (ALit n) (ASub x y)
+            | AMul x y ↦ AAdd (ALit n) (AMul x y)
+            ]
+      | AAdd x y ↦ AAdd (AAdd x y) (cfold b)
+      | ASub x y ↦ AAdd (ASub x y) (cfold b)
+      | AMul x y ↦ AAdd (AMul x y) (cfold b)
+      ]
+cfold (ASub a b) =
+    elim (cfold a)
+      [ ALit n ↦
+          elim (cfold b)
+            [ ALit m ↦ ALit (n - m)
+            | AAdd x y ↦ ASub (ALit n) (AAdd x y)
+            | ASub x y ↦ ASub (ALit n) (ASub x y)
+            | AMul x y ↦ ASub (ALit n) (AMul x y)
+            ]
+      | AAdd x y ↦ ASub (AAdd x y) (cfold b)
+      | ASub x y ↦ ASub (ASub x y) (cfold b)
+      | AMul x y ↦ ASub (AMul x y) (cfold b)
+      ]
+cfold (AMul a b) =
+    elim (cfold a)
+      [ ALit n ↦
+          elim (cfold b)
+            [ ALit m ↦ ALit (n * m)
+            | AAdd x y ↦ AMul (ALit n) (AAdd x y)
+            | ASub x y ↦ AMul (ALit n) (ASub x y)
+            | AMul x y ↦ AMul (ALit n) (AMul x y)
+            ]
+      | AAdd x y ↦ AMul (AAdd x y) (cfold b)
+      | ASub x y ↦ AMul (ASub x y) (cfold b)
+      | AMul x y ↦ AMul (AMul x y) (cfold b)
+      ]
+
+cfold-add-eq : (x y : AExpr) → aeval (cfold (AAdd x y)) ≡ aeval (cfold x) + aeval (cfold y)
+cfold-add-eq x y = go (cfold x) (cfold y)
+  where
+    go : (u v : AExpr) →
+      aeval (elim u
+        [ ALit n ↦
+            elim v
+              [ ALit m ↦ ALit (n + m)
+              | AAdd p q ↦ AAdd (ALit n) (AAdd p q)
+              | ASub p q ↦ AAdd (ALit n) (ASub p q)
+              | AMul p q ↦ AAdd (ALit n) (AMul p q)
+              ]
+        | AAdd p q ↦ AAdd (AAdd p q) v
+        | ASub p q ↦ AAdd (ASub p q) v
+        | AMul p q ↦ AAdd (AMul p q) v
+        ]) ≡ aeval u + aeval v
+    go (ALit n) (ALit m) = refl
+    go (ALit n) (AAdd p q) = refl
+    go (ALit n) (ASub p q) = refl
+    go (ALit n) (AMul p q) = refl
+    go (AAdd p q) v = refl
+    go (ASub p q) v = refl
+    go (AMul p q) v = refl
+
+cfold-sub-eq : (x y : AExpr) → aeval (cfold (ASub x y)) ≡ aeval (cfold x) - aeval (cfold y)
+cfold-sub-eq x y = go (cfold x) (cfold y)
+  where
+    go : (u v : AExpr) →
+      aeval (elim u
+        [ ALit n ↦
+            elim v
+              [ ALit m ↦ ALit (n - m)
+              | AAdd p q ↦ ASub (ALit n) (AAdd p q)
+              | ASub p q ↦ ASub (ALit n) (ASub p q)
+              | AMul p q ↦ ASub (ALit n) (AMul p q)
+              ]
+        | AAdd p q ↦ ASub (AAdd p q) v
+        | ASub p q ↦ ASub (ASub p q) v
+        | AMul p q ↦ ASub (AMul p q) v
+        ]) ≡ aeval u - aeval v
+    go (ALit n) (ALit m) = refl
+    go (ALit n) (AAdd p q) = refl
+    go (ALit n) (ASub p q) = refl
+    go (ALit n) (AMul p q) = refl
+    go (AAdd p q) v = refl
+    go (ASub p q) v = refl
+    go (AMul p q) v = refl
+
+cfold-mul-eq : (x y : AExpr) → aeval (cfold (AMul x y)) ≡ aeval (cfold x) * aeval (cfold y)
+cfold-mul-eq x y = go (cfold x) (cfold y)
+  where
+    go : (u v : AExpr) →
+      aeval (elim u
+        [ ALit n ↦
+            elim v
+              [ ALit m ↦ ALit (n * m)
+              | AAdd p q ↦ AMul (ALit n) (AAdd p q)
+              | ASub p q ↦ AMul (ALit n) (ASub p q)
+              | AMul p q ↦ AMul (ALit n) (AMul p q)
+              ]
+        | AAdd p q ↦ AMul (AAdd p q) v
+        | ASub p q ↦ AMul (ASub p q) v
+        | AMul p q ↦ AMul (AMul p q) v
+        ]) ≡ aeval u * aeval v
+    go (ALit n) (ALit m) = refl
+    go (ALit n) (AAdd p q) = refl
+    go (ALit n) (ASub p q) = refl
+    go (ALit n) (AMul p q) = refl
+    go (AAdd p q) v = refl
+    go (ASub p q) v = refl
+    go (AMul p q) v = refl
+
+pub cfold-sound : (e : AExpr) → aeval (cfold e) ≡ aeval e
+cfold-sound (ALit n) = refl
+cfold-sound (AAdd a b) = cfold-add-eq a b ∙ rw (cfold-sound a, cfold-sound b) refl
+cfold-sound (ASub a b) = cfold-sub-eq a b ∙ rw (cfold-sound a, cfold-sound b) refl
+cfold-sound (AMul a b) = cfold-mul-eq a b ∙ rw (cfold-sound a, cfold-sound b) refl
+
+pub data Instr : Type 0 where
+  IPush : ℕ → Instr
+  IAdd : Instr
+  ISub : Instr
+  IMul : Instr
+
+abbrev pub Prog : Type 0
+Prog = List Instr
+
+abbrev pub exec-step : Instr → List ℕ → Option (List ℕ)
+exec-step (IPush n) stk = some (n ∷ stk)
+exec-step IAdd (b ∷ a ∷ stk) = some ((a + b) ∷ stk)
+exec-step IAdd _ = none
+exec-step ISub (b ∷ a ∷ stk) = some ((a - b) ∷ stk)
+exec-step ISub _ = none
+exec-step IMul (b ∷ a ∷ stk) = some ((a * b) ∷ stk)
+exec-step IMul _ = none
+
+abbrev opt-bind : Option (List ℕ) → (List ℕ → Option (List ℕ)) → Option (List ℕ)
+opt-bind none f = none
+opt-bind (some s) f = f s
+
+abbrev pub exec : Prog → List ℕ → Option (List ℕ)
+exec [] stk = some stk
+exec (ins ∷ rest) stk = opt-bind (exec-step ins stk) (exec rest)
+
+abbrev pub compile : AExpr → Prog
+compile (ALit n) = IPush n ∷ []
+compile (AAdd a b) = compile a ++ (compile b ++ (IAdd ∷ []))
+compile (ASub a b) = compile a ++ (compile b ++ (ISub ∷ []))
+compile (AMul a b) = compile a ++ (compile b ++ (IMul ∷ []))
+
+pub exec-append :
+    (p q : Prog) (stk : List ℕ) →
+    exec (p ++ q) stk ≡ opt-bind (exec p stk) (exec q)
+exec-append [] q stk = refl
+exec-append (ins ∷ p) q stk = go (exec-step ins stk) (λ s'. exec-append p q s')
+  where
+    go : (r : Option (List ℕ)) →
+      ((s' : List ℕ) → exec (p ++ q) s' ≡ opt-bind (exec p s') (exec q)) →
+      opt-bind r (exec (p ++ q)) ≡ opt-bind (opt-bind r (exec p)) (exec q)
+    go none ih = refl
+    go (some s') ih = ih s'
+
+pub compile-sound : (e : AExpr) (stk : List ℕ) → exec (compile e) stk ≡ some (aeval e ∷ stk)
+compile-sound (ALit n) stk = refl
+compile-sound (AAdd a b) stk =
+    exec-append (compile a) (compile b ++ (IAdd ∷ [])) stk
+    ∙ rw (compile-sound a stk)
+        (exec-append (compile b) (IAdd ∷ []) (aeval a ∷ stk)
+         ∙ rw (compile-sound b (aeval a ∷ stk)) refl)
+compile-sound (ASub a b) stk =
+    exec-append (compile a) (compile b ++ (ISub ∷ [])) stk
+    ∙ rw (compile-sound a stk)
+        (exec-append (compile b) (ISub ∷ []) (aeval a ∷ stk)
+         ∙ rw (compile-sound b (aeval a ∷ stk)) refl)
+compile-sound (AMul a b) stk =
+    exec-append (compile a) (compile b ++ (IMul ∷ [])) stk
+    ∙ rw (compile-sound a stk)
+        (exec-append (compile b) (IMul ∷ []) (aeval a ∷ stk)
+         ∙ rw (compile-sound b (aeval a ∷ stk)) refl)
+
+pub opt-compile-sound :
+    (e : AExpr) (stk : List ℕ) → exec (compile (cfold e)) stk ≡ some (aeval e ∷ stk)
+opt-compile-sound e stk = compile-sound (cfold e) stk ∙ ap (λ v. some (v ∷ stk)) (cfold-sound e)

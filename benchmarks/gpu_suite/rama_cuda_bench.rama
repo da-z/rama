@@ -1,0 +1,50 @@
+use std/gpu
+
+const N = 16777216
+const NBYTES = 67108864
+
+trusted fn run_cuda(ptx_path: str) {
+    let ptx = bytes_to_str(read_file(ptx_path))
+    let cu = Gpu.open(0)
+    let kern = cu.load(ptx).kernel("rama_kernel")
+    let h_in0 = alloc(NBYTES)
+    let h_in1 = alloc(NBYTES)
+    let h_out = alloc(NBYTES)
+    for i in 0..N {
+        store32(h_in0, i * 4, (i * 2654435761) & 4294967295)
+        store32(h_in1, i * 4, (i * 2246822519 + 1) & 4294967295)
+    }
+    let d_in0 = cu.alloc(NBYTES)
+    let d_in1 = cu.alloc(NBYTES)
+    let d_out = cu.alloc(NBYTES)
+    cu.write(d_in0, h_in0, NBYTES)
+    cu.write(d_in1, h_in1, NBYTES)
+    // Warmup
+    cu.queue.run(kern, N / 256, 256, [d_in0, d_in1, d_out, N])
+    cu.queue.wait()
+    // Timed kernel-only (10 iterations for high-precision GPU timing)
+    let t0 = clock_ns()
+    for _ in 0..10 {
+        cu.queue.run(kern, N / 256, 256, [d_in0, d_in1, d_out, N])
+    }
+    cu.queue.wait()
+    let t1 = clock_ns()
+    cu.read(h_out, d_out, NBYTES)
+    mut chk = 0
+    for i in 0..N {
+        chk = (chk + (load32(h_out, i * 4) & 4294967295)) & 4294967295
+    }
+    let us_per_run = (t1 - t0) / 10000
+    println(f"{cu.name}|{us_per_run}|{chk}")
+    cu.free(d_in0)
+    cu.free(d_in1)
+    cu.free(d_out)
+    cu.close()
+}
+
+fn main(args: Vec<str>) -> i64 {
+    with Ffi = SystemFfi {
+        run_cuda(args[0])
+    }
+    return 0
+}

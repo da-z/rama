@@ -1,0 +1,92 @@
+//! # Shared Benchmark & CLI Harness for `examples/verified/` (`examples/verified/bench_util.rama`)
+//!
+//! Provides consistent `--bench`, `--threads N` / `RAMA_THREADS`, deterministic LCG,
+//! fixed-precision `f64` formatting, and machine-parseable `BENCH|...` output across
+//! all 51 verified Rama packages.
+
+/// Parse a positive integer string in `[1, max_v]`, returning `fallback` on invalid input.
+pub fn bench_parse_pos_i64(s: str, max_v: i64, fallback: i64) -> i64 {
+    let n = str_len(s)
+    if n == 0 { return fallback }
+    mut v = 0
+    for i in 0..n {
+        let c = str_byte(s, i)
+        if c < '0' || c > '9' { return fallback }
+        v = v * 10 + (c - '0')
+        if v > max_v { return max_v }
+    }
+    return if v > 0 { v } else { fallback }
+}
+
+/// Returns `true` if `--bench` is passed on the command line.
+pub fn bench_is_bench_mode(args: Vec<str>) -> bool {
+    mut i = 0
+    while i < args.len() {
+        if args[i] == "--bench" { return true }
+        i += 1
+    }
+    return false
+}
+
+/// Resolves worker thread count from `--threads N`, `RAMA_THREADS`, or `default_t`.
+pub fn bench_detect_threads(args: Vec<str>, default_t: i64, max_t: i64) -> i64 {
+    mut i = 0
+    while i < args.len() {
+        if args[i] == "--threads" && i + 1 < args.len() {
+            return bench_parse_pos_i64(args[i + 1], max_t, default_t)
+        }
+        i += 1
+    }
+    let env_t = env_get("RAMA_THREADS")
+    if str_len(env_t) > 0 {
+        return bench_parse_pos_i64(env_t, max_t, default_t)
+    }
+    return default_t
+}
+
+/// Formats `f64` with `dec` fractional digits (0..6) using integer scaling.
+pub fn fmt_f64(x_in: f64, dec: i64) -> str {
+    mut x = x_in
+    let neg = x < 0.0
+    if neg { x = 0.0 - x }
+    mut scale = 1
+    for _ in 0..dec { scale = scale * 10 }
+    let scaled = to_i64(x * to_f64(scale) + 0.5)
+    let whole = scaled / scale
+    let frac = scaled - whole * scale
+    let out = bytes_new(32)
+    if neg && scaled != 0 { bytes_push(out, '-') }
+    bytes_push_str(out, f"{whole}")
+    if dec > 0 {
+        bytes_push(out, '.')
+        mut div = scale / 10
+        while div >= 1 {
+            let dig = (frac / div) % 10
+            bytes_push(out, '0' + dig)
+            div = div / 10
+        }
+    }
+    return bytes_to_str(out)
+}
+
+/// Emits a standardized benchmark result line parsed by `benchmarks/goose_antt_suite/run_suite.py`.
+pub fn bench_emit(name: str, threads: i64, rate: f64, unit: str, elapsed_ns: i64, diag: str) {
+    let ms = to_f64(elapsed_ns) / 1000000.0
+    let rate_s = fmt_f64(rate, 3)
+    let ms_s = fmt_f64(ms, 3)
+    println(f"BENCH|{name}|{threads}|{rate_s}|{unit}|{ms_s}|{diag}")
+}
+
+/// Deterministic 64-bit LCG step matching `goose-antt-examples` (`6364136223846793005 * s + 1442695040888963407`).
+pub trusted fn bench_lcg_next(state_box: ptr) -> i64 {
+    let s = load64(state_box, 0) * 6364136223846793005 + 1442695040888963407
+    store64(state_box, 0, s)
+    return s
+}
+
+/// Uniform `f64` in `[0.0, 1.0)` from the shared LCG state.
+pub trusted fn bench_lcg_f64(state_box: ptr) -> f64 {
+    let s = bench_lcg_next(state_box)
+    let bits = (s >> 33) & 2147483647
+    return to_f64(bits) * (1.0 / 2147483648.0)
+}

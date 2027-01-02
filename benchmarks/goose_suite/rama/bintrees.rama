@@ -1,0 +1,67 @@
+const MAXDEPTH = 17
+const MINDEPTH = 4
+
+trusted fn make_ds(depth: i64) -> ptr {
+    if depth == 0 {
+        let n = #ds_alloc(8)
+        #store64(n, 0, 0)
+        return n
+    }
+    if depth == 1 {
+        let p = #ds_alloc(24)
+        #store64(p, 0, 0)
+        #store64(p, 8, 0)
+        #store64(p, 16, 16 | (8 << 32))
+        return p + 16
+    }
+    if depth == 2 {
+        let p = #ds_alloc(56)
+        #store64(p, 0, 0)
+        #store64(p, 8, 0)
+        #store64(p, 16, 16 | (8 << 32))
+        #store64(p, 24, 0)
+        #store64(p, 32, 0)
+        #store64(p, 40, 16 | (8 << 32))
+        #store64(p, 48, 32 | (8 << 32))
+        return p + 48
+    }
+    let l = make_ds(depth - 1)
+    let r = make_ds(depth - 1)
+    let n = #ds_alloc(8)
+    #store64(n, 0, (n - l) | ((n - r) << 32))
+    return n
+}
+
+trusted fn check(n: ptr) -> i64 {
+    let w = #load64(n, 0)
+    let l = n - (w & 4294967295)
+    let r = n - (w >> 32)
+    if (#load64(l, 0) | #load64(r, 0)) == 0 { return 3 }
+    return 1 + check(l) + check(r)
+}
+
+fn tree_check(depth: i64) -> i64 {
+    mut res = 0
+    region {
+        let root = make_ds(depth)
+        res = check(root)
+    }
+    return res
+}
+
+fn main() -> i64 {
+    println(f"{tree_check(MAXDEPTH + 1)}")
+    let lroot = make_ds(MAXDEPTH)
+    mut d = MINDEPTH
+    while d <= MAXDEPTH {
+        let iters = 1 << (MAXDEPTH - d + MINDEPTH)
+        mut sum = 0
+        for _ in 0..iters { sum += tree_check(d) }
+        println(f"{iters}")
+        println(f"{d}")
+        println(f"{sum}")
+        d += 2
+    }
+    println(f"{check(lroot)}")
+    return 0
+}

@@ -1,0 +1,3126 @@
+// =============================================================================
+// Rama v0.46 Stage-1 Flat-Array 3-Address IR + Linear-Scan Register Allocator
+// Pure-Rama mirror of stage0/ir_x64.c (11-GPR linear scan, multi-vec LICM,
+// single-mul u64 magic mod, loop-invariant push hoisting + 4x/8x unrolling,
+// L1-fused AVX2, TRE-Add, and frameless leaf shrink-wrap).
+// =============================================================================
+
+use stage1/codegen
+use stage1/lex
+use stage1/parse
+
+const IR1_NOP = 0
+const IR1_LABEL = 1
+const IR1_MOV = 2
+const IR1_IMM = 3
+const IR1_ADD = 4
+const IR1_SUB = 5
+const IR1_MUL = 6
+const IR1_SDIV = 7
+const IR1_SMOD = 8
+const IR1_AND = 9
+const IR1_OR = 10
+const IR1_XOR = 11
+const IR1_SHL = 12
+const IR1_SHR = 13
+const IR1_ADD_IMM = 14
+const IR1_SUB_IMM = 15
+const IR1_MUL_IMM = 16
+const IR1_AND_IMM = 17
+const IR1_OR_IMM = 18
+const IR1_XOR_IMM = 19
+const IR1_SHL_IMM = 20
+const IR1_SHR_IMM = 21
+const IR1_DIV_CONST = 22
+const IR1_MOD_CONST = 23
+const IR1_UMOD_CONST = 24
+const IR1_STR_LIT = 25
+const IR1_AVX2_SUM = 26
+const IR1_AVX2_TILED = 27
+const IR1_NEG = 28
+const IR1_NOT = 29
+const IR1_ZEXT32 = 30
+const IR1_CMP_SET = 31
+const IR1_LOAD64 = 32
+const IR1_STORE64 = 33
+const IR1_IDX_LD32 = 34
+const IR1_IDX_ST32 = 35
+const IR1_IDX_LD64 = 36
+const IR1_IDX_ST64 = 37
+const IR1_JMP = 38
+const IR1_JCC = 39
+const IR1_JCC_IMM = 40
+const IR1_JZ = 41
+const IR1_JNZ = 42
+const IR1_CALL = 43
+const IR1_DS_ALLOC_C = 44
+const IR1_ALLOC_C = 45
+const IR1_VEC32_PUSH = 46
+const IR1_VEC64_PUSH = 47
+const IR1_RET = 48
+const IR1_IDX_CHK = 49
+const IR1_RANGE_CHK = 50
+const IR1_IDX_LD8 = 51
+const IR1_IDX_ST8 = 52
+const IR1_LOAD_PART = 53 // 1, 2, or 4 bytes at a + imm; the size is in aux
+const IR1_STORE_PART = 54
+
+fn ir1_idx_load(index_op: i64) -> i64 = match index_op { 2 => IR1_IDX_LD8, 4 => IR1_IDX_LD32, _ => IR1_IDX_LD64 }
+fn ir1_idx_store(index_op: i64) -> i64 = match index_op { 2 => IR1_IDX_ST8, 4 => IR1_IDX_ST32, _ => IR1_IDX_ST64 }
+
+/// How many bytes `load8`, `store16`, and so on move: 0 for other names
+fn ir1_part_size(name: str, is_store: bool) -> i64 {
+    if is_store { return match name { "store8" => 1, "store16" => 2, "store32" => 4, _ => 0 } }
+    return match name { "load8" => 1, "load16" => 2, "load32" => 4, _ => 0 }
+}
+
+const IR1_MAX_INSTS = 2048
+const IR1_MAX_VREGS = 512
+const IR1_MAX_LABELS = 256
+const IR1_MAX_CALLS = 128
+
+struct S1Ir {
+    g: S1Cg,
+    places: ptr, // where each instruction comes from, see `marks.rama`
+    insts: ptr, // 7 * i64 = 56B per inst: op(0), aux(8), dst(16), a(24), b(32), c(40), imm(48)
+    n_insts: i64,
+    calls: ptr, // 8 * i64 = 64B per call: sym(0), nargs(8), args[0..5](16..56)
+    n_calls: i64,
+    n_vregs: i64,
+    n_labels: i64,
+    overflow: i64,
+    var_syms: ptr,
+    var_vregs: ptr,
+    n_vars: i64,
+    licm_syms: ptr,
+    licm_vregs: ptr,
+    n_licm: i64,
+    fvec_syms: ptr,
+    fvec_cap_c: ptr,
+    fvec_cap_sym: ptr,
+    fvec_is32: ptr,
+    n_fvec: i64,
+    ph_syms: ptr,
+    ph_vec: ptr,
+    ph_dp: ptr,
+    ph_len: ptr,
+    ph_is32: ptr,
+    ph_fused: ptr,
+    ph_disp: ptr,
+    n_ph: i64,
+    nonneg_syms: ptr,
+    n_nonneg: i64,
+    loop_cont: ptr,
+    loop_brk: ptr,
+    loop_depth: i64,
+    v_reg: ptr,
+    v_spill: ptr,
+    has_call: i64,
+    rdx_used: i64,
+    used_cs: ptr, // 4 * i64
+    n_spills: i64
+}
+
+/// Empty lists for the next function. Most of them are large, so all functions share them.
+trusted fn ir1_new(g: S1Cg) -> S1Ir {
+    if g.ir == 0 { g.ir = ir1_make(g); return g.ir }
+    let ir: S1Ir = g.ir
+    for i in 0..ir.n_calls * 8 { store64(ir.calls, i * 8, 0) }
+    for i in 0..ir.n_vregs { store64(ir.v_reg, i * 8, 0); store64(ir.v_spill, i * 8, 0) }
+    for i in 0..4 { store64(ir.used_cs, i * 8, 0) }
+    ir.n_insts = 0; ir.n_calls = 0; ir.n_vregs = 0; ir.n_labels = 0; ir.overflow = 0; ir.n_vars = 0
+    ir.n_licm = 0; ir.n_fvec = 0; ir.n_ph = 0; ir.n_nonneg = 0; ir.loop_depth = 0
+    ir.has_call = 0; ir.rdx_used = 0; ir.n_spills = 0
+    return ir
+}
+
+trusted fn ir1_make(g: S1Cg) -> S1Ir {
+    return S1Ir {
+        g,
+        places: if g.ast.marks.on { alloc(IR1_MAX_INSTS * 8) } else { 0 },
+        insts: alloc(IR1_MAX_INSTS * 56),
+        n_insts: 0,
+        calls: alloc(IR1_MAX_CALLS * 64),
+        n_calls: 0,
+        n_vregs: 0,
+        n_labels: 0,
+        overflow: 0,
+        var_syms: alloc(128 * 8),
+        var_vregs: alloc(128 * 8),
+        n_vars: 0,
+        licm_syms: alloc(16 * 8),
+        licm_vregs: alloc(16 * 8),
+        n_licm: 0,
+        fvec_syms: alloc(16 * 8),
+        fvec_cap_c: alloc(16 * 8),
+        fvec_cap_sym: alloc(16 * 8),
+        fvec_is32: alloc(16 * 8),
+        n_fvec: 0,
+        ph_syms: alloc(8 * 8),
+        ph_vec: alloc(8 * 8),
+        ph_dp: alloc(8 * 8),
+        ph_len: alloc(8 * 8),
+        ph_is32: alloc(8 * 8),
+        ph_fused: alloc(8 * 8),
+        ph_disp: alloc(8 * 8),
+        n_ph: 0,
+        nonneg_syms: alloc(16 * 8),
+        n_nonneg: 0,
+        loop_cont: alloc(16 * 8),
+        loop_brk: alloc(16 * 8),
+        loop_depth: 0,
+        v_reg: alloc(IR1_MAX_VREGS * 8),
+        v_spill: alloc(IR1_MAX_VREGS * 8),
+        has_call: 0,
+        rdx_used: 0,
+        used_cs: alloc(32),
+        n_spills: 0
+    }
+}
+
+fn ir1_new_vreg(ir: S1Ir) -> i64 {
+    if ir.n_vregs >= IR1_MAX_VREGS - 2 { ir.overflow = 1; return 0 }
+    let v = ir.n_vregs
+    ir.n_vregs = v + 1
+    return v
+}
+
+fn ir1_new_label(ir: S1Ir) -> i64 {
+    if ir.n_labels >= IR1_MAX_LABELS - 2 { ir.overflow = 1; return 0 }
+    let l = ir.n_labels
+    ir.n_labels = l + 1
+    return l
+}
+
+trusted fn ir1_emit(ir: S1Ir, op: i64, dst: i64, a: i64, b: i64, c: i64, imm: i64, aux: i64) {
+    if ir.n_insts >= IR1_MAX_INSTS - 2 { ir.overflow = 1; return }
+    let off = ir.n_insts * 56
+    if ir.places != 0 { store64(ir.places, ir.n_insts * 8, ir.g.ast.marks.now) }
+    store64(ir.insts, off, op)
+    store64(ir.insts, off + 8, aux)
+    store64(ir.insts, off + 16, dst)
+    store64(ir.insts, off + 24, a)
+    store64(ir.insts, off + 32, b)
+    store64(ir.insts, off + 40, c)
+    store64(ir.insts, off + 48, imm)
+    ir.n_insts = ir.n_insts + 1
+}
+
+trusted fn ir1_op(ir: S1Ir, i: i64) -> i64 = load64(ir.insts, i * 56)
+trusted fn ir1_aux(ir: S1Ir, i: i64) -> i64 = load64(ir.insts, i * 56 + 8)
+trusted fn ir1_dst(ir: S1Ir, i: i64) -> i64 = load64(ir.insts, i * 56 + 16)
+trusted fn ir1_a(ir: S1Ir, i: i64) -> i64 = load64(ir.insts, i * 56 + 24)
+trusted fn ir1_b(ir: S1Ir, i: i64) -> i64 = load64(ir.insts, i * 56 + 32)
+trusted fn ir1_c(ir: S1Ir, i: i64) -> i64 = load64(ir.insts, i * 56 + 40)
+trusted fn ir1_imm(ir: S1Ir, i: i64) -> i64 = load64(ir.insts, i * 56 + 48)
+
+trusted fn ir1_find_var(ir: S1Ir, sm: i64) -> i64 {
+    mut i = ir.n_vars - 1
+    while i >= 0 {
+        if load64(ir.var_syms, i * 8) == sm { return load64(ir.var_vregs, i * 8) }
+        i -= 1
+    }
+    return -1
+}
+
+trusted fn ir1_find_licm(ir: S1Ir, sm: i64) -> i64 {
+    mut i = ir.n_licm - 1
+    while i >= 0 {
+        if load64(ir.licm_syms, i * 8) == sm { return load64(ir.licm_vregs, i * 8) }
+        i -= 1
+    }
+    return -1
+}
+
+fn ir1_u64_lt(a: i64, b: i64) -> bool {
+    if (a < 0) == (b < 0) { return a < b }
+    return a >= 0
+}
+
+// Exact 64-bit unsigned division magic (Hacker's Delight Ch. 10) with even pre-shift:
+// Writes (tz, M, s, add_flag) at out_box + (0, 8, 16, 24).
+trusted fn cg1_magic_u64(d_in: i64, out_box: ptr) {
+    mut tz = 0
+    mut d = d_in
+    while (d & 1) == 0 { d = d >> 1; tz += 1 }
+    let half = 1 << 62
+    let rh = half % d
+    mut q2 = (half / d) * 2 + (2 * rh) / d
+    mut r2 = (2 * rh) % d
+    let rem_max = if tz == 0 { (2 * r2) % d } else if tz == 1 { r2 } else { (1 << (64 - tz)) % d }
+    let max_u = if tz == 0 { -1 } else { (1 << (64 - tz)) - 1 }
+    let anc = max_u - rem_max
+    mut p = 63
+    mut q1 = 0
+    mut r1 = 0
+    if tz == 0 {
+        q1 = 0
+        r1 = 1 << 63
+    } else if tz == 1 {
+        q1 = 1
+        r1 = 1 + r2
+    } else {
+        let rh1 = half % anc
+        q1 = (half / anc) * 2 + (2 * rh1) / anc
+        r1 = (2 * rh1) % anc
+    }
+    mut q2_hi = 0
+    loop {
+        p += 1
+        let r1_ov = r1 < 0
+        q1 = q1 << 1
+        r1 = r1 << 1
+        if r1_ov || !ir1_u64_lt(r1, anc) { q1 += 1; r1 -= anc }
+        if q2 < 0 { q2_hi = 1 }
+        let r2_ov = r2 < 0
+        q2 = q2 << 1
+        r2 = r2 << 1
+        if r2_ov || !ir1_u64_lt(r2, d) { q2 += 1; r2 -= d }
+        let delta = d - r2
+        if !(ir1_u64_lt(q1, delta) || (q1 == delta && r1 == 0)) { break }
+    }
+    if q2 == -1 { q2_hi = 1 }
+    store64(out_box, 0, tz)
+    store64(out_box, 8, q2 + 1)
+    store64(out_box, 16, p - 64)
+    store64(out_box, 24, q2_hi)
+}
+
+pub fn ir1_log2_pow2(v: i64) -> i64 {
+    if v <= 1 || (v & (v - 1)) != 0 { return -1 }
+    mut k = 0
+    mut t = v
+    while t > 1 { t = t >> 1; k += 1 }
+    return k
+}
+
+fn ir1_is_ext_or_var(g: S1Cg, sm: i64) -> bool {
+    mut i = 0
+    while i < vec_len(g.ext_fns) {
+        if vec_get(g.ext_fns, i) == sm { return true }
+        i += 1
+    }
+    i = 0
+    while i < vec_len(g.var_syms) {
+        if vec_get(g.var_syms, i) == sm { return true }
+        i += 1
+    }
+    return false
+}
+
+trusted fn ir1_node_eligible(g: S1Cg, nd: i64) -> bool {
+    if nd == 0 { return true }
+    let ast = g.ast
+    let k = nd_kind(ast, nd)
+    if k == ND1_INT || k == ND1_BOOL || k == ND1_STR || k == ND1_IDENT || k == ND1_BREAK || k == ND1_CONTINUE {
+        return true
+    }
+    if k == ND1_UNOP {
+        if (nd_flags(ast, nd) & 1) != 0 { return false }
+        let op = nd_op(ast, nd)
+        return (op == TK_MINUS || op == TK_BANG) && ir1_node_eligible(g, nd_a(ast, nd))
+    }
+    if k == ND1_BINOP {
+        if (nd_flags(ast, nd) & 1) != 0 { return false }
+        return ir1_node_eligible(g, nd_a(ast, nd)) && ir1_node_eligible(g, nd_b(ast, nd))
+    }
+    if k == ND1_BLOCK {
+        mut i = 0
+        while i < nd_klen(ast, nd) {
+            if !ir1_node_eligible(g, nd_kid(ast, nd, i)) { return false }
+            i += 1
+        }
+        return true
+    }
+    if k == ND1_EXPR_STMT || k == ND1_LET || k == ND1_RETURN || k == ND1_MOVE {
+        return ir1_node_eligible(g, nd_a(ast, nd))
+    }
+    if k == ND1_ASSIGN {
+        if (nd_flags(ast, nd) & 1) != 0 { return false }
+        let op = nd_op(ast, nd)
+        if op != TK_ASSIGN && op != TK_PLUS_EQ && op != TK_MINUS_EQ { return false }
+        let a = nd_a(ast, nd)
+        let b = nd_b(ast, nd)
+        if a == 0 || b == 0 { return false }
+        if nd_kind(ast, a) == ND1_IDENT { return ir1_node_eligible(g, b) }
+        if nd_kind(ast, a) == ND1_INDEX && op == TK_ASSIGN {
+            let ixop = nd_op(ast, a)
+            if ixop != 0 && ixop != 2 && ixop != 4 { return false }
+            return ir1_node_eligible(g, nd_a(ast, a)) && ir1_node_eligible(g, nd_b(ast, a)) && ir1_node_eligible(g, b)
+        }
+        return false
+    }
+    if k == ND1_INDEX {
+        let ixop = nd_op(ast, nd)
+        if ixop != 0 && ixop != 2 && ixop != 4 { return false }
+        return ir1_node_eligible(g, nd_a(ast, nd)) && ir1_node_eligible(g, nd_b(ast, nd))
+    }
+    if k == ND1_IF {
+        return ir1_node_eligible(g, nd_a(ast, nd)) && ir1_node_eligible(g, nd_b(ast, nd)) && ir1_node_eligible(g, nd_c(ast, nd))
+    }
+    if k == ND1_WHILE {
+        return ir1_node_eligible(g, nd_a(ast, nd)) && ir1_node_eligible(g, nd_b(ast, nd))
+    }
+    if k == ND1_FOR {
+        if (nd_flags(ast, nd) & 1) != 0 { return false }
+        return ir1_node_eligible(g, nd_a(ast, nd)) && (nd_op(ast, nd) != 0 || ir1_node_eligible(g, nd_b(ast, nd))) && ir1_node_eligible(g, nd_c(ast, nd))
+    }
+    if k == ND1_CALL {
+        let cop = nd_op(ast, nd)
+        if cop != 0 && cop != 2 { return false }
+        let sm = nd_sym(ast, nd)
+        if sm == 0 { return false }
+        let st_i = if cop == 2 { 1 } else { 0 }
+        let kl = nd_klen(ast, nd)
+        let na = if kl > st_i { kl - st_i } else { 0 }
+        if na > 6 { return false }
+        mut i = st_i
+        while i < kl {
+            if !ir1_node_eligible(g, nd_kid(ast, nd, i)) { return false }
+            i += 1
+        }
+        let nm = s1_sym_str(ast.pool, sm)
+        if str_eq(nm, "load64") && na == 2 { return true }
+        if str_eq(nm, "store64") && na == 3 { return true }
+        if (na == 2 && ir1_part_size(nm, false) != 0) || (na == 3 && ir1_part_size(nm, true) != 0) { return true }
+        if (str_eq(nm, "ds_alloc") || str_eq(nm, "alloc")) && na == 1 {
+            if cg1_eval_const_g(g, nd_kid(ast, nd, st_i), 0, g.const_box) != 0 {
+                let cv = load64(g.const_box, 0)
+                return cv > 0 && cv <= 4096
+            }
+            return false
+        }
+        if (str_eq(nm, "Vec__len") || str_eq(nm, "Vec32__len") || str_eq(nm, "vec_len") ||
+        str_eq(nm, "vec32_len") || str_eq(nm, "Vec__clear") || str_eq(nm, "Vec32__clear")) && na == 1 {
+            return true
+        }
+        if (str_eq(nm, "Vec32__push") || str_eq(nm, "Vec__push")) && na == 2 && cg1_find_fn(g, sm) >= 0 {
+            return true
+        }
+        if ir1_is_ext_or_var(g, sm) { return false }
+        return cg1_find_fn(g, sm) >= 0
+    }
+    return false
+}
+
+trusted fn ir1_collect_hoist_vecs(g: S1Cg, nd: i64, out_syms: ptr, out_n_box: ptr) {
+    let on = load64(out_n_box, 0)
+    if nd == 0 || on >= 8 { return }
+    let ast = g.ast
+    let k = nd_kind(ast, nd)
+    if k == ND1_INDEX && (nd_op(ast, nd) == 0 || nd_op(ast, nd) == 2 || nd_op(ast, nd) == 4) &&
+    nd_a(ast, nd) != 0 && nd_kind(ast, nd_a(ast, nd)) == ND1_IDENT {
+        let sm = nd_sym(ast, nd_a(ast, nd))
+        mut seen = 0
+        mut i = 0
+        while i < on {
+            if load64(out_syms, i * 8) == sm { seen = 1; break }
+            i += 1
+        }
+        if seen == 0 {
+            store64(out_syms, on * 8, sm)
+            store64(out_n_box, 0, on + 1)
+        }
+    }
+    ir1_collect_hoist_vecs(g, nd_a(ast, nd), out_syms, out_n_box)
+    ir1_collect_hoist_vecs(g, nd_b(ast, nd), out_syms, out_n_box)
+    ir1_collect_hoist_vecs(g, nd_c(ast, nd), out_syms, out_n_box)
+    mut i = 0
+    while i < nd_klen(ast, nd) {
+        ir1_collect_hoist_vecs(g, nd_kid(ast, nd, i), out_syms, out_n_box)
+        i += 1
+    }
+}
+
+fn ir1_is_readonly_call(nm: str) -> bool {
+    return nm == "vec_len" || nm == "Vec__len" ||
+    nm == "vec32_len" || nm == "Vec32__len" ||
+    nm == "bytes_len" || nm == "Bytes__len" ||
+    nm == "stack_vec_len" || nm == "vec_get" ||
+    nm == "Vec__get" || nm == "load8" ||
+    nm == "load16" || nm == "load32" ||
+    nm == "load64" || nm == "popcnt64" ||
+    nm == "clz64" || nm == "ctz64"
+}
+
+fn ir1_vec_mutated_in(g: S1Cg, nd: i64, sm: i64) -> bool {
+    if nd == 0 { return false }
+    let ast = g.ast
+    let k = nd_kind(ast, nd)
+    if (k == ND1_LET || k == ND1_FOR) && nd_sym(ast, nd) == sm { return true }
+    if k == ND1_ASSIGN && nd_a(ast, nd) != 0 {
+        let lhs = nd_a(ast, nd)
+        if nd_kind(ast, lhs) == ND1_IDENT && nd_sym(ast, lhs) == sm { return true }
+        if nd_kind(ast, lhs) == ND1_FIELD_GET { return true }
+    }
+    if k == ND1_CALL && nd_sym(ast, nd) != 0 {
+        let nm = s1_sym_str(ast.pool, nd_sym(ast, nd))
+        if !ir1_is_readonly_call(nm) { return true }
+    }
+    if ir1_vec_mutated_in(g, nd_a(ast, nd), sm) || ir1_vec_mutated_in(g, nd_b(ast, nd), sm) || ir1_vec_mutated_in(g, nd_c(ast, nd), sm) {
+        return true
+    }
+    mut i = 0
+    while i < nd_klen(ast, nd) {
+        if ir1_vec_mutated_in(g, nd_kid(ast, nd, i), sm) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn ir1_has_early_exit(g: S1Cg, nd: i64) -> bool {
+    if nd == 0 { return false }
+    let ast = g.ast
+    let k = nd_kind(ast, nd)
+    if k == ND1_BREAK || k == ND1_CONTINUE || k == ND1_RETURN { return true }
+    if ir1_has_early_exit(g, nd_a(ast, nd)) || ir1_has_early_exit(g, nd_b(ast, nd)) || ir1_has_early_exit(g, nd_c(ast, nd)) {
+        return true
+    }
+    mut i = 0
+    while i < nd_klen(ast, nd) {
+        if ir1_has_early_exit(g, nd_kid(ast, nd, i)) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn ir1_stmt_has_cf(g: S1Cg, nd: i64) -> bool {
+    if nd == 0 { return false }
+    let ast = g.ast
+    let k = nd_kind(ast, nd)
+    if k == ND1_IF || k == ND1_MATCH || k == ND1_WHILE ||
+    k == ND1_FOR || k == ND1_LOOP || k == ND1_BREAK ||
+    k == ND1_CONTINUE || k == ND1_RETURN || k == ND1_LET { return true }
+    if ir1_stmt_has_cf(g, nd_a(ast, nd)) || ir1_stmt_has_cf(g, nd_b(ast, nd)) || ir1_stmt_has_cf(g, nd_c(ast, nd)) {
+        return true
+    }
+    mut i = 0
+    while i < nd_klen(ast, nd) {
+        if ir1_stmt_has_cf(g, nd_kid(ast, nd, i)) { return true }
+        i += 1
+    }
+    return false
+}
+
+trusted fn ir1_scan_vec_push_uses(g: S1Cg, nd: i64, sm: i64, box_po: ptr) {
+    if nd == 0 { return }
+    let ast = g.ast
+    let k = nd_kind(ast, nd)
+    if k == ND1_IDENT && nd_sym(ast, nd) == sm {
+        store64(box_po, 8, load64(box_po, 8) + 1)
+        return
+    }
+    if k == ND1_CALL && nd_sym(ast, nd) != 0 {
+        let nm = s1_sym_str(ast.pool, nd_sym(ast, nd))
+        let st_i = if nd_op(ast, nd) == 2 { 1 } else { 0 }
+        let kl = nd_klen(ast, nd)
+        if (str_eq(nm, "Vec32__push") || str_eq(nm, "Vec__push")) && kl == st_i + 2 {
+            let vn = nd_kid(ast, nd, st_i)
+            if nd_kind(ast, vn) == ND1_IDENT && nd_sym(ast, vn) == sm {
+                store64(box_po, 0, load64(box_po, 0) + 1)
+                ir1_scan_vec_push_uses(g, nd_kid(ast, nd, st_i + 1), sm, box_po)
+                return
+            }
+        }
+    }
+    if k == ND1_WHILE || k == ND1_FOR {
+        let b2 = alloc(16)
+        store64(b2, 0, 0)
+        store64(b2, 8, 0)
+        ir1_scan_vec_push_uses(g, nd_a(ast, nd), sm, b2)
+        ir1_scan_vec_push_uses(g, nd_b(ast, nd), sm, b2)
+        ir1_scan_vec_push_uses(g, nd_c(ast, nd), sm, b2)
+        if load64(b2, 0) > 0 || load64(b2, 8) > 0 { store64(box_po, 8, load64(box_po, 8) + 2) }
+        return
+    }
+    ir1_scan_vec_push_uses(g, nd_a(ast, nd), sm, box_po)
+    ir1_scan_vec_push_uses(g, nd_b(ast, nd), sm, box_po)
+    ir1_scan_vec_push_uses(g, nd_c(ast, nd), sm, box_po)
+    mut i = 0
+    while i < nd_klen(ast, nd) {
+        ir1_scan_vec_push_uses(g, nd_kid(ast, nd, i), sm, box_po)
+        i += 1
+    }
+}
+
+trusted fn ir1_match_umod_pattern(g: S1Cg, nd: i64, kval: i64) -> i64 {
+    let ast = g.ast
+    if nd_kind(ast, nd) != ND1_BINOP || nd_op(ast, nd) != TK_PERCENT { return 0 }
+    let add = nd_a(ast, nd)
+    if nd_kind(ast, add) != ND1_BINOP || nd_op(ast, add) != TK_PLUS { return 0 }
+    let mul = nd_a(ast, add)
+    let lsb = nd_b(ast, add)
+    if nd_kind(ast, mul) != ND1_BINOP || nd_op(ast, mul) != TK_STAR { return 0 }
+    if nd_kind(ast, lsb) != ND1_BINOP || nd_op(ast, lsb) != TK_AMP { return 0 }
+    if cg1_eval_const_g(g, nd_b(ast, mul), 0, g.const_box) == 0 || load64(g.const_box, 0) != 2 { return 0 }
+    if cg1_eval_const_g(g, nd_b(ast, lsb), 0, g.const_box) == 0 || load64(g.const_box, 0) != 1 { return 0 }
+    let m1 = nd_a(ast, mul)
+    if nd_kind(ast, m1) != ND1_BINOP || nd_op(ast, m1) != TK_PERCENT { return 0 }
+    if cg1_eval_const_g(g, nd_b(ast, m1), 0, g.const_box) == 0 || load64(g.const_box, 0) != kval { return 0 }
+    let sh = nd_a(ast, m1)
+    if nd_kind(ast, sh) != ND1_BINOP || nd_op(ast, sh) != TK_SHR { return 0 }
+    if cg1_eval_const_g(g, nd_b(ast, sh), 0, g.const_box) == 0 || load64(g.const_box, 0) != 1 { return 0 }
+    let xa = nd_a(ast, sh)
+    let xb = nd_a(ast, lsb)
+    if nd_kind(ast, xa) == ND1_IDENT && nd_kind(ast, xb) == ND1_IDENT && nd_sym(ast, xa) == nd_sym(ast, xb) {
+        return xa
+    }
+    return 0
+}
+
+// The data pointer of a Vec, read before a loop. The loop may never use the Vec because it is null, so null must not trap here.
+fn ir1_load_ahead(ir: S1Ir, vec: i64) -> i64 {
+    let dp = ir1_new_vreg(ir)
+    let skip = ir1_new_label(ir)
+    ir1_emit(ir, IR1_IMM, dp, -1, -1, -1, 0, 0)
+    ir1_emit(ir, IR1_JZ, -1, vec, -1, -1, skip, 0)
+    ir1_emit(ir, IR1_LOAD64, dp, vec, -1, -1, 0, 0)
+    ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, skip, 0)
+    return dp
+}
+
+fn ir1_vec_data_ahead(ir: S1Ir, vec_nd: i64) -> i64 {
+    let cached = ir1_find_licm(ir, nd_sym(ir.g.ast, vec_nd))
+    return if cached >= 0 { cached } else { ir1_load_ahead(ir, ir1_lower_expr(ir, vec_nd)) }
+}
+
+// Reads the data pointers of the lists that a loop uses and does not change. `own` is the variable of the loop, which has no value yet.
+trusted fn ir1_read_lists_ahead(ir: S1Ir, body: i64, cond: i64, own: i64) {
+    let syms = alloc(64)
+    let count = alloc(8)
+    store64(count, 0, 0)
+    ir1_collect_hoist_vecs(ir.g, body, syms, count)
+    for i in 0..load64(count, 0) {
+        let sym = load64(syms, i * 8)
+        if ir.n_licm >= 16 || sym == own || ir1_find_licm(ir, sym) >= 0 { continue }
+        if ir1_vec_mutated_in(ir.g, body, sym) || ir1_vec_mutated_in(ir.g, cond, sym) { continue }
+        let list = ir1_find_var(ir, sym)
+        if list < 0 { continue }
+        let dp = ir1_load_ahead(ir, list)
+        store64(ir.licm_syms, ir.n_licm * 8, sym)
+        store64(ir.licm_vregs, ir.n_licm * 8, dp)
+        ir.n_licm = ir.n_licm + 1
+    }
+}
+
+// `for x in list` (`nd_op` 2, 3 for bytes, 4 for `i32`) and `for c in text` (1)
+trusted fn ir1_lower_for_items(ir: S1Ir, nd: i64) {
+    let g = ir.g
+    let ast = g.ast
+    let (kind, body, own) = (nd_op(ast, nd), nd_c(ast, nd), nd_sym(ast, nd))
+    let (saved_vars, saved_licm, saved_nonneg, depth) = (ir.n_vars, ir.n_licm, ir.n_nonneg, ir.loop_depth)
+    let (l_body, l_cont, l_end) = (ir1_new_label(ir), ir1_new_label(ir), ir1_new_label(ir))
+    let (list, i, x) = (ir1_new_vreg(ir), ir1_new_vreg(ir), ir1_new_vreg(ir))
+    let (data, count) = (ir1_new_vreg(ir), ir1_new_vreg(ir))
+    // The list of the loop stays the same when its name gets another one
+    ir1_emit(ir, IR1_MOV, list, ir1_lower_expr(ir, nd_a(ast, nd)), -1, -1, 0, 0)
+    ir1_emit(ir, IR1_JZ, -1, list, -1, -1, l_end, 0)
+    // Without calls and assigned fields, the list cannot grow in the loop
+    let fixed = kind == 1 || !ir1_vec_mutated_in(g, body, -1)
+    if kind == 1 { ir1_emit(ir, IR1_MOV, data, list, -1, -1, 0, 0) }
+    else {
+        ir1_emit(ir, IR1_LOAD64, count, list, -1, -1, 8, 0)
+        if fixed { ir1_emit(ir, IR1_LOAD64, data, list, -1, -1, 0, 0) }
+    }
+    if kind != 1 && fixed && ir1_is_sum_of(ast, body, own) {
+        let sum = ir1_find_var(ir, nd_sym(ast, nd_a(ast, nd_kid(ast, body, 0))))
+        if sum >= 0 && kind != 3 {
+            ir1_emit(ir, IR1_AVX2_SUM, sum, data, count, -1, 0, if kind == 4 { 1 } else { 0 })
+            ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, l_end, 0)
+            return
+        }
+    }
+    ir1_read_lists_ahead(ir, body, 0, own)
+    ir1_emit(ir, IR1_IMM, i, -1, -1, -1, 0, 0)
+    if kind != 1 { ir1_emit(ir, IR1_JCC, -1, i, count, -1, l_end, 0x8D) }
+    ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, l_body, 1)
+    if !fixed { ir1_emit(ir, IR1_LOAD64, data, list, -1, -1, 0, 0) }
+    ir1_emit(ir, match kind { 1 | 3 => IR1_IDX_LD8, 4 => IR1_IDX_LD32, _ => IR1_IDX_LD64 }, x, data, i, -1, 0, 0)
+    if kind == 1 { ir1_emit(ir, IR1_JZ, -1, x, -1, -1, l_end, 0) }
+    store64(ir.var_syms, ir.n_vars * 8, own)
+    store64(ir.var_vregs, ir.n_vars * 8, x)
+    ir.n_vars = ir.n_vars + 1
+    if (kind == 1 || kind == 3) && ir.n_nonneg < 16 {
+        store64(ir.nonneg_syms, ir.n_nonneg * 8, own)
+        ir.n_nonneg = ir.n_nonneg + 1
+    }
+    ir.loop_depth = depth + 1
+    store64(ir.loop_cont, depth * 8, l_cont)
+    store64(ir.loop_brk, depth * 8, l_end)
+    ir1_lower_stmt(ir, body)
+    ir.loop_depth = depth
+    ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, l_cont, 0)
+    ir1_emit(ir, IR1_ADD_IMM, i, i, -1, -1, 1, 0)
+    if !fixed { ir1_emit(ir, IR1_LOAD64, count, list, -1, -1, 8, 0) }
+    if kind == 1 { ir1_emit(ir, IR1_JMP, -1, -1, -1, -1, l_body, 0) } else { ir1_emit(ir, IR1_JCC, -1, i, count, -1, l_body, 0x8C) }
+    ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, l_end, 0)
+    ir.n_nonneg = saved_nonneg
+    ir.n_licm = saved_licm
+    ir.n_vars = saved_vars
+}
+
+// Whether the body of a loop is only `sum += x` with whole numbers
+fn ir1_is_sum_of(ast: S1Ast, body: i64, x: i64) -> bool {
+    if nd_kind(ast, body) != ND1_BLOCK || nd_klen(ast, body) != 1 { return false }
+    let st = nd_kid(ast, body, 0)
+    if nd_kind(ast, st) != ND1_ASSIGN || nd_op(ast, st) != TK_PLUS_EQ || (nd_flags(ast, st) & 1) != 0 { return false }
+    let (to, from) = (nd_a(ast, st), nd_b(ast, st))
+    return nd_kind(ast, to) == ND1_IDENT && nd_sym(ast, to) != x && nd_kind(ast, from) == ND1_IDENT && nd_sym(ast, from) == x
+}
+
+fn ir1_lower_vec_data(ir: S1Ir, vec_nd: i64) -> i64 {
+    let ast = ir.g.ast
+    if nd_kind(ast, vec_nd) == ND1_IDENT {
+        let cached = ir1_find_licm(ir, nd_sym(ast, vec_nd))
+        if cached >= 0 { return cached }
+    }
+    let vv = ir1_lower_expr(ir, vec_nd)
+    let dp = ir1_new_vreg(ir)
+    ir1_emit(ir, IR1_LOAD64, dp, vv, -1, -1, 0, 0)
+    return dp
+}
+
+pub fn ir1_cc_for_op(op: i64, jump_if_true: bool) -> i64 {
+    if op == TK_EQEQ { return if jump_if_true { 0x84 } else { 0x85 } }
+    if op == TK_NEQ { return if jump_if_true { 0x85 } else { 0x84 } }
+    if op == TK_LT { return if jump_if_true { 0x8C } else { 0x8D } }
+    if op == TK_LE { return if jump_if_true { 0x8E } else { 0x8F } }
+    if op == TK_GT { return if jump_if_true { 0x8F } else { 0x8E } }
+    if op == TK_GE { return if jump_if_true { 0x8D } else { 0x8C } }
+    return 0
+}
+
+trusted fn ir1_lower_branch(ir: S1Ir, cond: i64, target_lbl: i64, jump_if_true: bool) {
+    if ir.overflow != 0 { return }
+    let g = ir.g
+    let ast = g.ast
+    let k = nd_kind(ast, cond)
+    if k == ND1_UNOP && nd_op(ast, cond) == TK_BANG {
+        ir1_lower_branch(ir, nd_a(ast, cond), target_lbl, !jump_if_true)
+        return
+    }
+    if k == ND1_BINOP {
+        let op = nd_op(ast, cond)
+        if op == TK_ANDAND {
+            if !jump_if_true {
+                ir1_lower_branch(ir, nd_a(ast, cond), target_lbl, false)
+                ir1_lower_branch(ir, nd_b(ast, cond), target_lbl, false)
+            } else {
+                let l_skip = ir1_new_label(ir)
+                ir1_lower_branch(ir, nd_a(ast, cond), l_skip, false)
+                ir1_lower_branch(ir, nd_b(ast, cond), target_lbl, true)
+                ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, l_skip, 0)
+            }
+            return
+        }
+        if op == TK_OROR {
+            if jump_if_true {
+                ir1_lower_branch(ir, nd_a(ast, cond), target_lbl, true)
+                ir1_lower_branch(ir, nd_b(ast, cond), target_lbl, true)
+            } else {
+                let l_ok = ir1_new_label(ir)
+                ir1_lower_branch(ir, nd_a(ast, cond), l_ok, true)
+                ir1_lower_branch(ir, nd_b(ast, cond), target_lbl, false)
+                ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, l_ok, 0)
+            }
+            return
+        }
+        let cc = ir1_cc_for_op(op, jump_if_true)
+        if cc != 0 {
+            let va = ir1_lower_expr(ir, nd_a(ast, cond))
+            if cg1_eval_const_g(g, nd_b(ast, cond), 0, g.const_box) != 0 {
+                let imm = load64(g.const_box, 0)
+                if x1_is_i32(imm) {
+                    ir1_emit(ir, IR1_JCC_IMM, -1, va, target_lbl, -1, imm, cc)
+                    return
+                }
+            }
+            let vb = ir1_lower_expr(ir, nd_b(ast, cond))
+            ir1_emit(ir, IR1_JCC, -1, va, vb, -1, target_lbl, cc)
+            return
+        }
+    }
+    let vc = ir1_lower_expr(ir, cond)
+    ir1_emit(ir, if jump_if_true { IR1_JNZ } else { IR1_JZ }, -1, vc, -1, -1, target_lbl, 0)
+}
+
+trusted fn ir1_lower_expr(ir: S1Ir, nd: i64) -> i64 {
+    let m = ir.g.ast.marks
+    if !m.on || nd == 0 { return ir1_lower_expr_at(ir, nd) }
+    let before = m.now
+    m.go_to(nd_line(ir.g.ast, nd))
+    let out = ir1_lower_expr_at(ir, nd)
+    m.now = before
+    return out
+}
+
+trusted fn ir1_lower_expr_at(ir: S1Ir, nd: i64) -> i64 {
+    if nd == 0 || ir.overflow != 0 {
+        let z = ir1_new_vreg(ir)
+        ir1_emit(ir, IR1_IMM, z, -1, -1, -1, 0, 0)
+        return z
+    }
+    let g = ir.g
+    let ast = g.ast
+    if cg1_eval_const_g(g, nd, 0, g.const_box) != 0 {
+        let d = ir1_new_vreg(ir)
+        ir1_emit(ir, IR1_IMM, d, -1, -1, -1, load64(g.const_box, 0), 0)
+        return d
+    }
+    let k = nd_kind(ast, nd)
+    if k == ND1_STR {
+        let d = ir1_new_vreg(ir)
+        ir1_emit(ir, IR1_STR_LIT, d, -1, -1, -1, nd_sym(ast, nd), 0)
+        return d
+    }
+    if k == ND1_IDENT {
+        // Any non-hoisted reference to a fresh vec (aliasing, helper call, read) invalidates push-hoisting
+        let isym = nd_sym(ast, nd)
+        mut fi = 0
+        while fi < ir.n_fvec {
+            if load64(ir.fvec_syms, fi * 8) == isym { store64(ir.fvec_syms, fi * 8, 0) }
+            fi += 1
+        }
+        let v = ir1_find_var(ir, isym)
+        if v >= 0 { return v }
+        ir.overflow = 1
+        return 0
+    }
+    if k == ND1_MOVE { return ir1_lower_expr(ir, nd_a(ast, nd)) }
+    if k == ND1_UNOP {
+        let va = ir1_lower_expr(ir, nd_a(ast, nd))
+        let d = ir1_new_vreg(ir)
+        ir1_emit(ir, if nd_op(ast, nd) == TK_MINUS { IR1_NEG } else { IR1_NOT }, d, va, -1, -1, 0, 0)
+        return d
+    }
+    if k == ND1_BINOP {
+        let op = nd_op(ast, nd)
+        if op == TK_ANDAND || op == TK_OROR {
+            let d = ir1_new_vreg(ir)
+            let l_false = ir1_new_label(ir)
+            let l_end = ir1_new_label(ir)
+            ir1_lower_branch(ir, nd, l_false, false)
+            ir1_emit(ir, IR1_IMM, d, -1, -1, -1, 1, 0)
+            ir1_emit(ir, IR1_JMP, -1, -1, -1, -1, l_end, 0)
+            ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, l_false, 0)
+            ir1_emit(ir, IR1_IMM, d, -1, -1, -1, 0, 0)
+            ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, l_end, 0)
+            return d
+        }
+        // Constant-LHS folding/commutation (`1 + check(l)`, `M - eval(...)`)
+        if cg1_eval_const_g(g, nd_a(ast, nd), 0, g.const_box) != 0 {
+            let limm = load64(g.const_box, 0)
+            if x1_is_i32(limm) {
+                if op == TK_PLUS {
+                    let vb = ir1_lower_expr(ir, nd_b(ast, nd))
+                    if limm == 0 { return vb }
+                    let d = ir1_new_vreg(ir)
+                    ir1_emit(ir, IR1_ADD_IMM, d, vb, -1, -1, limm, 0)
+                    return d
+                }
+                if op == TK_MINUS {
+                    let vb = ir1_lower_expr(ir, nd_b(ast, nd))
+                    let neg = ir1_new_vreg(ir)
+                    ir1_emit(ir, IR1_NEG, neg, vb, -1, -1, 0, 0)
+                    if limm == 0 { return neg }
+                    let d = ir1_new_vreg(ir)
+                    ir1_emit(ir, IR1_ADD_IMM, d, neg, -1, -1, limm, 0)
+                    return d
+                }
+                if op == TK_AMP || op == TK_PIPE || op == TK_CARET {
+                    let vb = ir1_lower_expr(ir, nd_b(ast, nd))
+                    let d = ir1_new_vreg(ir)
+                    let iop = if op == TK_AMP { IR1_AND_IMM } else if op == TK_PIPE { IR1_OR_IMM } else { IR1_XOR_IMM }
+                    ir1_emit(ir, iop, d, vb, -1, -1, limm, 0)
+                    return d
+                }
+            }
+        }
+        if cg1_eval_const_g(g, nd_b(ast, nd), 0, g.const_box) != 0 {
+            let imm = load64(g.const_box, 0)
+            if op == TK_PERCENT && imm >= 2 && imm <= 1000000000 {
+                let ux = ir1_match_umod_pattern(g, nd, imm)
+                if ux != 0 {
+                    let vx = ir1_lower_expr(ir, ux)
+                    let d = ir1_new_vreg(ir)
+                    if (imm & (imm - 1)) == 0 { ir1_emit(ir, IR1_AND_IMM, d, vx, -1, -1, imm - 1, 0) }
+                    else { ir1_emit(ir, IR1_UMOD_CONST, d, vx, -1, -1, imm, 0) }
+                    return d
+                }
+            }
+            let va = ir1_lower_expr(ir, nd_a(ast, nd))
+            if op == TK_PLUS && x1_is_i32(imm) {
+                if imm == 0 { return va }
+                let d = ir1_new_vreg(ir); ir1_emit(ir, IR1_ADD_IMM, d, va, -1, -1, imm, 0); return d
+            }
+            if op == TK_MINUS && x1_is_i32(imm) {
+                if imm == 0 { return va }
+                let d = ir1_new_vreg(ir); ir1_emit(ir, IR1_SUB_IMM, d, va, -1, -1, imm, 0); return d
+            }
+            if op == TK_STAR {
+                if imm == 0 { let d = ir1_new_vreg(ir); ir1_emit(ir, IR1_IMM, d, -1, -1, -1, 0, 0); return d }
+                if imm == 1 { return va }
+                let p2 = ir1_log2_pow2(imm)
+                if p2 > 0 { let d = ir1_new_vreg(ir); ir1_emit(ir, IR1_SHL_IMM, d, va, -1, -1, p2, 0); return d }
+                if x1_is_i32(imm) { let d = ir1_new_vreg(ir); ir1_emit(ir, IR1_MUL_IMM, d, va, -1, -1, imm, 0); return d }
+            }
+            if op == TK_AMP && imm == 4294967295 {
+                let d = ir1_new_vreg(ir); ir1_emit(ir, IR1_ZEXT32, d, va, -1, -1, 0, 0); return d
+            }
+            if op == TK_AMP && x1_is_i32(imm) {
+                let d = ir1_new_vreg(ir); ir1_emit(ir, IR1_AND_IMM, d, va, -1, -1, imm, 0); return d
+            }
+            if op == TK_PIPE && x1_is_i32(imm) {
+                if imm == 0 { return va }
+                let d = ir1_new_vreg(ir); ir1_emit(ir, IR1_OR_IMM, d, va, -1, -1, imm, 0); return d
+            }
+            if op == TK_CARET && x1_is_i32(imm) {
+                if imm == 0 { return va }
+                let d = ir1_new_vreg(ir); ir1_emit(ir, IR1_XOR_IMM, d, va, -1, -1, imm, 0); return d
+            }
+            if op == TK_SHL && imm >= 0 && imm < 64 {
+                let d = ir1_new_vreg(ir); ir1_emit(ir, IR1_SHL_IMM, d, va, -1, -1, imm, 0); return d
+            }
+            if op == TK_SHR && imm >= 0 && imm < 64 {
+                let d = ir1_new_vreg(ir); ir1_emit(ir, IR1_SHR_IMM, d, va, -1, -1, imm, 0); return d
+            }
+            if (op == TK_SLASH || op == TK_PERCENT) && imm >= 2 && imm <= 1000000000 {
+                let d = ir1_new_vreg(ir)
+                mut nn = 0
+                if nd_kind(ast, nd_a(ast, nd)) == ND1_IDENT {
+                    let asym = nd_sym(ast, nd_a(ast, nd))
+                    mut ni = 0
+                    while ni < ir.n_nonneg {
+                        if load64(ir.nonneg_syms, ni * 8) == asym { nn = 1; break }
+                        ni += 1
+                    }
+                }
+                if nn != 0 && op == TK_PERCENT && (imm & (imm - 1)) == 0 {
+                    ir1_emit(ir, IR1_AND_IMM, d, va, -1, -1, imm - 1, 0)
+                    return d
+                }
+                ir1_emit(ir, if op == TK_SLASH { IR1_DIV_CONST } else { IR1_MOD_CONST }, d, va, -1, -1, imm, nn)
+                return d
+            }
+        }
+        let va = ir1_lower_expr(ir, nd_a(ast, nd))
+        let vb = ir1_lower_expr(ir, nd_b(ast, nd))
+        let d = ir1_new_vreg(ir)
+        if op == TK_PLUS { ir1_emit(ir, IR1_ADD, d, va, vb, -1, 0, 0) }
+        else if op == TK_MINUS { ir1_emit(ir, IR1_SUB, d, va, vb, -1, 0, 0) }
+        else if op == TK_STAR { ir1_emit(ir, IR1_MUL, d, va, vb, -1, 0, 0) }
+        else if op == TK_SLASH { ir1_emit(ir, IR1_SDIV, d, va, vb, -1, 0, 0) }
+        else if op == TK_PERCENT { ir1_emit(ir, IR1_SMOD, d, va, vb, -1, 0, 0) }
+        else if op == TK_AMP { ir1_emit(ir, IR1_AND, d, va, vb, -1, 0, 0) }
+        else if op == TK_PIPE { ir1_emit(ir, IR1_OR, d, va, vb, -1, 0, 0) }
+        else if op == TK_CARET { ir1_emit(ir, IR1_XOR, d, va, vb, -1, 0, 0) }
+        else if op == TK_SHL { ir1_emit(ir, IR1_SHL, d, va, vb, -1, 0, 0) }
+        else if op == TK_SHR { ir1_emit(ir, IR1_SHR, d, va, vb, -1, 0, 0) }
+        else if op == TK_EQEQ { ir1_emit(ir, IR1_CMP_SET, d, va, vb, -1, 0, 0x94) }
+        else if op == TK_NEQ { ir1_emit(ir, IR1_CMP_SET, d, va, vb, -1, 0, 0x95) }
+        else if op == TK_LT { ir1_emit(ir, IR1_CMP_SET, d, va, vb, -1, 0, 0x9C) }
+        else if op == TK_LE { ir1_emit(ir, IR1_CMP_SET, d, va, vb, -1, 0, 0x9E) }
+        else if op == TK_GT { ir1_emit(ir, IR1_CMP_SET, d, va, vb, -1, 0, 0x9F) }
+        else if op == TK_GE { ir1_emit(ir, IR1_CMP_SET, d, va, vb, -1, 0, 0x9D) }
+        else { ir1_emit(ir, IR1_IMM, d, -1, -1, -1, 0, 0) }
+        return d
+    }
+    if k == ND1_INDEX {
+        mut dp = 0
+        mut iv = 0
+        if (nd_flags(ast, nd) & 1) == 0 {
+            let vv = ir1_lower_expr(ir, nd_a(ast, nd))
+            iv = ir1_lower_expr(ir, nd_b(ast, nd))
+            ir1_emit(ir, IR1_IDX_CHK, -1, vv, iv, -1, nd_line(ast, nd), 0)
+            dp = ir1_new_vreg(ir)
+            ir1_emit(ir, IR1_LOAD64, dp, vv, -1, -1, 0, 0)
+        } else {
+            dp = ir1_lower_vec_data(ir, nd_a(ast, nd))
+            iv = ir1_lower_expr(ir, nd_b(ast, nd))
+        }
+        let d = ir1_new_vreg(ir)
+        ir1_emit(ir, ir1_idx_load(nd_op(ast, nd)), d, dp, iv, -1, 0, 0)
+        return d
+    }
+    if k == ND1_IF {
+        let d = ir1_new_vreg(ir)
+        let l_else = ir1_new_label(ir)
+        let l_end = ir1_new_label(ir)
+        ir1_lower_branch(ir, nd_a(ast, nd), l_else, false)
+        let vt = ir1_lower_expr(ir, nd_b(ast, nd))
+        ir1_emit(ir, IR1_MOV, d, vt, -1, -1, 0, 0)
+        if nd_c(ast, nd) != 0 {
+            ir1_emit(ir, IR1_JMP, -1, -1, -1, -1, l_end, 0)
+            ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, l_else, 0)
+            let ve = ir1_lower_expr(ir, nd_c(ast, nd))
+            ir1_emit(ir, IR1_MOV, d, ve, -1, -1, 0, 0)
+            ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, l_end, 0)
+        } else {
+            ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, l_else, 0)
+        }
+        return d
+    }
+    if k == ND1_BLOCK {
+        let saved_v = ir.n_vars
+        mut last_v = -1
+        let kl = nd_klen(ast, nd)
+        mut i = 0
+        while i < kl {
+            let st = nd_kid(ast, nd, i)
+            if i + 1 == kl && nd_kind(ast, st) == ND1_EXPR_STMT {
+                last_v = ir1_lower_expr(ir, nd_a(ast, st))
+            } else {
+                ir1_lower_stmt(ir, st)
+            }
+            i += 1
+        }
+        ir.n_vars = saved_v
+        if last_v >= 0 { return last_v }
+        let z = ir1_new_vreg(ir)
+        ir1_emit(ir, IR1_IMM, z, -1, -1, -1, 0, 0)
+        return z
+    }
+    if k == ND1_CALL {
+        let st_i = if nd_op(ast, nd) == 2 { 1 } else { 0 }
+        let kl = nd_klen(ast, nd)
+        let na = if kl > st_i { kl - st_i } else { 0 }
+        let sm = nd_sym(ast, nd)
+        let nm = s1_sym_str(ast.pool, sm)
+        if str_eq(nm, "load64") && na == 2 {
+            let off_nd = nd_kid(ast, nd, st_i + 1)
+            if cg1_eval_const_g(g, off_nd, 0, g.const_box) != 0 {
+                let off = load64(g.const_box, 0)
+                if x1_is_i32(off) {
+                    let vp = ir1_lower_expr(ir, nd_kid(ast, nd, st_i))
+                    let d = ir1_new_vreg(ir)
+                    ir1_emit(ir, IR1_LOAD64, d, vp, -1, -1, off, 0)
+                    return d
+                }
+            }
+            if nd_kind(ast, off_nd) == ND1_BINOP {
+                let oop = nd_op(ast, off_nd)
+                if cg1_eval_const_g(g, nd_b(ast, off_nd), 0, g.const_box) != 0 {
+                    let sc = load64(g.const_box, 0)
+                    if (oop == TK_SHL && sc == 3) || (oop == TK_STAR && sc == 8) {
+                        let vp = ir1_lower_expr(ir, nd_kid(ast, nd, st_i))
+                        let vi = ir1_lower_expr(ir, nd_a(ast, off_nd))
+                        let d = ir1_new_vreg(ir)
+                        ir1_emit(ir, IR1_IDX_LD64, d, vp, vi, -1, 0, 0)
+                        return d
+                    }
+                }
+            }
+            let vp = ir1_lower_expr(ir, nd_kid(ast, nd, st_i))
+            let vo = ir1_lower_expr(ir, off_nd)
+            let addr = ir1_new_vreg(ir)
+            ir1_emit(ir, IR1_ADD, addr, vp, vo, -1, 0, 0)
+            let d = ir1_new_vreg(ir)
+            ir1_emit(ir, IR1_LOAD64, d, addr, -1, -1, 0, 0)
+            return d
+        }
+        if str_eq(nm, "store64") && na == 3 {
+            let vp = ir1_lower_expr(ir, nd_kid(ast, nd, st_i))
+            let off_nd = nd_kid(ast, nd, st_i + 1)
+            if cg1_eval_const_g(g, off_nd, 0, g.const_box) != 0 {
+                let off = load64(g.const_box, 0)
+                if x1_is_i32(off) {
+                    let vv = ir1_lower_expr(ir, nd_kid(ast, nd, st_i + 2))
+                    ir1_emit(ir, IR1_STORE64, -1, vp, vv, -1, off, 0)
+                    return vv
+                }
+            }
+            let vo = ir1_lower_expr(ir, off_nd)
+            let vv = ir1_lower_expr(ir, nd_kid(ast, nd, st_i + 2))
+            let addr = ir1_new_vreg(ir)
+            ir1_emit(ir, IR1_ADD, addr, vp, vo, -1, 0, 0)
+            ir1_emit(ir, IR1_STORE64, -1, addr, vv, -1, 0, 0)
+            return vv
+        }
+        let load_size = if na == 2 { ir1_part_size(nm, false) } else { 0 }
+        let store_size = if na == 3 { ir1_part_size(nm, true) } else { 0 }
+        if load_size + store_size > 0 {
+            let off_nd = nd_kid(ast, nd, st_i + 1)
+            let vp = ir1_lower_expr(ir, nd_kid(ast, nd, st_i))
+            let is_const = cg1_eval_const_g(g, off_nd, 0, g.const_box) != 0 && x1_is_i32(load64(g.const_box, 0))
+            let off = if is_const { load64(g.const_box, 0) } else { 0 }
+            let vo = if is_const { -1 } else { ir1_lower_expr(ir, off_nd) }
+            let val = if store_size > 0 { ir1_lower_expr(ir, nd_kid(ast, nd, st_i + 2)) } else { ir1_new_vreg(ir) }
+            if !is_const && load_size == 1 { ir1_emit(ir, IR1_IDX_LD8, val, vp, vo, -1, 0, 0); return val }
+            if !is_const && store_size == 1 { ir1_emit(ir, IR1_IDX_ST8, -1, vp, vo, val, 0, 0); return val }
+            mut addr = vp
+            if !is_const { addr = ir1_new_vreg(ir); ir1_emit(ir, IR1_ADD, addr, vp, vo, -1, 0, 0) }
+            if store_size > 0 { ir1_emit(ir, IR1_STORE_PART, -1, addr, val, -1, off, store_size) } else { ir1_emit(ir, IR1_LOAD_PART, val, addr, -1, -1, off, load_size) }
+            return val
+        }
+        if (str_eq(nm, "ds_alloc") || str_eq(nm, "alloc")) && na == 1 {
+            mut imm = 16
+            if cg1_eval_const_g(g, nd_kid(ast, nd, st_i), 0, g.const_box) != 0 { imm = load64(g.const_box, 0) }
+            let d = ir1_new_vreg(ir)
+            ir1_emit(ir, if str_eq(nm, "ds_alloc") { IR1_DS_ALLOC_C } else { IR1_ALLOC_C }, d, -1, -1, -1, (imm + 7) & (-8), 0)
+            return d
+        }
+        if (str_eq(nm, "Vec__len") || str_eq(nm, "Vec32__len") || str_eq(nm, "vec_len") || str_eq(nm, "vec32_len")) && na == 1 {
+            let vv = ir1_lower_expr(ir, nd_kid(ast, nd, st_i))
+            let d = ir1_new_vreg(ir)
+            ir1_emit(ir, IR1_LOAD64, d, vv, -1, -1, 8, 0)
+            return d
+        }
+        if (str_eq(nm, "Vec__clear") || str_eq(nm, "Vec32__clear")) && na == 1 {
+            let vv = ir1_lower_expr(ir, nd_kid(ast, nd, st_i))
+            let z = ir1_new_vreg(ir)
+            ir1_emit(ir, IR1_IMM, z, -1, -1, -1, 0, 0)
+            ir1_emit(ir, IR1_STORE64, -1, vv, z, -1, 8, 0)
+            return vv
+        }
+        if (str_eq(nm, "Vec32__push") || str_eq(nm, "Vec__push")) && na == 2 {
+            let vn = nd_kid(ast, nd, st_i)
+            let val = ir1_lower_expr(ir, nd_kid(ast, nd, st_i + 1))
+            if nd_kind(ast, vn) == ND1_IDENT {
+                let vsym = nd_sym(ast, vn)
+                mut pi = ir.n_ph - 1
+                while pi >= 0 {
+                    if load64(ir.ph_syms, pi * 8) == vsym {
+                        let is32 = load64(ir.ph_is32, pi * 8) != 0
+                        ir1_emit(ir, if is32 { IR1_IDX_ST32 } else { IR1_IDX_ST64 }, -1,
+                        load64(ir.ph_dp, pi * 8), load64(ir.ph_len, pi * 8), val, load64(ir.ph_disp, pi * 8), 0)
+                        if load64(ir.ph_fused, pi * 8) == 0 {
+                            let lv = load64(ir.ph_len, pi * 8)
+                            ir1_emit(ir, IR1_ADD_IMM, lv, lv, -1, -1, 1, 0)
+                        }
+                        return load64(ir.ph_vec, pi * 8)
+                    }
+                    pi -= 1
+                }
+                mut fi = 0
+                while fi < ir.n_fvec {
+                    if load64(ir.fvec_syms, fi * 8) == vsym { store64(ir.fvec_syms, fi * 8, 0) }
+                    fi += 1
+                }
+            }
+            let vv = ir1_lower_expr(ir, vn)
+            let d = ir1_new_vreg(ir)
+            ir1_emit(ir, if str_eq(nm, "Vec32__push") { IR1_VEC32_PUSH } else { IR1_VEC64_PUSH }, d, vv, val, -1, sm, 0)
+            return d
+        }
+        // Inline small pure leaf helpers directly into IR with const-arg propagation
+        let fid = cg1_find_fn(g, sm)
+        if fid >= 0 && vec_get(g.fn_inline_ok, fid) != 0 && g.inline_depth < 3 {
+            let fnd = vec_get(g.fn_nodes, fid)
+            if na == nd_klen(ast, fnd) && ir1_node_eligible(g, nd_a(ast, fnd)) {
+                let body = nd_a(ast, fnd)
+                let bk = nd_klen(ast, body)
+                mut has_mut = 0
+                mut s = 0
+                while s + 1 < bk {
+                    if nd_kind(ast, nd_kid(ast, body, s)) == ND1_ASSIGN { has_mut = 1; break }
+                    s += 1
+                }
+                let avs = alloc(48)
+                let aic = alloc(48)
+                let acv = alloc(48)
+                mut i = 0
+                while i < na {
+                    let arg = nd_kid(ast, nd, st_i + i)
+                    if has_mut == 0 && cg1_eval_const_g(g, arg, 0, g.const_box) != 0 {
+                        store64(aic, i * 8, 1)
+                        store64(acv, i * 8, load64(g.const_box, 0))
+                    } else {
+                        store64(aic, i * 8, 0)
+                    }
+                    store64(avs, i * 8, ir1_lower_expr(ir, arg))
+                    i += 1
+                }
+                let saved_v = ir.n_vars
+                let prev_ic = vec_len(g.inl_csyms)
+                i = 0
+                while i < na && ir.n_vars < 128 {
+                    let ps = nd_sym(ast, nd_kid(ast, fnd, i))
+                    mut pv = load64(avs, i * 8)
+                    if has_mut != 0 {
+                        pv = ir1_new_vreg(ir)
+                        ir1_emit(ir, IR1_MOV, pv, load64(avs, i * 8), -1, -1, 0, 0)
+                    }
+                    store64(ir.var_syms, ir.n_vars * 8, ps)
+                    store64(ir.var_vregs, ir.n_vars * 8, pv)
+                    ir.n_vars = ir.n_vars + 1
+                    if load64(aic, i * 8) != 0 {
+                        vec_push(g.inl_csyms, ps)
+                        vec_push(g.inl_cvals, load64(acv, i * 8))
+                    }
+                    i += 1
+                }
+                g.inline_depth = g.inline_depth + 1
+                let before = ast.marks.now
+                if ast.marks.on { ast.marks.enter(sm, nd_line(ast, fnd)) }
+                s = 0
+                while s + 1 < bk {
+                    ir1_lower_stmt(ir, nd_kid(ast, body, s))
+                    s += 1
+                }
+                let res = ir1_lower_expr(ir, nd_a(ast, nd_kid(ast, body, bk - 1)))
+                ast.marks.now = before
+                g.inline_depth = g.inline_depth - 1
+                while vec_len(g.inl_csyms) > prev_ic { vec_pop(g.inl_csyms); vec_pop(g.inl_cvals) }
+                ir.n_vars = saved_v
+                return res
+            }
+        }
+        if ir.n_calls >= IR1_MAX_CALLS - 1 { ir.overflow = 1; return 0 }
+        let cid = ir.n_calls
+        ir.n_calls = cid + 1
+        let coff = cid * 64
+        store64(ir.calls, coff, sm)
+        store64(ir.calls, coff + 8, na)
+        mut i = 0
+        while i < na {
+            store64(ir.calls, coff + 16 + i * 8, ir1_lower_expr(ir, nd_kid(ast, nd, st_i + i)))
+            i += 1
+        }
+        let d = ir1_new_vreg(ir)
+        ir1_emit(ir, IR1_CALL, d, -1, -1, -1, cid, 0)
+        return d
+    }
+    ir.overflow = 1
+    return 0
+}
+
+trusted fn ir1_lower_stmt(ir: S1Ir, nd: i64) {
+    let m = ir.g.ast.marks
+    if !m.on || nd == 0 { ir1_lower_stmt_at(ir, nd); return }
+    let before = m.now
+    m.go_to(nd_line(ir.g.ast, nd))
+    ir1_lower_stmt_at(ir, nd)
+    m.now = before
+}
+
+trusted fn ir1_lower_stmt_at(ir: S1Ir, nd: i64) {
+    if nd == 0 || ir.overflow != 0 { return }
+    let g = ir.g
+    let ast = g.ast
+    let k = nd_kind(ast, nd)
+    if k == ND1_EXPR_STMT { ir1_lower_expr(ir, nd_a(ast, nd)); return }
+    if k == ND1_LET {
+        let val = ir1_lower_expr(ir, nd_a(ast, nd))
+        let v = ir1_new_vreg(ir)
+        ir1_emit(ir, IR1_MOV, v, val, -1, -1, 0, 0)
+        if ir.n_vars < 128 {
+            store64(ir.var_syms, ir.n_vars * 8, nd_sym(ast, nd))
+            store64(ir.var_vregs, ir.n_vars * 8, v)
+            ir.n_vars = ir.n_vars + 1
+        } else { ir.overflow = 1 }
+        // Invalidate any fresh vec shadowed or whose capacity var is shadowed
+        mut vi = 0
+        while vi < ir.n_fvec {
+            if load64(ir.fvec_syms, vi * 8) == nd_sym(ast, nd) || load64(ir.fvec_cap_sym, vi * 8) == nd_sym(ast, nd) {
+                store64(ir.fvec_syms, vi * 8, 0)
+            }
+            vi += 1
+        }
+        let init = nd_a(ast, nd)
+        if ir.loop_depth == 0 && init != 0 && nd_kind(ast, init) == ND1_CALL && nd_sym(ast, init) != 0 && ir.n_fvec < 16 {
+            let cnm = s1_sym_str(ast.pool, nd_sym(ast, init))
+            let is32 = str_eq(cnm, "Vec32__with_cap") || str_eq(cnm, "vec32_with_cap")
+            let is64 = str_eq(cnm, "Vec__with_cap") || str_eq(cnm, "vec_with_cap")
+            let st_i = if nd_op(ast, init) == 2 { 1 } else { 0 }
+            if (is32 || is64) && nd_klen(ast, init) == st_i + 1 {
+                let carg = nd_kid(ast, init, st_i)
+                if cg1_eval_const_g(g, carg, 0, g.const_box) != 0 && load64(g.const_box, 0) >= 0 {
+                    let fi = ir.n_fvec
+                    store64(ir.fvec_syms, fi * 8, nd_sym(ast, nd))
+                    store64(ir.fvec_cap_c, fi * 8, load64(g.const_box, 0))
+                    store64(ir.fvec_cap_sym, fi * 8, 0)
+                    store64(ir.fvec_is32, fi * 8, if is32 { 1 } else { 0 })
+                    ir.n_fvec = fi + 1
+                } else if nd_kind(ast, carg) == ND1_IDENT {
+                    let fi = ir.n_fvec
+                    store64(ir.fvec_syms, fi * 8, nd_sym(ast, nd))
+                    store64(ir.fvec_cap_c, fi * 8, -1)
+                    store64(ir.fvec_cap_sym, fi * 8, nd_sym(ast, carg))
+                    store64(ir.fvec_is32, fi * 8, if is32 { 1 } else { 0 })
+                    ir.n_fvec = fi + 1
+                }
+            }
+        }
+        return
+    }
+    if k == ND1_ASSIGN {
+        let lhs = nd_a(ast, nd)
+        let op = nd_op(ast, nd)
+        if nd_kind(ast, lhs) == ND1_IDENT {
+            let asym = nd_sym(ast, lhs)
+            mut fi = 0
+            while fi < ir.n_fvec {
+                if load64(ir.fvec_syms, fi * 8) == asym || load64(ir.fvec_cap_sym, fi * 8) == asym {
+                    store64(ir.fvec_syms, fi * 8, 0)
+                }
+                fi += 1
+            }
+            let dst = ir1_find_var(ir, asym)
+            if dst < 0 { ir.overflow = 1; return }
+            if op == TK_ASSIGN {
+                let val = ir1_lower_expr(ir, nd_b(ast, nd))
+                ir1_emit(ir, IR1_MOV, dst, val, -1, -1, 0, 0)
+            } else {
+                if cg1_eval_const_g(g, nd_b(ast, nd), 0, g.const_box) != 0 && x1_is_i32(load64(g.const_box, 0)) {
+                    ir1_emit(ir, if op == TK_PLUS_EQ { IR1_ADD_IMM } else { IR1_SUB_IMM }, dst, dst, -1, -1, load64(g.const_box, 0), 0)
+                } else {
+                    let val = ir1_lower_expr(ir, nd_b(ast, nd))
+                    ir1_emit(ir, if op == TK_PLUS_EQ { IR1_ADD } else { IR1_SUB }, dst, dst, val, -1, 0, 0)
+                }
+            }
+            return
+        }
+        if nd_kind(ast, lhs) == ND1_INDEX {
+            mut dp = 0
+            mut iv = 0
+            if (nd_flags(ast, lhs) & 1) == 0 {
+                let vv = ir1_lower_expr(ir, nd_a(ast, lhs))
+                iv = ir1_lower_expr(ir, nd_b(ast, lhs))
+                ir1_emit(ir, IR1_IDX_CHK, -1, vv, iv, -1, nd_line(ast, lhs), 0)
+                dp = ir1_new_vreg(ir)
+                ir1_emit(ir, IR1_LOAD64, dp, vv, -1, -1, 0, 0)
+            } else {
+                dp = ir1_lower_vec_data(ir, nd_a(ast, lhs))
+                iv = ir1_lower_expr(ir, nd_b(ast, lhs))
+            }
+            let val = ir1_lower_expr(ir, nd_b(ast, nd))
+            ir1_emit(ir, ir1_idx_store(nd_op(ast, lhs)), -1, dp, iv, val, 0, 0)
+            return
+        }
+        return
+    }
+    if k == ND1_IF {
+        let l_else = ir1_new_label(ir)
+        let l_end = ir1_new_label(ir)
+        ir1_lower_branch(ir, nd_a(ast, nd), l_else, false)
+        ir1_lower_stmt(ir, nd_b(ast, nd))
+        if nd_c(ast, nd) != 0 {
+            ir1_emit(ir, IR1_JMP, -1, -1, -1, -1, l_end, 0)
+            ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, l_else, 0)
+            ir1_lower_stmt(ir, nd_c(ast, nd))
+            ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, l_end, 0)
+        } else {
+            ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, l_else, 0)
+        }
+        return
+    }
+    if k == ND1_WHILE {
+        let saved_licm = ir.n_licm
+        ir1_read_lists_ahead(ir, nd_b(ast, nd), nd_a(ast, nd), 0)
+        let l_top = ir1_new_label(ir)
+        let l_end = ir1_new_label(ir)
+        ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, l_top, 1)
+        ir1_lower_branch(ir, nd_a(ast, nd), l_end, false)
+        let d = ir.loop_depth
+        ir.loop_depth = d + 1
+        store64(ir.loop_cont, d * 8, l_top)
+        store64(ir.loop_brk, d * 8, l_end)
+        ir1_lower_stmt(ir, nd_b(ast, nd))
+        ir.loop_depth = d
+        ir1_emit(ir, IR1_JMP, -1, -1, -1, -1, l_top, 0)
+        ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, l_end, 0)
+        ir.n_licm = saved_licm
+        return
+    }
+    if k == ND1_FOR && nd_op(ast, nd) != 0 { ir1_lower_for_items(ir, nd); return }
+    if k == ND1_FOR {
+        let saved_v = ir.n_vars
+        let saved_licm = ir.n_licm
+        let v_init = ir1_lower_expr(ir, nd_a(ast, nd))
+        let vend = ir1_lower_expr(ir, nd_b(ast, nd))
+        mut lo_c = -1
+        if cg1_eval_const_g(g, nd_a(ast, nd), 0, g.const_box) != 0 { lo_c = load64(g.const_box, 0) }
+        let body = nd_c(ast, nd)
+        // Auto-AVX2 register-fused loop interchange: `for p in 0..P { for i in 0..N { acc += v[i] ^ p } }`
+        if lo_c == 0 && nd_kind(ast, body) == ND1_BLOCK && nd_klen(ast, body) == 1 {
+            let in_for = nd_kid(ast, body, 0)
+            if nd_kind(ast, in_for) == ND1_FOR && nd_op(ast, in_for) == 0 && (nd_flags(ast, in_for) & 1) == 0 &&
+            cg1_eval_const_g(g, nd_a(ast, in_for), 0, g.const_box) != 0 && load64(g.const_box, 0) == 0 &&
+            nd_kind(ast, nd_c(ast, in_for)) == ND1_BLOCK && nd_klen(ast, nd_c(ast, in_for)) == 1 {
+                let st = nd_kid(ast, nd_c(ast, in_for), 0)
+                if nd_kind(ast, st) == ND1_ASSIGN && nd_op(ast, st) == TK_PLUS_EQ && (nd_flags(ast, st) & 1) == 0 &&
+                nd_a(ast, st) != 0 && nd_kind(ast, nd_a(ast, st)) == ND1_IDENT && nd_b(ast, st) != 0 &&
+                nd_kind(ast, nd_b(ast, st)) == ND1_BINOP && nd_op(ast, nd_b(ast, st)) == TK_CARET {
+                    let acc_sym = nd_sym(ast, nd_a(ast, st))
+                    let acc_v = ir1_find_var(ir, acc_sym)
+                    let ba = nd_a(ast, nd_b(ast, st))
+                    let bb = nd_b(ast, nd_b(ast, st))
+                    mut idx_nd = 0
+                    mut xor_nd = 0
+                    if nd_kind(ast, ba) == ND1_INDEX && nd_kind(ast, bb) == ND1_IDENT && nd_sym(ast, bb) == nd_sym(ast, nd) {
+                        idx_nd = ba; xor_nd = bb
+                    } else if nd_kind(ast, bb) == ND1_INDEX && nd_kind(ast, ba) == ND1_IDENT && nd_sym(ast, ba) == nd_sym(ast, nd) {
+                        idx_nd = bb; xor_nd = ba
+                    }
+                    if acc_v >= 0 && idx_nd != 0 && xor_nd != 0 && acc_sym != nd_sym(ast, nd) && acc_sym != nd_sym(ast, in_for) {
+                        let in_b = nd_b(ast, in_for)
+                        let n_invar = cg1_eval_const_g(g, in_b, 0, g.const_box) != 0 ||
+                        (nd_kind(ast, in_b) == ND1_IDENT && nd_sym(ast, in_b) != nd_sym(ast, nd))
+                        if n_invar && (nd_op(ast, idx_nd) == 4 || nd_op(ast, idx_nd) == 0) &&
+                        (nd_flags(ast, idx_nd) & 1) != 0 &&
+                        nd_a(ast, idx_nd) != 0 && nd_kind(ast, nd_a(ast, idx_nd)) == ND1_IDENT &&
+                        nd_b(ast, idx_nd) != 0 && nd_kind(ast, nd_b(ast, idx_nd)) == ND1_IDENT && nd_sym(ast, nd_b(ast, idx_nd)) == nd_sym(ast, in_for) {
+                            let dp = ir1_vec_data_ahead(ir, nd_a(ast, idx_nd))
+                            let nv = ir1_lower_expr(ir, in_b)
+                            ir1_emit(ir, IR1_AVX2_TILED, acc_v, dp, nv, vend, 0, if nd_op(ast, idx_nd) == 4 { 1 } else { 0 })
+                            return
+                        }
+                    }
+                }
+            }
+        }
+        // Auto-AVX2 vectorize `for i in 0..end { acc += v[i] (^ k) }`
+        if lo_c == 0 && nd_kind(ast, body) == ND1_BLOCK && nd_klen(ast, body) == 1 {
+            let st = nd_kid(ast, body, 0)
+            if nd_kind(ast, st) == ND1_ASSIGN && nd_op(ast, st) == TK_PLUS_EQ && (nd_flags(ast, st) & 1) == 0 &&
+            nd_a(ast, st) != 0 && nd_kind(ast, nd_a(ast, st)) == ND1_IDENT && nd_b(ast, st) != 0 {
+                let acc_sym = nd_sym(ast, nd_a(ast, st))
+                let acc_v = ir1_find_var(ir, acc_sym)
+                mut idx_nd = nd_b(ast, st)
+                mut xor_nd = 0
+                if nd_kind(ast, idx_nd) == ND1_BINOP && nd_op(ast, idx_nd) == TK_CARET {
+                    let ba = nd_a(ast, idx_nd)
+                    let bb = nd_b(ast, idx_nd)
+                    if nd_kind(ast, ba) == ND1_INDEX { idx_nd = ba; xor_nd = bb }
+                    else if nd_kind(ast, bb) == ND1_INDEX { idx_nd = bb; xor_nd = ba }
+                }
+                mut xor_ok = true
+                if xor_nd != 0 && nd_kind(ast, xor_nd) == ND1_IDENT {
+                    let xs = nd_sym(ast, xor_nd)
+                    if xs == nd_sym(ast, nd) || xs == acc_sym { xor_ok = false }
+                } else if xor_nd != 0 && nd_kind(ast, xor_nd) != ND1_INT {
+                    xor_ok = false
+                }
+                if acc_v >= 0 && acc_sym != nd_sym(ast, nd) && xor_ok &&
+                nd_kind(ast, idx_nd) == ND1_INDEX && (nd_op(ast, idx_nd) == 4 || nd_op(ast, idx_nd) == 0) &&
+                nd_a(ast, idx_nd) != 0 && nd_kind(ast, nd_a(ast, idx_nd)) == ND1_IDENT &&
+                nd_b(ast, idx_nd) != 0 && nd_kind(ast, nd_b(ast, idx_nd)) == ND1_IDENT && nd_sym(ast, nd_b(ast, idx_nd)) == nd_sym(ast, nd) {
+                    if (nd_flags(ast, idx_nd) & 1) == 0 {
+                        let vv = ir1_lower_expr(ir, nd_a(ast, idx_nd))
+                        ir1_emit(ir, IR1_RANGE_CHK, -1, vv, vend, -1, nd_line(ast, idx_nd), 0)
+                    }
+                    let dp = ir1_vec_data_ahead(ir, nd_a(ast, idx_nd))
+                    let xv = if xor_nd != 0 { ir1_lower_expr(ir, xor_nd) } else { -1 }
+                    let aux = (if nd_op(ast, idx_nd) == 4 { 1 } else { 0 }) | (if xor_nd != 0 { 2 } else { 0 })
+                    ir1_emit(ir, IR1_AVX2_SUM, acc_v, dp, vend, xv, 0, aux)
+                    return
+                }
+            }
+        }
+        let iv = ir1_new_vreg(ir)
+        ir1_emit(ir, IR1_MOV, iv, v_init, -1, -1, 0, 0)
+        let end_v = ir1_new_vreg(ir)
+        ir1_emit(ir, IR1_MOV, end_v, vend, -1, -1, 0, 0)
+        if ir.n_vars < 128 {
+            store64(ir.var_syms, ir.n_vars * 8, nd_sym(ast, nd))
+            store64(ir.var_vregs, ir.n_vars * 8, iv)
+            ir.n_vars = ir.n_vars + 1
+        }
+        ir1_read_lists_ahead(ir, body, 0, 0)
+        // Hoist fresh with_cap vector pushes (top-level loop only, no early exits)
+        let saved_ph = ir.n_ph
+        if lo_c == 0 && ir.loop_depth == 0 && !ir1_has_early_exit(g, body) {
+            let has_hi_c = cg1_eval_const_g(g, nd_b(ast, nd), 0, g.const_box) != 0
+            let hi_c = if has_hi_c { load64(g.const_box, 0) } else { -1 }
+            let hi_sym = if nd_kind(ast, nd_b(ast, nd)) == ND1_IDENT { nd_sym(ast, nd_b(ast, nd)) } else { 0 }
+            let po_box = alloc(16)
+            mut fi = 0
+            while fi < ir.n_fvec && ir.n_ph < 8 {
+                let fsym = load64(ir.fvec_syms, fi * 8)
+                if fsym != 0 {
+                    let cap_ok = (has_hi_c && load64(ir.fvec_cap_c, fi * 8) >= 0 && load64(ir.fvec_cap_c, fi * 8) >= hi_c) ||
+                    (hi_sym != 0 && load64(ir.fvec_cap_sym, fi * 8) == hi_sym)
+                    if cap_ok {
+                        store64(po_box, 0, 0)
+                        store64(po_box, 8, 0)
+                        ir1_scan_vec_push_uses(g, body, fsym, po_box)
+                        if load64(po_box, 0) == 1 && load64(po_box, 8) == 0 {
+                            let vv = ir1_find_var(ir, fsym)
+                            if vv >= 0 {
+                                let dp = ir1_new_vreg(ir)
+                                ir1_emit(ir, IR1_LOAD64, dp, vv, -1, -1, 0, 0)
+                                mut uncond = 0
+                                if nd_kind(ast, body) == ND1_BLOCK {
+                                    mut has_cf = 0
+                                    mut bi = 0
+                                    while bi < nd_klen(ast, body) {
+                                        let bs = nd_kid(ast, body, bi)
+                                        let bsk = nd_kind(ast, bs)
+                                        if bsk == ND1_BREAK || bsk == ND1_CONTINUE || bsk == ND1_RETURN { has_cf = 1 }
+                                        let ex = if bsk == ND1_EXPR_STMT { nd_a(ast, bs) } else { bs }
+                                        if nd_kind(ast, ex) == ND1_CALL && nd_sym(ast, ex) != 0 {
+                                            let sti = if nd_op(ast, ex) == 2 { 1 } else { 0 }
+                                            if nd_klen(ast, ex) == sti + 2 {
+                                                let vn = nd_kid(ast, ex, sti)
+                                                if nd_kind(ast, vn) == ND1_IDENT && nd_sym(ast, vn) == fsym { uncond = 1 }
+                                            }
+                                        }
+                                        bi += 1
+                                    }
+                                    if has_cf != 0 { uncond = 0 }
+                                }
+                                mut lv = iv
+                                if uncond == 0 {
+                                    lv = ir1_new_vreg(ir)
+                                    ir1_emit(ir, IR1_IMM, lv, -1, -1, -1, 0, 0)
+                                }
+                                let pi = ir.n_ph
+                                store64(ir.ph_syms, pi * 8, fsym)
+                                store64(ir.ph_vec, pi * 8, vv)
+                                store64(ir.ph_dp, pi * 8, dp)
+                                store64(ir.ph_len, pi * 8, lv)
+                                store64(ir.ph_is32, pi * 8, load64(ir.fvec_is32, fi * 8))
+                                store64(ir.ph_fused, pi * 8, uncond)
+                                store64(ir.ph_disp, pi * 8, 0)
+                                ir.n_ph = pi + 1
+                                store64(ir.fvec_syms, fi * 8, 0)
+                            }
+                        }
+                    }
+                }
+                fi += 1
+            }
+        }
+        let l_body = ir1_new_label(ir)
+        let l_cont = ir1_new_label(ir)
+        let l_end = ir1_new_label(ir)
+        ir1_emit(ir, IR1_JCC, -1, iv, end_v, -1, l_end, 0x8D)
+        ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, l_body, 1)
+        let saved_nonneg = ir.n_nonneg
+        if lo_c >= 0 && ir.n_nonneg < 16 {
+            store64(ir.nonneg_syms, ir.n_nonneg * 8, nd_sym(ast, nd))
+            ir.n_nonneg = ir.n_nonneg + 1
+        }
+        mut unroll_k = 1
+        if lo_c == 0 && cg1_eval_const_g(g, nd_b(ast, nd), 0, g.const_box) != 0 {
+            let hi_u = load64(g.const_box, 0)
+            if hi_u >= 4 && (hi_u & 3) == 0 && nd_kind(ast, body) == ND1_BLOCK && nd_klen(ast, body) <= 3 {
+                mut ok_u = 1
+                mut bi = 0
+                while bi < nd_klen(ast, body) {
+                    let bs = nd_kid(ast, body, bi)
+                    let bk = nd_kind(ast, bs)
+                    if (bk != ND1_ASSIGN && bk != ND1_EXPR_STMT) || ir1_stmt_has_cf(g, bs) { ok_u = 0; break }
+                    bi += 1
+                }
+                if ok_u != 0 { unroll_k = if (hi_u & 7) == 0 && nd_klen(ast, body) <= 2 { 8 } else { 4 } }
+            }
+        }
+        mut disp_unroll = 0
+        if unroll_k > 1 && nd_sym(ast, nd) != 0 {
+            let ib = alloc(16)
+            store64(ib, 0, 0)
+            store64(ib, 8, 0)
+            ir1_scan_vec_push_uses(g, body, nd_sym(ast, nd), ib)
+            if load64(ib, 0) == 0 && load64(ib, 8) == 0 {
+                disp_unroll = 1
+                mut pi = saved_ph
+                while pi < ir.n_ph {
+                    if load64(ir.ph_fused, pi * 8) == 0 || load64(ir.ph_is32, pi * 8) == 0 { disp_unroll = 0; break }
+                    pi += 1
+                }
+            }
+        }
+        let d = ir.loop_depth
+        ir.loop_depth = d + 1
+        store64(ir.loop_cont, d * 8, l_cont)
+        store64(ir.loop_brk, d * 8, l_end)
+        if unroll_k > 1 {
+            mut u = 0
+            while u < unroll_k {
+                if disp_unroll != 0 {
+                    mut pi = saved_ph
+                    while pi < ir.n_ph { store64(ir.ph_disp, pi * 8, u * 4); pi += 1 }
+                }
+                ir1_lower_stmt(ir, body)
+                if disp_unroll == 0 && u + 1 < unroll_k { ir1_emit(ir, IR1_ADD_IMM, iv, iv, -1, -1, 1, 0) }
+                u += 1
+            }
+            if disp_unroll != 0 {
+                mut pi = saved_ph
+                while pi < ir.n_ph { store64(ir.ph_disp, pi * 8, 0); pi += 1 }
+            }
+        } else {
+            ir1_lower_stmt(ir, body)
+        }
+        ir.loop_depth = d
+        ir.n_nonneg = saved_nonneg
+        ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, l_cont, 0)
+        ir1_emit(ir, IR1_ADD_IMM, iv, iv, -1, -1, if disp_unroll != 0 { unroll_k } else { 1 }, 0)
+        ir1_emit(ir, IR1_JCC, -1, iv, end_v, -1, l_body, 0x8C)
+        ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, l_end, 0)
+        mut pi = saved_ph
+        while pi < ir.n_ph {
+            ir1_emit(ir, IR1_STORE64, -1, load64(ir.ph_vec, pi * 8), load64(ir.ph_len, pi * 8), -1, 8, 0)
+            pi += 1
+        }
+        ir.n_ph = saved_ph
+        ir.n_licm = saved_licm
+        ir.n_vars = saved_v
+        return
+    }
+    if k == ND1_BREAK {
+        if ir.loop_depth > 0 { ir1_emit(ir, IR1_JMP, -1, -1, -1, -1, load64(ir.loop_brk, (ir.loop_depth - 1) * 8), 0) }
+        return
+    }
+    if k == ND1_CONTINUE {
+        if ir.loop_depth > 0 { ir1_emit(ir, IR1_JMP, -1, -1, -1, -1, load64(ir.loop_cont, (ir.loop_depth - 1) * 8), 0) }
+        return
+    }
+    if k == ND1_RETURN {
+        mut rv = if nd_a(ast, nd) != 0 { ir1_lower_expr(ir, nd_a(ast, nd)) } else { -1 }
+        if rv < 0 { rv = ir1_new_vreg(ir); ir1_emit(ir, IR1_IMM, rv, -1, -1, -1, 0, 0) }
+        ir1_emit(ir, IR1_RET, -1, rv, -1, -1, 0, 0)
+        return
+    }
+    if k == ND1_BLOCK {
+        let saved_bv = ir.n_vars
+        mut i = 0
+        while i < nd_klen(ast, nd) { ir1_lower_stmt(ir, nd_kid(ast, nd, i)); i += 1 }
+        if nd_op(ast, nd) != 1 { ir.n_vars = saved_bv }
+        return
+    }
+    ir1_lower_expr(ir, nd)
+}
+
+fn ir1_is_pure_op(op: i64) -> bool {
+    if op == IR1_SDIV || op == IR1_SMOD { return false }
+    return (op >= IR1_MOV && op <= IR1_SHR_IMM) || op == IR1_STR_LIT ||
+    (op >= IR1_NEG && op <= IR1_CMP_SET)
+}
+
+trusted fn ir1_opt_copy_dce(ir: S1Ir, nparams: i64) {
+    let defs = alloc(IR1_MAX_VREGS * 8)
+    let uses = alloc(IR1_MAX_VREGS * 8)
+    let repl = alloc(IR1_MAX_VREGS * 8)
+    mut pass = 0
+    while pass < 2 {
+        mut v = 0
+        while v < ir.n_vregs {
+            store64(defs, v * 8, if v < nparams { 1 } else { 0 })
+            store64(uses, v * 8, 0)
+            store64(repl, v * 8, v)
+            v += 1
+        }
+        mut i = 0
+        while i < ir.n_insts {
+            let op = ir1_op(ir, i)
+            if op != IR1_NOP {
+                let dst = ir1_dst(ir, i)
+                let a = ir1_a(ir, i)
+                let b = ir1_b(ir, i)
+                let c = ir1_c(ir, i)
+                if dst >= 0 {
+                    store64(defs, dst * 8, load64(defs, dst * 8) + 1)
+                    if op == IR1_AVX2_SUM || op == IR1_AVX2_TILED {
+                        store64(uses, dst * 8, load64(uses, dst * 8) + 1)
+                    }
+                }
+                if a >= 0 { store64(uses, a * 8, load64(uses, a * 8) + 1) }
+                if b >= 0 && op != IR1_JCC_IMM { store64(uses, b * 8, load64(uses, b * 8) + 1) }
+                if c >= 0 { store64(uses, c * 8, load64(uses, c * 8) + 1) }
+                if op == IR1_CALL {
+                    let coff = ir1_imm(ir, i) * 64
+                    let na = load64(ir.calls, coff + 8)
+                    mut k = 0
+                    while k < na {
+                        let av = load64(ir.calls, coff + 16 + k * 8)
+                        if av >= 0 { store64(uses, av * 8, load64(uses, av * 8) + 1) }
+                        k += 1
+                    }
+                }
+            }
+            i += 1
+        }
+        i = 0
+        while i < ir.n_insts {
+            if ir1_op(ir, i) == IR1_MOV {
+                let dst = ir1_dst(ir, i)
+                let a = ir1_a(ir, i)
+                if dst >= nparams && a >= 0 && load64(defs, dst * 8) == 1 && load64(defs, a * 8) == 1 {
+                    mut root = a
+                    while load64(repl, root * 8) != root { root = load64(repl, root * 8) }
+                    store64(repl, dst * 8, root)
+                    store64(ir.insts, i * 56, IR1_NOP)
+                }
+            }
+            i += 1
+        }
+        i = 0
+        while i < ir.n_insts {
+            let op = ir1_op(ir, i)
+            if op != IR1_NOP {
+                let off = i * 56
+                let a = load64(ir.insts, off + 24)
+                if a >= 0 {
+                    mut r = a
+                    while load64(repl, r * 8) != r { r = load64(repl, r * 8) }
+                    store64(ir.insts, off + 24, r)
+                }
+                let b = load64(ir.insts, off + 32)
+                if b >= 0 && op != IR1_JCC_IMM {
+                    mut r = b
+                    while load64(repl, r * 8) != r { r = load64(repl, r * 8) }
+                    store64(ir.insts, off + 32, r)
+                }
+                let c = load64(ir.insts, off + 40)
+                if c >= 0 {
+                    mut r = c
+                    while load64(repl, r * 8) != r { r = load64(repl, r * 8) }
+                    store64(ir.insts, off + 40, r)
+                }
+                if op == IR1_CALL {
+                    let coff = load64(ir.insts, off + 48) * 64
+                    let na = load64(ir.calls, coff + 8)
+                    mut k = 0
+                    while k < na {
+                        let av = load64(ir.calls, coff + 16 + k * 8)
+                        if av >= 0 {
+                            mut r = av
+                            while load64(repl, r * 8) != r { r = load64(repl, r * 8) }
+                            store64(ir.calls, coff + 16 + k * 8, r)
+                        }
+                        k += 1
+                    }
+                }
+                let dst = load64(ir.insts, off + 16)
+                if dst >= 0 && load64(uses, dst * 8) == 0 && ir1_is_pure_op(op) {
+                    store64(ir.insts, off, IR1_NOP)
+                }
+            }
+            i += 1
+        }
+        pass += 1
+    }
+}
+
+trusted fn ir1_opt_tre_add(ir: S1Ir, fn_sym: i64, nparams: i64) -> i64 {
+    if nparams == 0 || ir.n_insts < 4 || ir.n_insts + 40 >= IR1_MAX_INSTS || ir.n_vregs + 8 >= IR1_MAX_VREGS {
+        return -1
+    }
+    mut i_ret = ir.n_insts - 1
+    while i_ret >= 0 && ir1_op(ir, i_ret) == IR1_NOP { i_ret -= 1 }
+    if i_ret < 2 || ir1_op(ir, i_ret) != IR1_RET { return -1 }
+    let ret_v = ir1_a(ir, i_ret)
+    mut i_add = i_ret - 1
+    while i_add >= 0 && ir1_op(ir, i_add) == IR1_NOP { i_add -= 1 }
+    if i_add < 1 || ir1_op(ir, i_add) != IR1_ADD || ir1_dst(ir, i_add) != ret_v { return -1 }
+    mut i_call = i_add - 1
+    while i_call >= 0 && ir1_op(ir, i_call) == IR1_NOP { i_call -= 1 }
+    if i_call < 0 || ir1_op(ir, i_call) != IR1_CALL { return -1 }
+    let coff = ir1_imm(ir, i_call) * 64
+    if load64(ir.calls, coff) != fn_sym || load64(ir.calls, coff + 8) != nparams { return -1 }
+    let call_v = ir1_dst(ir, i_call)
+    let other_v = if ir1_a(ir, i_add) == call_v && ir1_b(ir, i_add) != call_v { ir1_b(ir, i_add) }
+    else if ir1_b(ir, i_add) == call_v && ir1_a(ir, i_add) != call_v { ir1_a(ir, i_add) }
+    else { return -1 }
+    mut n_rets = 0
+    mut ri = 0
+    while ri < i_call {
+        if ir1_op(ir, ri) == IR1_RET { n_rets += 1 }
+        ri += 1
+    }
+    if i_call + n_rets + nparams * 2 + 8 >= IR1_MAX_INSTS { return -1 }
+    let acc_v = ir1_new_vreg(ir)
+    let l_tre = ir1_new_label(ir)
+    if ir.overflow != 0 { return -1 }
+    let buf = alloc(IR1_MAX_INSTS * 56)
+    let places = if ir.places != 0 { alloc(IR1_MAX_INSTS * 8) } else { 0 }
+    if ir.places != 0 { for p in 0..IR1_MAX_INSTS { store64(places, p * 8, load64(ir.places, i_call * 8)) } }
+    mut nb = 0
+    store64(buf, 0, IR1_IMM); store64(buf, 8, 0); store64(buf, 16, acc_v); store64(buf, 24, -1); store64(buf, 32, -1); store64(buf, 40, -1); store64(buf, 48, 0); nb += 1
+    store64(buf, 56, IR1_LABEL); store64(buf, 64, 1); store64(buf, 72, -1); store64(buf, 80, -1); store64(buf, 88, -1); store64(buf, 96, -1); store64(buf, 104, l_tre); nb += 1
+    mut i = 0
+    while i < i_call {
+        let op = ir1_op(ir, i)
+        if op == IR1_RET {
+            let o1 = nb * 56
+            store64(buf, o1, IR1_ADD); store64(buf, o1 + 8, 0); store64(buf, o1 + 16, acc_v); store64(buf, o1 + 24, acc_v); store64(buf, o1 + 32, ir1_a(ir, i)); store64(buf, o1 + 40, -1); store64(buf, o1 + 48, 0); nb += 1
+            let o2 = nb * 56
+            store64(buf, o2, IR1_RET); store64(buf, o2 + 8, 0); store64(buf, o2 + 16, -1); store64(buf, o2 + 24, acc_v); store64(buf, o2 + 32, -1); store64(buf, o2 + 40, -1); store64(buf, o2 + 48, 0); nb += 1
+        } else {
+            let dst_o = nb * 56
+            let src_o = i * 56
+            mut f = 0
+            while f < 56 { store64(buf, dst_o + f, load64(ir.insts, src_o + f)); f += 8 }
+            if ir.places != 0 { store64(places, nb * 8, load64(ir.places, i * 8)) }
+            nb += 1
+        }
+        i += 1
+    }
+    let oa = nb * 56
+    store64(buf, oa, IR1_ADD); store64(buf, oa + 8, 0); store64(buf, oa + 16, acc_v); store64(buf, oa + 24, acc_v); store64(buf, oa + 32, other_v); store64(buf, oa + 40, -1); store64(buf, oa + 48, 0); nb += 1
+    let tmp_args = alloc(48)
+    mut k = 0
+    while k < nparams {
+        let ak = load64(ir.calls, coff + 16 + k * 8)
+        if ak != k {
+            let tv = ir1_new_vreg(ir)
+            store64(tmp_args, k * 8, tv)
+            let om = nb * 56
+            store64(buf, om, IR1_MOV); store64(buf, om + 8, 0); store64(buf, om + 16, tv); store64(buf, om + 24, ak); store64(buf, om + 32, -1); store64(buf, om + 40, -1); store64(buf, om + 48, 0); nb += 1
+        } else {
+            store64(tmp_args, k * 8, k)
+        }
+        k += 1
+    }
+    k = 0
+    while k < nparams {
+        let tv = load64(tmp_args, k * 8)
+        if tv != k {
+            let om = nb * 56
+            store64(buf, om, IR1_MOV); store64(buf, om + 8, 0); store64(buf, om + 16, k); store64(buf, om + 24, tv); store64(buf, om + 32, -1); store64(buf, om + 40, -1); store64(buf, om + 48, 0); nb += 1
+        }
+        k += 1
+    }
+    let oj = nb * 56
+    store64(buf, oj, IR1_JMP); store64(buf, oj + 8, 0); store64(buf, oj + 16, -1); store64(buf, oj + 24, -1); store64(buf, oj + 32, -1); store64(buf, oj + 40, -1); store64(buf, oj + 48, l_tre); nb += 1
+    ir.insts = buf
+    ir.places = places
+    ir.n_insts = nb
+    return acc_v
+}
+
+fn ir1_caller_reg(idx: i64) -> i64 = match idx { 0 => R_RDI, 1 => R_RSI, 2 => R_R8, 3 => R_R9, 4 => R_R10, 5 => R_R11, _ => R_RDX }
+fn ir1_callee_reg(idx: i64) -> i64 = match idx { 0 => R_RBX, 1 => R_R12, 2 => R_R13, _ => R_R14 }
+fn ir1_is_cs_reg(r: i64) -> bool = r == R_RBX || r == R_R12 || r == R_R13 || r == R_R14
+
+trusted fn ir1_regalloc(ir: S1Ir, nparams: i64) {
+    let v_start = alloc(IR1_MAX_VREGS * 8)
+    let v_end = alloc(IR1_MAX_VREGS * 8)
+    let v_call = alloc(IR1_MAX_VREGS * 8)
+    let lbl_pos = alloc(IR1_MAX_LABELS * 8)
+    mut i = 0
+    while i < ir.n_vregs {
+        store64(v_start, i * 8, if i < nparams { -1 } else { 1000000 })
+        store64(v_end, i * 8, if i < nparams { 0 } else { -1 })
+        store64(v_call, i * 8, 0)
+        store64(ir.v_reg, i * 8, -1)
+        store64(ir.v_spill, i * 8, 0)
+        i += 1
+    }
+    i = 0
+    while i < ir.n_labels { store64(lbl_pos, i * 8, -1); i += 1 }
+    ir.has_call = 0
+    ir.rdx_used = 0
+    mut has_rdx_op = 0
+    i = 0
+    while i < ir.n_insts {
+        let op = ir1_op(ir, i)
+        if op == IR1_UMOD_CONST || op == IR1_MOD_CONST || op == IR1_DIV_CONST || op == IR1_SDIV || op == IR1_SMOD { has_rdx_op = 1 }
+        if op == IR1_LABEL {
+            let l = ir1_imm(ir, i)
+            if l >= 0 && l < ir.n_labels { store64(lbl_pos, l * 8, i) }
+        }
+        let dst = ir1_dst(ir, i)
+        let a = ir1_a(ir, i)
+        let b = ir1_b(ir, i)
+        let c = ir1_c(ir, i)
+        if dst >= 0 {
+            if i < load64(v_start, dst * 8) { store64(v_start, dst * 8, i) }
+            if i > load64(v_end, dst * 8) { store64(v_end, dst * 8, i) }
+        }
+        if a >= 0 {
+            if i < load64(v_start, a * 8) { store64(v_start, a * 8, i) }
+            if i > load64(v_end, a * 8) { store64(v_end, a * 8, i) }
+        }
+        if b >= 0 && op != IR1_JCC_IMM {
+            if i < load64(v_start, b * 8) { store64(v_start, b * 8, i) }
+            if i > load64(v_end, b * 8) { store64(v_end, b * 8, i) }
+        }
+        if c >= 0 {
+            if i < load64(v_start, c * 8) { store64(v_start, c * 8, i) }
+            if i > load64(v_end, c * 8) { store64(v_end, c * 8, i) }
+        }
+        if op == IR1_CALL {
+            ir.has_call = 1
+            let coff = ir1_imm(ir, i) * 64
+            let na = load64(ir.calls, coff + 8)
+            mut k = 0
+            while k < na {
+                let av = load64(ir.calls, coff + 16 + k * 8)
+                if av >= 0 {
+                    if i < load64(v_start, av * 8) { store64(v_start, av * 8, i) }
+                    if i > load64(v_end, av * 8) { store64(v_end, av * 8, i) }
+                }
+                k += 1
+            }
+        }
+        i += 1
+    }
+    // Extend live intervals across backward loop branches (fixpoint)
+    mut pass = 0
+    while pass < 4 {
+        mut ch = 0
+        i = 0
+        while i < ir.n_insts {
+            let op = ir1_op(ir, i)
+            let tgt = if op == IR1_JMP || op == IR1_JCC || op == IR1_JZ || op == IR1_JNZ { ir1_imm(ir, i) }
+            else if op == IR1_JCC_IMM { ir1_b(ir, i) }
+            else { -1 }
+            if tgt >= 0 && tgt < ir.n_labels {
+                let lp = load64(lbl_pos, tgt * 8)
+                if lp >= 0 && lp < i {
+                    mut v = 0
+                    while v < ir.n_vregs {
+                        if load64(v_start, v * 8) <= lp && load64(v_end, v * 8) >= lp && load64(v_end, v * 8) < i {
+                            store64(v_end, v * 8, i)
+                            ch = 1
+                        }
+                        v += 1
+                    }
+                }
+            }
+            i += 1
+        }
+        if ch == 0 { break }
+        pass += 1
+    }
+    // Mark vregs live across any IR1_CALL (skipping vregs unconditionally overwritten before next use/branch)
+    i = 0
+    while i < ir.n_insts {
+        if ir1_op(ir, i) == IR1_CALL {
+            mut v = 0
+            while v < ir.n_vregs {
+                if load64(v_start, v * 8) < i && load64(v_end, v * 8) > i {
+                    mut live = 1
+                    mut q = i + 1
+                    while q < ir.n_insts {
+                        let qop = ir1_op(ir, q)
+                        if qop != IR1_NOP {
+                            if qop == IR1_LABEL || qop == IR1_JMP || qop == IR1_JCC || qop == IR1_JCC_IMM ||
+                            qop == IR1_JZ || qop == IR1_JNZ || qop == IR1_RET { break }
+                            mut used = ir1_a(ir, q) == v || (ir1_b(ir, q) == v && qop != IR1_JCC_IMM) || ir1_c(ir, q) == v ||
+                            ((qop == IR1_AVX2_SUM || qop == IR1_AVX2_TILED) && ir1_dst(ir, q) == v)
+                            if !used && qop == IR1_CALL {
+                                let coff = ir1_imm(ir, q) * 64
+                                let na = load64(ir.calls, coff + 8)
+                                mut k = 0
+                                while k < na {
+                                    if load64(ir.calls, coff + 16 + k * 8) == v { used = true; break }
+                                    k += 1
+                                }
+                            }
+                            if used { break }
+                            if ir1_dst(ir, q) == v { live = 0; break }
+                        }
+                        q += 1
+                    }
+                    if live != 0 { store64(v_call, v * 8, 1) }
+                }
+                v += 1
+            }
+        }
+        i += 1
+    }
+    // Sort vregs by v_start ascending
+    let order = alloc(IR1_MAX_VREGS * 8)
+    mut n_ord = 0
+    mut v = 0
+    while v < ir.n_vregs {
+        if load64(v_end, v * 8) >= load64(v_start, v * 8) {
+            store64(order, n_ord * 8, v)
+            n_ord += 1
+        }
+        v += 1
+    }
+    i = 1
+    while i < n_ord {
+        let key = load64(order, i * 8)
+        let ks = load64(v_start, key * 8)
+        mut j = i - 1
+        while j >= 0 && load64(v_start, load64(order, j * 8) * 8) > ks {
+            store64(order, (j + 1) * 8, load64(order, j * 8))
+            j -= 1
+        }
+        store64(order, (j + 1) * 8, key)
+        i += 1
+    }
+    let active = alloc(128)
+    mut n_act = 0
+    let reg_busy = alloc(128)
+    i = 0
+    while i < 16 { store64(reg_busy, i * 8, 0); i += 1 }
+    i = 0
+    while i < 4 { store64(ir.used_cs, i * 8, 0); i += 1 }
+    ir.n_spills = 0
+    mut oi = 0
+    while oi < n_ord {
+        let cv = load64(order, oi * 8)
+        let cvs = load64(v_start, cv * 8)
+        mut w = 0
+        mut a = 0
+        while a < n_act {
+            let av = load64(active, a * 8)
+            if load64(v_end, av * 8) < cvs {
+                store64(reg_busy, load64(ir.v_reg, av * 8) * 8, 0)
+            } else {
+                store64(active, w * 8, av)
+                w += 1
+            }
+            a += 1
+        }
+        n_act = w
+        mut chosen = -1
+        let cv_call = load64(v_call, cv * 8) != 0
+        // Dead-operand coalescing
+        if cvs >= 0 && cvs < ir.n_insts {
+            let dop = ir1_op(ir, cvs)
+            let da = ir1_a(ir, cvs)
+            let db = ir1_b(ir, cvs)
+            if ir1_dst(ir, cvs) == cv && da >= 0 && da != db && load64(v_end, da * 8) == cvs {
+                let ar = load64(ir.v_reg, da * 8)
+                if ar >= 0 && (!cv_call || ir1_is_cs_reg(ar)) && (has_rdx_op == 0 || ar != R_RDX) {
+                    if dop == IR1_MOV || dop == IR1_ADD || dop == IR1_SUB || dop == IR1_AND || dop == IR1_OR ||
+                    dop == IR1_XOR || dop == IR1_ADD_IMM || dop == IR1_SUB_IMM || dop == IR1_AND_IMM ||
+                    dop == IR1_OR_IMM || dop == IR1_XOR_IMM || dop == IR1_SHL_IMM || dop == IR1_SHR_IMM ||
+                    dop == IR1_NEG || dop == IR1_ZEXT32 {
+                        chosen = ar
+                        mut k = 0
+                        while k < n_act {
+                            if load64(active, k * 8) == da {
+                                n_act -= 1
+                                store64(active, k * 8, load64(active, n_act * 8))
+                                break
+                            }
+                            k += 1
+                        }
+                    }
+                }
+            }
+        }
+        if chosen < 0 && !cv_call {
+            let n_try = if has_rdx_op != 0 { 6 } else { 7 }
+            mut r = 0
+            while r < n_try {
+                let pr = ir1_caller_reg(r)
+                if load64(reg_busy, pr * 8) == 0 { chosen = pr; break }
+                r += 1
+            }
+        }
+        if chosen < 0 {
+            mut r = 0
+            while r < 4 {
+                let pr = ir1_callee_reg(r)
+                if load64(reg_busy, pr * 8) == 0 {
+                    chosen = pr
+                    store64(ir.used_cs, r * 8, 1)
+                    break
+                }
+                r += 1
+            }
+        }
+        if chosen < 0 && !cv_call && has_rdx_op != 0 && load64(reg_busy, R_RDX * 8) == 0 {
+            chosen = R_RDX
+        }
+        if chosen >= 0 {
+            store64(ir.v_reg, cv * 8, chosen)
+            if chosen == R_RDX { ir.rdx_used = 1 }
+            store64(reg_busy, chosen * 8, 1)
+            store64(active, n_act * 8, cv)
+            n_act += 1
+        } else {
+            mut best_a = -1
+            mut best_end = load64(v_end, cv * 8)
+            mut k = 0
+            while k < n_act {
+                let av = load64(active, k * 8)
+                let ar = load64(ir.v_reg, av * 8)
+                if !(cv_call && !ir1_is_cs_reg(ar)) {
+                    if load64(v_end, av * 8) > best_end { best_end = load64(v_end, av * 8); best_a = k }
+                }
+                k += 1
+            }
+            if best_a >= 0 {
+                let sv = load64(active, best_a * 8)
+                store64(ir.v_reg, cv * 8, load64(ir.v_reg, sv * 8))
+                store64(ir.v_reg, sv * 8, -1)
+                ir.n_spills = ir.n_spills + 1
+                store64(ir.v_spill, sv * 8, -(ir.n_spills * 8))
+                store64(active, best_a * 8, cv)
+            } else {
+                ir.n_spills = ir.n_spills + 1
+                store64(ir.v_spill, cv * 8, -(ir.n_spills * 8))
+            }
+        }
+        oi += 1
+    }
+}
+
+trusted fn ir1_load_v(ir: S1Ir, cb: ptr, v: i64, scratch: i64) -> i64 {
+    let r = load64(ir.v_reg, v * 8)
+    if r >= 0 { return r }
+    x1_load64(cb, scratch, R_RBP, load64(ir.v_spill, v * 8))
+    return scratch
+}
+
+trusted fn ir1_store_v(ir: S1Ir, cb: ptr, v: i64, src: i64) {
+    let r = load64(ir.v_reg, v * 8)
+    if r >= 0 {
+        if r != src { x1_mov_rr(cb, r, src) }
+    } else {
+        x1_store64(cb, R_RBP, load64(ir.v_spill, v * 8), src)
+    }
+}
+
+trusted fn ir1_emit_epilogue(ir: S1Ir, cb: ptr, frameless: bool, cs_offs: ptr) {
+    if !frameless {
+        mut k = 0
+        while k < 4 {
+            if load64(ir.used_cs, k * 8) != 0 { x1_load64(cb, ir1_callee_reg(k), R_RBP, load64(cs_offs, k * 8)) }
+            k += 1
+        }
+        x1_mov_rr(cb, R_RSP, R_RBP)
+        x1_pop(cb, R_RBP)
+    }
+    e1(cb, 0xC3)
+}
+
+/// dst = the byte at base + idx
+fn ir1_load8_sib(cb: ptr, dst: i64, base: i64, idx: i64) {
+    let md = if (base & 7) == 5 { 1 } else { 0 }
+    e3(cb, rex_b(1, dst, idx, base), 0x0F, 0xB6)
+    e1(cb, (md << 6) | ((dst & 7) << 3) | 4)
+    e1(cb, ((idx & 7) << 3) | (base & 7))
+    if md == 1 { e1(cb, 0) }
+}
+
+fn ir1_store32_sib_disp(cb: ptr, base: i64, idx: i64, d8: i64, src: i64) {
+    if d8 == 0 { x1_store32_sib(cb, base, idx, src); return }
+    if src >= 8 || idx >= 8 || base >= 8 { e1(cb, rex_b(0, src, idx, base)) }
+    e1(cb, 0x89)
+    e1(cb, (1 << 6) | ((src & 7) << 3) | 4)
+    e1(cb, (2 << 6) | ((idx & 7) << 3) | (base & 7))
+    e1(cb, d8 & 255)
+}
+
+fn ir1_emit_zext32(cb: ptr, dr: i64, ra: i64) {
+    let rx = (if ra >= 8 { 4 } else { 0 }) | (if dr >= 8 { 1 } else { 0 })
+    if rx != 0 { e1(cb, 0x40 | rx) }
+    e2(cb, 0x89, 0xC0 | ((ra & 7) << 3) | (dr & 7))
+}
+
+fn ir1_emit_ds_or_alloc(g: S1Cg, cb: ptr, is_ds: bool, sz: i64, frameless: bool) {
+    let ptr_off = if is_ds { 32 } else { 16 }
+    let end_off = if is_ds { 40 } else { 24 }
+    let rt_off = if is_ds { g.rt_ds_off } else { g.rt_alloc_off }
+    x1_load64(cb, R_RAX, R_R15, ptr_off)
+    x1_mov_rr(cb, R_RCX, R_RAX)
+    x1_add_ri(cb, R_RCX, sz)
+    e4(cb, 0x49, 0x3B, 0x4F, end_off)
+    let j_slow = x1_jcc(cb, 0x87)
+    x1_store64(cb, R_R15, ptr_off, R_RCX)
+    let j_done = x1_jmp(cb)
+    patch_rel(cb, j_slow, bytes_len(cb))
+    x1_push(cb, R_RDI); x1_push(cb, R_RSI); x1_push(cb, R_RDX)
+    x1_push(cb, R_R8); x1_push(cb, R_R9); x1_push(cb, R_R10); x1_push(cb, R_R11)
+    if !frameless { x1_sub_ri(cb, R_RSP, 8) }
+    x1_mov_ri(cb, R_RDI, sz)
+    let cpos = x1_call(cb)
+    patch_rel(cb, cpos, rt_off)
+    if !frameless { x1_add_ri(cb, R_RSP, 8) }
+    x1_pop(cb, R_R11); x1_pop(cb, R_R10); x1_pop(cb, R_R9); x1_pop(cb, R_R8)
+    x1_pop(cb, R_RDX); x1_pop(cb, R_RSI); x1_pop(cb, R_RDI)
+    patch_rel(cb, j_done, bytes_len(cb))
+}
+
+fn ir1_sw_pool_reg(idx: i64) -> i64 = match idx { 0 => R_R10, 1 => R_R11, 2 => R_R9, 3 => R_R8, 4 => R_RDX, 5 => R_RSI, _ => R_RDI }
+
+trusted fn ir1_try_shrinkwrap(ir: S1Ir, cb: ptr, nparams: i64, tre_acc_v: i64) -> i64 {
+    let g = ir.g
+    let tre_active = tre_acc_v >= 0
+    mut sw_s = if tre_active { 2 } else { 0 }
+    while sw_s < ir.n_insts && ir1_op(ir, sw_s) == IR1_NOP { sw_s += 1 }
+    mut i_ret = -1
+    mut k = sw_s
+    while k < ir.n_insts && k < sw_s + 16 {
+        if ir1_op(ir, k) == IR1_RET { i_ret = k; break }
+        k += 1
+    }
+    if i_ret <= sw_s { return 0 }
+    mut k2 = i_ret + 1
+    while k2 < ir.n_insts && ir1_op(ir, k2) == IR1_NOP { k2 += 1 }
+    if k2 >= ir.n_insts || ir1_op(ir, k2) != IR1_LABEL { return 0 }
+    let i_lbl = k2
+    let l_slow = ir1_imm(ir, k2)
+    // Free scratch regs excluding incoming ARG_REGS[0..nparams-1]
+    let free_r = alloc(56)
+    mut n_free = 0
+    mut pi = 0
+    while pi < 7 {
+        let pr = ir1_sw_pool_reg(pi)
+        mut in_arg = 0
+        mut a = 0
+        while a < nparams { if pr == arg_reg(a) { in_arg = 1 }; a += 1 }
+        if in_arg == 0 { store64(free_r, n_free * 8, pr); n_free += 1 }
+        pi += 1
+    }
+    let sw_last = alloc(IR1_MAX_VREGS * 8)
+    let sw_reg = alloc(IR1_MAX_VREGS * 8)
+    mut v = 0
+    while v < ir.n_vregs { store64(sw_last, v * 8, -1); store64(sw_reg, v * 8, -1); v += 1 }
+    mut a = 0
+    while a < nparams { store64(sw_reg, a * 8, arg_reg(a)); a += 1 }
+    k = sw_s
+    while k <= i_ret {
+        let op = ir1_op(ir, k)
+        if op != IR1_NOP {
+            if tre_active && op == IR1_ADD && ir1_dst(ir, k) == tre_acc_v && ir1_a(ir, k) == tre_acc_v {
+                if ir1_b(ir, k) >= 0 { store64(sw_last, ir1_b(ir, k) * 8, i_ret) }
+            } else if !(tre_active && op == IR1_RET && ir1_a(ir, k) == tre_acc_v) {
+                if ir1_a(ir, k) >= 0 { store64(sw_last, ir1_a(ir, k) * 8, k) }
+                if ir1_b(ir, k) >= 0 && op != IR1_JCC_IMM { store64(sw_last, ir1_b(ir, k) * 8, k) }
+                if ir1_c(ir, k) >= 0 { store64(sw_last, ir1_c(ir, k) * 8, k) }
+            }
+        }
+        k += 1
+    }
+    let free_busy = alloc(56)
+    let free_owner = alloc(56)
+    pi = 0
+    while pi < 7 { store64(free_busy, pi * 8, 0); store64(free_owner, pi * 8, -1); pi += 1 }
+    mut sw_ok = 1
+    mut i_jmp = -1
+    k = sw_s
+    while k <= i_ret && sw_ok != 0 {
+        let op = ir1_op(ir, k)
+        if op != IR1_NOP {
+            mut fi = 0
+            while fi < n_free {
+                let fo = load64(free_owner, fi * 8)
+                if load64(free_busy, fi * 8) != 0 && fo >= 0 && load64(sw_last, fo * 8) < k {
+                    store64(free_busy, fi * 8, 0)
+                    store64(free_owner, fi * 8, -1)
+                }
+                fi += 1
+            }
+            if op == IR1_CALL || op == IR1_AVX2_SUM || op == IR1_AVX2_TILED || op == IR1_LABEL ||
+            op == IR1_JMP || op == IR1_VEC32_PUSH || op == IR1_VEC64_PUSH ||
+            op == IR1_DIV_CONST || op == IR1_UMOD_CONST || op == IR1_SDIV || op == IR1_SMOD ||
+            op == IR1_MUL || op == IR1_MUL_IMM || op == IR1_SHL || op == IR1_SHR ||
+            op == IR1_NEG || op == IR1_NOT || op == IR1_CMP_SET || op == IR1_STR_LIT ||
+            op == IR1_IDX_ST32 || op == IR1_IDX_ST64 || op == IR1_IDX_ST8 || op == IR1_LOAD_PART || op == IR1_STORE_PART ||
+            op == IR1_IDX_CHK || op == IR1_RANGE_CHK {
+                sw_ok = 0; break
+            }
+            if op == IR1_JCC || op == IR1_JCC_IMM || op == IR1_JZ || op == IR1_JNZ {
+                let tgt = if op == IR1_JCC_IMM { ir1_b(ir, k) } else { ir1_imm(ir, k) }
+                if tgt != l_slow { sw_ok = 0; break }
+                if i_jmp < 0 { i_jmp = k }
+            }
+            if i_jmp < 0 && (op == IR1_STORE64 || op == IR1_DS_ALLOC_C || op == IR1_ALLOC_C) {
+                sw_ok = 0; break
+            }
+            if !(tre_active && ((op == IR1_ADD && ir1_dst(ir, k) == tre_acc_v && ir1_a(ir, k) == tre_acc_v) || (op == IR1_RET && ir1_a(ir, k) == tre_acc_v))) {
+                let ia = ir1_a(ir, k)
+                let ib = ir1_b(ir, k)
+                let ic = ir1_c(ir, k)
+                let idst = ir1_dst(ir, k)
+                if ia >= 0 && load64(sw_reg, ia * 8) < 0 { sw_ok = 0; break }
+                if op == IR1_MOD_CONST {
+                    if nparams >= 3 || load64(sw_reg, ia * 8) == R_RDX { sw_ok = 0; break }
+                    mut mfi = 0
+                    while mfi < n_free {
+                        if load64(free_busy, mfi * 8) != 0 && load64(free_r, mfi * 8) == R_RDX { sw_ok = 0; break }
+                        mfi += 1
+                    }
+                    if sw_ok == 0 { break }
+                }
+                if ib >= 0 && op != IR1_JCC_IMM && load64(sw_reg, ib * 8) < 0 { sw_ok = 0; break }
+                if ic >= 0 && load64(sw_reg, ic * 8) < 0 { sw_ok = 0; break }
+                fi = 0
+                while fi < n_free {
+                    let fo = load64(free_owner, fi * 8)
+                    if load64(free_busy, fi * 8) != 0 && fo >= 0 && load64(sw_last, fo * 8) == k {
+                        if fo == ia && ia != ib && ia != ic && op != IR1_MOD_CONST {
+                            store64(free_busy, fi * 8, 0)
+                            store64(free_owner, fi * 8, -1)
+                        }
+                    }
+                    fi += 1
+                }
+                if idst >= 0 {
+                    if idst < nparams { sw_ok = 0; break }
+                    if load64(sw_reg, idst * 8) < 0 {
+                        mut pick = -1
+                        fi = 0
+                        while fi < n_free {
+                            if load64(free_busy, fi * 8) == 0 { pick = fi; break }
+                            fi += 1
+                        }
+                        if pick < 0 { sw_ok = 0; break }
+                        store64(sw_reg, idst * 8, load64(free_r, pick * 8))
+                        store64(free_busy, pick * 8, 1)
+                        store64(free_owner, pick * 8, idst)
+                    }
+                }
+            }
+        }
+        k += 1
+    }
+    if sw_ok == 0 || i_jmp < 0 { return 0 }
+    let sw_jp = alloc(128)
+    mut n_sw_jp = 0
+    mut tre_ret_v = -1
+    let mbox = alloc(16)
+    k = sw_s
+    while k <= i_ret {
+        let op = ir1_op(ir, k)
+        if op != IR1_NOP {
+            if tre_active && op == IR1_ADD && ir1_dst(ir, k) == tre_acc_v && ir1_a(ir, k) == tre_acc_v {
+                tre_ret_v = ir1_b(ir, k)
+            } else if op == IR1_MOV {
+                x1_mov_rr(cb, load64(sw_reg, ir1_dst(ir, k) * 8), load64(sw_reg, ir1_a(ir, k) * 8))
+            } else if op == IR1_IMM {
+                x1_mov_ri(cb, load64(sw_reg, ir1_dst(ir, k) * 8), ir1_imm(ir, k))
+            } else if op == IR1_ADD || op == IR1_SUB || op == IR1_AND || op == IR1_OR || op == IR1_XOR {
+                let dr = load64(sw_reg, ir1_dst(ir, k) * 8)
+                mut ra = load64(sw_reg, ir1_a(ir, k) * 8)
+                mut rb = load64(sw_reg, ir1_b(ir, k) * 8)
+                if dr == rb && dr != ra {
+                    if op == IR1_SUB {
+                        x1_mov_rr(cb, R_RAX, rb)
+                        rb = R_RAX
+                        x1_mov_rr(cb, dr, ra)
+                    } else {
+                        let tmp = ra
+                        ra = rb
+                        rb = tmp
+                    }
+                } else if dr != ra {
+                    x1_mov_rr(cb, dr, ra)
+                }
+                if op == IR1_ADD { x1_add_rr(cb, dr, rb) }
+                else if op == IR1_SUB { x1_sub_rr(cb, dr, rb) }
+                else if op == IR1_AND { x1_and_rr(cb, dr, rb) }
+                else if op == IR1_OR { x1_or_rr(cb, dr, rb) }
+                else { x1_xor_rr(cb, dr, rb) }
+            } else if op == IR1_ADD_IMM || op == IR1_SUB_IMM || op == IR1_AND_IMM || op == IR1_OR_IMM || op == IR1_XOR_IMM {
+                let dr = load64(sw_reg, ir1_dst(ir, k) * 8)
+                let ra = load64(sw_reg, ir1_a(ir, k) * 8)
+                if dr != ra { x1_mov_rr(cb, dr, ra) }
+                let alu = if op == IR1_ADD_IMM { 0 } else if op == IR1_SUB_IMM { 5 } else if op == IR1_AND_IMM { 4 } else if op == IR1_OR_IMM { 1 } else { 6 }
+                x1_alu_ri(cb, alu, dr, ir1_imm(ir, k))
+            } else if op == IR1_SHL_IMM || op == IR1_SHR_IMM {
+                let dr = load64(sw_reg, ir1_dst(ir, k) * 8)
+                let ra = load64(sw_reg, ir1_a(ir, k) * 8)
+                if dr != ra { x1_mov_rr(cb, dr, ra) }
+                x1_shift_ri(cb, if op == IR1_SHL_IMM { 4 } else { 5 }, dr, ir1_imm(ir, k))
+            } else if op == IR1_ZEXT32 {
+                ir1_emit_zext32(cb, load64(sw_reg, ir1_dst(ir, k) * 8), load64(sw_reg, ir1_a(ir, k) * 8))
+            } else if op == IR1_LOAD64 {
+                x1_load64(cb, load64(sw_reg, ir1_dst(ir, k) * 8), load64(sw_reg, ir1_a(ir, k) * 8), ir1_imm(ir, k))
+            } else if op == IR1_STORE64 {
+                x1_store64(cb, load64(sw_reg, ir1_a(ir, k) * 8), ir1_imm(ir, k), load64(sw_reg, ir1_b(ir, k) * 8))
+            } else if op == IR1_IDX_LD32 {
+                x1_load32s_sib(cb, load64(sw_reg, ir1_dst(ir, k) * 8), load64(sw_reg, ir1_a(ir, k) * 8), load64(sw_reg, ir1_b(ir, k) * 8))
+            } else if op == IR1_IDX_LD8 {
+                ir1_load8_sib(cb, load64(sw_reg, ir1_dst(ir, k) * 8), load64(sw_reg, ir1_a(ir, k) * 8), load64(sw_reg, ir1_b(ir, k) * 8))
+            } else if op == IR1_IDX_LD64 {
+                x1_load64_sib(cb, load64(sw_reg, ir1_dst(ir, k) * 8), load64(sw_reg, ir1_a(ir, k) * 8), load64(sw_reg, ir1_b(ir, k) * 8), 3)
+            } else if op == IR1_MOD_CONST {
+                let ra = load64(sw_reg, ir1_a(ir, k) * 8)
+                let imm = ir1_imm(ir, k)
+                cg1_magic_s64(imm, mbox)
+                let mm = load64(mbox, 0)
+                let ms = load64(mbox, 8)
+                x1_mov_rr(cb, R_RAX, ra)
+                x1_mov_ri(cb, R_RCX, mm)
+                e3(cb, 0x48, 0xF7, 0xE9)
+                if mm < 0 { x1_add_rr(cb, R_RDX, ra) }
+                if ms > 0 { x1_shift_ri(cb, 7, R_RDX, ms) }
+                x1_mov_rr(cb, R_RCX, ra)
+                x1_shift_ri(cb, 5, R_RCX, 63)
+                x1_add_rr(cb, R_RDX, R_RCX)
+                x1_imul_ri(cb, R_RDX, R_RDX, imm)
+                x1_mov_rr(cb, R_RAX, ra)
+                x1_sub_rr(cb, R_RAX, R_RDX)
+                x1_mov_rr(cb, load64(sw_reg, ir1_dst(ir, k) * 8), R_RAX)
+            } else if op == IR1_DS_ALLOC_C || op == IR1_ALLOC_C {
+                ir1_emit_ds_or_alloc(g, cb, op == IR1_DS_ALLOC_C, ir1_imm(ir, k), false)
+                x1_mov_rr(cb, load64(sw_reg, ir1_dst(ir, k) * 8), R_RAX)
+            } else if op == IR1_JCC {
+                x1_cmp_rr(cb, load64(sw_reg, ir1_a(ir, k) * 8), load64(sw_reg, ir1_b(ir, k) * 8))
+                store64(sw_jp, n_sw_jp * 8, x1_jcc(cb, ir1_aux(ir, k))); n_sw_jp += 1
+            } else if op == IR1_JCC_IMM {
+                let ra = load64(sw_reg, ir1_a(ir, k) * 8)
+                let imm = ir1_imm(ir, k)
+                if imm == 0 { x1_test_rr(cb, ra, ra) } else { x1_alu_ri(cb, 7, ra, imm) }
+                store64(sw_jp, n_sw_jp * 8, x1_jcc(cb, ir1_aux(ir, k))); n_sw_jp += 1
+            } else if op == IR1_JZ || op == IR1_JNZ {
+                let ra = load64(sw_reg, ir1_a(ir, k) * 8)
+                x1_test_rr(cb, ra, ra)
+                store64(sw_jp, n_sw_jp * 8, x1_jcc(cb, if op == IR1_JZ { 0x84 } else { 0x85 })); n_sw_jp += 1
+            } else if op == IR1_RET {
+                let rv = if tre_active && ir1_a(ir, k) == tre_acc_v && tre_ret_v >= 0 { tre_ret_v } else { ir1_a(ir, k) }
+                let rr = load64(sw_reg, rv * 8)
+                if rr != R_RAX { x1_mov_rr(cb, R_RAX, rr) }
+                e1(cb, 0xC3)
+            }
+        }
+        k += 1
+    }
+    pi = 0
+    while pi < n_sw_jp { patch_rel(cb, load64(sw_jp, pi * 8), bytes_len(cb)); pi += 1 }
+    if !tre_active {
+        mut reused = 0
+        k = i_lbl + 1
+        while k < ir.n_insts && reused == 0 {
+            let op = ir1_op(ir, k)
+            if op != IR1_NOP {
+                let ia = ir1_a(ir, k)
+                let ib = ir1_b(ir, k)
+                let ic = ir1_c(ir, k)
+                if ia >= nparams && load64(sw_reg, ia * 8) >= 0 { reused = 1 }
+                if ib >= nparams && op != IR1_JCC_IMM && load64(sw_reg, ib * 8) >= 0 { reused = 1 }
+                if ic >= nparams && load64(sw_reg, ic * 8) >= 0 { reused = 1 }
+                if op == IR1_CALL {
+                    let coff = ir1_imm(ir, k) * 64
+                    let na = load64(ir.calls, coff + 8)
+                    mut a2 = 0
+                    while a2 < na {
+                        let av = load64(ir.calls, coff + 16 + a2 * 8)
+                        if av >= nparams && load64(sw_reg, av * 8) >= 0 { reused = 1 }
+                        a2 += 1
+                    }
+                }
+            }
+            k += 1
+        }
+        if reused == 0 { return i_lbl + 1 }
+    }
+    return 0
+}
+
+pub trusted fn cg1_try_compile_fn_ir(g: S1Cg, fnd: i64) -> i64 {
+    if g.opt_lvl < 2 { return 0 }
+    let ast = g.ast
+    if nd_b(ast, fnd) != 0 || nd_c(ast, fnd) != 0 || nd_klen(ast, fnd) > 6 || nd_a(ast, fnd) == 0 { return 0 }
+    if !ir1_node_eligible(g, nd_a(ast, fnd)) { return 0 }
+
+    let ir = ir1_new(g)
+    let nparams = nd_klen(ast, fnd)
+    mut i = 0
+    while i < nparams {
+        let ps = nd_sym(ast, nd_kid(ast, fnd, i))
+        let pv = ir1_new_vreg(ir)
+        store64(ir.var_syms, ir.n_vars * 8, ps)
+        store64(ir.var_vregs, ir.n_vars * 8, pv)
+        ir.n_vars = ir.n_vars + 1
+        i += 1
+    }
+    ir1_lower_stmt(ir, nd_a(ast, fnd))
+    if ir.overflow != 0 || ir.n_insts == 0 { return 0 }
+
+    ir1_opt_copy_dce(ir, nparams)
+    let tre_acc_v = ir1_opt_tre_add(ir, nd_sym(ast, fnd), nparams)
+    if tre_acc_v >= 0 { ir1_opt_copy_dce(ir, nparams) }
+    ir1_regalloc(ir, nparams)
+
+    let cb = g.code
+    mut n_cs = 0
+    i = 0
+    while i < 4 { if load64(ir.used_cs, i * 8) != 0 { n_cs += 1 }; i += 1 }
+    let frameless = ir.has_call == 0 && ir.n_spills == 0 && n_cs == 0
+
+    let cs_offs = alloc(32)
+    mut cur_slot = 0
+    i = 0
+    while i < 4 {
+        if load64(ir.used_cs, i * 8) != 0 {
+            cur_slot += 1
+            store64(cs_offs, i * 8, -(cur_slot * 8))
+        } else {
+            store64(cs_offs, i * 8, 0)
+        }
+        i += 1
+    }
+    i = 0
+    while i < ir.n_vregs {
+        if load64(ir.v_reg, i * 8) < 0 && load64(ir.v_spill, i * 8) != 0 {
+            store64(ir.v_spill, i * 8, load64(ir.v_spill, i * 8) - cur_slot * 8)
+        }
+        i += 1
+    }
+    let total_slots = cur_slot + ir.n_spills
+    let frame_bytes = ((total_slots * 8) + 15) & (-16)
+
+    mut body_start_idx = 0
+    if !frameless && nparams <= 5 {
+        body_start_idx = ir1_try_shrinkwrap(ir, cb, nparams, tre_acc_v)
+    }
+
+    if !frameless {
+        x1_push(cb, R_RBP)
+        x1_mov_rr(cb, R_RBP, R_RSP)
+        if frame_bytes > 0 {
+            if frame_bytes <= 127 { e4(cb, 0x48, 0x83, 0xEC, frame_bytes) }
+            else { e3(cb, 0x48, 0x81, 0xEC); eu32(cb, frame_bytes) }
+        }
+        i = 0
+        while i < 4 {
+            if load64(ir.used_cs, i * 8) != 0 { x1_store64(cb, R_RBP, load64(cs_offs, i * 8), ir1_callee_reg(i)) }
+            i += 1
+        }
+    }
+
+    if nparams > 0 {
+        mut conflict = 0
+        i = 0
+        while i < nparams {
+            let dr = load64(ir.v_reg, i * 8)
+            if dr >= 0 && dr != arg_reg(i) {
+                mut j = i + 1
+                while j < nparams {
+                    if dr == arg_reg(j) { conflict = 1; break }
+                    j += 1
+                }
+            }
+            i += 1
+        }
+        if conflict != 0 {
+            i = 0
+            while i < nparams { x1_push(cb, arg_reg(i)); i += 1 }
+            i = nparams - 1
+            while i >= 0 {
+                x1_pop(cb, R_RAX)
+                ir1_store_v(ir, cb, i, R_RAX)
+                i -= 1
+            }
+        } else {
+            i = 0
+            while i < nparams { ir1_store_v(ir, cb, i, arg_reg(i)); i += 1 }
+        }
+    }
+
+    let lbl_off = alloc(IR1_MAX_LABELS * 8)
+    i = 0
+    while i < ir.n_labels { store64(lbl_off, i * 8, -1); i += 1 }
+    let jp_pos = alloc(IR1_MAX_INSTS * 8)
+    let jp_lbl = alloc(IR1_MAX_INSTS * 8)
+    mut n_jp = 0
+    mut cached_rcx_magic = 0
+    let mbox = alloc(32)
+
+    i = body_start_idx
+    while i < ir.n_insts {
+        let op = ir1_op(ir, i)
+        if ir.places != 0 && op != IR1_NOP { ast.marks.mark(bytes_len(cb), load64(ir.places, i * 8)) }
+        if op != IR1_UMOD_CONST && op != IR1_NOP {
+            let ib_chk = ir1_b(ir, i)
+            if op == IR1_LABEL || op == IR1_CALL || op == IR1_SHL || op == IR1_SHR ||
+            op == IR1_SDIV || op == IR1_SMOD || op == IR1_DIV_CONST || op == IR1_MOD_CONST ||
+            op == IR1_DS_ALLOC_C || op == IR1_ALLOC_C || op == IR1_VEC32_PUSH || op == IR1_VEC64_PUSH ||
+            op == IR1_AVX2_SUM || op == IR1_AVX2_TILED ||
+            (ib_chk >= 0 && op != IR1_JCC_IMM && load64(ir.v_reg, ib_chk * 8) < 0) {
+                cached_rcx_magic = 0
+            }
+        }
+        if op == IR1_NOP {
+            // nothing
+        } else if op == IR1_LABEL {
+            if ir1_aux(ir, i) != 0 { while (bytes_len(cb) & 15) != 0 { e1(cb, 0x90) } }
+            store64(lbl_off, ir1_imm(ir, i) * 8, bytes_len(cb))
+        } else if op == IR1_MOV {
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            ir1_store_v(ir, cb, ir1_dst(ir, i), ra)
+        } else if op == IR1_IMM {
+            let dst = ir1_dst(ir, i)
+            let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { R_RAX }
+            x1_mov_ri(cb, dr, ir1_imm(ir, i))
+            if load64(ir.v_reg, dst * 8) < 0 { x1_store64(cb, R_RBP, load64(ir.v_spill, dst * 8), dr) }
+        } else if op == IR1_ADD || op == IR1_SUB || op == IR1_MUL || op == IR1_AND || op == IR1_OR || op == IR1_XOR {
+            let dst = ir1_dst(ir, i)
+            let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { R_RAX }
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            let rb = ir1_load_v(ir, cb, ir1_b(ir, i), R_RCX)
+            if dr == rb && dr != ra {
+                if op == IR1_ADD || op == IR1_MUL || op == IR1_AND || op == IR1_OR || op == IR1_XOR {
+                    if op == IR1_ADD { x1_add_rr(cb, dr, ra) }
+                    else if op == IR1_MUL { x1_imul_rr(cb, dr, ra) }
+                    else if op == IR1_AND { x1_and_rr(cb, dr, ra) }
+                    else if op == IR1_OR { x1_or_rr(cb, dr, ra) }
+                    else { x1_xor_rr(cb, dr, ra) }
+                } else {
+                    x1_mov_rr(cb, R_RAX, ra)
+                    x1_sub_rr(cb, R_RAX, rb)
+                    x1_mov_rr(cb, dr, R_RAX)
+                }
+            } else {
+                if dr != ra { x1_mov_rr(cb, dr, ra) }
+                if op == IR1_ADD { x1_add_rr(cb, dr, rb) }
+                else if op == IR1_SUB { x1_sub_rr(cb, dr, rb) }
+                else if op == IR1_MUL { x1_imul_rr(cb, dr, rb) }
+                else if op == IR1_AND { x1_and_rr(cb, dr, rb) }
+                else if op == IR1_OR { x1_or_rr(cb, dr, rb) }
+                else { x1_xor_rr(cb, dr, rb) }
+            }
+            if load64(ir.v_reg, dst * 8) < 0 { x1_store64(cb, R_RBP, load64(ir.v_spill, dst * 8), dr) }
+        } else if op == IR1_ADD_IMM || op == IR1_SUB_IMM || op == IR1_AND_IMM || op == IR1_OR_IMM || op == IR1_XOR_IMM {
+            let dst = ir1_dst(ir, i)
+            let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { R_RAX }
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            if dr != ra { x1_mov_rr(cb, dr, ra) }
+            let alu = if op == IR1_ADD_IMM { 0 } else if op == IR1_SUB_IMM { 5 } else if op == IR1_AND_IMM { 4 } else if op == IR1_OR_IMM { 1 } else { 6 }
+            x1_alu_ri(cb, alu, dr, ir1_imm(ir, i))
+            if load64(ir.v_reg, dst * 8) < 0 { x1_store64(cb, R_RBP, load64(ir.v_spill, dst * 8), dr) }
+        } else if op == IR1_MUL_IMM {
+            let dst = ir1_dst(ir, i)
+            let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { R_RAX }
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            x1_imul_ri(cb, dr, ra, ir1_imm(ir, i))
+            if load64(ir.v_reg, dst * 8) < 0 { x1_store64(cb, R_RBP, load64(ir.v_spill, dst * 8), dr) }
+        } else if op == IR1_SHL_IMM || op == IR1_SHR_IMM {
+            let dst = ir1_dst(ir, i)
+            let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { R_RAX }
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            if dr != ra { x1_mov_rr(cb, dr, ra) }
+            x1_shift_ri(cb, if op == IR1_SHL_IMM { 4 } else { 5 }, dr, ir1_imm(ir, i))
+            if load64(ir.v_reg, dst * 8) < 0 { x1_store64(cb, R_RBP, load64(ir.v_spill, dst * 8), dr) }
+        } else if op == IR1_SHL || op == IR1_SHR {
+            let dst = ir1_dst(ir, i)
+            let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { R_RAX }
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            let rb = ir1_load_v(ir, cb, ir1_b(ir, i), R_RCX)
+            if rb != R_RCX { x1_mov_rr(cb, R_RCX, rb) }
+            if dr != ra { x1_mov_rr(cb, dr, ra) }
+            e3(cb, rex_b(1, 0, 0, dr), 0xD3, (if op == IR1_SHL { 0xE0 } else { 0xE8 }) | (dr & 7))
+            if load64(ir.v_reg, dst * 8) < 0 { x1_store64(cb, R_RBP, load64(ir.v_spill, dst * 8), dr) }
+        } else if op == IR1_SDIV || op == IR1_SMOD {
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            let rb = ir1_load_v(ir, cb, ir1_b(ir, i), R_RCX)
+            if rb != R_RCX { x1_mov_rr(cb, R_RCX, rb) }
+            if ra != R_RAX { x1_mov_rr(cb, R_RAX, ra) }
+            if ir.rdx_used != 0 { x1_push(cb, R_RDX) }
+            e2(cb, 0x48, 0x99)
+            e3(cb, 0x48, 0xF7, 0xF9)
+            if op == IR1_SMOD { x1_mov_rr(cb, R_RAX, R_RDX) }
+            if ir.rdx_used != 0 { x1_pop(cb, R_RDX) }
+            ir1_store_v(ir, cb, ir1_dst(ir, i), R_RAX)
+        } else if op == IR1_DIV_CONST || op == IR1_MOD_CONST {
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            let imm = ir1_imm(ir, i)
+            cg1_magic_s64(imm, mbox)
+            let mm = load64(mbox, 0)
+            let ms = load64(mbox, 8)
+            let save_n = ra == R_RAX || ra == R_RCX || ra == R_RDX
+            if ra != R_RAX { x1_mov_rr(cb, R_RAX, ra) }
+            if ir.rdx_used != 0 { x1_push(cb, R_RDX) }
+            if save_n { x1_push(cb, R_RAX) }
+            x1_mov_ri(cb, R_RCX, mm)
+            e3(cb, 0x48, 0xF7, 0xE9)
+            if save_n { x1_pop(cb, R_RAX) } else { x1_mov_rr(cb, R_RAX, ra) }
+            if mm < 0 { x1_add_rr(cb, R_RDX, R_RAX) }
+            if ms > 0 { x1_shift_ri(cb, 7, R_RDX, ms) }
+            if ir1_aux(ir, i) == 0 {
+                x1_mov_rr(cb, R_RCX, R_RAX)
+                x1_shift_ri(cb, 5, R_RCX, 63)
+                x1_add_rr(cb, R_RDX, R_RCX)
+            }
+            if op == IR1_DIV_CONST {
+                x1_mov_rr(cb, R_RAX, R_RDX)
+            } else {
+                x1_imul_ri(cb, R_RDX, R_RDX, imm)
+                x1_sub_rr(cb, R_RAX, R_RDX)
+            }
+            if ir.rdx_used != 0 { x1_pop(cb, R_RDX) }
+            ir1_store_v(ir, cb, ir1_dst(ir, i), R_RAX)
+        } else if op == IR1_UMOD_CONST {
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            let imm = ir1_imm(ir, i)
+            cg1_magic_u64(imm, mbox)
+            let tz = load64(mbox, 0)
+            let mm = load64(mbox, 8)
+            let ms = load64(mbox, 16)
+            let add_flag = load64(mbox, 24)
+            let save_n = ra == R_RAX || ra == R_RCX || ra == R_RDX
+            if ra != R_RAX { x1_mov_rr(cb, R_RAX, ra) }
+            if ir.rdx_used != 0 { x1_push(cb, R_RDX) }
+            if save_n { x1_push(cb, R_RAX) }
+            if tz > 0 { x1_shift_ri(cb, 5, R_RAX, tz) }
+            if cached_rcx_magic != mm {
+                x1_mov_ri(cb, R_RCX, mm)
+                cached_rcx_magic = mm
+            }
+            e3(cb, 0x48, 0xF7, 0xE1)
+            if add_flag == 0 {
+                if ms > 0 { x1_shift_ri(cb, 5, R_RDX, ms) }
+            } else {
+                if save_n { x1_load64(cb, R_RAX, R_RSP, 0) } else { x1_mov_rr(cb, R_RAX, ra) }
+                if tz > 0 { x1_shift_ri(cb, 5, R_RAX, tz) }
+                x1_sub_rr(cb, R_RAX, R_RDX)
+                x1_shift_ri(cb, 5, R_RAX, 1)
+                x1_add_rr(cb, R_RDX, R_RAX)
+                if ms > 1 { x1_shift_ri(cb, 5, R_RDX, ms - 1) }
+            }
+            x1_imul_ri(cb, R_RDX, R_RDX, imm)
+            if save_n { x1_pop(cb, R_RAX) } else { x1_mov_rr(cb, R_RAX, ra) }
+            x1_sub_rr(cb, R_RAX, R_RDX)
+            if ir.rdx_used != 0 { x1_pop(cb, R_RDX) }
+            ir1_store_v(ir, cb, ir1_dst(ir, i), R_RAX)
+        } else if op == IR1_STR_LIT {
+            let dst = ir1_dst(ir, i)
+            let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { R_RAX }
+            let sidx = cg1_add_str(g, ir1_imm(ir, i))
+            let pos = x1_lea_rip(cb, dr)
+            vec_push(g.str_pos, pos)
+            vec_push(g.str_idx, sidx)
+            if load64(ir.v_reg, dst * 8) < 0 { x1_store64(cb, R_RBP, load64(ir.v_spill, dst * 8), dr) }
+        } else if op == IR1_AVX2_SUM {
+            let aux = ir1_aux(ir, i)
+            let is32 = (aux & 1) != 0
+            let has_xor = (aux & 2) != 0
+            x1_push(cb, ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX))
+            x1_push(cb, ir1_load_v(ir, cb, ir1_b(ir, i), R_RAX))
+            if has_xor { x1_push(cb, ir1_load_v(ir, cb, ir1_c(ir, i), R_RAX)) } else { e2(cb, 0x6A, 0x00) }
+            x1_push(cb, R_RDI); x1_push(cb, R_RDX); x1_push(cb, R_R8); x1_push(cb, R_R9); x1_push(cb, R_R10)
+            x1_load64(cb, R_R9, R_RSP, 40)
+            x1_load64(cb, R_R10, R_RSP, 48)
+            x1_load64(cb, R_RDI, R_RSP, 56)
+            e3(cb, 0x48, 0x31, 0xC0)
+            x1_test_rr(cb, R_R10, R_R10)
+            let j_skip_n = x1_jcc(cb, 0x8E)
+            if has_xor {
+                x1_movq_xmm_r(cb, 2, R_R9)
+                e4(cb, 0xC4, 0xE2, 0x7D, 0x59); e1(cb, 0xD2)
+            }
+            e4(cb, 0xC5, 0xFD, 0xEF, 0xC0)
+            e4(cb, 0xC5, 0xE5, 0xEF, 0xDB)
+            e4(cb, 0xC5, 0xD5, 0xEF, 0xED)
+            e4(cb, 0xC5, 0xCD, 0xEF, 0xF6)
+            e3(cb, 0x48, 0x31, 0xC9)
+            x1_mov_rr(cb, R_RDX, R_R10)
+            e4(cb, 0x48, 0x83, 0xEA, 0x10)
+            while (bytes_len(cb) & 15) != 0 { e1(cb, 0x90) }
+            let l_v16 = bytes_len(cb)
+            x1_cmp_rr(cb, R_RCX, R_RDX)
+            let j_tail = x1_jcc(cb, 0x8F)
+            if is32 {
+                e4(cb, 0xC4, 0xE2, 0x7D, 0x25); e1(cb, 0x0F)
+                e4(cb, 0xC4, 0xE2, 0x7D, 0x25); e2(cb, 0x67, 0x10)
+                e4(cb, 0xC4, 0xE2, 0x7D, 0x25); e2(cb, 0x7F, 0x20)
+            } else {
+                e4(cb, 0xC5, 0xFE, 0x6F, 0x0F)
+                e4(cb, 0xC5, 0xFE, 0x6F, 0x67); e1(cb, 0x20)
+                e4(cb, 0xC5, 0xFE, 0x6F, 0x7F); e1(cb, 0x40)
+            }
+            if has_xor {
+                e4(cb, 0xC5, 0xF5, 0xEF, 0xCA)
+                e4(cb, 0xC5, 0xDD, 0xEF, 0xE2)
+                e4(cb, 0xC5, 0xC5, 0xEF, 0xFA)
+            }
+            e4(cb, 0xC5, 0xFD, 0xD4, 0xC1)
+            e4(cb, 0xC5, 0xE5, 0xD4, 0xDC)
+            e4(cb, 0xC5, 0xD5, 0xD4, 0xEF)
+            if is32 { e4(cb, 0xC4, 0xE2, 0x7D, 0x25); e2(cb, 0x4F, 0x30) }
+            else { e4(cb, 0xC5, 0xFE, 0x6F, 0x4F); e1(cb, 0x60) }
+            if has_xor { e4(cb, 0xC5, 0xF5, 0xEF, 0xCA) }
+            e4(cb, 0xC5, 0xCD, 0xD4, 0xF1)
+            if is32 { e4(cb, 0x48, 0x83, 0xC7, 0x40) } else { e3(cb, 0x48, 0x81, 0xC7); eu32(cb, 128) }
+            e4(cb, 0x48, 0x83, 0xC1, 0x10)
+            patch_rel(cb, x1_jmp(cb), l_v16)
+            patch_rel(cb, j_tail, bytes_len(cb))
+            e4(cb, 0xC5, 0xFD, 0xD4, 0xC3)
+            e4(cb, 0xC5, 0xD5, 0xD4, 0xEE)
+            e4(cb, 0xC5, 0xFD, 0xD4, 0xC5)
+            e4(cb, 0xC4, 0xE3, 0x7D, 0x39); e2(cb, 0xC1, 0x01)
+            e4(cb, 0xC5, 0xF9, 0xD4, 0xC1)
+            e4(cb, 0xC5, 0xF1, 0x73, 0xD8); e1(cb, 0x08)
+            e4(cb, 0xC5, 0xF9, 0xD4, 0xC1)
+            x1_movq_r_xmm(cb, R_RAX, 0)
+            e3(cb, 0xC5, 0xF8, 0x77)
+            let l_sc = bytes_len(cb)
+            x1_cmp_rr(cb, R_RCX, R_R10)
+            let j_done = x1_jcc(cb, 0x8D)
+            if is32 { e3(cb, 0x4C, 0x63, 0x07) } else { e3(cb, 0x4C, 0x8B, 0x07) }
+            if has_xor { x1_xor_rr(cb, R_R8, R_R9) }
+            x1_add_rr(cb, R_RAX, R_R8)
+            e4(cb, 0x48, 0x83, 0xC7, if is32 { 4 } else { 8 })
+            e4(cb, 0x48, 0x83, 0xC1, 1)
+            patch_rel(cb, x1_jmp(cb), l_sc)
+            patch_rel(cb, j_done, bytes_len(cb))
+            patch_rel(cb, j_skip_n, bytes_len(cb))
+            x1_pop(cb, R_R10); x1_pop(cb, R_R9); x1_pop(cb, R_R8); x1_pop(cb, R_RDX); x1_pop(cb, R_RDI)
+            x1_add_ri(cb, R_RSP, 24)
+            let dst = ir1_dst(ir, i)
+            let dr = load64(ir.v_reg, dst * 8)
+            if dr >= 0 { x1_add_rr(cb, dr, R_RAX) }
+            else {
+                x1_load64(cb, R_RCX, R_RBP, load64(ir.v_spill, dst * 8))
+                x1_add_rr(cb, R_RCX, R_RAX)
+                x1_store64(cb, R_RBP, load64(ir.v_spill, dst * 8), R_RCX)
+            }
+        } else if op == IR1_AVX2_TILED {
+            let is32 = (ir1_aux(ir, i) & 1) != 0
+            x1_push(cb, ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX))
+            x1_push(cb, ir1_load_v(ir, cb, ir1_b(ir, i), R_RAX))
+            x1_push(cb, ir1_load_v(ir, cb, ir1_c(ir, i), R_RAX))
+            x1_push(cb, R_RDI); x1_push(cb, R_RDX); x1_push(cb, R_R8); x1_push(cb, R_R9); x1_push(cb, R_R10); x1_push(cb, R_R11)
+            x1_load64(cb, R_R9, R_RSP, 48)
+            x1_load64(cb, R_R10, R_RSP, 56)
+            x1_load64(cb, R_RDI, R_RSP, 64)
+            e3(cb, 0x48, 0x31, 0xC0)
+            x1_test_rr(cb, R_R9, R_R9)
+            let j_skip_p = x1_jcc(cb, 0x8E)
+            x1_test_rr(cb, R_R10, R_R10)
+            let j_skip_tn = x1_jcc(cb, 0x8E)
+            e4(cb, 0xC5, 0xFD, 0xEF, 0xC0)
+            e4(cb, 0xC5, 0xED, 0xEF, 0xD2)
+            e4(cb, 0xC5, 0xE5, 0xEF, 0xDB)
+            e4(cb, 0xC5, 0xC5, 0xEF, 0xFF)
+            e3(cb, 0x48, 0x31, 0xC9)
+            x1_mov_rr(cb, R_RDX, R_R10)
+            e4(cb, 0x48, 0x83, 0xEA, 0x08)
+            e4(cb, 0x49, 0x83, 0xF9, 0x08)
+            let j_gen = x1_jcc(cb, 0x85)
+            mut pk = 0
+            while pk < 8 {
+                x1_mov_ri(cb, R_RAX, pk)
+                x1_movq_xmm_r(cb, 5, R_RAX)
+                e4(cb, 0xC4, 0x62, 0x7D, 0x59); e1(cb, 0xC5 | (pk << 3))
+                pk += 1
+            }
+            while (bytes_len(cb) & 15) != 0 { e1(cb, 0x90) }
+            let l_out8 = bytes_len(cb)
+            x1_cmp_rr(cb, R_RCX, R_RDX)
+            let j_t8 = x1_jcc(cb, 0x8F)
+            if is32 {
+                e4(cb, 0xC4, 0xE2, 0x7D, 0x25); e1(cb, 0x0F)
+                e4(cb, 0xC4, 0xE2, 0x7D, 0x25); e2(cb, 0x67, 0x10)
+            } else {
+                e4(cb, 0xC5, 0xFE, 0x6F, 0x0F)
+                e4(cb, 0xC5, 0xFE, 0x6F, 0x67); e1(cb, 0x20)
+            }
+            e4(cb, 0xC5, 0xFD, 0xD4, 0xC1)
+            e4(cb, 0xC5, 0xE5, 0xD4, 0xDC)
+            mut u = 1
+            while u < 8 {
+                e4(cb, 0xC4, 0xC1, 0x75, 0xEF); e1(cb, 0xE8 + u)
+                e4(cb, 0xC4, 0xC1, 0x5D, 0xEF); e1(cb, 0xF0 + u)
+                if (u & 1) == 0 {
+                    e4(cb, 0xC5, 0xFD, 0xD4, 0xC5)
+                    e4(cb, 0xC5, 0xE5, 0xD4, 0xDE)
+                } else {
+                    e4(cb, 0xC5, 0xED, 0xD4, 0xD5)
+                    e4(cb, 0xC5, 0xC5, 0xD4, 0xFE)
+                }
+                u += 1
+            }
+            e4(cb, 0x48, 0x83, 0xC7, if is32 { 0x20 } else { 0x40 })
+            e4(cb, 0x48, 0x83, 0xC1, 0x08)
+            patch_rel(cb, x1_jmp(cb), l_out8)
+            patch_rel(cb, j_t8, bytes_len(cb))
+            e4(cb, 0xC5, 0xFD, 0xD4, 0xC2)
+            e4(cb, 0xC5, 0xE5, 0xD4, 0xDF)
+            let j_hsum = x1_jmp(cb)
+            patch_rel(cb, j_gen, bytes_len(cb))
+            x1_mov_ri(cb, R_RAX, 1)
+            x1_movq_xmm_r(cb, 7, R_RAX)
+            e4(cb, 0xC4, 0xE2, 0x7D, 0x59); e1(cb, 0xFF)
+            while (bytes_len(cb) & 15) != 0 { e1(cb, 0x90) }
+            let l_out = bytes_len(cb)
+            x1_cmp_rr(cb, R_RCX, R_RDX)
+            let j_tail = x1_jcc(cb, 0x8F)
+            if is32 {
+                e4(cb, 0xC4, 0xE2, 0x7D, 0x25); e1(cb, 0x0F)
+                e4(cb, 0xC4, 0xE2, 0x7D, 0x25); e2(cb, 0x67, 0x10)
+            } else {
+                e4(cb, 0xC5, 0xFE, 0x6F, 0x0F)
+                e4(cb, 0xC5, 0xFE, 0x6F, 0x67); e1(cb, 0x20)
+            }
+            e4(cb, 0xC5, 0xED, 0xEF, 0xD2)
+            x1_mov_rr(cb, R_R11, R_R9)
+            let l_p1 = bytes_len(cb)
+            x1_test_rr(cb, R_R11, R_R11)
+            let j_pdone = x1_jcc(cb, 0x8E)
+            e4(cb, 0xC5, 0xF5, 0xEF, 0xEA)
+            e4(cb, 0xC5, 0xDD, 0xEF, 0xF2)
+            e4(cb, 0xC5, 0xFD, 0xD4, 0xC5)
+            e4(cb, 0xC5, 0xE5, 0xD4, 0xDE)
+            e4(cb, 0xC5, 0xED, 0xD4, 0xD7)
+            e4(cb, 0x49, 0x83, 0xEB, 0x01)
+            patch_rel(cb, x1_jmp(cb), l_p1)
+            patch_rel(cb, j_pdone, bytes_len(cb))
+            e4(cb, 0x48, 0x83, 0xC7, if is32 { 0x20 } else { 0x40 })
+            e4(cb, 0x48, 0x83, 0xC1, 0x08)
+            patch_rel(cb, x1_jmp(cb), l_out)
+            patch_rel(cb, j_tail, bytes_len(cb))
+            patch_rel(cb, j_hsum, bytes_len(cb))
+            e4(cb, 0xC5, 0xFD, 0xD4, 0xC3)
+            e4(cb, 0xC4, 0xE3, 0x7D, 0x39); e2(cb, 0xC1, 0x01)
+            e4(cb, 0xC5, 0xF9, 0xD4, 0xC1)
+            e4(cb, 0xC5, 0xF1, 0x73, 0xD8); e1(cb, 0x08)
+            e4(cb, 0xC5, 0xF9, 0xD4, 0xC1)
+            x1_movq_r_xmm(cb, R_RAX, 0)
+            e3(cb, 0xC5, 0xF8, 0x77)
+            let l_sc = bytes_len(cb)
+            x1_cmp_rr(cb, R_RCX, R_R10)
+            let j_done = x1_jcc(cb, 0x8D)
+            if is32 { e3(cb, 0x4C, 0x63, 0x07) } else { e3(cb, 0x4C, 0x8B, 0x07) }
+            e3(cb, 0x4D, 0x31, 0xDB)
+            let l_scp = bytes_len(cb)
+            x1_cmp_rr(cb, R_R11, R_R9)
+            let j_scpd = x1_jcc(cb, 0x8D)
+            x1_mov_rr(cb, R_RDX, R_R8)
+            x1_xor_rr(cb, R_RDX, R_R11)
+            x1_add_rr(cb, R_RAX, R_RDX)
+            e4(cb, 0x49, 0x83, 0xC3, 1)
+            patch_rel(cb, x1_jmp(cb), l_scp)
+            patch_rel(cb, j_scpd, bytes_len(cb))
+            e4(cb, 0x48, 0x83, 0xC7, if is32 { 4 } else { 8 })
+            e4(cb, 0x48, 0x83, 0xC1, 1)
+            patch_rel(cb, x1_jmp(cb), l_sc)
+            patch_rel(cb, j_done, bytes_len(cb))
+            patch_rel(cb, j_skip_p, bytes_len(cb))
+            patch_rel(cb, j_skip_tn, bytes_len(cb))
+            x1_pop(cb, R_R11); x1_pop(cb, R_R10); x1_pop(cb, R_R9); x1_pop(cb, R_R8); x1_pop(cb, R_RDX); x1_pop(cb, R_RDI)
+            x1_add_ri(cb, R_RSP, 24)
+            let dst = ir1_dst(ir, i)
+            let dr = load64(ir.v_reg, dst * 8)
+            if dr >= 0 { x1_add_rr(cb, dr, R_RAX) }
+            else {
+                x1_load64(cb, R_RCX, R_RBP, load64(ir.v_spill, dst * 8))
+                x1_add_rr(cb, R_RCX, R_RAX)
+                x1_store64(cb, R_RBP, load64(ir.v_spill, dst * 8), R_RCX)
+            }
+        } else if op == IR1_NEG {
+            let dst = ir1_dst(ir, i)
+            let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { R_RAX }
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            if dr != ra { x1_mov_rr(cb, dr, ra) }
+            e3(cb, rex_b(1, 0, 0, dr), 0xF7, 0xD8 | (dr & 7))
+            if load64(ir.v_reg, dst * 8) < 0 { x1_store64(cb, R_RBP, load64(ir.v_spill, dst * 8), dr) }
+        } else if op == IR1_NOT {
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            x1_test_rr(cb, ra, ra)
+            x1_setcc(cb, 0x94)
+            ir1_store_v(ir, cb, ir1_dst(ir, i), R_RAX)
+        } else if op == IR1_ZEXT32 {
+            let dst = ir1_dst(ir, i)
+            let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { R_RAX }
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            ir1_emit_zext32(cb, dr, ra)
+            if load64(ir.v_reg, dst * 8) < 0 { x1_store64(cb, R_RBP, load64(ir.v_spill, dst * 8), dr) }
+        } else if op == IR1_CMP_SET {
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            let rb = ir1_load_v(ir, cb, ir1_b(ir, i), R_RCX)
+            x1_cmp_rr(cb, ra, rb)
+            x1_setcc(cb, ir1_aux(ir, i))
+            ir1_store_v(ir, cb, ir1_dst(ir, i), R_RAX)
+        } else if op == IR1_LOAD64 {
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            let dst = ir1_dst(ir, i)
+            let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { R_RAX }
+            x1_load64(cb, dr, ra, ir1_imm(ir, i))
+            if load64(ir.v_reg, dst * 8) < 0 { x1_store64(cb, R_RBP, load64(ir.v_spill, dst * 8), dr) }
+        } else if op == IR1_STORE64 {
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            let rb = ir1_load_v(ir, cb, ir1_b(ir, i), R_RCX)
+            x1_store64(cb, ra, ir1_imm(ir, i), rb)
+        } else if op == IR1_LOAD_PART {
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            let dst = ir1_dst(ir, i)
+            let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { R_RAX }
+            match ir1_aux(ir, i) { 1 => x1_load8(cb, dr, ra, ir1_imm(ir, i)), 2 => x1_load16(cb, dr, ra, ir1_imm(ir, i)), _ => x1_load32(cb, dr, ra, ir1_imm(ir, i)) }
+            if load64(ir.v_reg, dst * 8) < 0 { x1_store64(cb, R_RBP, load64(ir.v_spill, dst * 8), dr) }
+        } else if op == IR1_STORE_PART {
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            let rb = ir1_load_v(ir, cb, ir1_b(ir, i), R_RCX)
+            match ir1_aux(ir, i) { 1 => x1_store8(cb, ra, ir1_imm(ir, i), rb), 2 => x1_store16(cb, ra, ir1_imm(ir, i), rb), _ => x1_store32(cb, ra, ir1_imm(ir, i), rb) }
+        } else if op == IR1_IDX_LD8 {
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            let rb = ir1_load_v(ir, cb, ir1_b(ir, i), R_RCX)
+            let dst = ir1_dst(ir, i)
+            let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { R_RAX }
+            ir1_load8_sib(cb, dr, ra, rb)
+            if load64(ir.v_reg, dst * 8) < 0 { x1_store64(cb, R_RBP, load64(ir.v_spill, dst * 8), dr) }
+        } else if op == IR1_IDX_LD32 {
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            let rb = ir1_load_v(ir, cb, ir1_b(ir, i), R_RCX)
+            let dst = ir1_dst(ir, i)
+            let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { R_RAX }
+            x1_load32s_sib(cb, dr, ra, rb)
+            if load64(ir.v_reg, dst * 8) < 0 { x1_store64(cb, R_RBP, load64(ir.v_spill, dst * 8), dr) }
+        } else if op == IR1_IDX_LD64 {
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            let rb = ir1_load_v(ir, cb, ir1_b(ir, i), R_RCX)
+            let dst = ir1_dst(ir, i)
+            let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { R_RAX }
+            x1_load64_sib(cb, dr, ra, rb, 3)
+            if load64(ir.v_reg, dst * 8) < 0 { x1_store64(cb, R_RBP, load64(ir.v_spill, dst * 8), dr) }
+        } else if op == IR1_IDX_CHK {
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            let rb = ir1_load_v(ir, cb, ir1_b(ir, i), R_RCX)
+            e1(cb, rex_b(1, rb, 0, ra))
+            e1(cb, 0x3B)
+            if (ra & 7) == 4 {
+                e1(cb, 0x44 | ((rb & 7) << 3))
+                e1(cb, 0x24)
+            } else {
+                e1(cb, 0x40 | ((rb & 7) << 3) | (ra & 7))
+            }
+            e1(cb, 8)
+            cg1_check_fails_at(ir.g, 0x83, rb, ra, FAIL_LIST, ir1_imm(ir, i))
+        } else if op == IR1_RANGE_CHK {
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            let rb = ir1_load_v(ir, cb, ir1_b(ir, i), R_RCX)
+            // test rb, rb; jle ok; cmp rb, [ra + 8]; ja fail; ok:
+            e1(cb, rex_b(1, rb, 0, rb))
+            e1(cb, 0x85)
+            e1(cb, 0xC0 | ((rb & 7) << 3) | (rb & 7))
+            let jle_off = bytes_len(cb)
+            e2(cb, 0x7E, 0x00)
+            e1(cb, rex_b(1, rb, 0, ra))
+            e1(cb, 0x3B)
+            if (ra & 7) == 4 {
+                e1(cb, 0x44 | ((rb & 7) << 3))
+                e1(cb, 0x24)
+            } else {
+                e1(cb, 0x40 | ((rb & 7) << 3) | (ra & 7))
+            }
+            e1(cb, 8)
+            cg1_check_fails_at(ir.g, 0x87, rb, ra, FAIL_LOOP, ir1_imm(ir, i))
+            store8(bytes_ptr(cb), jle_off + 1, bytes_len(cb) - (jle_off + 2))
+        } else if op == IR1_IDX_ST32 || op == IR1_IDX_ST64 || op == IR1_IDX_ST8 {
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            let rb = ir1_load_v(ir, cb, ir1_b(ir, i), R_RCX)
+            let cv = ir1_c(ir, i)
+            let rc = load64(ir.v_reg, cv * 8)
+            if rc >= 0 {
+                if op == IR1_IDX_ST32 { ir1_store32_sib_disp(cb, ra, rb, ir1_imm(ir, i), rc) }
+                else if op == IR1_IDX_ST8 { x1_store8_sib(cb, ra, rb, rc) }
+                else { x1_store64_sib(cb, ra, rb, 3, rc) }
+            } else {
+                x1_push(cb, R_RDX)
+                x1_load64(cb, R_RDX, R_RBP, load64(ir.v_spill, cv * 8))
+                if op == IR1_IDX_ST32 { ir1_store32_sib_disp(cb, ra, rb, ir1_imm(ir, i), R_RDX) }
+                else if op == IR1_IDX_ST8 { x1_store8_sib(cb, ra, rb, R_RDX) }
+                else { x1_store64_sib(cb, ra, rb, 3, R_RDX) }
+                x1_pop(cb, R_RDX)
+            }
+        } else if op == IR1_JMP {
+            store64(jp_pos, n_jp * 8, x1_jmp(cb))
+            store64(jp_lbl, n_jp * 8, ir1_imm(ir, i))
+            n_jp += 1
+        } else if op == IR1_JCC {
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            let rb = ir1_load_v(ir, cb, ir1_b(ir, i), R_RCX)
+            x1_cmp_rr(cb, ra, rb)
+            store64(jp_pos, n_jp * 8, x1_jcc(cb, ir1_aux(ir, i)))
+            store64(jp_lbl, n_jp * 8, ir1_imm(ir, i))
+            n_jp += 1
+        } else if op == IR1_JCC_IMM {
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            let imm = ir1_imm(ir, i)
+            if imm == 0 { x1_test_rr(cb, ra, ra) } else { x1_alu_ri(cb, 7, ra, imm) }
+            store64(jp_pos, n_jp * 8, x1_jcc(cb, ir1_aux(ir, i)))
+            store64(jp_lbl, n_jp * 8, ir1_b(ir, i))
+            n_jp += 1
+        } else if op == IR1_JZ || op == IR1_JNZ {
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            x1_test_rr(cb, ra, ra)
+            store64(jp_pos, n_jp * 8, x1_jcc(cb, if op == IR1_JZ { 0x84 } else { 0x85 }))
+            store64(jp_lbl, n_jp * 8, ir1_imm(ir, i))
+            n_jp += 1
+        } else if op == IR1_CALL {
+            let coff = ir1_imm(ir, i) * 64
+            let tsym = load64(ir.calls, coff)
+            let na = load64(ir.calls, coff + 8)
+            mut conflict = 0
+            mut k = 0
+            while k < na {
+                let sr = load64(ir.v_reg, load64(ir.calls, coff + 16 + k * 8) * 8)
+                if sr >= 0 {
+                    mut j = 0
+                    while j < k { if sr == arg_reg(j) { conflict = 1; break }; j += 1 }
+                }
+                k += 1
+            }
+            if conflict != 0 {
+                k = 0
+                while k < na { x1_push(cb, ir1_load_v(ir, cb, load64(ir.calls, coff + 16 + k * 8), R_RAX)); k += 1 }
+                k = na - 1
+                while k >= 0 { x1_pop(cb, arg_reg(k)); k -= 1 }
+            } else {
+                k = 0
+                while k < na {
+                    let av = load64(ir.calls, coff + 16 + k * 8)
+                    let sr = load64(ir.v_reg, av * 8)
+                    if sr >= 0 {
+                        if sr != arg_reg(k) { x1_mov_rr(cb, arg_reg(k), sr) }
+                    } else {
+                        x1_load64(cb, arg_reg(k), R_RBP, load64(ir.v_spill, av * 8))
+                    }
+                    k += 1
+                }
+            }
+            let pos = x1_call(cb)
+            vec_push(g.call_pos, pos)
+            vec_push(g.call_sym, tsym)
+            ir1_store_v(ir, cb, ir1_dst(ir, i), R_RAX)
+        } else if op == IR1_DS_ALLOC_C || op == IR1_ALLOC_C {
+            ir1_emit_ds_or_alloc(g, cb, op == IR1_DS_ALLOC_C, ir1_imm(ir, i), frameless)
+            ir1_store_v(ir, cb, ir1_dst(ir, i), R_RAX)
+        } else if op == IR1_VEC32_PUSH || op == IR1_VEC64_PUSH {
+            let rv = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            x1_load64(cb, R_RCX, rv, 8)
+            e2(cb, rex_b(1, R_RCX, 0, rv), 0x3B)
+            x1_mem(cb, R_RCX & 7, rv, 16)
+            let j_slow = x1_jcc(cb, 0x8D)
+            if rv == R_RAX { x1_push(cb, R_RAX) }
+            x1_load64(cb, R_RAX, rv, 0)
+            let bv = ir1_b(ir, i)
+            let rval = load64(ir.v_reg, bv * 8)
+            if rval >= 0 {
+                if op == IR1_VEC32_PUSH { x1_store32_sib(cb, R_RAX, R_RCX, rval) }
+                else { x1_store64_sib(cb, R_RAX, R_RCX, 3, rval) }
+            } else {
+                x1_push(cb, R_RDX)
+                x1_load64(cb, R_RDX, R_RBP, load64(ir.v_spill, bv * 8))
+                if op == IR1_VEC32_PUSH { x1_store32_sib(cb, R_RAX, R_RCX, R_RDX) }
+                else { x1_store64_sib(cb, R_RAX, R_RCX, 3, R_RDX) }
+                x1_pop(cb, R_RDX)
+            }
+            if rv == R_RAX { x1_pop(cb, R_RAX) }
+            x1_add_ri(cb, R_RCX, 1)
+            x1_store64(cb, rv, 8, R_RCX)
+            if rv != R_RAX { x1_mov_rr(cb, R_RAX, rv) }
+            let j_done = x1_jmp(cb)
+            patch_rel(cb, j_slow, bytes_len(cb))
+            let rval2 = ir1_load_v(ir, cb, bv, R_RCX)
+            x1_push(cb, rval2)
+            x1_push(cb, rv)
+            x1_push(cb, R_RDI); x1_push(cb, R_RSI); x1_push(cb, R_RDX)
+            x1_push(cb, R_R8); x1_push(cb, R_R9); x1_push(cb, R_R10); x1_push(cb, R_R11)
+            x1_load64(cb, R_RDI, R_RSP, 56)
+            x1_load64(cb, R_RSI, R_RSP, 64)
+            if !frameless { x1_sub_ri(cb, R_RSP, 8) }
+            let cpos = x1_call(cb)
+            vec_push(g.call_pos, cpos)
+            vec_push(g.call_sym, ir1_imm(ir, i))
+            if !frameless { x1_add_ri(cb, R_RSP, 8) }
+            x1_pop(cb, R_R11); x1_pop(cb, R_R10); x1_pop(cb, R_R9); x1_pop(cb, R_R8)
+            x1_pop(cb, R_RDX); x1_pop(cb, R_RSI); x1_pop(cb, R_RDI)
+            x1_add_ri(cb, R_RSP, 16)
+            patch_rel(cb, j_done, bytes_len(cb))
+            ir1_store_v(ir, cb, ir1_dst(ir, i), R_RAX)
+        } else if op == IR1_RET {
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            if ra != R_RAX { x1_mov_rr(cb, R_RAX, ra) }
+            ir1_emit_epilogue(ir, cb, frameless, cs_offs)
+        }
+        i += 1
+    }
+
+    // Default fallthrough return 0
+    x1_mov_ri(cb, R_RAX, 0)
+    ir1_emit_epilogue(ir, cb, frameless, cs_offs)
+
+    i = 0
+    while i < n_jp {
+        let lo = load64(lbl_off, load64(jp_lbl, i * 8) * 8)
+        if lo >= 0 { patch_rel(cb, load64(jp_pos, i * 8), lo) }
+        i += 1
+    }
+    return 1
+}

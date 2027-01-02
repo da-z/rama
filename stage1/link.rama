@@ -1,0 +1,242 @@
+//! Puts C libraries into a program.
+//!
+//! `rama build --static` links the object file `sqlite3.o` instead of asking the system for `libsqlite3.so.0`. An object
+//! file is an ELF file full of sections: code, constants, and variables, with a list of places where an address is still
+//! missing. This module takes the sections that the program reaches, gives them addresses, and fills in those places.
+
+/// The address of the first byte of C code. It is fixed, so the code of the program can call into it right away.
+pub const C_BASE = 0x10000000
+
+const PAGE = 4096
+
+/// C code that is ready to run at `C_BASE`.
+pub struct CCode {
+    pub code: Vec<u8>, // with the constants after it
+    pub data: Vec<u8>, // starts on the page after `code`
+    pub zeros: i64, // size of the variables after `data` that start as 0
+    pub places: Map, // name -> address
+    pub problem: str
+}
+
+impl CCode {
+    pub fn data_base(self) -> i64 = C_BASE + up(self.code.len(), PAGE)
+    pub fn find(self, name: str) -> i64 = self.places.get_i64(name, 0)
+}
+
+struct CObject {
+    name: str,
+    b: Vec<u8>,
+    headers: i64, // where the headers of the sections start
+    count: i64,
+    symbols: i64,
+    symbol_count: i64,
+    names: i64,
+    fixes: Vec<i64>, // section -> the section with its list of missing addresses, or 0
+    at: Vec<i64> // section -> address, 0 when nothing reaches it, and 1 when it is waiting for one
+}
+
+// Parts of the program that C code can be in
+const CODE = 0
+const CONSTANT = 1
+const DATA = 2
+const ZERO = 3
+const NOWHERE = 4
+
+struct CLinker {
+    objects: Vec<CObject>,
+    public: Map, // name -> object * 2^32 + symbol
+    reached: Vec<i64>, // object * 2^32 + section
+    out: CCode
+}
+
+fn up(n: i64, to: i64) -> i64 = (n + to - 1) / to * to
+
+fn u16_at(b: Vec<u8>, i: i64) -> i64 = b[i] | (b[i + 1] << 8)
+
+fn u32_at(b: Vec<u8>, i: i64) -> i64 = u16_at(b, i) | (u16_at(b, i + 2) << 16)
+
+fn u64_at(b: Vec<u8>, i: i64) -> i64 = u32_at(b, i) | (u32_at(b, i + 4) << 32)
+
+fn text_from(b: Vec<u8>, from: i64) -> str {
+    mut end = from
+    while b[end] != 0 { end += 1 }
+    return b.slice_str(from, end - from)
+}
+
+impl CObject {
+    // A field of the header of a section: 4 type, 8 flags, 24 place in the file, 32 size, 40 link, 44 info, 48 alignment
+    fn field(self, section: i64, at: i64) -> i64 = u64_at(self.b, self.headers + section * 64 + at)
+    fn kind(self, section: i64) -> i64 = self.field(section, 4) & 0xFFFFFFFF
+
+    fn part(self, section: i64) -> i64 {
+        let flags = self.field(section, 8)
+        if (flags & 2) == 0 || (flags & 1024) != 0 { return NOWHERE } // not loaded, or a copy for each thread
+        if (flags & 4) != 0 { return CODE }
+        if (flags & 1) == 0 { return CONSTANT }
+        return if self.kind(section) == 8 { ZERO } else { DATA }
+    }
+
+    fn symbol_name(self, i: i64) -> str = text_from(self.b, self.names + u32_at(self.b, self.symbols + i * 24))
+    fn binding(self, i: i64) -> i64 = self.b[self.symbols + i * 24 + 4] >> 4 // 0 only for this file, 1 for all, 2 for all unless another has it
+    fn section_of(self, i: i64) -> i64 = u16_at(self.b, self.symbols + i * 24 + 6)
+    fn value(self, i: i64) -> i64 = u64_at(self.b, self.symbols + i * 24 + 8)
+}
+
+// Reads the headers of an object file. `problem` tells what is wrong with it.
+fn read_object(name: str, b: Vec<u8>, out: CCode) -> CObject {
+    let o = CObject { name, b, headers: 0, count: 0, symbols: 0, symbol_count: 0, names: 0, fixes: [], at: [] }
+    if b.len() < 64 || u32_at(b, 0) != 0x464C457F || u16_at(b, 16) != 1 || u16_at(b, 18) != 62 {
+        out.problem = f"`{name}` is not an object file for x86-64"
+        return o
+    }
+    o.headers = u64_at(b, 40)
+    o.count = u16_at(b, 60)
+    if o.count == 0 { o.count = o.field(0, 32) }
+    for _ in 0..o.count { o.fixes.push(0); o.at.push(0) }
+    for s in 0..o.count {
+        let kind = o.kind(s)
+        if kind == 2 {
+            o.symbols = o.field(s, 24)
+            o.symbol_count = o.field(s, 32) / 24
+            o.names = o.field(o.field(s, 40) & 0xFFFFFFFF, 24)
+        } else if kind == 4 { o.fixes[o.field(s, 44) & 0xFFFFFFFF] = s }
+    }
+    return o
+}
+
+impl CLinker {
+    fn fail(self, why: str) { if self.out.problem == "" { self.out.problem = why } }
+
+    fn add(self, o: CObject) {
+        let n = self.objects.len()
+        self.objects.push(o)
+        for i in 1..o.symbol_count {
+            if o.binding(i) == 0 || o.section_of(i) == 0 { continue }
+            let name = o.symbol_name(i)
+            let other = self.public.get_i64(name, -1)
+            if other >= 0 {
+                if o.binding(i) == 2 { continue }
+                let first = self.objects[other >> 32]
+                if first.binding(other & 0xFFFFFFFF) == 1 { self.fail(f"both `{first.name}` and `{o.name}` have `{name}`"); return }
+            }
+            self.public.set_i64(name, (n << 32) | i)
+        }
+    }
+
+    // The symbol that symbol `i` of object `n` stands for, in the same form as `public`, or -1
+    fn resolve(self, n: i64, i: i64) -> i64 {
+        let o = self.objects[n]
+        if o.binding(i) == 0 { return (n << 32) | i }
+        let found = self.public.get_i64(o.symbol_name(i), -1)
+        if found < 0 && i != 0 && o.binding(i) != 2 { self.fail(f"`{o.name}` needs `{o.symbol_name(i)}`, which is in no object file") }
+        return found
+    }
+
+    // Marks the section of a symbol.
+    fn reach(self, symbol: i64) {
+        if symbol < 0 { return }
+        let o = self.objects[symbol >> 32]
+        let s = o.section_of(symbol & 0xFFFFFFFF)
+        if s == 0 || s >= 0xFFF1 { return } // a fixed number, not a place
+        if o.at[s] != 0 { return }
+        o.at[s] = 1
+        self.reached.push(((symbol >> 32) << 32) | s)
+    }
+
+    // Marks what the reached sections need, until nothing is new.
+    fn reach_all(self) {
+        mut next = 0
+        while next < self.reached.len() && self.out.problem == "" {
+            let n = self.reached[next] >> 32
+            let o = self.objects[n]
+            let s = self.reached[next] & 0xFFFFFFFF
+            next += 1
+            if o.part(s) == NOWHERE { self.fail(f"`{o.name}` has variables for each thread, which are not supported") }
+            let list = o.fixes[s]
+            if list == 0 { continue }
+            let from = o.field(list, 24)
+            for k in 0..o.field(list, 32) / 24 { self.reach(self.resolve(n, u32_at(o.b, from + k * 24 + 12))) }
+        }
+    }
+
+    // Gives the sections of one part their addresses, and copies them to `to`, which starts at `base`.
+    fn place(self, part: i64, to: Vec<u8>, base: i64) {
+        mut size = to.len()
+        for r in self.reached {
+            let o = self.objects[r >> 32]
+            let s = r & 0xFFFFFFFF
+            if o.part(s) != part { continue }
+            let align = o.field(s, 48)
+            let length = o.field(s, 32)
+            size = up(size, if align > 1 { align } else { 1 })
+            o.at[s] = base + size
+            if part != ZERO {
+                while to.len() < size { to.push(0) }
+                let from = o.field(s, 24)
+                to.append_bytes(o.b[from..from + length])
+            }
+            size += length
+        }
+        if part == ZERO { self.out.zeros = size - to.len() }
+    }
+
+    fn address(self, symbol: i64) -> i64 {
+        if symbol < 0 { return 0 } // a weak symbol that nobody has
+        let o = self.objects[symbol >> 32]
+        let i = symbol & 0xFFFFFFFF
+        let s = o.section_of(i)
+        return if s == 0 { 0 } else if s == 0xFFF1 { o.value(i) } else { o.at[s] + o.value(i) }
+    }
+
+    // Fills in the missing addresses of a section.
+    fn fix(self, n: i64, s: i64) {
+        let o = self.objects[n]
+        let list = o.fixes[s]
+        let part = o.part(s)
+        if list == 0 || part == ZERO { return }
+        let to = if part == DATA { self.out.data } else { self.out.code }
+        let base = if part == DATA { self.out.data_base() } else { C_BASE }
+        let from = o.field(list, 24)
+        for k in 0..o.field(list, 32) / 24 {
+            let e = from + k * 24
+            let kind = u32_at(o.b, e + 8)
+            let place = o.at[s] + u64_at(o.b, e)
+            let value = self.address(self.resolve(n, u32_at(o.b, e + 12))) + u64_at(o.b, e + 16)
+            let is_far = kind == 1
+            let is_step = kind == 2 || kind == 4 // from the place itself
+            if !is_far && !is_step && kind != 10 && kind != 11 {
+                if kind == 0 { continue }
+                self.fail(f"`{o.name}` was built in a way that is not supported (relocation {kind}); build it with `-fno-pic`")
+                return
+            }
+            let v = if is_step { value - place } else { value }
+            for i in 0..(if is_far { 8 } else { 4 }) { to[place - base + i] = (v >> (i * 8)) & 255 }
+        }
+    }
+}
+
+/// Links the object files at `paths` and returns the code that `names` and everything they need make up.
+pub fn link_c(paths: Vec<str>, names: Vec<str>) -> CCode {
+    let out = CCode { code: [], data: [], zeros: 0, places: Map.new(), problem: "" }
+    let l = CLinker { objects: [], public: Map.new(), reached: [], out }
+    for path in paths {
+        let b: Vec<u8> = read_file(path)
+        let o = read_object(path, b, out)
+        if out.problem != "" { return out }
+        l.add(o)
+    }
+    for name in names {
+        let symbol = l.public.get_i64(name, -1)
+        if symbol < 0 { l.fail(f"no object file has `{name}`"); return out }
+        l.reach(symbol)
+    }
+    l.reach_all()
+    if out.problem != "" { return out }
+    l.place(CODE, out.code, C_BASE)
+    l.place(CONSTANT, out.code, C_BASE)
+    l.place(DATA, out.data, out.data_base())
+    l.place(ZERO, out.data, out.data_base())
+    for r in l.reached { l.fix(r >> 32, r & 0xFFFFFFFF) }
+    for name in names { out.places.set_i64(name, l.address(l.public.get_i64(name, -1))) }
+    return out
+}

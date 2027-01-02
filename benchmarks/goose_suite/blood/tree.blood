@@ -1,0 +1,57 @@
+namespace bench_tree
+
+fn xs_next(x: u64) -> u64 {
+    let v: u64 = x
+    v = v ^ (v << 13)
+    v = v ^ (v >> 7)
+    v = v ^ (v << 17)
+    return v
+}
+
+fn build(mut vals: Vec<i32>, mut lefts: Vec<i32>, mut rights: Vec<i32>, depth: i64, seed: u64) -> i32 {
+    if depth == 0 {
+        let id = vals.len().to_i32()
+        vals.push((seed % 1000).to_i32())
+        lefts.push(-1)
+        rights.push(-1)
+        return id
+    }
+    let l = build(mut vals, mut lefts, mut rights, depth - 1, xs_next(seed))
+    let r = build(mut vals, mut lefts, mut rights, depth - 1, xs_next(seed + 1))
+    let id = vals.len().to_i32()
+    vals.push((seed % 1000).to_i32())
+    lefts.push(l)
+    rights.push(r)
+    return id
+}
+
+fn sum_tree(vals: Vec<i32>, lefts: Vec<i32>, rights: Vec<i32>, id: i32, p: i64) -> i64 {
+    let u = id.to_u64()
+    let t: i64 = vals[u].to_i64() ^ p
+    let l = lefts[u]
+    if l >= 0 { t = t + sum_tree(vals, lefts, rights, l, p) }
+    let r = rights[u]
+    if r >= 0 { t = t + sum_tree(vals, lefts, rights, r, p) }
+    return t
+}
+
+pub fn main() -> u8 needs { std.sys.Stdio } {
+    let cap: u64 = 1 << 21
+    let vals = Vec<i32>.with_capacity(cap)
+    let lefts = Vec<i32>.with_capacity(cap)
+    let rights = Vec<i32>.with_capacity(cap)
+    let root = build(mut vals, mut lefts, mut rights, 20, 12345)
+    let total: i64 = 0
+    let p: i64 = 0
+    while p < 8 {
+        total = total + sum_tree(vals, lefts, rights, root, p)
+        p = p + 1
+    }
+    let msg = "${vals.len()}\n${total}\n"
+    try {
+        let _ = std.sys.Stdio.write_out(std.bytes.of_str(msg).view_of())?
+    } catch {
+        std.sys.IoError { .. } => { return 1 },
+    }
+    return 0
+}

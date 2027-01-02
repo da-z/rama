@@ -1,0 +1,816 @@
+//! # Templates written as an outline (`ext/html/0.1.0/outline.rama`)
+//!
+//! Shared by `ext/haml` and `ext/pug`. In both languages a line is a tag, text, or code, and the lines
+//! indented below it are its content. This file reads the lines and adds the pieces to the same generator
+//! that `html!` uses, so escaping, URL checks, and the rules for void elements are the same everywhere.
+
+use std/syntax
+use ext/xml/0.1.0/xml_core
+
+/// A template that is being compiled
+pub struct Outline {
+    g: Xml2Gen,
+    lines: Vec<str>, // without their indentation
+    pads: Vec<str>, // the indentation
+    tails: Vec<str>, // spaces at the end of the line, which Pug keeps in text
+    at: i64, // the next line
+    line: i64, // the number of the line that is being compiled, for errors
+    pad_char: i64, // the template is indented with either spaces or tabs
+    block: str, // "script" or "style" inside of these tags, otherwise ""
+    pug: bool, // otherwise Haml
+    newline: bool, // Haml ends every tag and text with a newline; it is written before the next output
+    after_text: bool, // Pug joins lines of text with newlines
+    in_comment: bool
+}
+
+// The indentation of a tag inside of text, which has no lines below it
+fn ol_inline() -> i64 = 1 << 40
+
+/// The start of a line such as `%a.big#top(href=url)`
+struct OutlineTag {
+    name: str,
+    id: str,
+    classes: str,
+    names: Vec<str>,
+    values: Vec<str>, // code or a quoted string; "" for an attribute without value
+    rest: str
+}
+
+fn ol_fail(o: Outline, msg: str) -> bool {
+    if o.g.err.len() == 0 { o.g.err = f"line {o.line}: {msg}" }
+    return false
+}
+
+// --- Reading ---
+
+// Skips a string, a character, or a comment of Rama, and also text in single quotes.
+fn ol_skip(s: str, i: i64) -> i64 {
+    if s[i] == '\'' {
+        let end = s.find_byte_from(i + 1, '\'')
+        return if end > 0 { end + 1 } else { i + 1 }
+    }
+    return if s[i] == '/' { i } else { xml2_skip_rama_atom(s, i) }
+}
+
+// Returns the position of the bracket that closes the one at `i`, or -1.
+fn ol_close(s: str, i: i64) -> i64 {
+    mut depth = 0
+    mut k = i
+    while k < s.len() {
+        let next = ol_skip(s, k)
+        if next > k { k = next; continue }
+        let c = s[k]
+        if c == '(' || c == '[' || c == '{' { depth += 1 }
+        if c == ')' || c == ']' || c == '}' {
+            depth -= 1
+            if depth == 0 { return k }
+        }
+        k += 1
+    }
+    return -1
+}
+
+// Returns the first position from `i` on, outside of strings and brackets, where `s` continues with `what`, or -1.
+fn ol_find(s: str, i: i64, what: str) -> i64 {
+    mut k = i
+    while k < s.len() {
+        if s[k..].starts_with(what) { return k }
+        let next = ol_skip(s, k)
+        if next > k { k = next; continue }
+        if s[k] == '(' || s[k] == '[' || s[k] == '{' {
+            let end = ol_close(s, k)
+            if end < 0 { return -1 }
+            k = end
+        }
+        k += 1
+    }
+    return -1
+}
+
+// Returns the end of the tag, class, or id at `i`. A colon belongs to it when a letter follows: `svg:rect`, `md:flex`.
+fn ol_word_end(s: str, i: i64) -> i64 {
+    mut k = i
+    while k < s.len() && (is_ident_char(s[k]) || s[k] == '-' || (s[k] == ':' && k + 1 < s.len() && is_ident_char(s[k + 1]))) { k += 1 }
+    return k
+}
+
+// Returns the position of the `]` that closes a `#[` in text, or -1. `i` is the start of the tag. Quotes and brackets
+// mean something only in attributes and code: `#[b don't]` and `#[b :(]` are complete.
+fn ol_tag_end(s: str, i: i64) -> i64 {
+    mut k = i
+    loop {
+        k = ol_word_end(s, k)
+        while k < s.len() && (s[k] == '.' || s[k] == '(' || (s[k] == '#' && k + 1 < s.len() && is_ident_char(s[k + 1]))) {
+            k = if s[k] == '(' { ol_close(s, k) + 1 } else { ol_word_end(s, k + 1) }
+            if k == 0 { return -1 }
+        }
+        if !s[k..].starts_with(": ") { break }
+        k += 2
+    }
+    if k < s.len() && (s[k] == '=' || s[k..].starts_with("!=") || s[k..].starts_with("&=")) { return ol_find(s, k, "]") }
+    while k < s.len() && s[k] != ']' {
+        let next = if k + 1 < s.len() { s[k + 1] } else { 0 }
+        if s[k] == '\\' && (next == '#' || next == '!') { k += 1 }
+        else if (s[k] == '#' || s[k] == '!') && next == '{' { k = xml2_find_brace_end(s, k + 1) }
+        else if s[k] == '#' && next == '[' { k = ol_tag_end(s, k + 2) }
+        if k < 0 { return -1 }
+        k += 1
+    }
+    return if k < s.len() { k } else { -1 }
+}
+
+fn ol_unquote(s: str) -> str = if s.len() > 1 && (s[0] == '"' || s[0] == '\'') { s[1..s.len() - 1] } else { s }
+
+fn ol_add_attr(o: Outline, t: OutlineTag, quoted_name: str, value: str) -> bool {
+    let name = ol_unquote(quoted_name)
+    if name.len() == 0 { return ol_fail(o, "an attribute has no name") }
+    for i in 0..name.len() {
+        let c = name[i]
+        if !(is_ident_char(c) || c == '-' || c == ':' || c == '.' || c == '@') { return ol_fail(o, f"'{name}' is not a valid attribute name") }
+    }
+    if t.id.len() > 0 && name.eq_ci("id") { return ol_fail(o, "the id is given twice") }
+    for other in t.names { if other.eq_ci(name) { return ol_fail(o, f"the attribute '{name}' is given twice") } }
+    if value == "false" { return true } // the attribute is off
+    t.names.push(name)
+    t.values.push(if value == "true" { "" } else { value })
+    return true
+}
+
+// Reads `href=url, title="Home" hidden`.
+fn ol_attr_list(o: Outline, t: OutlineTag, s: str) -> bool {
+    mut i = 0
+    loop {
+        while i < s.len() && (is_ws(s[i]) || s[i] == ',') { i += 1 }
+        if i >= s.len() { return true }
+        let from = i
+        if s[i] == '"' || s[i] == '\'' { i = ol_skip(s, i) }
+        while i < s.len() && !is_ws(s[i]) && s[i] != ',' && s[i] != '=' { i += 1 }
+        let name = s[from..i]
+        let eq = str_skip_ws(s, i)
+        if eq >= s.len() || s[eq] != '=' {
+            if !ol_add_attr(o, t, name, "") { return false }
+            continue
+        }
+        // A value ends at a comma, or at a space that is not next to an operator
+        let start = str_skip_ws(s, eq + 1)
+        i = start
+        while i < s.len() && s[i] != ',' {
+            if is_ws(s[i]) {
+                let next = str_skip_ws(s, i)
+                if next >= s.len() || "+-*/%<>=!&|".find_byte(s[next]) < 0 { break }
+                i = next
+                while i < s.len() && "+-*/%<>=!&|".find_byte(s[i]) >= 0 { i += 1 }
+                i = str_skip_ws(s, i)
+                continue
+            }
+            let next = ol_skip(s, i)
+            if next > i { i = next; continue }
+            if s[i] == '(' || s[i] == '[' || s[i] == '{' { i = ol_close(s, i) }
+            i += 1
+        }
+        if i == start { return ol_fail(o, f"the attribute '{name}' has no value after '='") }
+        if !ol_add_attr(o, t, name, s[start..i]) { return false }
+    }
+}
+
+// Reads `href: url, "title" => name, data: {id: x}`; a nested list adds its name in front: `data-id`.
+fn ol_hash(o: Outline, t: OutlineTag, s: str, prefix: str) -> bool {
+    mut i = str_skip_ws(s, 0)
+    while i < s.len() {
+        let comma = ol_find(s, i, ",")
+        let item = s[i..if comma < 0 { s.len() } else { comma }].trim()
+        i = if comma < 0 { s.len() } else { str_skip_ws(s, comma + 1) }
+        let from = if item.starts_with(":") { 1 } else { 0 } // `:name => value`
+        let arrow = ol_find(item, from, "=>")
+        let colon = ol_find(item, from, ":")
+        let end = if from == 0 && colon > 0 && (arrow < 0 || colon < arrow) { colon } else { arrow }
+        if end < 0 { return ol_fail(o, f"expected 'name: value' instead of '{item}'") }
+        let name = f"{prefix}{ol_unquote(item[from..end].trim())}"
+        let value = item[end + (if end == arrow { 2 } else { 1 })..].trim()
+        if value.len() == 0 { return ol_fail(o, f"the attribute '{name}' has no value") }
+        if value[0] == '{' && !value.starts_with("{?") {
+            if !ol_hash(o, t, value[1..value.len() - 1], f"{name}-") { return false }
+        } else if !ol_add_attr(o, t, name, value) { return false }
+    }
+    return true
+}
+
+// Reads the tag at the start of `text`. An attribute list may continue on the next lines.
+fn ol_read_tag(o: Outline, text: str) -> OutlineTag {
+    let t = OutlineTag { name: "div", id: "", classes: "", names: [], values: [], rest: "" }
+    mut s = text
+    mut i = 0
+    if o.pug || s[0] == '%' {
+        if !o.pug { i = 1 }
+        let end = ol_word_end(s, i)
+        if end > i { t.name = s[i..end] } else if !o.pug { ol_fail(o, "a tag name must follow '%'") }
+        i = end
+    }
+    while i < s.len() {
+        let c = s[i]
+        if (c == '.' || c == '#') && ol_word_end(s, i + 1) > i + 1 {
+            let end = ol_word_end(s, i + 1)
+            let word = s[i + 1..end]
+            if c == '.' { t.classes = if t.classes.len() > 0 { f"{t.classes} {word}" } else { word } }
+            else if t.id.len() > 0 { ol_fail(o, "the id is given twice") }
+            else { t.id = word }
+            i = end
+        } else if c == '(' || (c == '{' && !o.pug) {
+            mut end = ol_close(s, i)
+            mut more = 1
+            while end < 0 && o.at < o.lines.len() { // twice as many lines every time, so that long lists stay fast
+                let out = s.to_bytes()
+                for _ in 0..more {
+                    if o.at >= o.lines.len() { break }
+                    out.append("\n").append(o.lines[o.at])
+                    o.at += 1
+                }
+                s = out.to_str()
+                more = more * 2
+                end = ol_close(s, i)
+            }
+            let last = if end < 0 { -1 } else { s.find_byte_from(end, '\n') }
+            if last > 0 { // the lines after the list are not part of it
+                for k in last..s.len() { if s[k] == '\n' { o.at -= 1 } }
+                s = s[..last]
+            }
+            if end < 0 { ol_fail(o, f"the attributes of '{t.name}' are not closed"); return t }
+            let list = s[i + 1..end]
+            if !(if c == '(' { ol_attr_list(o, t, list) } else { ol_hash(o, t, list, "") }) { return t }
+            i = end + 1
+        } else { break }
+    }
+    t.rest = s[i..]
+    return t
+}
+
+// --- Writing ---
+
+fn ol_lit(o: Outline, s: str) {
+    if o.newline { xml2_emit_lit(o.g, "\n"); o.newline = false }
+    xml2_emit_lit(o.g, s)
+}
+
+fn ol_code_piece(o: Outline, code: str) {
+    if o.newline { xml2_emit_lit(o.g, "\n"); o.newline = false }
+    xml2_emit_code(o.g, code)
+}
+
+// Writes an expression, escaped unless it is `raw`.
+fn ol_expr(o: Outline, expr: str, raw: bool) -> bool {
+    let e = expr.trim()
+    if e.len() == 0 { return ol_fail(o, "an expression is missing") }
+    if o.block.len() > 0 && !raw { return ol_fail(o, f"escaped values do not work inside '{o.block}'; write '!{{..}}' with a value that is valid there") }
+    ol_lit(o, "")
+    if o.block.len() > 0 { xml2_emit_raw_tag(o.g, e, o.block == "style") }
+    else if raw { xml2_emit_raw(o.g, e) }
+    else { xml2_emit_esc(o.g, e) }
+    return true
+}
+
+// Writes the character at `i` of some text and returns whether that was possible.
+fn ol_char(o: Outline, s: str, i: i64) -> bool {
+    let c = s[i]
+    if c == '<' {
+        if i + 1 < s.len() && (is_ident_start(s[i + 1]) || s[i + 1] == '/' || s[i + 1] == '!') {
+            return ol_fail(o, "HTML tags do not work in text; write them as tags of the template, or print trusted HTML with '!='")
+        }
+        ol_lit(o, "&lt;")
+    } else if c == '&' {
+        mut k = i + 1
+        while k < s.len() && (is_ident_char(s[k]) || s[k] == '#') { k += 1 }
+        ol_lit(o, if k < s.len() && s[k] == ';' && k > i + 1 { "&" } else { "&amp;" })
+    } else { ol_lit(o, s[i..i + 1]) }
+    return true
+}
+
+// Writes text with `#{escaped}` and `!{raw}` values, and in Pug also `#[b tags]`.
+fn ol_text(o: Outline, s: str) -> bool {
+    if o.block.len() > 0 && xml2_find_raw_close(f"{s} ", 0, o.block) >= 0 { return ol_fail(o, f"the text closes '{o.block}'") }
+    if o.in_comment && (s.contains("-->") || s.contains("--!>")) { return ol_fail(o, "the text closes the comment") }
+    ol_lit(o, "")
+    mut i = 0
+    while i < s.len() {
+        let c = s[i]
+        let next = if i + 1 < s.len() { s[i + 1] } else { 0 }
+        if c == '\\' && i + 2 < s.len() && (next == '#' || next == '!') && (s[i + 2] == '{' || s[i + 2] == '[') {
+            ol_lit(o, s[i + 1..i + 3])
+            i += 3
+            continue
+        }
+        let in_tag = o.pug && c == '#' && next == '[' && o.block.len() == 0
+        if in_tag || ((c == '#' || c == '!') && next == '{') {
+            let end = if in_tag { ol_tag_end(s, i + 2) } else { xml2_find_brace_end(s, i + 1) }
+            if end < 0 { return ol_fail(o, f"'{s[i..i + 2]}' is not closed") }
+            let inner = s[i + 2..end]
+            if in_tag {
+                if inner.len() == 0 || !(is_ident_start(inner[0]) || inner[0] == '.' || inner[0] == '#') { return ol_fail(o, "'#[' must be followed by a tag") }
+                if !ol_element(o, inner, ol_inline()) { return false }
+            } else if !ol_expr(o, inner, c == '!') { return false }
+            i = end + 1
+            continue
+        }
+        if o.block.len() > 0 { ol_lit(o, s[i..i + 1]) } else if !ol_char(o, s, i) { return false }
+        i += 1
+    }
+    return true
+}
+
+// Returns the spaces at the end of the line, which are a part of its text in Pug.
+fn ol_tail(o: Outline, indent: i64) -> str = if indent == ol_inline() { "" } else { o.tails[o.line - 1] }
+
+fn ol_is_string(v: str) -> bool {
+    if v[0] != '"' && v[0] != '\'' { return false }
+    mut i = 1
+    while i < v.len() && v[i] != v[0] { i += if v[i] == '\\' { 2 } else { 1 } }
+    return i == v.len() - 1
+}
+
+// Splits `text #{code} text` into text, code, text, and so on.
+fn ol_parts(o: Outline, s: str) -> Vec<str> {
+    let parts: Vec<str> = []
+    let text: Vec<u8> = []
+    mut i = 0
+    while i < s.len() {
+        let next = if i + 1 < s.len() { s[i + 1] } else { 0 }
+        if s[i] == '\\' && next != 0 {
+            if next == 'x' || next == 'u' { ol_fail(o, "write the character itself instead of its number") }
+            text.push(match next { 'n' => '\n', 't' => '\t', 'r' => '\r', _ => next })
+            i += 2
+            continue
+        }
+        if s[i] == '#' && next == '{' {
+            let end = xml2_find_brace_end(s, i + 1)
+            let code = if end < 0 { "" } else { s[i + 2..end].trim() }
+            if code.len() == 0 { ol_fail(o, "'#{' has no value or is not closed"); break }
+            parts.push(text.to_str())
+            parts.push(code)
+            text.clear()
+            i = end + 1
+            continue
+        }
+        text.push(s[i])
+        i += 1
+    }
+    parts.push(text.to_str())
+    return parts
+}
+
+fn ol_write_parts(o: Outline, parts: Vec<str>) -> bool {
+    for i in 0..parts.len() { if i % 2 == 0 { ol_lit(o, x2_escape(parts[i])) } else { xml2_emit_esc(o.g, parts[i]) } }
+    return o.g.err.len() == 0
+}
+
+// Writes ` class="..."`, which joins the classes of the tag and of its attribute.
+fn ol_class(o: Outline, classes: str, value: str) -> bool {
+    let g = o.g
+    if value.len() == 0 {
+        if classes.len() > 0 { ol_lit(o, f" class=\"{classes}\"") }
+        return true
+    }
+    if classes.len() == 0 { return ol_attr(o, "class", value) }
+    ol_lit(o, f" class=\"{classes}")
+    if value.starts_with("{?") {
+        let inner = value[2..value.len() - 1]
+        let arrow = xml2_find_fat_arrow(inner)
+        if arrow < 0 { return ol_fail(o, "a condition in 'class' is written {?condition => value}") }
+        xml2_emit_code(g, f"if {inner[..arrow].trim()} {{")
+        ol_lit(o, " ")
+        xml2_emit_esc(g, inner[arrow + 2..].trim())
+        xml2_emit_code(g, "}")
+    } else {
+        ol_lit(o, " ")
+        if !ol_value(o, value) { return false }
+    }
+    ol_lit(o, "\"")
+    return true
+}
+
+// Writes a value between the quotes of an attribute.
+fn ol_value(o: Outline, v: str) -> bool {
+    if !ol_is_string(v) {
+        let e = if v[0] == '{' { v[1..v.len() - 1].trim() } else { v }
+        if e.len() == 0 { return ol_fail(o, "an attribute has an empty value") }
+        xml2_emit_esc(o.g, e)
+        return true
+    }
+    return ol_write_parts(o, ol_parts(o, v[1..v.len() - 1]))
+}
+
+fn ol_attr(o: Outline, name: str, v: str) -> bool {
+    let is_url = xml2_is_url_attr(name)
+    if v.len() == 0 { ol_lit(o, f" {name}"); return true }
+    let parts: Vec<str> = if ol_is_string(v) { ol_parts(o, v[1..v.len() - 1]) } else { [] }
+    if xml2_is_code_attr(name) && parts.len() != 1 { return ol_fail(o, xml2_code_attr_error(name)) }
+    if v.starts_with("{?") {
+        let inner = v[2..v.len() - 1]
+        let arrow = xml2_find_fat_arrow(inner)
+        if arrow < 0 { return ol_fail(o, f"a condition in '{name}' is written {{?condition => value}}") }
+        xml2_emit_attr_opt(o.g, name, inner[..arrow].trim(), inner[arrow + 2..].trim(), is_url)
+        return true
+    }
+    ol_lit(o, f" {name}=\"")
+    if is_url && parts.len() != 1 && !(parts.len() > 1 && xml2_is_fixed_url(parts[0])) {
+        let e = if parts.len() > 1 { xml2_join(parts) } else if v[0] == '{' { v[1..v.len() - 1].trim() } else { v }
+        if e.len() == 0 { return ol_fail(o, f"the attribute '{name}' has an empty value") }
+        xml2_emit_url(o.g, e)
+    } else if !ol_value(o, v) { return false }
+    ol_lit(o, "\"")
+    return true
+}
+
+fn ol_open(o: Outline, t: OutlineTag) -> bool {
+    ol_lit(o, f"<{t.name}")
+    if t.id.len() > 0 { ol_lit(o, f" id=\"{t.id}\"") }
+    mut class = ""
+    for i in 0..t.names.len() { if t.names[i].eq_ci("class") { class = t.values[i] } }
+    if !ol_class(o, t.classes, class) { return false }
+    for i in 0..t.names.len() {
+        if !t.names[i].eq_ci("class") && !ol_attr(o, t.names[i], t.values[i]) { return false }
+    }
+    ol_lit(o, ">")
+    return true
+}
+
+// --- Lines ---
+
+fn ol_has_content(o: Outline, indent: i64) -> bool {
+    while o.at < o.lines.len() && o.lines[o.at].len() == 0 { o.at += 1 }
+    return o.at < o.lines.len() && o.pads[o.at].len() > indent
+}
+
+// Compiles the lines that are indented deeper than `indent`.
+fn ol_content(o: Outline, indent: i64) -> bool {
+    mut level = -1
+    o.after_text = false
+    while ol_has_content(o, indent) {
+        let pad = o.pads[o.at]
+        let text = o.lines[o.at]
+        o.at += 1
+        o.line = o.at
+        for i in 0..pad.len() {
+            if o.pad_char == 0 { o.pad_char = pad[i] }
+            if pad[i] != o.pad_char { return ol_fail(o, "the indentation mixes tabs and spaces") }
+        }
+        if level < 0 { level = pad.len() }
+        if pad.len() != level { return ol_fail(o, "the indentation matches no line above") }
+        let after_text = o.after_text
+        if !ol_line(o, text, level) { return false }
+        o.after_text = o.pug && (text[0] == '|' || (after_text && text.starts_with("//-")))
+    }
+    o.after_text = false
+    return o.g.err.len() == 0
+}
+
+fn ol_skip_content(o: Outline, indent: i64) -> bool {
+    while ol_has_content(o, indent) { o.at += 1 }
+    return true
+}
+
+// Writes the lines below as they are. The line that is indented least starts at the left.
+fn ol_plain_content(o: Outline, indent: i64) -> bool {
+    if !ol_has_content(o, indent) { return true }
+    mut level = ol_inline()
+    mut end = o.at
+    while end < o.lines.len() && (o.lines[end].len() == 0 || o.pads[end].len() > indent) {
+        if o.lines[end].len() > 0 && o.pads[end].len() < level { level = o.pads[end].len() }
+        end += 1
+    }
+    mut newlines = 0
+    for i in o.at..end {
+        if o.lines[i].len() > 0 {
+            o.line = i + 1
+            for _ in 0..newlines { ol_lit(o, "\n") }
+            ol_lit(o, o.pads[i][level..])
+            if !ol_text(o, f"{o.lines[i]}{o.tails[i]}") { return false }
+            newlines = 0
+        }
+        newlines += 1
+    }
+    o.at = end
+    return true
+}
+
+// Writes `= value` or `!= value`. Lines below `!= f(a)` are passed to `f` as its last argument.
+fn ol_output(o: Outline, expr: str, raw: bool, indent: i64) -> bool {
+    if !ol_has_content(o, indent) { return ol_expr(o, expr, raw) }
+    let call = expr.trim()
+    if !raw || !call.ends_with(")") { return ol_fail(o, "only a call of a function that returns HTML, as in '!= card(title)', can have lines below it") }
+    let outer = o.g
+    let newline = o.newline
+    o.g = xml2_gen_new("", true)
+    o.newline = false
+    ol_content(o, indent)
+    let content = xml2_lower(o.g, "")
+    outer.err = o.g.err
+    o.g = outer
+    o.newline = newline
+    let head = call[..call.len() - 1].trim()
+    let comma = if head.ends_with("(") { "" } else { ", " }
+    return o.g.err.len() == 0 && ol_expr(o, f"{head}{comma}{content})", raw)
+}
+
+fn ol_is_block(code: str) -> bool {
+    for w in ["for", "if", "else", "while", "match"] { if code == w || code.starts_with(f"{w} ") { return true } }
+    return code.ends_with("=>")
+}
+
+// Writes Rama code. The lines below become its block.
+fn ol_statement(o: Outline, code: str, indent: i64) -> bool {
+    if code.len() == 0 { return ol_fail(o, "code is missing") }
+    if !ol_has_content(o, indent) {
+        if ol_is_block(code) && !code.ends_with("=>") { return ol_fail(o, f"'{code}' needs indented lines below it") }
+        ol_code_piece(o, if code.ends_with("=>") { f"{code} {{}}" } else { code })
+        return true
+    }
+    if !ol_is_block(code) { return ol_fail(o, f"'{code}' cannot have lines below it") }
+    if code.starts_with("match ") {
+        for i in o.at..o.lines.len() {
+            let text = o.lines[i]
+            if text.len() > 0 && o.pads[i].len() <= indent { break }
+            if text.len() == 0 || o.pads[i].len() > o.pads[o.at].len() { continue }
+            let is_case = text[0] == '-' && (text.ends_with("=>") || text.starts_with("-#"))
+            if !is_case && !(o.pug && (text.starts_with("when ") || text.starts_with("default") || text.starts_with("//-"))) {
+                o.line = i + 1
+                let want = if o.pug { "'when' or 'default'" } else { "'- pattern =>'" }
+                return ol_fail(o, f"the lines below '{code}' must start with {want}")
+            }
+        }
+    }
+    let g = o.g
+    if code == "else" || code.starts_with("else ") {
+        let n = g.ops_k.len()
+        if g.lit.len() > 0 || n == 0 || g.ops_k[n - 1] != 8 || g.ops_a[n - 1] != "}" { return ol_fail(o, "'else' must follow the lines of an 'if'") }
+    }
+    ol_code_piece(o, f"{code} {{")
+    if !ol_content(o, indent) { return false }
+    ol_code_piece(o, "}")
+    return true
+}
+
+fn ol_comment(o: Outline, text: str, indent: i64) -> bool {
+    if o.block.len() > 0 { return ol_fail(o, f"HTML comments do not work inside '{o.block}'") }
+    if o.in_comment || text.contains("--") || text.starts_with(">") { return ol_fail(o, "a comment cannot contain '--' or another comment") }
+    o.in_comment = true
+    ol_lit(o, "<!--")
+    if !o.pug && text.contains("#{") { if !ol_write_parts(o, ol_parts(o, text)) { return false } }
+    else if text.len() > 0 { ol_lit(o, x2_escape(text)) }
+    if ol_has_content(o, indent) {
+        if o.pug {
+            ol_lit(o, "\n")
+            if !ol_plain_content(o, indent) { return false }
+        } else {
+            o.newline = true
+            if !ol_content(o, indent) { return false }
+        }
+    }
+    ol_lit(o, if o.pug || text.len() == 0 { "-->" } else { " -->" })
+    o.in_comment = false
+    return true
+}
+
+fn ol_filter(o: Outline, name: str, indent: i64) -> bool {
+    let tag = match name { "javascript" => "script", "css" => "style", "plain" => "", _ => "?" }
+    if o.block.len() > 0 { return ol_fail(o, f"filters do not work inside '{o.block}'") }
+    if tag == "?" { return ol_fail(o, f"there is no filter ':{name}'; use ':javascript', ':css', or ':plain'") }
+    if tag.len() > 0 { ol_lit(o, f"<{tag}>\n") }
+    o.block = tag
+    if !ol_plain_content(o, indent) { return false }
+    o.block = ""
+    if tag.len() > 0 { ol_lit(o, f"\n</{tag}>") }
+    return true
+}
+
+fn ol_element(o: Outline, text: str, indent: i64) -> bool {
+    if o.block.len() > 0 {
+        let instead = if o.pug { "| text" } else { ":plain" }
+        return ol_fail(o, f"tags do not work inside '{o.block}'; write text with '{instead}'")
+    }
+    let t = ol_read_tag(o, text)
+    if o.g.err.len() > 0 { return false }
+    mut rest = t.rest
+    mut tight = xml2_is_ws_preserve_tag(t.name) // no newlines just inside of the tag
+    mut alone = false // no newlines around the tag
+    while !o.pug && rest.len() > 0 && (rest[0] == '<' || rest[0] == '>') {
+        if rest[0] == '<' { tight = true } else { alone = true }
+        rest = rest[1..]
+    }
+    if alone { o.newline = false }
+    if !ol_open(o, t) { return false }
+    let void = xml2_is_html_void(t.name)
+    if rest == "/" && void { rest = "" }
+    if void && (rest.trim().len() > 0 || ol_has_content(o, indent)) { return ol_fail(o, f"'{t.name}' cannot have content") }
+    if t.name.eq_ci("script") || t.name.eq_ci("style") { o.block = t.name.to_lower() }
+
+    let marks = if rest.starts_with("!=") || rest.starts_with("&=") { 2 } else if rest.starts_with("=") || (rest.starts_with("~") && !o.pug) { 1 } else { 0 }
+    if marks > 0 {
+        if !ol_output(o, rest[marks..], rest[0] == '!', indent) { return false }
+    } else if o.pug && rest == "." {
+        if !ol_plain_content(o, indent) { return false }
+    } else if o.pug && rest.starts_with(": ") {
+        if !ol_line(o, rest[2..].trim(), indent) { return false }
+    } else {
+        if rest.len() > 0 && rest[0] != ' ' { return ol_fail(o, f"unexpected '{rest}' after the tag '{t.name}'; text needs a space before it") }
+        let inline = if rest.len() > 0 { rest[1..] } else { "" }
+        if inline.len() > 0 && !ol_text(o, f"{inline}{ol_tail(o, indent)}") { return false }
+        if ol_has_content(o, indent) {
+            if !o.pug && inline.len() > 0 { return ol_fail(o, "a tag has its content either on the same line or on the lines below") }
+            o.newline = !o.pug && !tight
+            if !ol_content(o, indent) { return false }
+            if tight { o.newline = false }
+        }
+    }
+    o.block = ""
+    if !void { ol_lit(o, f"</{t.name}>") }
+    o.newline = !o.pug && !alone
+    return true
+}
+
+// Compiles the lines of Pug that start with a word of the language. Returns 1 when it did, 0 for other lines, and -1 for errors.
+fn ol_pug_word(o: Outline, text: str, indent: i64) -> i64 {
+    let word = text[..ol_word_end(text, 0)]
+    let rest = text[word.len()..].trim()
+    mut code = ""
+    match word {
+        "if" | "else" | "while" | "for" => { code = f"{word} {rest}".trim() }
+        "each" => { code = f"for {rest}" }
+        "unless" => { code = f"if !({rest})" }
+        "case" => { code = f"match {rest}" }
+        "when" | "default" => {
+            let colon = ol_find(rest, 0, ": ")
+            let pattern = if word == "default" { "_" } else if colon >= 0 { rest[..colon] } else { rest }
+            if colon < 0 { code = f"{pattern} =>" }
+            else {
+                ol_code_piece(o, f"{pattern} => {{")
+                if !ol_line(o, rest[colon + 2..].trim(), indent) { return -1 }
+                ol_code_piece(o, "}")
+                return 1
+            }
+        }
+        "mixin" | "include" | "extends" | "block" | "append" | "prepend" => {
+            ol_fail(o, f"'{word}' does not exist here; write a function that returns HTML, and call it with '+name(..)'")
+            return -1
+        }
+        _ => { return 0 }
+    }
+    return if ol_statement(o, code, indent) { 1 } else { -1 }
+}
+
+fn ol_line(o: Outline, text: str, indent: i64) -> bool {
+    let after_text = o.after_text
+    o.after_text = false
+    if text.len() == 0 { return ol_fail(o, "something must follow ':'") }
+    let c = text[0]
+    let code = if c == '-' { text[1..].trim() } else { "" }
+    if text.starts_with(if o.pug { "//-" } else { "-#" }) { return ol_skip_content(o, indent) }
+    if c == '-' { return ol_statement(o, code, indent) }
+
+    mut done = false
+    if text.starts_with("!!!") && !o.pug && text != "!!!" && text != "!!! 5" { return ol_fail(o, "only the doctype of HTML 5 exists; write '!!!'") }
+    if o.pug && text.starts_with("doctype ") && text != "doctype html" { return ol_fail(o, "only the doctype of HTML 5 exists; write 'doctype html'") }
+    if text.starts_with("!!!") && !o.pug { ol_lit(o, "<!doctype html>"); done = true }
+    else if o.pug && (text == "doctype" || text == "doctype html") { ol_lit(o, "<!doctype html>\n"); done = true }
+    else if c == '=' || (c == '~' && !o.pug) { done = ol_output(o, text[1..], false, indent) }
+    else if text.starts_with("!=") { done = ol_output(o, text[2..], true, indent) }
+    else if text.starts_with("&=") { done = ol_output(o, text[2..], false, indent) }
+    else if o.pug {
+        if text.starts_with("//") { return ol_comment(o, text[2..], indent) }
+        if c == '+' && !text.ends_with(")") { return ol_fail(o, f"'{text}' is not a call; write '{text}()'") }
+        if c == '+' { return ol_output(o, text[1..], true, indent) }
+        if c != '|' {
+            let r = ol_pug_word(o, text, indent)
+            if r != 0 { return r > 0 }
+            if c == '.' || c == '#' || is_ident_start(c) { return ol_element(o, text, indent) }
+            return ol_fail(o, "text starts with '| '")
+        }
+        if after_text { ol_lit(o, "\n") }
+        let all = f"{text[1..]}{ol_tail(o, indent)}"
+        done = ol_text(o, if all.starts_with(" ") { all[1..] } else { all })
+    }
+    else if c == '/' { done = ol_comment(o, text[1..], indent) }
+    else if c == ':' { done = ol_filter(o, text[1..].trim(), indent) }
+    else if c == '%' || c == '.' || (c == '#' && !text.starts_with("#{")) { return ol_element(o, text, indent) }
+    else if text.starts_with("! ") { return ol_fail(o, "write '!= value' to print HTML, or '\\!' to start a line with '!'") }
+    else if text.starts_with("& ") { done = ol_text(o, text[2..].trim()) }
+    else { done = ol_text(o, if c == '\\' && !text.starts_with("\\#{") { text[1..] } else { text }) }
+    if done && ol_has_content(o, indent) { return ol_fail(o, "this line cannot have lines below it") }
+    o.newline = !o.pug
+    return done
+}
+
+/// Compiles a template to a Rama expression: a `str`, or `target` after the HTML was appended to it.
+/// Returns a text that starts with `ERR:` when the template has a mistake.
+pub fn outline_compile(body: str, pug: bool, target: str) -> str {
+    let o = Outline {
+        g: xml2_gen_new("", true), lines: [], pads: [], tails: [],
+        at: 0, line: 1, pad_char: 0, block: "",
+        pug, newline: false, after_text: false, in_comment: false
+    }
+    for line in body.split('\n') {
+        let text = line.trim()
+        let start = if text.len() == 0 { 0 } else { str_skip_ws(line, 0) }
+        o.lines.push(text)
+        o.pads.push(line[..start])
+        o.tails.push(if pug && !line.ends_with("\r") { line[start + text.len()..] } else { "" })
+    }
+    o.tails[o.tails.len() - 1] = "" // the space before the closing brace
+    if !ol_has_content(o, -1) { return "ERR:the template is empty\n" }
+    if !ol_content(o, -1) { return f"ERR:{o.g.err}\n" }
+    return xml2_lower(o.g, target)
+}
+
+/// Compiles the block `name! { .. }` or `name_into!(buffer) { .. }`.
+pub fn outline_dsl(name: str, body: str, pug: bool) -> str {
+    if !name.ends_with("_into") && body.starts_with("(") { return f"ERR:{name}! takes no value in parentheses; {name}_into!(out) appends to a buffer\n" }
+    if !name.ends_with("_into") { return outline_compile(body, pug, "") }
+    let pipe = xml2_buffer_end(body)
+    if pipe < 0 { return f"ERR:write the buffer in parentheses: {name}!(out) {{ .. }}\n" }
+    return outline_compile(body[pipe + 1..], pug, body[..pipe].trim())
+}
+
+// --- Colors ---
+
+fn ol_colors() -> Syntax {
+    return Syntax.new("").keywords("for in if else while match let mut true false each unless case when default").quotes("\"'")
+}
+
+// Colors the `#{..}` values of some text that starts at `col`, and the `#[..]` tags of Pug.
+fn ol_color_text(out: Vec<u8>, s: str, line: i64, col: i64, pug: bool) {
+    mut i = 0
+    while i + 1 < s.len() {
+        let is_tag = pug && s[i] == '#' && s[i + 1] == '['
+        if is_tag || ((s[i] == '#' || s[i] == '!') && s[i + 1] == '{') {
+            let end = if is_tag { ol_tag_end(s, i + 2) } else { xml2_find_brace_end(s, i + 1) }
+            if end < 0 { return }
+            out.append(f"{line} {col + i} {end + 1 - i} 5\n")
+            i = end
+        }
+        i += 1
+    }
+}
+
+// Colors a tag and what follows it. Returns its name, or its attribute list when that continues on the next line.
+fn ol_color_tag(out: Vec<u8>, colors: Syntax, t: str, line: i64, col: i64, pug: bool) -> str {
+    mut i = ol_word_end(t, if t[0] == '%' { 1 } else { 0 })
+    if i > 0 { out.append(f"{line} {col} {i} 8\n") }
+    let name = t[if t[0] == '%' { 1 } else { 0 }..i]
+    while i < t.len() {
+        let c = t[i]
+        let end = ol_word_end(t, i + 1)
+        if (c == '.' || c == '#') && end > i + 1 { out.append(f"{line} {col + i} {end - i} 5\n"); i = end }
+        else if c == '(' || (c == '{' && !pug) {
+            let close = ol_close(t, i)
+            let list = if close < 0 { t[i..] } else { t[i..close + 1] }
+            out.append(colors.highlight_at(list, line, col + i))
+            if close < 0 { return f"({list[1..]}" }
+            i = close + 1
+        } else { break }
+    }
+    let rest = t[i..]
+    if pug && rest.len() > 2 && rest.starts_with(": ") { return ol_color_tag(out, colors, rest[2..], line, col + i + 2, pug) }
+    if rest.starts_with("=") || rest.starts_with("!=") { out.append(colors.highlight_at(rest, line, col + i)) } else { ol_color_text(out, rest, line, col + i, pug) }
+    return name
+}
+
+/// Returns the colors of a template, one `<line> <column> <length> <kind>` per token.
+pub fn outline_highlight(body: str, pug: bool) -> str {
+    let out: Vec<u8> = []
+    let colors = ol_colors()
+    mut plain = -1 // lines deeper than this are a comment or plain text
+    mut comment = false
+    mut open = "" // an attribute list that continues on the next line
+    mut n = -1
+    for line in body.split('\n') {
+        n += 1
+        let t = line.trim()
+        let at = str_skip_ws(line, 0)
+        if t.len() == 0 { continue }
+        if open.len() > 0 {
+            out.append(colors.highlight_at(t, n, at))
+            open = f"{open} {t}"
+            if ol_close(open, 0) >= 0 { open = "" }
+            continue
+        }
+        if plain >= 0 && at > plain {
+            if comment { out.append(f"{n} {at} {t.len()} 9\n") } else { ol_color_text(out, t, n, at, pug) }
+            continue
+        }
+        plain = -1
+        comment = if pug { t.starts_with("//") } else { t.starts_with("-#") || t[0] == '/' }
+        if comment { out.append(f"{n} {at} {t.len()} 9\n"); plain = at; continue }
+        if t[0] == '-' || t[0] == '=' || t[0] == '+' || t.starts_with("!=") || t.starts_with("&=") { out.append(colors.highlight_at(t, n, at)); continue }
+        if t.starts_with("!!!") || t.starts_with("doctype") || (t[0] == ':' && !pug) {
+            out.append(f"{n} {at} {t.len()} 8\n")
+            if t[0] == ':' { plain = at }
+            continue
+        }
+        let word = t[..ol_word_end(t, 0)]
+        if pug && word.len() > 0 && syntax_has_word("if else for while each unless case when default", word, false) { out.append(colors.highlight_at(t, n, at)); continue }
+        if (pug && t[0] == '|') || (!pug && (t[0] != '%' && t[0] != '.' && t[0] != '#' || t.starts_with("#{"))) { ol_color_text(out, t, n, at, pug); continue }
+
+        let name = ol_color_tag(out, colors, t, n, at, pug)
+        if name.starts_with("(") { open = name }
+        if t.ends_with(".") || name == "script" || name == "style" { plain = at }
+    }
+    return out.to_str()
+}

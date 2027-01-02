@@ -1,0 +1,164 @@
+//! # `sql!(db)` Blocks and Transactions (`tests/test_sql_tx.rama`)
+//!
+//! Exercises `ext/sqlite@0.1.0` and `ext/sql@0.1.0`: atomic blocks, parameters, `UPDATE`, commit, and rollback.
+
+use ext/sql@0.1.0 as any
+use ext/sqlite@0.1.0
+
+/// A driver that only records what it was asked to run.
+struct Recorder {
+    log: Vec<str>
+}
+
+impl any.SqlDb for Recorder {
+    fn query(self, _q: SqlQuery) -> Vec<SqlRow> = []
+    fn error(self) -> str = ""
+    fn exec(self, q: SqlQuery) -> i64 {
+        for i in 0..q.stmts.len() {
+            let (text, _) = q.statement(i, any.SqlDialect { param: "$1" })
+            self.log.push(text)
+        }
+        return q.params[0].ints[0]
+    }
+}
+
+fn setup(db: SqliteDb) -> i64 {
+    return sql!(db) {
+        DROP TABLE IF EXISTS account;
+        CREATE TABLE account (id INTEGER PRIMARY KEY, owner TEXT NOT NULL, balance INT NOT NULL);
+        INSERT INTO account (owner, balance) VALUES ('Ann; or ''A''', 100), ('Bob', 50);
+    }
+}
+
+fn balances(db: SqliteDb) -> str {
+    let rows = sql!(db) {
+        schema account (id INT, owner TEXT, balance INT);
+        SELECT balance FROM account ORDER BY id;
+    }
+    let out: Vec<u8> = []
+    for r in rows { out.append(f"{r.col(0)} ") }
+    return out.to_str()
+}
+
+fn transfer(db: SqliteDb, from: i64, to: i64, amount: i64) -> i64 {
+    with db.begin() as tx {
+        let taken = sql!(tx) {
+            schema account (id INT, balance INT);
+            UPDATE account SET balance = balance - $amount WHERE id = $from;
+        }
+        if taken != 1 { return -1 }
+        let added = sql!(tx) {
+            schema account (id INT, balance INT);
+            UPDATE account SET balance = balance + $amount WHERE id = $to;
+        }
+        if added != 1 { return -1 }
+        return tx.commit()
+    }
+}
+
+fn forget_commit(db: SqliteDb) {
+    with db.begin() as tx {
+        let _ = sql!(tx) { schema account (id INT); DELETE FROM account; }
+    }
+}
+
+fn caught_error(db: SqliteDb) -> i64 {
+    with db.begin() as tx {
+        let owner = "Cy"
+        let first = sql!(tx) {
+            schema account (id INT, owner TEXT, balance INT);
+            INSERT INTO account (owner, balance) VALUES ($owner, 7);
+        }
+        assert_eq(first, 1)
+        let second = sql!(tx) {
+            schema account (id INT, owner TEXT, balance INT);
+            INSERT INTO account (id, owner, balance) VALUES (9, 'Di', 1);
+            INSERT INTO account (id, owner, balance) VALUES (1, 'Dup', 1);
+        }
+        assert_eq(second, -19)
+        return tx.commit()
+    }
+}
+
+fn main() {
+    with sqlite_open(":memory:") as db {
+        assert_eq(setup(db), 2)
+        assert_eq(balances(db), "100 50 ")
+
+        // A block that fails halfway changes nothing, including earlier parameterized writes.
+        let owner = "Eve"
+        let bad = sql!(db) {
+            schema account (id INT, owner TEXT, balance INT);
+            INSERT INTO account (owner, balance) VALUES ($owner, 1);
+            UPDATE account SET balance = 0;
+            INSERT INTO account (id, owner, balance) VALUES (1, 'Dup', 1);
+        }
+        assert_eq(bad, -19)
+        assert(db.error().len() > 0)
+        assert_eq(balances(db), "100 50 ")
+        assert_eq(db.error(), "")
+
+        // Every statement of a parameterized block runs, each with its own parameters.
+        let id = 2
+        let n = sql!(db) {
+            schema account (id INT, owner TEXT, balance INT);
+            UPDATE account SET balance = balance * 2, owner = $owner WHERE id = $id;
+            UPDATE account SET balance = 5 WHERE id > $id;
+        }
+        assert_eq(n, 0)
+        assert_eq(balances(db), "100 100 ")
+
+        assert_eq(transfer(db, 1, 2, 30), 0)
+        assert_eq(balances(db), "70 130 ")
+        assert_eq(transfer(db, 1, 99, 30), -1)
+        assert_eq(balances(db), "70 130 ")
+        forget_commit(db)
+        assert_eq(balances(db), "70 130 ")
+        assert_eq(caught_error(db), 0)
+        assert_eq(balances(db), "70 130 7 ")
+
+        // A second `begin` is inactive and leaves the outer transaction alone.
+        with db.begin() as outer {
+            with db.begin() as inner {
+                assert_eq(sql!(inner) { schema account (id INT); DELETE FROM account; }, -21)
+                assert(inner.commit() < 0)
+            }
+            assert_eq(sql!(outer) { schema account (id INT); DELETE FROM account; }, 3)
+            assert_eq(outer.close(), 0)
+            assert_eq(outer.commit(), -21)
+        }
+        assert_eq(balances(db), "70 130 7 ")
+        assert_eq(db.close(), 0)
+        assert(setup(db) < 0)
+        assert_eq(db.error(), "database is closed")
+    }
+
+    let rec = Recorder { log: [] }
+    let v = 41
+    let got = any.sql!(rec) { schema t (a INT); INSERT INTO t VALUES ($(v + 1)); DELETE FROM t; }
+    assert_eq(got, 42)
+    assert_eq(rec.log[0], "INSERT INTO t VALUES ($1)")
+    assert_eq(rec.log[1], "DELETE FROM t")
+
+    // Without a database, `sql!` only builds the query. It keeps its parameters and can run often.
+    let who = "it's"
+    let rename = sql! {
+        schema album (id INT, title TEXT);
+        UPDATE album SET title = $who WHERE id = 1;
+        DELETE FROM album WHERE title = 'a\n';
+    }
+    assert_eq(rename.to_str(), "UPDATE album SET title = ?1 WHERE id = 1;\nDELETE FROM album WHERE title = 'a\\n'")
+    let add = sql! { schema album (title TEXT); INSERT INTO album (title) VALUES ($who); }
+    let find = sql! { schema album (title TEXT); SELECT title FROM album WHERE title = $who; }
+    with sqlite_open(":memory:") as db {
+        assert_eq(sql!(db) { CREATE TABLE album (id INTEGER PRIMARY KEY, title TEXT NOT NULL); }, 0)
+        assert_eq(db.exec(add), 1)
+        assert_eq(db.exec(add), 1)
+        let rows = db.query(find)
+        assert_eq(rows.len(), 2)
+        assert_eq(rows[1].col(0), who)
+        with db.begin() as tx { assert_eq(tx.exec(add), 1) }
+        assert_eq(db.query(find).len(), 2)
+    }
+    println("sql tx ok")
+}

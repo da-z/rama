@@ -1,0 +1,222 @@
+//! Kernels that use every part of the kernel language once. `run_gpu_kernel_tests` compares the results
+//! with the same calculations in Python.
+
+use std/gpu
+
+const N = 4096
+const ROWS = 4
+const MASK = 252645135 // 0x0F0F0F0F
+
+@gpu fn index() -> i32 { return gpu.group * gpu.threads + gpu.thread }
+
+// The argument `op` is a constant, so only one branch exists in each expanded copy.
+@gpu fn integer(op: i32, x: i32, y: i32) -> i32 {
+    if op == 0 { return x + y * 3 - 7 }
+    if op == 1 { return if y != 0 { x / y + x % y } else { -1 } }
+    if op == 2 { return (x & y) ^ (x | 255) }
+    if op == 3 { return (x << 3) ^ (x >> 5) }
+    if op == 4 { return x.max(y).min(1000).abs() }
+    if op == 5 { return x.add_dot(y, x) }
+    if op == 6 { return if x < y && y > 0 || x == 12 { 1 } else { 2 } }
+    return (x.to_i64() * y.to_i64() >> 16).to_i32()
+}
+
+@gpu fn integers(a: Vec<i32>, b: Vec<i32>, out: Vec<i32>) {
+    let i = index()
+    if i >= N { return }
+    for op in 0..8 { out[op * N + i] = integer(op, a[i], b[i]) }
+}
+
+// Only part of a kernel: `n` must be a constant there, because it indexes a group.
+@gpu fn add_last(n: i32, x: Vec<f32>, at: i32, by: f32) {
+    let v = [x[at], x[at]]
+    for i in 0..n { if i == n - 1 { x[at] = v[i] + by } }
+}
+
+@gpu fn two_of(x: f32, y: f32) -> f32x2 { return [x, y] }
+
+@gpu fn floats(a: Vec<f32>, b: Vec<f32>, out: Vec<f32>) {
+    let i = index()
+    if i >= N { return }
+    let both = two_of(b[i], a[i])
+    let (y, x) = (both[0], both[1])
+    let r = [x + y * 0.5, x / (y.abs() + 1.0), x.add_mul(x, y), x.sub_mul(x, y), x.abs().sqrt(), x.floor() - y.round(), x.max(y) - x.min(2), (x * 100.0).to_i32().to_f32()]
+    for k in 0..8 { out[k * N + i] = r[k] }
+    add_last(2, out, i, 0.0)
+    gpu.registers(64)
+}
+
+// Loops with `break` and `continue`, a changing group of values, and narrow memory types
+@gpu fn loops(a: Vec<i32>, bytes: Vec<i8>, halves: Vec<f16>, out: Vec<i32>) {
+    let i = index()
+    if i >= N { return }
+    mut n = a[i] & 31
+    let start = n
+    mut sum = [0, 0]
+    while n > 0 {
+        n -= 1
+        if n % 3 == 0 { continue }
+        if n == 20 { break }
+        sum[0] += n
+        for k in start - 2..start { sum[1] += k }
+    }
+    mut rounds = 0
+    loop {
+        rounds += 1
+        if rounds * rounds > start { break }
+    }
+    halves[i] = start.to_f32() * 0.25
+    bytes[i] = a[i]
+    out[i] = sum[0] * 1000 + sum[1] + rounds
+}
+
+@gpu fn nibbles(w: i32) -> i32 { return w & MASK }
+
+// y = W x, with 4-bit weights in blocks of 32 and one scale per block; x holds signed bytes
+@gpu fn matvec(w: Vec<i32x4>, scale: Vec<f16>, x: Vec<i32x4>, y: Vec<f32>, cols: i32) {
+    let blocks = cols / 32
+    let row = gpu.group * ROWS
+    mut acc = [0.0, 0.0, 0.0, 0.0]
+    mut b = gpu.thread
+    while b < blocks {
+        let x0 = x[b * 2]
+        let x1 = x[b * 2 + 1]
+        for r in 0..ROWS {
+            let at = (row + r) * blocks + b
+            let q = w[at]
+            mut s = 0
+            for k in 0..4 {
+                s = s.add_dot(nibbles(q[k]), x0[k]).add_dot(nibbles(q[k] >> 4), x1[k])
+            }
+            acc[r] = acc[r].add_mul(s.to_f32(), scale[at])
+        }
+        b += gpu.threads
+    }
+    for r in 0..ROWS {
+        let sum = gpu.sum(acc[r])
+        if gpu.lane == 0 { y[row + r] = sum }
+    }
+}
+
+// Shared memory, barriers, slices, and warp functions
+@gpu fn reverse(x: Vec<i32>, out: Vec<i32>, from: i32) {
+    let part = Vec<i32>.shared(128)
+    let best = Vec<i32>.shared(4)
+    let mine = x[from..]
+    part[gpu.thread] = mine[gpu.group * gpu.threads + gpu.thread]
+    let high = gpu.max(part[gpu.thread])
+    if gpu.lane == 0 { best[gpu.warp] = high }
+    gpu.barrier()
+    mut top = best[0]
+    for k in 1..4 { top = top.max(best[k]) }
+    let other = gpu.shuffle(part[gpu.thread], 31 - gpu.lane)
+    out[gpu.group * gpu.threads + gpu.thread] = part[gpu.threads - 1 - gpu.thread] ^ top ^ other ^ gpu.groups
+}
+
+// Constants of sums stay open until they are needed, and an index takes them along. Names must keep their value when the
+// variable that they came from changes, and only numbers that cannot be negative may be divided by a shift.
+@gpu fn sums(a: Vec<i32>, out: Vec<i32>) {
+    let i = gpu.group * gpu.threads + gpu.thread
+    if i >= N { return }
+    mut m = a[i] % 100
+    let p = m + 3
+    let twice = (p - 5) * 2 + 7
+    mut pair = [m + 1, m - 1]
+    let (left, right) = (pair[0] + 10, pair[1])
+    m = m * -3 + 1
+    pair[0] = m
+    pair[1] = m + 2
+    let wide = (p.to_i64() + 4) * 3 - 1
+    let (low, high) = (i % 256, i / 256)
+    let near = a[high * 256 + (low / 8 * 8 + 3)] + a[(low + 1) * 2 - 2]
+    let signed = (p - 60) / 8 * 10 + (p - 60) % 8 + (m >> 28) + (gpu.lane - 16) / 4
+    let whole = gpu.thread / 3 + gpu.thread % 7 + gpu.lane / 64 + gpu.lane % 32 + (gpu.thread & 12) / 4
+    out[i] = (p + twice * 5 + left * 7 + right * 11 + pair[0] * 13 + pair[1] * 17 + wide.to_i32() * 19) ^ near ^ (signed * 1001) ^ (whole << 20)
+}
+
+// Kernels that start early: each step needs all results of the one before it. They work for a while before they write, so
+// that a step that does not wait finds old numbers.
+@gpu fn early(a: Vec<i32>, from: Vec<i32>, out: Vec<i32>, step: i32) {
+    let i = gpu.group * gpu.threads + gpu.thread
+    let own = a[i] // never changes, so it may be read before the wait
+    gpu.wait()
+    gpu.start_next()
+    let other = from[(i * 5 + 1) % N]
+    mut (v, k) = (own, 0)
+    while k < 3000 { v = v * 5 + 1; k += 1 }
+    out[i] = other * 3 + (v ^ step)
+}
+
+// Each group asks the processor for something in the middle of its work, and uses the answer.
+@gpu fn ask(a: Vec<i32>, questions: Vec<i32>, answers: Vec<i32>, flags: Vec<i64>, out: Vec<i32>) {
+    let i = gpu.group * gpu.threads + gpu.thread
+    questions[i] = a[i] ^ 77
+    gpu.barrier() // all have asked
+    if gpu.thread == 0 {
+        flags.atomic_store(gpu.group * 2, 1)
+        mut rounds = 0
+        while rounds < 100000000 && flags.atomic_load(gpu.group * 2 + 1) != 1 { rounds += 1 }
+    }
+    gpu.barrier()
+    out[i] = answers[i] - 5
+}
+
+// Answers the groups of `ask` in any order, until all have asked.
+trusted fn answer(questions: ptr, answers: ptr, flags: ptr, groups: i64) {
+    let is_done: Vec<bool> = []
+    for _ in 0..groups { is_done.push(false) }
+    mut left = groups
+    while left > 0 {
+        for g in 0..groups {
+            if is_done[g] || atomic_load(flags, g * 16) != 1 { continue }
+            for i in g * 256..(g + 1) * 256 { #store32(answers, i * 4, #load32(questions, i * 4) * 3) }
+            atomic_store(flags, g * 16 + 8, 1)
+            is_done[g] = true
+            left -= 1
+        }
+    }
+}
+
+fn load(gpu: Gpu, path: str) -> i64 {
+    let data: Vec<u8> = read_file(path)
+    let at = gpu.alloc(data.len())
+    gpu.write(at, data.ptr(), data.len())
+    return at
+}
+
+fn save(gpu: Gpu, at: i64, bytes: i64, path: str) {
+    let out = Vec<u8>.zeros(bytes)
+    gpu.read(out.ptr(), at, bytes)
+    write_file(path, out)
+}
+
+trusted fn main(args: Vec<str>) {
+    let dir = args[0]
+    let gpu = Gpu.open(0)
+    let code = gpu.load(#gpu_code())
+    let a = load(gpu, f"{dir}/a"); let b = load(gpu, f"{dir}/b")
+    let x = load(gpu, f"{dir}/x"); let y = load(gpu, f"{dir}/y")
+    let w = load(gpu, f"{dir}/w"); let s = load(gpu, f"{dir}/s"); let v = load(gpu, f"{dir}/v")
+    let out = gpu.alloc(N * 4 * 8 * 2 + N * 4 + N + N * 2 + 256 * 4 + N * 16)
+    let (left, right) = (gpu.alloc(N * 4), gpu.alloc(N * 4))
+    let q = gpu.queue
+    // Recorded first, and run as one graph
+    q.record()
+    q.run(code.kernel("integers"), N / 256 + 1, 256, [a, b, out])
+    q.run(code.kernel("floats"), N / 256, 256, [x, y, out + N * 32])
+    q.run(code.kernel("loops"), N / 256, 256, [a, out + N * 68, out + N * 69, out + N * 64])
+    q.run(code.kernel("matvec"), 64, 32, [w, s, v, out + N * 71, 2048])
+    q.run(code.kernel("reverse"), N / 128 - 1, 128, [a, out + N * 71 + 1024, 64])
+    q.run(code.kernel("sums"), N / 256, 256, [a, out + N * 75 + 512])
+    q.copy(left, a, N * 4)
+    for i in 0..40 { q.run(code.kernel("early"), N / 256, 256, [a, if i % 2 == 0 { left } else { right }, if i % 2 == 0 { right } else { left }, i]) }
+    q.copy(out + N * 79 + 512, left, N * 4)
+    let graph = q.finish()
+    q.replay(graph)
+    let (questions, answers, flags) = (gpu.alloc_host(N * 4), gpu.alloc_host(N * 4), gpu.alloc_host(N / 256 * 16))
+    for i in 0..N / 128 { #store64(flags, i * 8, 0) }
+    q.run(code.kernel("ask"), N / 256, 256, [a, questions, answers, flags, out + N * 83 + 512])
+    answer(questions, answers, flags, N / 256)
+    q.wait()
+    save(gpu, out, N * 87 + 512, f"{dir}/out")
+}

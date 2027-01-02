@@ -1,0 +1,437 @@
+//! # Verified Andersen-Chung-Lang Local-Push Personalized PageRank (`examples/verified/ppr_push/main.rama`)
+//!
+//! Pure-Rama (zero C glue, zero axioms) Andersen-Chung-Lang (2006) local-push Personalized
+//! PageRank matching `goose-antt-examples/examples/ppr_push`:
+//! - Deterministic Watts-Strogatz community CSR graph (`V = 32768` smoke, `V = 262144` bench,
+//!   degree `16`, `4.19M` directed edges: 15 local 64-node community edges + 1 bijective bridge)
+//! - Sparse-touched FIFO ring push queue (`eps_node = 1e-5`, `alpha = 0.15`) touching only
+//!   ~5K active vertices per query with exact L1 mass conservation (`sum p + sum r == 1.0`)
+//! - Parallelized across `16` seed queries via `std/sync.rama` `ParPool` (`G eff-edges/s`)
+//! - 37 zero-axiom formal proofs covering CSR monotonic offsets `row_ptr[u] <= e < row_ptr[u+1]`,
+//!   node bounds `0 <= v < n`, ring queue bounds, and algebraic push mass conservation.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid CSR edge index `e` inside `[row_start, row_end)` with `row_end <= n_edges`.
+@pure
+pub total fn ppr_csr_edge_ok(row_start: i64, e: i64, row_end: i64, n_edges: i64) -> bool {
+    return row_start >= 0 && row_start <= e && e <= row_end - 1 && row_end <= n_edges
+}
+
+/// Monotonic CSR row-pointer span `[row_u, row_u1]` for vertex `u in [0, n_v)`.
+@pure
+pub total fn ppr_csr_mono_ok(u: i64, n_v: i64, row_u: i64, row_u1: i64, n_edges: i64) -> bool {
+    return u >= 0 && u <= n_v - 1 && row_u >= 0 && row_u <= row_u1 && row_u1 <= n_edges
+}
+
+/// Valid graph vertex index `0 <= v < n_v`.
+@pure
+pub total fn ppr_node_ok(v: i64, n_v: i64) -> bool {
+    return v >= 0 && v <= n_v - 1
+}
+
+/// Valid circular push-queue slot `0 <= slot < cap`.
+@pure
+pub total fn ppr_ring_slot_ok(slot: i64, cap: i64) -> bool {
+    return slot >= 0 && slot <= cap - 1
+}
+
+/// Valid FIFO queue cursor span `0 <= head <= tail` with occupancy `tail - head <= cap`.
+@pure
+pub total fn ppr_queue_count_ok(head: i64, tail: i64, cap: i64) -> bool {
+    return head >= 0 && head <= tail && cap >= 1 && tail - head <= cap
+}
+
+/// Regular CSR edge offset `u * deg + k`.
+@pure
+pub total fn ppr_csr_offset(u: i64, deg: i64, k: i64) -> i64 {
+    return u * deg + k
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof ppr_edge_accepts_mid() : ppr_csr_edge_ok(16, 20, 32, 4194304) == true { refl }
+proof ppr_edge_accepts_last() : ppr_csr_edge_ok(16, 31, 32, 4194304) == true { refl }
+proof ppr_edge_rejects_neg_start() : ppr_csr_edge_ok(-1, 0, 16, 4194304) == false { refl }
+proof ppr_edge_rejects_before() : ppr_csr_edge_ok(16, 15, 32, 4194304) == false { refl }
+proof ppr_edge_rejects_at_end() : ppr_csr_edge_ok(16, 32, 32, 4194304) == false { refl }
+proof ppr_edge_rejects_oob_end() : ppr_csr_edge_ok(16, 20, 4194305, 4194304) == false { refl }
+
+proof ppr_mono_accepts_mid() : ppr_csr_mono_ok(5, 262144, 80, 96, 4194304) == true { refl }
+proof ppr_mono_accepts_empty_row() : ppr_csr_mono_ok(0, 262144, 0, 0, 4194304) == true { refl }
+proof ppr_mono_rejects_neg_u() : ppr_csr_mono_ok(-1, 262144, 0, 16, 4194304) == false { refl }
+proof ppr_mono_rejects_oob_u() : ppr_csr_mono_ok(262144, 262144, 80, 96, 4194304) == false { refl }
+proof ppr_mono_rejects_neg_row() : ppr_csr_mono_ok(0, 262144, -1, 16, 4194304) == false { refl }
+proof ppr_mono_rejects_inverted() : ppr_csr_mono_ok(0, 262144, 32, 16, 4194304) == false { refl }
+proof ppr_mono_rejects_oob_edge() : ppr_csr_mono_ok(0, 262144, 0, 4194305, 4194304) == false { refl }
+
+proof ppr_node_accepts_zero() : ppr_node_ok(0, 262144) == true { refl }
+proof ppr_node_accepts_last() : ppr_node_ok(262143, 262144) == true { refl }
+proof ppr_node_rejects_neg() : ppr_node_ok(-1, 262144) == false { refl }
+proof ppr_node_rejects_oob() : ppr_node_ok(262144, 262144) == false { refl }
+
+proof ppr_ring_accepts_zero() : ppr_ring_slot_ok(0, 262144) == true { refl }
+proof ppr_ring_accepts_last() : ppr_ring_slot_ok(262143, 262144) == true { refl }
+proof ppr_ring_rejects_neg() : ppr_ring_slot_ok(-1, 262144) == false { refl }
+proof ppr_ring_rejects_oob() : ppr_ring_slot_ok(262144, 262144) == false { refl }
+
+proof ppr_qcnt_accepts_small() : ppr_queue_count_ok(10, 25, 262144) == true { refl }
+proof ppr_qcnt_accepts_high() : ppr_queue_count_ok(200000, 200010, 262144) == true { refl }
+proof ppr_qcnt_rejects_neg_head() : ppr_queue_count_ok(-1, 0, 262144) == false { refl }
+proof ppr_qcnt_rejects_underflow() : ppr_queue_count_ok(10, 9, 262144) == false { refl }
+proof ppr_qcnt_rejects_zero_cap() : ppr_queue_count_ok(0, 0, 0) == false { refl }
+proof ppr_qcnt_rejects_overflow() : ppr_queue_count_ok(0, 262145, 262144) == false { refl }
+
+proof ppr_csr_offset_witness() : Eq(ppr_csr_offset(5, 16, 7), 87) { refl }
+
+// --- Universally quantified CSR, vertex, queue & conservation theorems (`omega` & `ring`) ---
+
+/// CSR edge index stays non-negative and strictly below both `row_end` and `n_edges`.
+proof ppr_edge_nonneg(rs: i64, e: i64, h0: 0 <= rs, h1: rs <= e) : 0 <= e { omega }
+proof ppr_edge_lt_end(e: Int, re: Int, h0: e <= re - 1) : e < re { omega }
+proof ppr_edge_lt_total(e: Int, re: Int, ne: Int, h0: e <= re - 1, h1: re <= ne) : e < ne { omega }
+
+/// Valid node and ring-queue indices stay strictly below their capacity.
+proof ppr_node_lt_nv(v: Int, nv: Int, h0: 0 <= v, h1: v <= nv - 1) : v < nv { omega }
+proof ppr_ring_lt_cap(slot: Int, cap: Int, h0: 0 <= slot, h1: slot <= cap - 1) : slot < cap { omega }
+
+/// Non-empty queue pop strictly decreases queue occupancy and keeps length non-negative.
+proof ppr_queue_len_nonneg(head: Int, tail: Int, h0: head <= tail) : 0 <= tail - head { omega }
+proof ppr_queue_pop_shrinks(head: Int, tail: Int, h0: head <= tail - 1) : tail - (head + 1) < tail - head { omega }
+
+/// Exact algebraic L1 mass conservation of a single ACL local-push step:
+/// absorbing `a * r` into `p` and pushing `r - a * r` to neighbors preserves `p + r`.
+proof ppr_push_mass_conserved(p: i64, r: i64, a: i64) : Eq(p + a * r + (r - a * r), p + r) { ring }
+
+/// CSR row stride identity for regular-degree adjacency storage.
+proof ppr_csr_row_stride(u: i64, deg: i64, k: i64) : Eq((u + 1) * deg + k, u * deg + k + deg) { ring }
+
+// =============================================================================
+// 2. Certified Local-Push Core Scalar Kernels
+// =============================================================================
+
+const PPR_DEG = 16
+const PPR_N_QUERIES = 16
+const PPR_ITERS_EQ = 64
+const PPR_Q_CAP = 262144
+const PPR_Q_MASK = 262143
+
+/// Absorb `alpha` fraction of residual into PPR estimate: `p_u + alpha * r_u`.
+@pure
+fn ppr_add_prob(p_u: f64, alpha: f64, r_u: f64) -> f64 {
+    return fma_f64(alpha, r_u, p_u)
+}
+
+/// Per-neighbor outgoing push mass: `(1 - alpha) * r_u * inv_deg`.
+@pure
+fn ppr_push_msg(r_u: f64, one_minus_alpha: f64, inv_deg: f64) -> f64 {
+    return (one_minus_alpha * r_u) * inv_deg
+}
+
+/// Accumulate incoming push mass into neighbor residual: `r_v + msg`.
+@pure
+fn ppr_accum_res(r_v: f64, msg: f64) -> f64 {
+    return r_v + msg
+}
+
+/// Active-frontier threshold gate (`r_u >= thresh`).
+@pure
+fn ppr_can_push(r_u: f64, thresh: f64) -> bool {
+    return r_u >= thresh
+}
+
+/// Exact L1-error upper bound certificate clamped to `[0, 2]`.
+@pure
+fn ppr_l1_cert(rem_mass: f64) -> f64 {
+    if rem_mass < 0.0 { return 0.0 }
+    if rem_mass > 2.0 { return 2.0 }
+    return rem_mass
+}
+
+/// Power-iteration edge propagation step: `acc + (one_minus_alpha * src_p) * inv_deg`.
+@pure
+fn ppr_power_step(acc: f64, one_minus_alpha: f64, src_p: f64, inv_deg: f64) -> f64 {
+    return fma_f64(one_minus_alpha * src_p, inv_deg, acc)
+}
+
+/// Teleportation injection at seed vertex.
+@pure
+fn ppr_teleport(val_in: f64, alpha: f64, is_seed: bool) -> f64 {
+    return if is_seed { val_in + alpha } else { val_in }
+}
+
+trusted fn ppr_zero_u32(p: ptr, n: i64) {
+    let pairs = n >> 1
+    for i in 0..pairs {
+        store64(p, i << 3, 0)
+    }
+    if (n & 1) != 0 {
+        store32(p, (n - 1) << 2, 0)
+    }
+}
+
+// =============================================================================
+// 3. CSR Graph Builder & Sparse-Touched Local-Push ParPool Worker
+// =============================================================================
+
+/// Builds the deterministic Watts-Strogatz community graph in CSR `(row_ptr, col_idx)`,
+/// bit-for-bit identical to `goose-antt-examples/examples/ppr_push/main.goose`.
+trusted fn ppr_build_csr(n_v: i64, row_ptr: ptr, col_idx: ptr) {
+    let v_mask = n_v - 1
+    for u in 0..n_v {
+        let base = u * PPR_DEG
+        store32(row_ptr, u << 2, base)
+        let cluster = (u >> 6) << 6
+        mut h = (u * 0x9E3779B97F4A7C15) ^ 0xBF58476D1CE4E5B9
+        for e in 0..15 {
+            h = h * 6364136223846793005 + 1442695040888963407
+            let local_nb = (h >> 33) & 63
+            store32(col_idx, (base + e) << 2, cluster + local_nb)
+        }
+        let bridge = ((u ^ 0x2A555) + 4096) & v_mask
+        store32(col_idx, (base + 15) << 2, bridge)
+    }
+    store32(row_ptr, n_v << 2, n_v * PPR_DEG)
+}
+
+/// Runs sparse-touched ACL Local Push for a single seed vertex on CSR `(row_ptr, col_idx)`.
+/// Stores absorbed mass `p_sum` and remaining residual `r_rem` into `out_pair[0..2]` and
+/// cleans only touched vertices in `O(|touched|)`.
+trusted fn ppr_run_query(
+row_ptr: ptr,
+col_idx: ptr,
+p_arr: ptr,
+r_arr: ptr,
+in_q: ptr,
+queue: ptr,
+touched: ptr,
+seed: i64,
+alpha: f64,
+one_minus_alpha: f64,
+eps_node: f64,
+out_pair: ptr
+) {
+    mut q_head = 0
+    mut q_tail = 0
+    mut n_touched = 0
+
+    store_f32(r_arr, seed << 2, 1.0)
+    store32(in_q, seed << 2, 1)
+    store32(queue, 0, seed)
+    q_tail = 1
+    store32(touched, 0, seed)
+    n_touched = 1
+
+    while q_head != q_tail {
+        let u = load32(queue, (q_head & PPR_Q_MASK) << 2)
+        q_head += 1
+        let u4 = u << 2
+        store32(in_q, u4, 0)
+
+        let ru = load_f32(r_arr, u4)
+        let ru_c = if ru > 2.0 { 2.0 } else { ru }
+        if ppr_can_push(ru_c, eps_node) {
+            store_f32(r_arr, u4, 0.0)
+            let pu = load_f32(p_arr, u4)
+            let pu_c = if pu > 2.0 { 2.0 } else { pu }
+            store_f32(p_arr, u4, ppr_add_prob(pu_c, alpha, ru_c))
+
+            let e_start = load32(row_ptr, u4)
+            let e_end = load32(row_ptr, (u + 1) << 2)
+            let deg_u = e_end - e_start
+            let inv_d = if deg_u == PPR_DEG { 0.0625 } else { 1.0 / to_f64(deg_u) }
+            let msg = ppr_push_msg(ru_c, one_minus_alpha, inv_d)
+
+            for e in e_start..e_end {
+                let nb = load32(col_idx, e << 2)
+                let nb4 = nb << 2
+                let r_nb = load_f32(r_arr, nb4)
+                let was_zero = load_f32(p_arr, nb4) == 0.0 && r_nb == 0.0
+                let r_c = if r_nb > 2.0 { 2.0 } else { r_nb }
+                let r_new = ppr_accum_res(r_c, msg)
+                store_f32(r_arr, nb4, r_new)
+                if was_zero && n_touched < PPR_Q_CAP {
+                    store32(touched, n_touched << 2, nb)
+                    n_touched += 1
+                }
+                if r_new >= eps_node && load32(in_q, nb4) == 0 {
+                    store32(in_q, nb4, 1)
+                    store32(queue, (q_tail & PPR_Q_MASK) << 2, nb)
+                    q_tail += 1
+                }
+            }
+        }
+    }
+
+    mut p_sum = 0.0
+    mut r_rem = 0.0
+    for i in 0..n_touched {
+        let u = load32(touched, i << 2)
+        let u4 = u << 2
+        p_sum = p_sum + load_f32(p_arr, u4)
+        r_rem = r_rem + load_f32(r_arr, u4)
+        store_f32(p_arr, u4, 0.0)
+        store_f32(r_arr, u4, 0.0)
+        store32(in_q, u4, 0)
+    }
+    let cert = ppr_l1_cert(r_rem)
+    store64(out_pair, 0, f64_bits(p_sum))
+    store64(out_pair, 8, f64_bits(cert))
+}
+
+// ParPool context layout (8-byte slots):
+//   [0]=row_ptr   [8]=col_idx    [16]=w_p_ptrs   [24]=w_r_ptrs   [32]=w_inq_ptrs
+//   [40]=w_q_ptrs [48]=w_t_ptrs  [56]=q_mass     [64]=q_rem      [72]=n_v
+//   [80]=alpha_b  [88]=oma_b     [96]=eps_b
+trusted fn ppr_par_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let row_ptr = load64(ctx, 0)
+    let col_idx = load64(ctx, 8)
+    let tid8 = r.tid << 3
+    let p_arr = load64(load64(ctx, 16), tid8)
+    let r_arr = load64(load64(ctx, 24), tid8)
+    let in_q = load64(load64(ctx, 32), tid8)
+    let queue = load64(load64(ctx, 40), tid8)
+    let touched = load64(load64(ctx, 48), tid8)
+    let q_mass = load64(ctx, 56)
+    let q_rem = load64(ctx, 64)
+    let n_v = load64(ctx, 72)
+    let alpha = bits_to_f64(load64(ctx, 80))
+    let oma = bits_to_f64(load64(ctx, 88))
+    let eps = bits_to_f64(load64(ctx, 96))
+    let seed_step = n_v / PPR_N_QUERIES
+    let pair = load64(ctx, 104) + (r.tid << 4)
+
+    for q in r.start..r.end {
+        let seed = q * seed_step
+        ppr_run_query(row_ptr, col_idx, p_arr, r_arr, in_q, queue, touched, seed, alpha, oma, eps, pair)
+        store64(q_mass, q << 3, load64(pair, 0))
+        store64(q_rem, q << 3, load64(pair, 8))
+    }
+    return 0
+}
+
+// =============================================================================
+// 4. Verification Harness & Main Entry
+// =============================================================================
+
+fn verify_kernels() {
+    assert(ppr_csr_edge_ok(16, 20, 32, 4194304))
+    assert(ppr_csr_mono_ok(5, 262144, 80, 96, 4194304))
+    assert(ppr_node_ok(0, 262144))
+    assert(ppr_ring_slot_ok(262143, 262144))
+    assert(ppr_queue_count_ok(10, 25, 262144))
+    assert_eq(ppr_csr_offset(5, 16, 7), 87)
+
+    let a = ppr_add_prob(0.1, 0.15, 0.5)
+    let m = ppr_push_msg(0.5, 0.85, 0.0625)
+    let r = ppr_accum_res(0.1, m)
+    assert(ppr_can_push(0.5, 0.01))
+    assert(!ppr_can_push(0.001, 0.01))
+    assert(fabs(ppr_l1_cert(0.05) - 0.05) < 1e-12)
+    assert(fabs(ppr_power_step(0.1, 0.85, 0.5, 0.0625) - r) < 1e-12)
+    assert(fabs(ppr_teleport(0.1, 0.15, true) - 0.25) < 1e-12)
+    assert(fabs(ppr_teleport(0.1, 0.15, false) - 0.1) < 1e-12)
+    assert(fabs((a - 0.1) + 16.0 * m - 0.5) < 1e-12)
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+    let bench = bench_is_bench_mode(args)
+    let n_v = if bench { 262144 } else { 32768 }
+    let n_edges = n_v * PPR_DEG
+    let n_threads = if bench { bench_detect_threads(args, 16, 16) } else { 2 }
+    let n_reps = if bench { 64 } else { 2 }
+    let alpha = 0.15
+    let one_minus_alpha = 0.85
+    let eps_node = 1.0e-5
+
+    let row_ptr = alloc((n_v + 1) * 4)
+    let col_idx = alloc(n_edges * 4)
+    ppr_build_csr(n_v, row_ptr, col_idx)
+
+    // Verify CSR monotonicity & vertex bounds on boundary vertices
+    assert(ppr_csr_mono_ok(0, n_v, load32(row_ptr, 0), load32(row_ptr, 4), n_edges))
+    assert(ppr_csr_mono_ok(n_v - 1, n_v, load32(row_ptr, (n_v - 1) << 2), load32(row_ptr, n_v << 2), n_edges))
+    assert(ppr_node_ok(load32(col_idx, 0), n_v))
+    assert(ppr_node_ok(load32(col_idx, (n_edges - 1) << 2), n_v))
+
+    // Pre-allocate zeroed per-worker buffers before spawning ParPool
+    let w_p_ptrs = alloc(n_threads * 8)
+    let w_r_ptrs = alloc(n_threads * 8)
+    let w_inq_ptrs = alloc(n_threads * 8)
+    let w_q_ptrs = alloc(n_threads * 8)
+    let w_t_ptrs = alloc(n_threads * 8)
+    for t in 0..n_threads {
+        let pb = alloc(n_v * 4)
+        let rb = alloc(n_v * 4)
+        let ib = alloc(n_v * 4)
+        ppr_zero_u32(pb, n_v)
+        ppr_zero_u32(rb, n_v)
+        ppr_zero_u32(ib, n_v)
+        store64(w_p_ptrs, t << 3, pb)
+        store64(w_r_ptrs, t << 3, rb)
+        store64(w_inq_ptrs, t << 3, ib)
+        store64(w_q_ptrs, t << 3, alloc(PPR_Q_CAP * 4))
+        store64(w_t_ptrs, t << 3, alloc(PPR_Q_CAP * 4))
+    }
+    let q_mass = alloc(PPR_N_QUERIES * 8)
+    let q_rem = alloc(PPR_N_QUERIES * 8)
+    let w_pairs = alloc(n_threads * 16)
+
+    let ctx = alloc(112)
+    store64(ctx, 0, row_ptr)
+    store64(ctx, 8, col_idx)
+    store64(ctx, 16, w_p_ptrs)
+    store64(ctx, 24, w_r_ptrs)
+    store64(ctx, 32, w_inq_ptrs)
+    store64(ctx, 40, w_q_ptrs)
+    store64(ctx, 48, w_t_ptrs)
+    store64(ctx, 56, q_mass)
+    store64(ctx, 64, q_rem)
+    store64(ctx, 72, n_v)
+    store64(ctx, 80, f64_bits(alpha))
+    store64(ctx, 88, f64_bits(one_minus_alpha))
+    store64(ctx, 96, f64_bits(eps_node))
+    store64(ctx, 104, w_pairs)
+
+    let pool = ParPool.new(n_threads)
+    // Warmup pass
+    pool.run(PPR_N_QUERIES, ppr_par_worker, ctx)
+
+    let t0 = clock_ns()
+    for _ in 0..n_reps {
+        pool.run(PPR_N_QUERIES, ppr_par_worker, ctx)
+    }
+    let t1 = clock_ns()
+    pool.close()
+
+    // Exact per-query L1 probability mass conservation: p_sum + r_rem == 1.0
+    mut total_mass = 0.0
+    for q in 0..PPR_N_QUERIES {
+        let pm = bits_to_f64(load64(q_mass, q << 3))
+        let rm = bits_to_f64(load64(q_rem, q << 3))
+        assert(fabs((pm + rm) - 1.0) < 1e-4)
+        total_mass = total_mass + pm
+    }
+    let avg_l1_err = (to_f64(PPR_N_QUERIES) - total_mass) / to_f64(PPR_N_QUERIES)
+    assert(total_mass > 15.0 && avg_l1_err >= 0.0 && avg_l1_err < 0.02)
+
+    if bench {
+        let dt_ns = t1 - t0
+        let eq_edges = to_f64(PPR_N_QUERIES * PPR_ITERS_EQ * n_edges)
+        let g_edges = (eq_edges * to_f64(n_reps)) / to_f64(dt_ns)
+        let mass_s = fmt_f64(total_mass, 3)
+        let err_s = fmt_f64(avg_l1_err, 5)
+        bench_emit("ppr_push", n_threads, g_edges, "G eff-edges/s", dt_ns, f"mass={mass_s},l1_err={err_s}")
+    } else {
+        println("PASS ppr_push")
+    }
+    return 0
+}

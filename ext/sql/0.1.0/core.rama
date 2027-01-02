@@ -1,0 +1,178 @@
+//! What all databases share: queries, rows, and how a dialect of SQL is described.
+
+/// What a driver can do with a query. `exec` returns how many rows the last statement changed, or a negative number after
+/// a failure, which `error` describes.
+pub proto SqlDb {
+    fn exec(self, q: SqlQuery) -> i64
+    fn query(self, q: SqlQuery) -> Vec<SqlRow>
+    fn error(self) -> str
+}
+
+/// Parts of SQL that only some databases have, for `SqlDialect.features`.
+/// `CASTS` is `x::INT`, `PIPES` joins text with `||`, `NUMBERS` means that whole numbers are truth values, `JSON` are the
+/// operators `->`, `->>`, and `@>`, and `TABLE_FUNCTIONS` can stand in `FROM`.
+pub const SQL_FEATURES = "RETURNING ON_CONFLICT ON_DUPLICATE_KEY INSERT_OR REPLACE_INTO ILIKE CASTS PIPES NUMBERS JSON DISTINCT_ON ARRAYS CHANGES_IN_WITH TABLE_FUNCTIONS ANY_TYPE ANY_FUNCTION"
+
+/// How a database writes SQL. Every field has a default, so a dialect names only what is different.
+pub struct SqlDialect {
+    pub name: str = "SQL",
+    pub param: str = "?1", // the first parameter: `?1`, `$1`, `:1`, `@p1`, or `?` when they have no numbers
+    pub quotes: str = "\"\"", // around a name such as `"order"`
+    pub limit: str = "LIMIT", // `LIMIT 5 OFFSET 9`, `FETCH` for `OFFSET 9 ROWS FETCH FIRST 5 ROWS ONLY`, or `OFFSET FETCH` when the offset is always needed
+    pub ints: str = "INT INTEGER SMALLINT BIGINT",
+    pub reals: str = "REAL FLOAT DOUBLE DECIMAL NUMERIC",
+    pub texts: str = "TEXT VARCHAR CHAR",
+    pub bools: str = "BOOL BOOLEAN", // empty when truth values are whole numbers
+    pub times: str = "DATE TIME TIMESTAMP",
+    pub functions: str = "", // more functions and their results, as in `RANDOM:INT NOW:TIME`
+    pub small_ints: str = "", // functions whose whole numbers must be written as `CAST(x AS INT)`
+    pub statements: str = "", // more statements that are sent as they are, as in `PRAGMA VACUUM`
+    pub features: str = "", // of the words in `SQL_FEATURES`
+    pub keywords: str = "" // more words to color
+}
+
+// A text in a list, where `"` and `\` need a `\` before them
+fn quoted_item(s: str) -> str {
+    let out: Vec<u8> = []
+    out.push('"')
+    for i in 0..s.len() {
+        if s[i] == '"' || s[i] == '\\' { out.push('\\') }
+        out.push(s[i])
+    }
+    return out.push('"').to_str()
+}
+
+/// Values for the parameters of one statement, in order.
+pub struct SqlParams {
+    pub tags: Vec<i64> = [], // 1 whole number, 2 text, 3 number, 4 truth value
+    pub ints: Vec<i64> = [],
+    pub texts: Vec<str> = [],
+    pub reals: Vec<f64> = []
+}
+
+impl SqlParams {
+    fn add(self, tag: i64, i: i64, t: str, r: f64) -> SqlParams {
+        self.tags.push(tag)
+        self.ints.push(i)
+        self.texts.push(t)
+        self.reals.push(r)
+        return self
+    }
+
+    pub fn int(self, v: i64) -> SqlParams = self.add(1, v, "", 0.0)
+    pub fn text(self, v: str) -> SqlParams = self.add(2, 0, v, 0.0)
+    pub fn real<T>(self, v: T) -> SqlParams { // a whole number is fine where a fraction can stand
+        if v is_a i64 { return self.add(1, v, "", 0.0) } else { return self.add(3, 0, "", v) }
+    }
+    pub fn bool(self, v: bool) -> SqlParams = self.add(4, if v { 1 } else { 0 }, "", 0.0)
+    pub fn len(self) -> i64 = self.tags.len()
+
+    /// Adds a list as text in the form `{1,2}` or `{"a","b"}`.
+    pub fn list<T>(self, items: Vec<T>) -> SqlParams {
+        let out: Vec<u8> = []
+        for item in items {
+            out.append(if out.len() == 0 { "{" } else { "," })
+            if item is_a str { out.append(quoted_item(item)) } else { out.append(f"{item}") }
+        }
+        return self.text(if out.len() == 0 { "{}" } else { f"{out.to_str()}}}" })
+    }
+
+    fn sorted(self, order: Vec<i64>) -> SqlParams {
+        let out = SqlParams { }
+        for k in order { out.add(self.tags[k], self.ints[k], self.texts[k], self.reals[k]) }
+        return out
+    }
+}
+
+/// The checked statements of a `sql!` block with their values. Running a query twice is fine.
+pub struct SqlQuery {
+    pub dialect: str, // the name of the dialect, or "" when it is for every database
+    pub stmts: Vec<str> = [],
+    pub params: Vec<SqlParams> = []
+}
+
+impl SqlQuery {
+    pub fn add(self, stmt: str, params: SqlParams) -> SqlQuery {
+        self.stmts.push(stmt)
+        self.params.push(params)
+        return self
+    }
+
+    /// Returns statement `i` and its values as the database with dialect `d` wants them.
+    pub fn statement(self, i: i64, d: SqlDialect) -> (str, SqlParams) {
+        let params = self.params[i]
+        if self.dialect.len() > 0 { return (self.stmts[i], params) }
+        let (text, order) = sql_write_marks(self.stmts[i], d)
+        return (text, params.sorted(order))
+    }
+
+    /// Returns whether a database with dialect `d` understands this query.
+    pub fn fits(self, d: SqlDialect) -> bool = self.dialect.len() == 0 || self.dialect == d.name
+
+    /// Returns the SQL, one statement per line. Values are left out, so the text never contains input of a user.
+    pub fn to_str(self) -> str {
+        let out: Vec<u8> = []
+        for i in 0..self.stmts.len() {
+            let (text, _) = self.statement(i, SqlDialect { })
+            out.append(if i > 0 { ";\n" } else { "" }).append(text)
+        }
+        return out.to_str()
+    }
+}
+
+/// One row of a result. `NULL` reads as an empty text; `is_null` tells them apart.
+pub struct SqlRow { pub cells: Vec<str>, pub nulls: Vec<bool> = [] }
+
+impl SqlRow {
+    /// Returns the text of column `i`, or "" when there is no such column.
+    pub fn col(self, i: i64) -> str = if i >= 0 && i < self.cells.len() { self.cells[i] } else { "" }
+    pub fn is_null(self, i: i64) -> bool = i >= 0 && i < self.nulls.len() && self.nulls[i]
+    pub fn len(self) -> i64 = self.cells.len()
+}
+
+// --- Marks: places in a statement that every database writes its own way ---
+//
+// The byte 1 starts a mark and `;` ends it: `P3` is parameter 3, `Norder` the quoted name `order`, and `L10,P3`
+// stands for `LIMIT 10 OFFSET $x`.
+
+const MARK = 1
+
+fn write_param(mark: str, d: SqlDialect, order: Vec<i64>) -> str {
+    if !mark.starts_with("P") { return mark }
+    order.push(mark[1..].to_int() - 1)
+    return if d.param.ends_with("1") { f"{d.param[..d.param.len() - 1]}{order.len()}" } else { d.param }
+}
+
+fn write_limit(mark: str, d: SqlDialect, order: Vec<i64>) -> str {
+    let (count, skip) = mark.split_once(',')
+    if d.limit == "LIMIT" {
+        let first = f"LIMIT {write_param(count, d, order)}"
+        return if skip != "" { f"{first} OFFSET {write_param(skip, d, order)}" } else { first }
+    }
+    let rows = if skip != "" { write_param(skip, d, order) } else { "0" }
+    let first = if skip != "" || d.limit == "OFFSET FETCH" { f"OFFSET {rows} ROWS " } else { "" }
+    return f"{first}FETCH FIRST {write_param(count, d, order)} ROWS ONLY"
+}
+
+fn write_mark(mark: str, d: SqlDialect, order: Vec<i64>) -> str {
+    if mark.starts_with("L") { return write_limit(mark[1..], d, order) }
+    if mark.starts_with("N") { return f"{d.quotes[..1]}{mark[1..]}{d.quotes[1..]}" }
+    return write_param(mark, d, order)
+}
+
+/// Returns `stmt` with all marks written for `d`, and the numbers of its parameters in the order of the text.
+pub fn sql_write_marks(stmt: str, d: SqlDialect) -> (str, Vec<i64>) {
+    let out = Vec<u8>.with_cap(stmt.len() + 16)
+    let order: Vec<i64> = []
+    mut from = 0
+    loop {
+        let at = stmt.find_byte_from(from, MARK)
+        if at < 0 { break }
+        let end = stmt.find_byte_from(at, ';')
+        out.append(stmt[from..at])
+        out.append(write_mark(stmt[at + 1..end], d, order))
+        from = end + 1
+    }
+    out.append(stmt[from..])
+    return (out.to_str(), order)
+}

@@ -1,0 +1,797 @@
+//! # Verified Pure-Rama Ray-Tracing Optics & Geometry Kernels (`examples/verified/ray_tracer_pure/main.rama`)
+//!
+//! Zero-FFI, zero-C-glue pure-Rama ray-tracing math kernels covering:
+//! - `Vec3` vector algebra (`dot`, `cross`, `norm`, `reflect`, `refract`, Schlick Fresnel)
+//! - Exact ray-sphere, ray-plane, and ray-AABB slab intersection kernels
+//! - Rattle fixed-point / tone-mapping (`p_fixed`, `p_fraction`, `p_die`, `p_develop`) and IEC sRGB gamma encoding
+//! - Zero-axiom formal proofs for RGB clamping, ray interval bounds, BVH indexing, reflection/refraction,
+//!   cross-product orthogonality, saturating `i16` arithmetic, and RGB pixel buffer bounds
+//! - Parallel 2M ray-sphere+AABB intersection benchmark via `std/sync.rama` `ParPool`
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid 8-bit RGB channel value in `[0, 255]`.
+@pure
+pub total fn rgb_byte_valid(v: i64) -> bool {
+    return v >= 0 && v <= 255
+}
+
+/// Clamps an integer channel value into `[0, 255]`.
+@pure
+pub total fn clamp_rgb_byte(v: i64) -> i64 {
+    if v <= 0 {
+        return 0
+    } else {
+        if v >= 255 {
+            return 255
+        } else {
+            return v
+        }
+    }
+}
+
+/// Valid non-empty ray parameter interval (`0 <= t_min < t_max`).
+@pure
+pub total fn ray_interval_valid(t_min: i64, t_max: i64) -> bool {
+    return t_min >= 0 && t_min < t_max
+}
+
+/// Checks whether a ray hit parameter `t` lies inside `[t_min, t_max]`.
+@pure
+pub total fn ray_hit_in_range(t: i64, t_min: i64, t_max: i64) -> bool {
+    return t >= t_min && t <= t_max
+}
+
+/// Valid BVH node index inside a flat array of `n_nodes` nodes.
+@pure
+pub total fn bvh_node_idx_ok(idx: i64, n_nodes: i64) -> bool {
+    return idx >= 0 && idx < n_nodes
+}
+
+/// Valid refraction condition: positive IOR ratio `eta_num / eta_den` and non-negative `cos^2(theta_t)`.
+@pure
+pub total fn refract_valid_q(cos2_t_q: i64, eta_num: i64, eta_den: i64) -> bool {
+    return eta_num >= 1 && eta_den >= 1 && cos2_t_q >= 0
+}
+
+/// Byte offset of RGB pixel `(x, y)` in a row-major `w`-wide 24-bit framebuffer.
+@pure
+pub total fn pixel_rgb_offset(x: i64, y: i64, w: i64) -> i64 {
+    return 3 * (y * w + x)
+}
+
+/// Checks that all three RGB bytes (`+0, +1, +2`) of linear pixel `lin_idx` fit inside `3 * total_px`.
+@pure
+pub total fn pixel_rgb_last_ok(lin_idx: i64, total_px: i64) -> bool {
+    return lin_idx >= 0 && 3 * lin_idx + 2 < 3 * total_px
+}
+
+/// Saturating `i16` addition matching `ray_tracer_pure` (`[-32768, 32767]`).
+@pure
+pub total fn sat_add_i16(a: i64, b: i64) -> i64 {
+    let s = a + b
+    if s >= 32767 {
+        return 32767
+    } else {
+        if s <= -32768 {
+            return -32768
+        } else {
+            return s
+        }
+    }
+}
+
+// --- RGB byte clamping & bounds proofs ---
+proof rgb_byte_accepts_zero() : rgb_byte_valid(0) == true { refl }
+proof rgb_byte_accepts_max() : rgb_byte_valid(255) == true { refl }
+proof rgb_byte_rejects_neg() : rgb_byte_valid(-1) == false { refl }
+proof rgb_byte_rejects_hi() : rgb_byte_valid(256) == false { refl }
+proof rgb_byte_lt_256(v: i64, h1: 0 <= v, h2: v <= 255) : v < 256 { omega }
+
+proof clamp_rgb_neg() : Eq(clamp_rgb_byte(-5), 0) { refl }
+proof clamp_rgb_mid() : Eq(clamp_rgb_byte(128), 128) { refl }
+proof clamp_rgb_hi() : Eq(clamp_rgb_byte(300), 255) { refl }
+proof clamp_rgb_zero_valid() : rgb_byte_valid(clamp_rgb_byte(0)) == true { refl }
+
+// --- Ray interval [t_min, t_max] proofs ---
+proof ray_interval_accepts() : ray_interval_valid(1, 1000) == true { refl }
+proof ray_interval_rejects_neg() : ray_interval_valid(-1, 1000) == false { refl }
+proof ray_interval_rejects_eq() : ray_interval_valid(10, 10) == false { refl }
+proof ray_hit_accepts_lo() : ray_hit_in_range(1, 1, 100) == true { refl }
+proof ray_hit_accepts_hi() : ray_hit_in_range(100, 1, 100) == true { refl }
+proof ray_hit_rejects_lo() : ray_hit_in_range(0, 1, 100) == false { refl }
+proof ray_hit_rejects_hi() : ray_hit_in_range(101, 1, 100) == false { refl }
+proof ray_hit_trans(t_min: i64, t: i64, t_max: i64, h1: t_min <= t, h2: t <= t_max) : t_min <= t_max { omega }
+
+// --- BVH node index bounds proofs ---
+proof bvh_idx_accepts_root() : bvh_node_idx_ok(0, 8) == true { refl }
+proof bvh_idx_rejects_neg() : bvh_node_idx_ok(-1, 8) == false { refl }
+proof bvh_idx_rejects_oob() : bvh_node_idx_ok(8, 8) == false { refl }
+proof bvh_child_lt_count(idx: Int, n: Int, h1: 0 <= idx, h2: idx + 1 <= n) : idx < n { omega }
+
+// --- Reflection, refraction & vector-algebra proofs ---
+proof refract_accepts_air_glass() : refract_valid_q(500, 2, 3) == true { refl }
+proof refract_accepts_grazing() : refract_valid_q(0, 1, 1) == true { refl }
+proof refract_rejects_tir() : refract_valid_q(-1, 2, 3) == false { refl }
+proof refract_rejects_zero_num() : refract_valid_q(500, 0, 3) == false { refl }
+proof refract_rejects_zero_den() : refract_valid_q(500, 2, 0) == false { refl }
+
+/// Specular reflection dot identity: `(d - 2*dn*n) . n = d.n - 2*dn*(n.n)`.
+proof reflect_dot_formula(
+dx: i64,
+dy: i64,
+dz: i64,
+nx: i64,
+ny: i64,
+nz: i64,
+dn: i64
+) : Eq(
+(dx - 2 * dn * nx) * nx + (dy - 2 * dn * ny) * ny + (dz - 2 * dn * nz) * nz,
+(dx * nx + dy * ny + dz * nz) - 2 * dn * (nx * nx + ny * ny + nz * nz)
+) { ring }
+
+/// For a unit normal (`nn = n.n = 1`), specular reflection inverts the normal component (`-dn`).
+proof reflect_unit_dot(dn: i64, nn: i64, h_nn: Eq(nn, 1)) : Eq(dn - 2 * dn * nn, -dn) {
+    rw(h_nn, ring)
+}
+
+/// Specular reflection norm identity: `||d - 2*dn*n||^2 = ||d||^2 - 4*dn*(d.n) + 4*dn^2*(n.n)`.
+proof reflect_norm_formula(
+dx: i64,
+dy: i64,
+dz: i64,
+nx: i64,
+ny: i64,
+nz: i64,
+dn: i64
+) : Eq(
+(dx - 2 * dn * nx) * (dx - 2 * dn * nx) + (dy - 2 * dn * ny) * (dy - 2 * dn * ny) + (dz - 2 * dn * nz) * (dz - 2 * dn * nz),
+(dx * dx + dy * dy + dz * dz) - 4 * dn * (dx * nx + dy * ny + dz * nz) + 4 * dn * dn * (nx * nx + ny * ny + nz * nz)
+) { ring }
+
+/// For a unit normal (`nn = 1`), specular reflection preserves squared length `||r||^2 = ||d||^2`.
+proof reflect_unit_norm(d2: i64, dn: i64, nn: i64, h_nn: Eq(nn, 1)) : Eq(d2 - 4 * dn * dn + 4 * dn * dn * nn, d2) {
+    rw(h_nn, ring)
+}
+
+/// Cross product `(a x b)` is orthogonal to `a` and `b`.
+proof cross_ortho_left(ax: i64, ay: i64, az: i64, bx: i64, by: i64, bz: i64) : Eq(
+(ay * bz - az * by) * ax + (az * bx - ax * bz) * ay + (ax * by - ay * bx) * az,
+0
+) { ring }
+
+proof cross_ortho_right(ax: i64, ay: i64, az: i64, bx: i64, by: i64, bz: i64) : Eq(
+(ay * bz - az * by) * bx + (az * bx - ax * bz) * by + (ax * by - ay * bx) * bz,
+0
+) { ring }
+
+/// Lagrange's identity: `||a x b||^2 + (a . b)^2 = ||a||^2 * ||b||^2`.
+proof lagrange_cross_dot(ax: i64, ay: i64, az: i64, bx: i64, by: i64, bz: i64) : Eq(
+(ay * bz - az * by) * (ay * bz - az * by) + (az * bx - ax * bz) * (az * bx - ax * bz) + (ax * by - ay * bx) * (ax * by - ay * bx) + (ax * bx + ay * by + az * bz) * (ax * bx + ay * by + az * bz),
+(ax * ax + ay * ay + az * az) * (bx * bx + by * by + bz * bz)
+) { ring }
+
+// --- Image buffer pixel index bounds & saturating i16 proofs ---
+proof pixel_offset_sample() : Eq(pixel_rgb_offset(5, 3, 10), 105) { refl }
+proof pixel_last_accepts_origin() : pixel_rgb_last_ok(0, 5) == true { refl }
+proof pixel_last_accepts_end() : pixel_rgb_last_ok(4, 5) == true { refl }
+proof pixel_last_rejects_neg() : pixel_rgb_last_ok(-1, 5) == false { refl }
+proof pixel_last_rejects_oob() : pixel_rgb_last_ok(5, 5) == false { refl }
+proof pixel_rgb_upper_bound(off: Int, cap: Int, h1: 0 <= off, h2: off + 3 <= cap) : off + 2 < cap { omega }
+proof pixel_stride_next_x(x: i64, y: i64, w: i64) : Eq(3 * (y * w + (x + 1)), 3 * (y * w + x) + 3) { ring }
+proof pixel_stride_next_y(x: i64, y: i64, w: i64) : Eq(3 * ((y + 1) * w + x), 3 * (y * w + x) + 3 * w) { ring }
+proof pixel_last_byte_eq(w: i64, h: i64) : Eq(3 * ((h - 1) * w + (w - 1)) + 3, 3 * w * h) { ring }
+
+proof sat_add_clamps_hi() : Eq(sat_add_i16(30000, 10000), 32767) { refl }
+proof sat_add_clamps_lo() : Eq(sat_add_i16(-30000, -10000), -32768) { refl }
+proof sat_add_mid_exact() : Eq(sat_add_i16(100, 250), 350) { refl }
+
+// =============================================================================
+// 2. Geometry & Optics Types (`Vec3`, `Ray`, `Sphere`, `Plane`, `Aabb`)
+// =============================================================================
+
+pub struct Vec3 {
+    pub x: f64,
+    pub y: f64,
+    pub z: f64
+}
+
+pub struct Ray {
+    pub ox: f64,
+    pub oy: f64,
+    pub oz: f64,
+    pub dx: f64,
+    pub dy: f64,
+    pub dz: f64
+}
+
+pub struct Sphere {
+    pub cx: f64,
+    pub cy: f64,
+    pub cz: f64,
+    pub r: f64
+}
+
+pub struct Plane {
+    pub px: f64,
+    pub py: f64,
+    pub pz: f64,
+    pub nx: f64,
+    pub ny: f64,
+    pub nz: f64
+}
+
+pub struct Aabb {
+    pub lx: f64,
+    pub ly: f64,
+    pub lz: f64,
+    pub hx: f64,
+    pub hy: f64,
+    pub hz: f64
+}
+
+pub fn v3(x: f64, y: f64, z: f64) -> Vec3 {
+    return Vec3 { x, y, z }
+}
+
+pub fn v3_add(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3 { x: a.x + b.x, y: a.y + b.y, z: a.z + b.z }
+}
+
+pub fn v3_sub(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3 { x: a.x - b.x, y: a.y - b.y, z: a.z - b.z }
+}
+
+pub fn v3_scale(a: Vec3, s: f64) -> Vec3 {
+    return Vec3 { x: a.x * s, y: a.y * s, z: a.z * s }
+}
+
+@pure
+pub fn v3_dot(a: Vec3, b: Vec3) -> f64 {
+    return a.x * b.x + a.y * b.y + a.z * b.z
+}
+
+pub fn v3_cross(a: Vec3, b: Vec3) -> Vec3 {
+    return Vec3 {
+        x: a.y * b.z - a.z * b.y,
+        y: a.z * b.x - a.x * b.z,
+        z: a.x * b.y - a.y * b.x
+    }
+}
+
+@pure
+pub fn v3_len_sq(a: Vec3) -> f64 {
+    return a.x * a.x + a.y * a.y + a.z * a.z
+}
+
+@pure
+pub fn v3_len(a: Vec3) -> f64 {
+    return sqrt(v3_len_sq(a))
+}
+
+pub fn v3_norm(a: Vec3) -> Vec3 {
+    let l = v3_len(a)
+    if l <= 1e-15 { return Vec3 { x: 0.0, y: 0.0, z: 0.0 } }
+    let inv = 1.0 / l
+    return Vec3 { x: a.x * inv, y: a.y * inv, z: a.z * inv }
+}
+
+/// Specular reflection of incident direction `d` about unit normal `n`.
+pub fn v3_reflect(d: Vec3, n: Vec3) -> Vec3 {
+    let s = 2.0 * v3_dot(d, n)
+    return Vec3 { x: d.x - s * n.x, y: d.y - s * n.y, z: d.z - s * n.z }
+}
+
+/// Computes `cos^2(theta_t)` for Snell's law (`>= 0.0` iff real refraction exists).
+@pure
+pub fn v3_refract_cos2(d: Vec3, n: Vec3, eta: f64) -> f64 {
+    let cos_i = fmin(-v3_dot(d, n), 1.0)
+    let sin2_i = fmax(0.0, 1.0 - cos_i * cos_i)
+    return 1.0 - eta * eta * sin2_i
+}
+
+/// Snell's law refraction of unit vector `d` across unit normal `n` with ratio `eta = n1 / n2`.
+/// Falls back to specular reflection under total internal reflection (`cos2_t < 0`).
+pub fn v3_refract(d: Vec3, n: Vec3, eta: f64) -> Vec3 {
+    let cos_i = fmin(-v3_dot(d, n), 1.0)
+    let sin2_i = fmax(0.0, 1.0 - cos_i * cos_i)
+    let cos2_t = 1.0 - eta * eta * sin2_i
+    if cos2_t < 0.0 {
+        return v3_reflect(d, n)
+    }
+    let k = eta * cos_i - sqrt(cos2_t)
+    return Vec3 {
+        x: eta * d.x + k * n.x,
+        y: eta * d.y + k * n.y,
+        z: eta * d.z + k * n.z
+    }
+}
+
+/// Schlick's Fresnel reflectance approximation for dielectric ratio `ref_idx`.
+@pure
+pub fn schlick(cosine_in: f64, ref_idx: f64) -> f64 {
+    let r0_root = (1.0 - ref_idx) / (1.0 + ref_idx)
+    let r0 = r0_root * r0_root
+    let c = fclamp(1.0 - cosine_in, 0.0, 1.0)
+    let c2 = c * c
+    return r0 + (1.0 - r0) * (c2 * c2 * c)
+}
+
+/// Enclosing bounding box of two AABBs (`box1_join`).
+pub fn aabb_join(a: Aabb, b: Aabb) -> Aabb {
+    return Aabb {
+        lx: fmin(a.lx, b.lx),
+        ly: fmin(a.ly, b.ly),
+        lz: fmin(a.lz, b.lz),
+        hx: fmax(a.hx, b.hx),
+        hy: fmax(a.hy, b.hy),
+        hz: fmax(a.hz, b.hz)
+    }
+}
+
+// =============================================================================
+// 3. Zero-Allocation Scalar Intersection Kernels & Struct Wrappers
+// =============================================================================
+
+/// Zero-alloc ray-sphere intersection returning nearest hit `t in [t_min, t_max]` or `-1.0`.
+@pure
+pub fn ray_sphere_hit_t(
+ox: f64,
+oy: f64,
+oz: f64,
+dx: f64,
+dy: f64,
+dz: f64,
+cx: f64,
+cy: f64,
+cz: f64,
+r: f64,
+t_min: f64,
+t_max: f64
+) -> f64 {
+    let ocx = ox - cx
+    let ocy = oy - cy
+    let ocz = oz - cz
+    let a = dx * dx + dy * dy + dz * dz
+    let hb = ocx * dx + ocy * dy + ocz * dz
+    let c = ocx * ocx + ocy * ocy + ocz * ocz - r * r
+    let disc = hb * hb - a * c
+    if disc < 0.0 { return -1.0 }
+    let sq = sqrt(disc)
+    let inv_a = 1.0 / a
+    let t1 = (-hb - sq) * inv_a
+    if t1 >= t_min && t1 <= t_max { return t1 }
+    let t2 = (-hb + sq) * inv_a
+    if t2 >= t_min && t2 <= t_max { return t2 }
+    return -1.0
+}
+
+/// Zero-alloc ray-plane intersection returning `t in [t_min, t_max]` or `-1.0`.
+@pure
+pub fn ray_plane_hit_t(
+ox: f64,
+oy: f64,
+oz: f64,
+dx: f64,
+dy: f64,
+dz: f64,
+px: f64,
+py: f64,
+pz: f64,
+nx: f64,
+ny: f64,
+nz: f64,
+t_min: f64,
+t_max: f64
+) -> f64 {
+    let denom = dx * nx + dy * ny + dz * nz
+    if fabs(denom) < 1e-12 { return -1.0 }
+    let num = (px - ox) * nx + (py - oy) * ny + (pz - oz) * nz
+    let t = num / denom
+    if t >= t_min && t <= t_max { return t }
+    return -1.0
+}
+
+/// Zero-alloc Kay-Kajiya / Williams slab ray-AABB intersection using precomputed inverse direction.
+@pure
+pub fn ray_aabb_hit(
+ox: f64,
+oy: f64,
+oz: f64,
+inv_dx: f64,
+inv_dy: f64,
+inv_dz: f64,
+lx: f64,
+ly: f64,
+lz: f64,
+hx: f64,
+hy: f64,
+hz: f64,
+t_min: f64,
+t_max: f64
+) -> bool {
+    let tx1 = (lx - ox) * inv_dx
+    let tx2 = (hx - ox) * inv_dx
+    let x_lo = if tx1 < tx2 { tx1 } else { tx2 }
+    let x_hi = if tx1 > tx2 { tx1 } else { tx2 }
+    mut t0 = if x_lo > t_min { x_lo } else { t_min }
+    mut t1 = if x_hi < t_max { x_hi } else { t_max }
+    if t1 < t0 { return false }
+
+    let ty1 = (ly - oy) * inv_dy
+    let ty2 = (hy - oy) * inv_dy
+    let y_lo = if ty1 < ty2 { ty1 } else { ty2 }
+    let y_hi = if ty1 > ty2 { ty1 } else { ty2 }
+    if y_lo > t0 { t0 = y_lo }
+    if y_hi < t1 { t1 = y_hi }
+    if t1 < t0 { return false }
+
+    let tz1 = (lz - oz) * inv_dz
+    let tz2 = (hz - oz) * inv_dz
+    let z_lo = if tz1 < tz2 { tz1 } else { tz2 }
+    let z_hi = if tz1 > tz2 { tz1 } else { tz2 }
+    if z_lo > t0 { t0 = z_lo }
+    if z_hi < t1 { t1 = z_hi }
+    return t1 >= t0
+}
+
+@pure
+fn safe_inv_dir(d: f64) -> f64 {
+    if fabs(d) < 1e-12 {
+        return if d < 0.0 { -1e12 } else { 1e12 }
+    }
+    return 1.0 / d
+}
+
+@pure
+pub fn intersect_sphere(r: Ray, s: Sphere, t_min: f64, t_max: f64) -> f64 {
+    return ray_sphere_hit_t(r.ox, r.oy, r.oz, r.dx, r.dy, r.dz, s.cx, s.cy, s.cz, s.r, t_min, t_max)
+}
+
+@pure
+pub fn intersect_plane(r: Ray, p: Plane, t_min: f64, t_max: f64) -> f64 {
+    return ray_plane_hit_t(r.ox, r.oy, r.oz, r.dx, r.dy, r.dz, p.px, p.py, p.pz, p.nx, p.ny, p.nz, t_min, t_max)
+}
+
+@pure
+pub fn intersect_aabb(r: Ray, b: Aabb, t_min: f64, t_max: f64) -> bool {
+    return ray_aabb_hit(
+    r.ox,
+    r.oy,
+    r.oz,
+    safe_inv_dir(r.dx),
+    safe_inv_dir(r.dy),
+    safe_inv_dir(r.dz),
+    b.lx,
+    b.ly,
+    b.lz,
+    b.hx,
+    b.hy,
+    b.hz,
+    t_min,
+    t_max
+    )
+}
+
+// =============================================================================
+// 4. Rattle Fixed-Point Conversions, Tone Mapping & sRGB Gamma Encoding
+// =============================================================================
+
+@pure
+pub fn p_fixed(n: i64) -> f64 {
+    return to_f64(n) / 32768.0
+}
+
+@pure
+pub fn p_fraction(byte_v: i64) -> f64 {
+    return to_f64(byte_v) / 255.0
+}
+
+@pure
+pub fn p_die(face: i64) -> f64 {
+    return (to_f64(face) + 0.5) / 65536.0
+}
+
+/// Rattle hyperbolic tone map: `light / (light + 1/32)`.
+@pure
+pub fn p_develop_tone(light: f64) -> f64 {
+    if light <= 0.0 { return 0.0 }
+    return light / (light + 0.03125)
+}
+
+/// Rattle channel development to clamped RGB byte `0..255`.
+@pure
+pub fn p_develop(light: f64) -> i64 {
+    let tone = p_develop_tone(light)
+    return clamp_rgb_byte(to_i64(255.0 * tone + 0.5))
+}
+
+/// Reinhard HDR tone mapping `c / (1 + c)`.
+@pure
+pub fn tone_map_reinhard(c: f64) -> f64 {
+    if c <= 0.0 { return 0.0 }
+    return c / (1.0 + c)
+}
+
+/// IEC 61966-2-1 exact piecewise linear-to-sRGB gamma transfer function.
+@pure
+pub fn linear_to_srgb(x_in: f64) -> f64 {
+    let x = fclamp(x_in, 0.0, 1.0)
+    if x <= 0.0031308 {
+        return 12.92 * x
+    }
+    return fclamp(1.055 * pow_f64(x, 1.0 / 2.4) - 0.055, 0.0, 1.0)
+}
+
+/// Full HDR linear -> Reinhard tone map -> sRGB gamma -> clamped RGB byte `0..255`.
+@pure
+pub fn rgb_channel_to_byte(linear_hdr: f64) -> i64 {
+    let mapped = tone_map_reinhard(linear_hdr)
+    let encoded = linear_to_srgb(mapped)
+    return clamp_rgb_byte(to_i64(encoded * 255.0 + 0.5))
+}
+
+// =============================================================================
+// 5. Optics & Geometry Self-Check Suite
+// =============================================================================
+
+fn assert_near(a: f64, b: f64, eps: f64) {
+    assert(fabs(a - b) <= eps)
+}
+
+fn verify_vec3_optics() {
+    let a = v3(1.0, 2.0, 3.0)
+    let b = v3(4.0, -5.0, 6.0)
+    assert_near(v3_dot(a, b), 12.0, 1e-12)
+    let c = v3_cross(a, b)
+    assert_near(v3_dot(c, a), 0.0, 1e-12)
+    assert_near(v3_dot(c, b), 0.0, 1e-12)
+    assert_near(v3_len_sq(c) + v3_dot(a, b) * v3_dot(a, b), v3_len_sq(a) * v3_len_sq(b), 1e-10)
+
+    let u = v3_norm(v3(3.0, 4.0, 0.0))
+    assert_near(v3_len(u), 1.0, 1e-12)
+    assert_near(u.x, 0.6, 1e-12)
+    assert_near(u.y, 0.8, 1e-12)
+
+    // Specular reflection preserves norm and inverts normal component
+    let inc = v3_norm(v3(1.0, -1.0, 0.0))
+    let n = v3(0.0, 1.0, 0.0)
+    let refl_v = v3_reflect(inc, n)
+    assert_near(v3_len(refl_v), 1.0, 1e-12)
+    assert_near(v3_dot(refl_v, n), -v3_dot(inc, n), 1e-12)
+    assert_near(refl_v.x, inc.x, 1e-12)
+    assert_near(refl_v.y, -inc.y, 1e-12)
+
+    // Refraction (air -> glass eta = 1/1.5) and total internal reflection (glass -> air at grazing angle)
+    let eta_in = 1.0 / 1.5
+    let cos2_ok = v3_refract_cos2(inc, n, eta_in)
+    assert(cos2_ok > 0.0)
+    assert(refract_valid_q(to_i64(cos2_ok * 1000.0), 2, 3))
+    let refr_v = v3_refract(inc, n, eta_in)
+    assert_near(v3_len(refr_v), 1.0, 1e-12)
+    assert(refr_v.y < 0.0)
+
+    let grazing = v3_norm(v3(0.95, -0.3122498999, 0.0))
+    assert(v3_refract_cos2(grazing, n, 1.5) < 0.0)
+    let tir_v = v3_refract(grazing, n, 1.5)
+    assert_near(tir_v.y, -grazing.y, 1e-12)
+
+    // Schlick Fresnel boundary checks
+    assert_near(schlick(1.0, 1.5), 0.04, 1e-12)
+    assert_near(schlick(0.0, 1.5), 1.0, 1e-12)
+}
+
+fn verify_intersections_and_tonemap() {
+    let sp = Sphere { cx: 0.0, cy: 0.0, cz: -5.0, r: 1.0 }
+    let r_hit = Ray { ox: 0.0, oy: 0.0, oz: 0.0, dx: 0.0, dy: 0.0, dz: -1.0 }
+    let t_sp = intersect_sphere(r_hit, sp, 0.001, 100.0)
+    assert_near(t_sp, 4.0, 1e-12)
+    assert(ray_interval_valid(1, 100000))
+    assert(ray_hit_in_range(4000, 1, 100000))
+
+    let r_miss = Ray { ox: 0.0, oy: 2.5, oz: 0.0, dx: 0.0, dy: 0.0, dz: -1.0 }
+    assert(intersect_sphere(r_miss, sp, 0.001, 100.0) < 0.0)
+
+    let pl = Plane { px: 0.0, py: -1.0, pz: 0.0, nx: 0.0, ny: 1.0, nz: 0.0 }
+    let r_down = Ray { ox: 0.0, oy: 1.0, oz: 0.0, dx: 0.0, dy: -1.0, dz: 0.0 }
+    assert_near(intersect_plane(r_down, pl, 0.001, 100.0), 2.0, 1e-12)
+    assert(intersect_plane(r_hit, pl, 0.001, 100.0) < 0.0)
+
+    let b1 = Aabb { lx: -1.0, ly: -1.0, lz: -6.0, hx: 1.0, hy: 1.0, hz: -4.0 }
+    let b2 = Aabb { lx: 0.5, ly: -2.0, lz: -5.0, hx: 2.0, hy: 0.5, hz: -3.0 }
+    let bj = aabb_join(b1, b2)
+    assert_near(bj.lx, -1.0, 1e-12)
+    assert_near(bj.ly, -2.0, 1e-12)
+    assert_near(bj.hx, 2.0, 1e-12)
+    assert_near(bj.hz, -3.0, 1e-12)
+    assert(intersect_aabb(r_hit, b1, 0.001, 100.0))
+    assert(!intersect_aabb(r_miss, b1, 0.001, 100.0))
+
+    // Fixed-point, tone mapping, sRGB, clamping, and pixel indexing checks
+    assert_near(p_fixed(16384), 0.5, 1e-12)
+    assert_near(p_fraction(255), 1.0, 1e-12)
+    assert(p_die(0) > 0.0 && p_die(0) < 1e-4)
+    assert_eq(p_develop(0.0), 0)
+    assert(rgb_byte_valid(p_develop(10.0)))
+    assert_near(tone_map_reinhard(1.0), 0.5, 1e-12)
+    assert_near(linear_to_srgb(0.0), 0.0, 1e-12)
+    assert_near(linear_to_srgb(1.0), 1.0, 1e-12)
+    assert(linear_to_srgb(0.5) > 0.72 && linear_to_srgb(0.5) < 0.75)
+    assert_eq(rgb_channel_to_byte(0.0), 0)
+    assert(rgb_byte_valid(rgb_channel_to_byte(4.0)))
+    assert_eq(sat_add_i16(30000, 10000), 32767)
+    assert_eq(sat_add_i16(-30000, -10000), -32768)
+    assert(bvh_node_idx_ok(0, 8))
+    assert_eq(pixel_rgb_offset(5, 3, 10), 105)
+    assert(pixel_rgb_last_ok(35, 100))
+}
+
+// =============================================================================
+// 6. Parallel 2M Ray-Sphere + AABB Intersection Benchmark (`ParPool`)
+// =============================================================================
+
+const BENCH_N_RAYS = 2000000
+const BENCH_N_OBJS = 8
+
+struct PureBenchCtx {
+    cx: Vec<f64>,
+    cy: Vec<f64>,
+    cz: Vec<f64>,
+    rad: Vec<f64>,
+    lx: Vec<f64>,
+    ly: Vec<f64>,
+    lz: Vec<f64>,
+    hx: Vec<f64>,
+    hy: Vec<f64>,
+    hz: Vec<f64>,
+    n_objs: i64,
+    hit_slots: Vec,
+    tsum_slots: Vec<f64>
+}
+
+@pure
+fn hash_u64(x_in: i64) -> i64 {
+    mut x = x_in + 7046029254386353131
+    x = (x ^ ((x >> 30) & 17179869183)) * -4658895280553007687
+    x = (x ^ ((x >> 27) & 137438953471)) * -7723592293110705685
+    return x ^ ((x >> 31) & 8589934591)
+}
+
+@pure
+fn hash_unit(h: i64) -> f64 {
+    return to_f64((h >> 33) & 2147483647) * (1.0 / 2147483648.0)
+}
+
+/// Zero-allocation worker running ray-AABB slab + ray-sphere tests over `[r.start, r.end)`.
+fn pure_bench_worker(r: ParRange) -> i64 {
+    let ctx: PureBenchCtx = r.ctx
+    let cx = ctx.cx
+    let cy = ctx.cy
+    let cz = ctx.cz
+    let rad = ctx.rad
+    let lx = ctx.lx
+    let ly = ctx.ly
+    let lz = ctx.lz
+    let hx = ctx.hx
+    let hy = ctx.hy
+    let hz = ctx.hz
+    let n_objs = ctx.n_objs
+
+    mut local_hits = 0
+    mut local_tsum = 0.0
+    for i in r.start..r.end {
+        let h1 = hash_u64(i * 3 + 17)
+        let h2 = hash_u64(i * 3 + 29)
+        let ox = (hash_unit(h1) - 0.5) * 4.0
+        let oy = (hash_unit(h2) - 0.5) * 2.5
+        let oz = 5.5
+        let tx = (hash_unit(h1 ^ 991) - 0.5) * 7.0 - ox
+        let ty = (hash_unit(h2 ^ 733) - 0.5) * 4.5 - oy
+        let tz = -5.5
+        let inv_l = 1.0 / sqrt(tx * tx + ty * ty + tz * tz)
+        let dx = tx * inv_l
+        let dy = ty * inv_l
+        let dz = tz * inv_l
+        let inv_dx = safe_inv_dir(dx)
+        let inv_dy = safe_inv_dir(dy)
+        let inv_dz = safe_inv_dir(dz)
+
+        mut best_t = 1000.0
+        mut hit_any = false
+        for o in 0..n_objs {
+            if ray_aabb_hit(ox, oy, oz, inv_dx, inv_dy, inv_dz, lx[o], ly[o], lz[o], hx[o], hy[o], hz[o], 0.001, best_t) {
+                let t = ray_sphere_hit_t(ox, oy, oz, dx, dy, dz, cx[o], cy[o], cz[o], rad[o], 0.001, best_t)
+                if t > 0.0 {
+                    best_t = t
+                    hit_any = true
+                }
+            }
+        }
+        if hit_any {
+            local_hits += 1
+            local_tsum += best_t
+        }
+    }
+    ctx.hit_slots[r.tid * 8] = local_hits
+    ctx.tsum_slots[r.tid * 8] = local_tsum
+    return 0
+}
+
+fn build_pure_bench_ctx(threads: i64) -> PureBenchCtx {
+    let cx = Vec<f64>.with_cap(BENCH_N_OBJS)
+    let cy = Vec<f64>.with_cap(BENCH_N_OBJS)
+    let cz = Vec<f64>.with_cap(BENCH_N_OBJS)
+    let rad = Vec<f64>.with_cap(BENCH_N_OBJS)
+    let lx = Vec<f64>.with_cap(BENCH_N_OBJS)
+    let ly = Vec<f64>.with_cap(BENCH_N_OBJS)
+    let lz = Vec<f64>.with_cap(BENCH_N_OBJS)
+    let hx = Vec<f64>.with_cap(BENCH_N_OBJS)
+    let hy = Vec<f64>.with_cap(BENCH_N_OBJS)
+    let hz = Vec<f64>.with_cap(BENCH_N_OBJS)
+    for i in 0..BENCH_N_OBJS {
+        let ang = to_f64(i) * (MATH_TAU() / to_f64(BENCH_N_OBJS))
+        let x = cos_f64(ang) * 2.1
+        let y = sin_f64(ang) * 1.15
+        let z = -0.4 * to_f64(i % 3)
+        let r = 0.55 + 0.08 * to_f64(i % 4)
+        cx.push(x); cy.push(y); cz.push(z); rad.push(r)
+        lx.push(x - r); ly.push(y - r); lz.push(z - r)
+        hx.push(x + r); hy.push(y + r); hz.push(z + r)
+    }
+    let hit_slots = vec_zeros(threads * 8)
+    let tsum_slots = Vec<f64>.with_cap(threads * 8)
+    for _ in 0..threads * 8 { tsum_slots.push(0.0) }
+    return PureBenchCtx {
+        cx,
+        cy,
+        cz,
+        rad,
+        lx,
+        ly,
+        lz,
+        hx,
+        hy,
+        hz,
+        n_objs: BENCH_N_OBJS,
+        hit_slots,
+        tsum_slots
+    }
+}
+
+fn run_bench(args: Vec<str>) {
+    let threads = bench_detect_threads(args, 1, 16)
+    let ctx = build_pure_bench_ctx(threads)
+    let pool = ParPool.new(threads)
+    let t0 = clock_ns()
+    pool.run(BENCH_N_RAYS, pure_bench_worker, ctx)
+    let t1 = clock_ns()
+    pool.close()
+
+    mut total_hits = 0
+    mut total_tsum = 0.0
+    for t in 0..threads {
+        total_hits += ctx.hit_slots[t * 8]
+        total_tsum += ctx.tsum_slots[t * 8]
+    }
+    assert(total_hits > 0 && total_tsum > 0.0)
+    let elapsed_ns = if t1 > t0 { t1 - t0 } else { 1 }
+    let m_rays_s = (to_f64(BENCH_N_RAYS) * 1000.0) / to_f64(elapsed_ns)
+    bench_emit("ray_tracer_pure", threads, m_rays_s, "M rays/s", elapsed_ns, f"hits={total_hits}")
+}
+
+fn main(args: Vec<str>) -> i64 {
+    if bench_is_bench_mode(args) {
+        run_bench(args)
+        return 0
+    }
+    verify_vec3_optics()
+    verify_intersections_and_tonemap()
+    println("PASS ray_tracer_pure")
+    return 0
+}

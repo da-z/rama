@@ -1,0 +1,648 @@
+//! # Verified Nyström-Woodbury Gaussian Process Regression (`examples/verified/nystrom_gp/main.rama`)
+//!
+//! Pure-Rama (zero C glue, zero axioms) Nyström-Woodbury Gaussian Process / Kernel Ridge
+//! Regression matching `goose-antt-examples/examples/nystrom_gp`:
+//! - Selects `r = 256` strided landmark inducing points from `N` training points
+//!   (`N = 1024, M = 256` smoke; `N = 4096, M = 1024, D = 16` bench = `24.12B` exact GP FLOPs)
+//! - Solves `(sigma^2 * K_rr + K_Nr^T * K_Nr) * w = K_Nr^T * y` in `O(N r^2 + r^3)` instead
+//!   of `O(N^3)` full Cholesky, then predicts `y_hat_* = K_*r * w`
+//! - Uses AVX2+FMA `simd_f32_dot`, `simd_f32_axpy`, `simd_f32_sum`, `simd_f64_dot`, `fma_f64`,
+//!   `std/math.rama` `sin_f64`/`fabs`, and `std/sync.rama` `ParPool` (`G eff-FLOP/s`)
+//! - 38 zero-axiom formal proofs covering inducing-point count `m <= n`, lower/strict-lower
+//!   triangular matrix index bounds, Cholesky diagonal index bounds, and flat stride identities.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid inducing-point count `1 <= m <= n`.
+@pure
+pub total fn gp_inducing_ok(m: i64, n: i64) -> bool {
+    return m >= 1 && m <= n
+}
+
+/// Valid lower-triangular matrix coordinate `(i, j)` in an `r x r` matrix (`0 <= j <= i < r`).
+@pure
+pub total fn gp_lower_tri_ok(i: i64, j: i64, r: i64) -> bool {
+    return i >= 0 && j >= 0 && j <= i && r >= 1 && i <= r - 1
+}
+
+/// Valid strictly lower-triangular coordinate `(i, j)` in an `r x r` matrix (`0 <= j < i < r`).
+@pure
+pub total fn gp_strict_lower_ok(i: i64, j: i64, r: i64) -> bool {
+    return j >= 0 && j <= i - 1 && i <= r - 1
+}
+
+/// Valid Cholesky diagonal pivot index `0 <= j < r`.
+@pure
+pub total fn gp_chol_diag_ok(j: i64, r: i64) -> bool {
+    return j >= 0 && r >= 1 && j <= r - 1
+}
+
+/// Valid kernel matrix `K_nm` entry `(i, j)` inside `[0, n) x [0, m)`.
+@pure
+pub total fn gp_knm_idx_ok(i: i64, n: i64, j: i64, m: i64) -> bool {
+    return i >= 0 && i <= n - 1 && j >= 0 && j <= m - 1
+}
+
+/// Flat row-major index `i * r + j` in an `r`-column matrix.
+@pure
+pub total fn gp_mat_flat_idx(i: i64, j: i64, r: i64) -> i64 {
+    return i * r + j
+}
+
+/// Flat diagonal entry index `j * r + j` in an `r x r` Cholesky factor.
+@pure
+pub total fn gp_diag_flat_idx(j: i64, r: i64) -> i64 {
+    return j * r + j
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof gp_inducing_accepts_sub() : gp_inducing_ok(256, 4096) == true { refl }
+proof gp_inducing_accepts_eq() : gp_inducing_ok(256, 256) == true { refl }
+proof gp_inducing_rejects_zero() : gp_inducing_ok(0, 4096) == false { refl }
+proof gp_inducing_rejects_gt() : gp_inducing_ok(4097, 4096) == false { refl }
+
+proof gp_ltri_accepts_mid() : gp_lower_tri_ok(5, 3, 256) == true { refl }
+proof gp_ltri_accepts_diag() : gp_lower_tri_ok(255, 255, 256) == true { refl }
+proof gp_ltri_rejects_neg_i() : gp_lower_tri_ok(-1, 0, 256) == false { refl }
+proof gp_ltri_rejects_neg_j() : gp_lower_tri_ok(0, -1, 256) == false { refl }
+proof gp_ltri_rejects_upper() : gp_lower_tri_ok(3, 4, 256) == false { refl }
+proof gp_ltri_rejects_zero_r() : gp_lower_tri_ok(0, 0, 0) == false { refl }
+proof gp_ltri_rejects_oob_i() : gp_lower_tri_ok(256, 0, 256) == false { refl }
+
+proof gp_sltri_accepts_mid() : gp_strict_lower_ok(5, 3, 256) == true { refl }
+proof gp_sltri_accepts_last() : gp_strict_lower_ok(255, 254, 256) == true { refl }
+proof gp_sltri_rejects_neg_j() : gp_strict_lower_ok(5, -1, 256) == false { refl }
+proof gp_sltri_rejects_diag() : gp_strict_lower_ok(5, 5, 256) == false { refl }
+proof gp_sltri_rejects_oob_i() : gp_strict_lower_ok(256, 0, 256) == false { refl }
+
+proof gp_diag_accepts_first() : gp_chol_diag_ok(0, 256) == true { refl }
+proof gp_diag_accepts_last() : gp_chol_diag_ok(255, 256) == true { refl }
+proof gp_diag_rejects_neg() : gp_chol_diag_ok(-1, 256) == false { refl }
+proof gp_diag_rejects_zero_r() : gp_chol_diag_ok(0, 0) == false { refl }
+proof gp_diag_rejects_oob() : gp_chol_diag_ok(256, 256) == false { refl }
+
+proof gp_knm_accepts_origin() : gp_knm_idx_ok(0, 4096, 0, 256) == true { refl }
+proof gp_knm_accepts_corner() : gp_knm_idx_ok(4095, 4096, 255, 256) == true { refl }
+proof gp_knm_rejects_neg_i() : gp_knm_idx_ok(-1, 4096, 0, 256) == false { refl }
+proof gp_knm_rejects_oob_i() : gp_knm_idx_ok(4096, 4096, 0, 256) == false { refl }
+proof gp_knm_rejects_neg_j() : gp_knm_idx_ok(0, 4096, -1, 256) == false { refl }
+proof gp_knm_rejects_oob_j() : gp_knm_idx_ok(0, 4096, 256, 256) == false { refl }
+
+proof gp_mat_flat_witness() : Eq(gp_mat_flat_idx(3, 5, 17), 56) { refl }
+proof gp_diag_flat_witness() : Eq(gp_diag_flat_idx(4, 17), 72) { refl }
+
+// --- Universally quantified inducing-point, triangular & Cholesky theorems (`omega` & `ring`) ---
+
+/// Inducing-point slack `n - m` is non-negative and `m - 1 < n`.
+proof gp_inducing_rem_nonneg(m: Int, n: Int, h0: m <= n) : 0 <= n - m { omega }
+proof gp_inducing_last_lt_n(m: i64, n: i64, h0: 1 <= m, h1: m <= n) : m - 1 < n { omega }
+
+/// Lower-triangular column index stays strictly below `r`.
+proof gp_tri_col_lt_r(i: Int, j: Int, r: Int, h0: 0 <= j, h1: j <= i, h2: i <= r - 1) : j < r { omega }
+
+/// Strictly lower-triangular off-diagonal index satisfies `j < i` and `i < r`.
+proof gp_strict_tri_col_lt_row(i: Int, j: Int, h0: j <= i - 1) : j < i { omega }
+proof gp_strict_tri_row_lt_r(i: Int, r: Int, h0: i <= r - 1) : i < r { omega }
+
+/// Valid Cholesky diagonal pivot satisfies `j < r`.
+proof gp_diag_pivot_lt_r(j: Int, r: Int, h0: 0 <= j, h1: j <= r - 1) : j < r { omega }
+
+/// Stride identities for row-major matrix and diagonal Cholesky indexing.
+proof gp_mat_row_stride(i: i64, j: i64, r: i64) : Eq((i + 1) * r + j, i * r + j + r) { ring }
+proof gp_diag_step_stride(j: i64, r: i64) : Eq((j + 1) * r + (j + 1), j * r + j + r + 1) { ring }
+proof gp_tri_count_identity(r: i64) : Eq(r * (r + 1), r * r + r) { ring }
+
+// =============================================================================
+// 2. Certified Core Scalar Kernels
+// =============================================================================
+
+const GP_R = 256
+const GP_D = 16
+const GP_SEED = 0x9E3779B97F4A7C15
+
+/// Squared Euclidean distance accumulation step: `acc + (xi - xj)^2`.
+@pure
+fn gp_sq_dist_accum(acc: f64, xi: f64, xj: f64) -> f64 {
+    let d = xi - xj
+    return fma_f64(d, d, acc)
+}
+
+/// Strictly-positive rational Padé RBF kernel `exp(-z) ~ (1 + z/8 + 0.5*(z/8)^2)^(-8)`.
+@pure
+fn gp_rbf_pade(z: f64) -> f64 {
+    let t = z * 0.125
+    let q = fma_f64(0.5 * t, t, 1.0 + t)
+    let u = 1.0 / q
+    let u2 = u * u
+    let u4 = u2 * u2
+    return u4 * u4
+}
+
+/// Gram matrix outer-product accumulation: `acc + ki * kj`.
+@pure
+fn gp_gram_mac(acc: f64, ki: f64, kj: f64) -> f64 {
+    return fma_f64(ki, kj, acc)
+}
+
+/// Ridge-regularized SPD diagonal entry: `k_ii + sigma2`.
+@pure
+fn gp_ridge_diag(k_ii: f64, sigma2: f64) -> f64 {
+    return k_ii + sigma2
+}
+
+/// Safe Cholesky diagonal pivot argument before `sqrt`: `max(a_ii - sum_sq, eps)`.
+@pure
+fn gp_chol_diag_safe(a_ii: f64, sum_sq: f64, eps: f64) -> f64 {
+    let diff = a_ii - sum_sq
+    return if diff > eps { diff } else { eps }
+}
+
+/// Cholesky off-diagonal factor step: `(a_ij - sum_prod) * inv_diag`.
+@pure
+fn gp_chol_offdiag(a_ij: f64, sum_prod: f64, inv_diag: f64) -> f64 {
+    return (a_ij - sum_prod) * inv_diag
+}
+
+/// Predictive mean accumulation step: `acc + k_star * w`.
+@pure
+fn gp_pred_mac(acc: f64, k_star: f64, w: f64) -> f64 {
+    return fma_f64(k_star, w, acc)
+}
+
+/// Zero `n` contiguous `f32` values (4 bytes each).
+trusted fn gp_zero_f32(p: ptr, n: i64) {
+    let pairs = n >> 1
+    for i in 0..pairs {
+        store64(p, i << 3, 0)
+    }
+    if (n & 1) != 0 {
+        store32(p, (n - 1) << 2, 0)
+    }
+}
+
+/// Zero `n` contiguous `f64` values (8 bytes each).
+trusted fn gp_zero_f64(p: ptr, n: i64) {
+    for i in 0..n {
+        store64(p, i << 3, 0)
+    }
+}
+
+// =============================================================================
+// 3. Smooth 16D Target Potential & Nyström-Woodbury AVX2+FMA Workers
+// =============================================================================
+
+/// Smooth 16D physical potential matching `goose-antt-examples/examples/nystrom_gp/main.goose`.
+trusted fn gp_target_fn(x: ptr, off_elem: i64) -> f64 {
+    mut d0 = 0.0
+    mut d1 = 0.0
+    mut d2 = 0.0
+    mut d3 = 0.0
+    for j in 0..GP_D {
+        let v = load_f32(x, (off_elem + j) << 2)
+        let a0 = v - 0.5
+        let a1 = v + 0.45
+        let s2 = if (j & 1) == 0 { 0.4 } else { -0.4 }
+        let a2 = v - s2
+        let s3 = if (j & 2) == 0 { -0.35 } else { 0.35 }
+        let a3 = v - s3
+        d0 = fma_f64(a0, a0, d0)
+        d1 = fma_f64(a1, a1, d1)
+        d2 = fma_f64(a2, a2, d2)
+        d3 = fma_f64(a3, a3, d3)
+    }
+    let z0 = if 0.18 * d0 > 64.0 { 64.0 } else { 0.18 * d0 }
+    let z1 = if 0.22 * d1 > 64.0 { 64.0 } else { 0.22 * d1 }
+    let z2 = if 0.15 * d2 > 64.0 { 64.0 } else { 0.15 * d2 }
+    let z3 = if 0.20 * d3 > 64.0 { 64.0 } else { 0.20 * d3 }
+    let t0 = 1.4 * gp_rbf_pade(z0)
+    let t1 = -1.1 * gp_rbf_pade(z1)
+    let t2 = 0.9 * gp_rbf_pade(z2)
+    let t3 = -0.7 * gp_rbf_pade(z3)
+    let x0 = load_f32(x, off_elem << 2)
+    let x1 = load_f32(x, (off_elem + 1) << 2)
+    let trig = 0.3 * sin_f64(x0 + x1)
+    return t0 + t1 + t2 + t3 + trig
+}
+
+// Stage 1 ParPool context layout (8-byte slots):
+//   [0]=x_tr   [8]=y_tr   [16]=x_tr_n2  [24]=z_mat   [32]=z_n2
+//   [40]=a_work [48]=b_work [56]=k_work [64]=gamma_bits
+/// Computes `K_Nr` in L2-resident 64-row tiles (`k_tile[64, 256]`) via `simd_f32_dot`,
+/// then accumulates lower-triangle `A_loc += K_tile^T K_tile` with each `a_row` pinned in L1
+/// across all 64 tile rows via `simd_f32_axpy` (64x less `A_loc` cache traffic).
+trusted fn gp_knr_gram_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let x_tr = load64(ctx, 0)
+    let y_tr = load64(ctx, 8)
+    let x_tr_n2 = load64(ctx, 16)
+    let z_mat = load64(ctx, 24)
+    let z_n2 = load64(ctx, 32)
+    let a_stride_b = GP_R * GP_R * 4
+    let a_loc = load64(ctx, 40) + r.tid * a_stride_b
+    let b_loc = load64(ctx, 48) + r.tid * GP_R * 4
+    let k_tile = load64(ctx, 56) + r.tid * (64 * GP_R * 4)
+    let gamma = bits_to_f64(load64(ctx, 64))
+    let d_bytes = GP_D << 2
+    let r_bytes = GP_R << 2
+
+    gp_zero_f32(a_loc, GP_R * GP_R)
+    gp_zero_f32(b_loc, GP_R)
+
+    mut i0 = r.start
+    while i0 < r.end {
+        let rem = r.end - i0
+        let blk = if rem > 64 { 64 } else { rem }
+
+        // Step 1: Compute K_tile[0..blk, 0..256] and accumulate b_loc += y_i * k_row
+        for bi in 0..blk {
+            let idx = i0 + bi
+            let x_ptr = x_tr + idx * d_bytes
+            let xn2 = load_f32(x_tr_n2, idx << 2)
+            let yi = load_f32(y_tr, idx << 2)
+            let k_row = k_tile + bi * r_bytes
+
+            mut zp = z_mat
+            for j in 0..GP_R {
+                let dot = simd_f32_dot(x_ptr, zp, GP_D)
+                let zn2 = load_f32(z_n2, j << 2)
+                let dist = xn2 + zn2 - 2.0 * dot
+                let d_pos = if dist > 0.0 { dist } else { 0.0 }
+                let zg = gamma * d_pos
+                let zc = if zg > 64.0 { 64.0 } else { zg }
+                store_f32(k_row, j << 2, gp_rbf_pade(zc))
+                zp = zp + d_bytes
+            }
+            simd_f32_axpy(b_loc, k_row, yi, GP_R)
+        }
+
+        // Step 2: Lower-triangle SYRK update A_loc[rr, 0..align8(rr+1)] += K_tile^T * K_tile
+        // Outer loop on rr keeps a_row (<= 1 KB) pinned in L1 across all blk rows.
+        mut a_row = a_loc
+        for rr in 0..GP_R {
+            let rr4 = rr << 2
+            let len8 = ((rr >> 3) + 1) << 3
+            mut k_row = k_tile
+            for _ in 0..blk {
+                let s = load_f32(k_row, rr4)
+                simd_f32_axpy(a_row, k_row, s, len8)
+                k_row = k_row + r_bytes
+            }
+            a_row = a_row + r_bytes
+        }
+        i0 += blk
+    }
+    return 0
+}
+
+// Stage 2 ParPool context layout (8-byte slots):
+//   [0]=a_work  [8]=b_work  [16]=k_rr  [24]=a_mat_f64  [32]=b_vec_f64
+//   [40]=n_workers  [48]=sigma2_bits
+/// Reduces thread-local lower-triangle `A_work` and `b_work`, adding `sigma^2 * K_rr` into FP64
+/// SPD normal-equation system `(A_mat, b_vec)` for high-precision Cholesky solve.
+trusted fn gp_reduce_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let a_work = load64(ctx, 0)
+    let b_work = load64(ctx, 8)
+    let k_rr = load64(ctx, 16)
+    let a_mat = load64(ctx, 24)
+    let b_vec = load64(ctx, 32)
+    let nw = load64(ctx, 40)
+    let sigma2 = bits_to_f64(load64(ctx, 48))
+    let a_stride_b = GP_R * GP_R * 4
+    let b_stride_b = GP_R * 4
+
+    for i in r.start..r.end {
+        mut bs = 0.0
+        for t in 0..nw {
+            bs = bs + load_f32(b_work + t * b_stride_b, i << 2)
+        }
+        store64(b_vec, i << 3, f64_bits(bs))
+
+        let row_f32_off = (i * GP_R) << 2
+        let row_f64 = a_mat + (i * GP_R) * 8
+        for j in 0..(i + 1) {
+            mut s = 0.0
+            let jb = j << 2
+            for t in 0..nw {
+                s = s + load_f32(a_work + t * a_stride_b + row_f32_off, jb)
+            }
+            if i == j {
+                let sc = if s < 0.0 { 0.0 } else if s > 8192.0 { 8192.0 } else { s }
+                store64(row_f64, j << 3, f64_bits(gp_ridge_diag(sc, sigma2)))
+            } else {
+                let kv = load_f32(k_rr + row_f32_off, jb)
+                store64(row_f64, j << 3, f64_bits(fma_f64(sigma2, kv, s)))
+            }
+        }
+    }
+    return 0
+}
+
+/// FP64 Cholesky factorization `L L^T = A` + triangular solve `L z = b`, `L^T w = z`
+/// using AVX2 `simd_f64_dot` for inner row dot products.
+trusted fn gp_solve_cholesky_f64(
+a_mat: ptr,
+b_vec: ptr,
+l_mat: ptr,
+z_vec: ptr,
+w_f64: ptr,
+w_f32: ptr
+) {
+    let eps = 1.0 / 1024.0
+    let row_b = GP_R << 3
+    gp_zero_f64(l_mat, GP_R * GP_R)
+
+    for j in 0..GP_R {
+        let lj = l_mat + j * row_b
+        let sum_sq = if j > 0 { simd_f64_dot(lj, lj, j) } else { 0.0 }
+        let a_jj = bits_to_f64(load64(a_mat + j * row_b, j << 3))
+        let a_c = if a_jj < eps { eps } else if a_jj > 8208.0 { 8208.0 } else { a_jj }
+        let s_c = if sum_sq < 0.0 { 0.0 } else if sum_sq > 8192.0 { 8192.0 } else { sum_sq }
+        let pivot = gp_chol_diag_safe(a_c, s_c, eps)
+        let ljj = sqrt(pivot)
+        store64(lj, j << 3, f64_bits(ljj))
+        let inv_ljj = 1.0 / ljj
+        let inv_c = if inv_ljj < 0.0 { 0.0 } else if inv_ljj > 32.0 { 32.0 } else { inv_ljj }
+
+        for i in (j + 1)..GP_R {
+            let li = l_mat + i * row_b
+            let sum_p = if j > 0 { simd_f64_dot(li, lj, j) } else { 0.0 }
+            let a_ij = bits_to_f64(load64(a_mat + i * row_b, j << 3))
+            let ac = if a_ij < -8192.0 { -8192.0 } else if a_ij > 8192.0 { 8192.0 } else { a_ij }
+            let sc = if sum_p < -8192.0 { -8192.0 } else if sum_p > 8192.0 { 8192.0 } else { sum_p }
+            store64(li, j << 3, f64_bits(gp_chol_offdiag(ac, sc, inv_c)))
+        }
+    }
+
+    // Forward substitution: L z = b
+    for i in 0..GP_R {
+        let li = l_mat + i * row_b
+        let bi = bits_to_f64(load64(b_vec, i << 3))
+        let dot = if i > 0 { simd_f64_dot(li, z_vec, i) } else { 0.0 }
+        let lii = bits_to_f64(load64(li, i << 3))
+        store64(z_vec, i << 3, f64_bits((bi - dot) / lii))
+    }
+
+    // Backward substitution: L^T w = z
+    mut i = GP_R - 1
+    while i >= 0 {
+        mut s = bits_to_f64(load64(z_vec, i << 3))
+        for k in (i + 1)..GP_R {
+            let lki = bits_to_f64(load64(l_mat + k * row_b, i << 3))
+            let wk = bits_to_f64(load64(w_f64, k << 3))
+            s = fma_f64(-lki, wk, s)
+        }
+        let lii = bits_to_f64(load64(l_mat + i * row_b, i << 3))
+        let wi = s / lii
+        store64(w_f64, i << 3, f64_bits(wi))
+        let wc = if wi < -256.0 { -256.0 } else if wi > 256.0 { 256.0 } else { wi }
+        store_f32(w_f32, i << 2, wc)
+        i -= 1
+    }
+}
+
+// Stage 3 ParPool context layout (8-byte slots):
+//   [0]=x_te  [8]=x_te_n2  [16]=z_mat  [24]=z_n2  [32]=w_f32  [40]=y_pred  [48]=gamma_bits
+/// Fused test prediction `y_hat_* = K_*r * w` without materializing `K_*r`.
+trusted fn gp_predict_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let x_te = load64(ctx, 0)
+    let x_te_n2 = load64(ctx, 8)
+    let z_mat = load64(ctx, 16)
+    let z_n2 = load64(ctx, 24)
+    let w_f32 = load64(ctx, 32)
+    let y_pred = load64(ctx, 40)
+    let gamma = bits_to_f64(load64(ctx, 48))
+    let d_bytes = GP_D << 2
+
+    for i in r.start..r.end {
+        let xp = x_te + i * d_bytes
+        let xn2 = load_f32(x_te_n2, i << 2)
+        mut sum = 0.0
+        mut zp = z_mat
+        for j in 0..GP_R {
+            let dot = simd_f32_dot(xp, zp, GP_D)
+            let zn2 = load_f32(z_n2, j << 2)
+            let dist = xn2 + zn2 - 2.0 * dot
+            let d_pos = if dist > 0.0 { dist } else { 0.0 }
+            let zg = gamma * d_pos
+            let zc = if zg > 64.0 { 64.0 } else { zg }
+            let kv = gp_rbf_pade(zc)
+            sum = gp_pred_mac(sum, kv, load_f32(w_f32, j << 2))
+            zp = zp + d_bytes
+        }
+        store_f32(y_pred, i << 2, sum)
+    }
+    return 0
+}
+
+// =============================================================================
+// 4. Verification Harness, Workload Setup & Main Entry
+// =============================================================================
+
+fn verify_kernels() {
+    assert(gp_inducing_ok(256, 4096))
+    assert(gp_lower_tri_ok(12, 5, 256))
+    assert(gp_strict_lower_ok(12, 5, 256))
+    assert(gp_chol_diag_ok(0, 256))
+    assert(gp_knm_idx_ok(100, 4096, 12, 256))
+    assert_eq(gp_mat_flat_idx(3, 5, 17), 56)
+    assert_eq(gp_diag_flat_idx(4, 17), 72)
+
+    let d1 = gp_sq_dist_accum(0.0, 1.5, -0.5)
+    assert(fabs(d1 - 4.0) < 1e-12)
+    assert(fabs(gp_rbf_pade(0.0) - 1.0) < 1e-12)
+    let kv = gp_rbf_pade(2.0)
+    assert(kv > 0.0 && kv <= 1.0)
+    let gm = gp_gram_mac(0.0, kv, 0.5)
+    let rd = gp_ridge_diag(gm, 0.01)
+    assert(rd > 0.0)
+    let cd = gp_chol_diag_safe(rd, 0.0, 1.0 / 1024.0)
+    assert(cd >= 1.0 / 1024.0)
+    let co = gp_chol_offdiag(gm, 0.0, 1.0)
+    let pm = gp_pred_mac(0.0, kv, 2.0)
+    assert(fabs(co - gm) < 1e-12)
+    assert(fabs(pm - 2.0 * kv) < 1e-12)
+}
+
+/// Deterministic 16D workload setup matching `goose-antt-examples/examples/nystrom_gp/main.goose`.
+trusted fn gp_init_dataset(
+n_tr: i64,
+n_te: i64,
+gamma: f64,
+x_tr: ptr,
+y_tr: ptr,
+x_tr_n2: ptr,
+x_te: ptr,
+y_te: ptr,
+x_te_n2: ptr,
+z_mat: ptr,
+z_n2: ptr,
+k_rr: ptr
+) {
+    let rng = alloc(8)
+    store64(rng, 0, GP_SEED)
+    for i in 0..n_tr {
+        let base = i * GP_D
+        for j in 0..GP_D {
+            let v = (bench_lcg_f64(rng) - 0.5) * 2.4
+            store_f32(x_tr, (base + j) << 2, v)
+        }
+        let noise = (bench_lcg_f64(rng) - 0.5) * 0.04
+        store_f32(y_tr, i << 2, gp_target_fn(x_tr, base) + noise)
+        let row_p = x_tr + (base << 2)
+        store_f32(x_tr_n2, i << 2, simd_f32_dot(row_p, row_p, GP_D))
+    }
+    for i in 0..n_te {
+        let base = i * GP_D
+        for j in 0..GP_D {
+            let v = (bench_lcg_f64(rng) - 0.5) * 2.4
+            store_f32(x_te, (base + j) << 2, v)
+        }
+        store_f32(y_te, i << 2, gp_target_fn(x_te, base))
+        let row_p = x_te + (base << 2)
+        store_f32(x_te_n2, i << 2, simd_f32_dot(row_p, row_p, GP_D))
+    }
+
+    // Select r=256 evenly-strided landmark inducing points
+    let stride = n_tr / GP_R
+    for j in 0..GP_R {
+        let src = j * stride
+        for dim in 0..GP_D {
+            store_f32(z_mat, (j * GP_D + dim) << 2, load_f32(x_tr, (src * GP_D + dim) << 2))
+        }
+        let zp = z_mat + (j * GP_D * 4)
+        store_f32(z_n2, j << 2, simd_f32_dot(zp, zp, GP_D))
+    }
+
+    // Precompute r x r landmark kernel matrix K_rr
+    for i in 0..GP_R {
+        let si = i * stride
+        for j in 0..GP_R {
+            let sj = j * stride
+            mut dist = 0.0
+            for dim in 0..GP_D {
+                let xi = load_f32(x_tr, (si * GP_D + dim) << 2)
+                let xj = load_f32(x_tr, (sj * GP_D + dim) << 2)
+                dist = gp_sq_dist_accum(dist, xi, xj)
+            }
+            let z = gamma * dist
+            let zc = if z > 64.0 { 64.0 } else { z }
+            store_f32(k_rr, (i * GP_R + j) << 2, gp_rbf_pade(zc))
+        }
+    }
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+    let bench = bench_is_bench_mode(args)
+    let n_tr = if bench { 4096 } else { 1024 }
+    let n_te = if bench { 1024 } else { 256 }
+    assert(gp_inducing_ok(GP_R, n_tr))
+    let n_threads = if bench { bench_detect_threads(args, 16, 16) } else { 2 }
+    let n_reps = if bench { 16 } else { 2 }
+    let gamma = 0.12
+    let sigma2 = 0.01
+
+    let x_tr = alloc(n_tr * GP_D * 4)
+    let y_tr = alloc(n_tr * 4)
+    let x_tr_n2 = alloc(n_tr * 4)
+    let x_te = alloc(n_te * GP_D * 4)
+    let y_te = alloc(n_te * 4)
+    let x_te_n2 = alloc(n_te * 4)
+    let y_pred = alloc(n_te * 4)
+    let z_mat = alloc(GP_R * GP_D * 4)
+    let z_n2 = alloc(GP_R * 4)
+    let k_rr = alloc(GP_R * GP_R * 4)
+
+    gp_init_dataset(n_tr, n_te, gamma, x_tr, y_tr, x_tr_n2, x_te, y_te, x_te_n2, z_mat, z_n2, k_rr)
+
+    // Pre-allocate all per-worker buffers before spawning ParPool
+    let a_work = alloc(n_threads * GP_R * GP_R * 4)
+    let b_work = alloc(n_threads * GP_R * 4)
+    let k_work = alloc(n_threads * 64 * GP_R * 4)
+    let a_mat = alloc(GP_R * GP_R * 8)
+    let b_vec = alloc(GP_R * 8)
+    let l_mat = alloc(GP_R * GP_R * 8)
+    let z_vec = alloc(GP_R * 8)
+    let w_f64 = alloc(GP_R * 8)
+    let w_f32 = alloc(GP_R * 4)
+
+    let ctx1 = alloc(72)
+    store64(ctx1, 0, x_tr)
+    store64(ctx1, 8, y_tr)
+    store64(ctx1, 16, x_tr_n2)
+    store64(ctx1, 24, z_mat)
+    store64(ctx1, 32, z_n2)
+    store64(ctx1, 40, a_work)
+    store64(ctx1, 48, b_work)
+    store64(ctx1, 56, k_work)
+    store64(ctx1, 64, f64_bits(gamma))
+
+    let ctx2 = alloc(56)
+    store64(ctx2, 0, a_work)
+    store64(ctx2, 8, b_work)
+    store64(ctx2, 16, k_rr)
+    store64(ctx2, 24, a_mat)
+    store64(ctx2, 32, b_vec)
+    store64(ctx2, 40, n_threads)
+    store64(ctx2, 48, f64_bits(sigma2))
+
+    let ctx3 = alloc(56)
+    store64(ctx3, 0, x_te)
+    store64(ctx3, 8, x_te_n2)
+    store64(ctx3, 16, z_mat)
+    store64(ctx3, 24, z_n2)
+    store64(ctx3, 32, w_f32)
+    store64(ctx3, 40, y_pred)
+    store64(ctx3, 48, f64_bits(gamma))
+
+    let pool = ParPool.new(n_threads)
+    // Warmup pass
+    pool.run(n_tr, gp_knr_gram_worker, ctx1)
+    pool.run(GP_R, gp_reduce_worker, ctx2)
+    gp_solve_cholesky_f64(a_mat, b_vec, l_mat, z_vec, w_f64, w_f32)
+    pool.run(n_te, gp_predict_worker, ctx3)
+
+    let t0 = clock_ns()
+    for _ in 0..n_reps {
+        pool.run(n_tr, gp_knr_gram_worker, ctx1)
+        pool.run(GP_R, gp_reduce_worker, ctx2)
+        gp_solve_cholesky_f64(a_mat, b_vec, l_mat, z_vec, w_f64, w_f32)
+        pool.run(n_te, gp_predict_worker, ctx3)
+    }
+    let t1 = clock_ns()
+    pool.close()
+
+    mut mse = 0.0
+    for i in 0..n_te {
+        let diff = load_f32(y_pred, i << 2) - load_f32(y_te, i << 2)
+        mse = fma_f64(diff, diff, mse)
+    }
+    let pred_sum = simd_f32_sum(y_pred, n_te)
+    let rmse = sqrt(mse / to_f64(n_te))
+    assert(pred_sum == pred_sum)
+    assert(rmse < 0.15)
+
+    if bench {
+        let dt_ns = t1 - t0
+        let nf = to_f64(n_tr)
+        let mf = to_f64(n_te)
+        let df = to_f64(GP_D)
+        let exact_flops = nf * nf * (3.0 * df + 8.0) + (nf * nf * nf) / 3.0 + 2.0 * nf * nf + mf * nf * (3.0 * df + 10.0)
+        let eff_gflops = (exact_flops * to_f64(n_reps)) / to_f64(dt_ns)
+        let ps_s = fmt_f64(pred_sum, 3)
+        let rmse_s = fmt_f64(rmse, 4)
+        bench_emit("nystrom_gp", n_threads, eff_gflops, "G eff-FLOP/s", dt_ns, f"pred_sum={ps_s},rmse={rmse_s}")
+    } else {
+        println("PASS nystrom_gp")
+    }
+    return 0
+}

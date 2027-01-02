@@ -1,0 +1,720 @@
+// =============================================================================
+// Rama Stage-1 Self-Hosted Unified Compiler & Toolchain (`ramac1` / `ramac2` / `stage1/rama`)
+// Written 100% in pure Rama with zero libc. Compiles itself to a bit-identical
+// static x86-64 ELF64 fixed point (`ramac2 == ramac3`).
+// =============================================================================
+
+use spec/version
+use stage1/lex
+use stage1/parse
+use stage1/modules
+use stage1/sema
+use stage1/lint
+use stage1/proof_lia
+use stage1/proof_bv
+use stage1/proof
+use stage1/cache
+use stage1/codegen
+use stage1/ir
+use stage1/vector
+use stage1/ir_multi
+use stage1/targets
+use stage1/gpu
+use stage1/fmt
+use stage1/ext
+use stage1/doc
+use stage1/lsp
+use stage1/test_cmd
+use stage1/perf
+use stage1/profile
+use stage1/profile_compare
+use stage1/profile_data
+use stage1/profile_page
+use stage1/projects
+
+pub trusted fn path_dirname(p: str) -> str {
+    let n = str_len(p)
+    mut last = 0 - 1
+    mut i = 0
+    while i < n {
+        if load8(p, i) == 47 { last = i }
+        i += 1
+    }
+    if last < 0 { return "." }
+    if last == 0 { return "/" }
+    return str_slice(p, 0, last)
+}
+
+fn s1_ends_with(s: str, suf: str) -> bool {
+    let sl = str_len(s)
+    let sufl = str_len(suf)
+    if sl < sufl { return false }
+    return str_eq(str_slice(s, sl - sufl, sufl), suf)
+}
+
+// Items that a program gets from an extension. Its hooks, its proofs, and the private functions that only these call
+// run only in the compiler.
+fn s1_is_runtime_item(ast: S1Ast, nd: i64) -> bool {
+    let k = nd_kind(ast, nd)
+    let fl = nd_flags(ast, nd)
+    return k == ND1_STRUCT || k == ND1_PROTO || k == ND1_ENUM || k == ND1_IMPL || k == ND1_EXTERN || k == ND1_CONST ||
+    (k == ND1_FN && (fl & (FN1_FLAG_PUB | FN1_FLAG_KEPT)) != 0 && (fl & FN1_FLAG_COMPTIME) == 0)
+}
+
+// Keeps the private functions that the runtime items call, directly or through each other.
+fn s1_keep_called(ast: S1Ast, items: Vec<i64>) {
+    let names: Vec<i64> = []
+    let fns: Vec<i64> = []
+    for nd in items {
+        if nd_kind(ast, nd) == ND1_FN && !s1_is_runtime_item(ast, nd) && (nd_flags(ast, nd) & FN1_FLAG_COMPTIME) == 0 {
+            names.push(nd_sym(ast, nd))
+            fns.push(nd)
+        }
+    }
+    if fns.len() == 0 { return }
+    for nd in items { if s1_is_runtime_item(ast, nd) && (nd_flags(ast, nd) & FN1_FLAG_KEPT) == 0 { s1_keep_named(ast, nd, names, fns) } }
+}
+
+fn s1_keep_named(ast: S1Ast, nd: i64, names: Vec<i64>, fns: Vec<i64>) {
+    if nd == 0 { return }
+    let k = nd_kind(ast, nd)
+    if k == ND1_CALL || k == ND1_IDENT {
+        for i in 0..names.len() {
+            if names[i] != nd_sym(ast, nd) || s1_is_runtime_item(ast, fns[i]) { continue }
+            nd_set_flags(ast, fns[i], nd_flags(ast, fns[i]) | FN1_FLAG_KEPT)
+            s1_keep_named(ast, fns[i], names, fns)
+        }
+    }
+    s1_keep_named(ast, nd_a(ast, nd), names, fns)
+    s1_keep_named(ast, nd_b(ast, nd), names, fns)
+    if k != ND1_FN { s1_keep_named(ast, nd_c(ast, nd), names, fns) }
+    for i in 0..nd_klen(ast, nd) { if i > 0 || nd_kid(ast, nd, 0) != nd_a(ast, nd) { s1_keep_named(ast, nd_kid(ast, nd, i), names, fns) } }
+}
+
+// Adds the other items of a module that only extensions used so far, and of the modules it uses.
+fn s1_load_rest(ast: S1Ast, mi: i64, out_items: ptr) {
+    let m = s1_module(ast, mi)
+    if m.partial == 0 { return }
+    m.partial = 0
+    for u in m.uses {
+        let e: S1Use = u
+        s1_load_rest(ast, e.target, out_items)
+    }
+    for nd in m.items { if !s1_is_runtime_item(ast, nd) { vec_push(out_items, nd) } }
+}
+
+// Loads module `mi` once. A file that another file uses as an extension adds only its runtime items.
+fn s1_load_module(ast: S1Ast, mi: i64, is_used: bool, out_items: ptr) -> bool {
+    let m = s1_module(ast, mi)
+    if m.loaded != 0 {
+        if ast.mods.in_ext == 0 { s1_load_rest(ast, mi, out_items) }
+        return true
+    }
+    let fb = read_file(m.path)
+    if fb == 0 { return false }
+    m.loaded = 1
+    let prev_dsl = ast.has_dsl
+    ast.has_dsl = 0
+    let toks = s1_lex(bytes_ptr(fb), bytes_len(fb), ast.pool)
+    s1_mark_file(ast, toks, m.path)
+    m.file = ast.files.len()
+    if m.path.ends_with("std/prelude.rama") { ast.pool.has_floats = false } // it only names the type
+    if !s1_lex_ok(ast, toks) { return true }
+    let raw = vec_new()
+    m.from = vec_len(ast.nodes)
+    s1_parse_items(ast, toks, raw)
+    m.to = vec_len(ast.nodes)
+    let has_dsl = ast.has_dsl
+    ast.has_dsl = prev_dsl
+    for nd in raw {
+        // The hooks `ext_dsl`, `ext_version`, .. make a module an extension; other modules can have `comptime` helpers.
+        if nd_kind(ast, nd) == ND1_FN && (nd_flags(ast, nd) & FN1_FLAG_COMPTIME) != 0 && s1_sym_str(ast.pool, nd_sym(ast, nd)).starts_with("ext_") {
+            m.is_ext = 1
+            break
+        }
+    }
+    if is_used && m.is_ext != 0 {
+        let ext_items = vec_new()
+        ast.mods.in_ext += 1
+        load_parsed_into(ast, mi, fb, raw, 0, ext_items)
+        ast.mods.in_ext -= 1
+        s1_keep_called(ast, ext_items)
+        for nd in ext_items { if s1_is_runtime_item(ast, nd) { vec_push(out_items, nd) } }
+    } else {
+        load_parsed_into(ast, mi, fb, raw, has_dsl, out_items)
+        if ast.mods.in_ext > 0 { m.partial = 1 }
+    }
+    return true
+}
+
+// Loads the module that a `use` line names and records the use. Returns its number, or -1 after an error.
+pub trusted fn s1_load_use(ast: S1Ast, mi: i64, nd: i64, out_items: ptr) -> i64 {
+    let spec = s1_sym_str(ast.pool, nd_sym(ast, nd))
+    let rver_box = alloc(8)
+    let (dir, main_dir) = (path_dirname(s1_module(ast, mi).path), s1_main_dir(ast))
+    if spec == "" { return -1 } // the parser has reported it
+    let full = s1_resolve_use_path(spec, dir, main_dir, rver_box)
+    let req_ver: str = load64(rver_box, 0)
+    if str_len(full) == 0 {
+        let mistake = s1_use_mistake(spec)
+        if mistake != "" { s1_err(ast, nd_line(ast, nd), "invalid_use_spec", mistake) }
+        else { s1_err(ast, nd_line(ast, nd), "unresolved_use", s1_missing_use(spec, dir, main_dir)) }
+        return -1
+    }
+    let target = s1_module_of(ast, full)
+    if !s1_load_module(ast, target, true, out_items) {
+        s1_err(ast, nd_line(ast, nd), "unresolved_use", f"cannot read `{full}`")
+        return -1
+    }
+    s1_module(ast, mi).uses.push(S1Use { target, prefix: nd_sym2(ast, nd), nd })
+    if s1_module(ast, target).is_ext != 0 {
+        nd_set_sym(ast, nd, s1_intern(ast.pool, s1_module(ast, target).path))
+        nd_set_ival(ast, nd, if str_len(req_ver) > 0 { s1_intern(ast.pool, req_ver) } else { 0 })
+        nd_set_op(ast, nd, 1)
+    }
+    return target
+}
+
+fn load_parsed_into(ast: S1Ast, mi: i64, fb: ptr, raw: ptr, file_has_dsl: i64, out_items: ptr) {
+    let local_items = vec_new()
+    mut has_local_ext = false
+    for nd in raw {
+        if nd_kind(ast, nd) == ND1_USE {
+            let target = s1_load_use(ast, mi, nd, out_items)
+            if target < 0 || s1_module(ast, target).is_ext == 0 { continue }
+            has_local_ext = true
+        }
+        vec_push(local_items, nd)
+    }
+
+    // Run THIS file's own versioned extensions BEFORE merging with parent/imported AST!
+    let m = s1_module(ast, mi)
+    m.items = if (has_local_ext || file_has_dsl != 0) && ast.had_err == 0 {
+        s1_ext_process_all(s1_ext_reg_new(), ast, mi, local_items, bytes_to_str(fb))
+    } else { local_items }
+    for nd in m.items { vec_push(out_items, nd) }
+}
+
+pub fn load_file_into(ast: S1Ast, path: str, out_items: ptr) {
+    let mi = s1_module_of(ast, path)
+    ast.mods.main = mi
+    if !s1_load_module(ast, mi, false, out_items) {
+        eprintln(f"error: cannot read {path}")
+        ast.had_err = 1
+    }
+}
+
+// Loads `std/float`, which turns fractions into text and back. Programs without fractions build faster without it.
+pub fn s1_load_floats(ast: S1Ast, out_items: ptr) {
+    for m in ast.mods.list {
+        let path = m.path
+        if !path.ends_with("std/prelude.rama") { continue }
+        s1_load_module(ast, s1_module_of(ast, f"{path[..path.len() - 12]}float.rama"), false, out_items)
+        return
+    }
+}
+
+trusted fn s1_read_host_envp() -> ptr {
+    let fd = syscall3(2, "/proc/self/environ", 0, 0)
+    if fd < 0 {
+        let ep = alloc(8)
+        store64(ep, 0, 0)
+        return ep
+    }
+    let raw = bytes_new(4096)
+    let buf = alloc(4096)
+    loop {
+        let nr = syscall3(0, fd, buf, 4096)
+        if nr <= 0 { break }
+        mut k = 0
+        while k < nr {
+            bytes_push(raw, load8(buf, k))
+            k += 1
+        }
+    }
+    syscall1(3, fd)
+    bytes_push(raw, 0)
+    let p = bytes_ptr(raw)
+    let n = bytes_len(raw)
+    let ptrs = vec_new()
+    mut i = 0
+    while i < n {
+        if load8(p, i) != 0 {
+            vec_push(ptrs, p + i)
+            while i < n && load8(p, i) != 0 { i += 1 }
+        }
+        i += 1
+    }
+    let cnt = vec_len(ptrs)
+    let envp = alloc((cnt + 1) * 8)
+    mut j = 0
+    while j < cnt {
+        store64(envp, j * 8, vec_get(ptrs, j))
+        j += 1
+    }
+    store64(envp, cnt * 8, 0)
+    return envp
+}
+
+/// The words of a command line as the system wants them
+trusted fn s1_argv(bin: str, args: Vec<str>) -> ptr {
+    let out = alloc((args.len() + 2) * 8)
+    store64(out, 0, bin)
+    for i in 0..args.len() { store64(out, (i + 1) * 8, args[i]) }
+    store64(out, (args.len() + 1) * 8, 0)
+    return out
+}
+
+/// Runs a program and returns its exit code. `quiet` throws away what it prints.
+pub trusted fn s1_exec_args(bin: str, args: Vec<str>, quiet: bool) -> i64 {
+    let av = s1_argv(bin, args)
+    let envp = s1_read_host_envp()
+    let pid = syscall0(57)
+    if pid < 0 { return 127 }
+    if pid == 0 {
+        if quiet {
+            let nowhere = syscall3(2, "/dev/null", 2, 0)
+            syscall2(33, nowhere, 1)
+            syscall2(33, nowhere, 2)
+        }
+        syscall3(59, bin, av, envp)
+        syscall1(231, 127)
+    }
+    let st = alloc(8)
+    store64(st, 0, 0)
+    loop {
+        let wr = syscall4(61, pid, st, 0, 0)
+        if wr == 0 - 4 { continue }
+        if wr < 0 { return 127 }
+        break
+    }
+    let raw_st = load32(st, 0)
+    let sig = raw_st & 127
+    if sig != 0 { return 128 + sig }
+    return (raw_st >> 8) & 255
+}
+
+/// The library of the CUDA toolkit that measures kernels, or ""
+fn s1_find_cupti() -> str {
+    let own = env_get("CUDA_HOME")
+    for dir in [own, "/opt/cuda", "/usr/local/cuda"] {
+        if dir == "" { continue }
+        for path in [f"{dir}/extras/CUPTI/lib64/libcupti.so", f"{dir}/lib64/libcupti.so"] { if file_exists(path) { return path } }
+    }
+    let path = "/usr/lib/x86_64-linux-gnu/libcupti.so"
+    return if file_exists(path) { path } else { "" }
+}
+
+trusted fn s1_env_with(envp: ptr, entry: str) -> ptr {
+    mut n = 0
+    while load64(envp, n * 8) != 0 { n += 1 }
+    let out = alloc((n + 2) * 8)
+    for i in 0..n { store64(out, i * 8, load64(envp, i * 8)) }
+    store64(out, n * 8, entry)
+    store64(out, n * 8 + 8, 0)
+    return out
+}
+
+/// Runs a program that was compiled with `marks` and tells where its time goes
+trusted fn s1_profile(ast: S1Ast, title: str, bin: str, args: Vec<str>, watch: Watch, report: str) -> i64 {
+    let av = s1_argv(bin, args)
+    let trace = trace_new(ast.marks)
+    if !trace_run(trace, bin, av, s1_env_with(s1_read_host_envp(), f"RAMA_GPU_TRACE={trace.gpu.fd}"), watch) {
+        eprintln("error: the system does not allow to watch programs; as root: sysctl kernel.perf_event_paranoid=2")
+        return if trace.status == 0 { 1 } else { trace.status }
+    }
+    let p = profile_new(ast, trace)
+    if report == "" { profile_print(p, title); return trace.status }
+    if report.ends_with(".sums") { return if write_file(report, str_to_bytes(profile_sums(p))) < 0 { 1 } else { trace.status } }
+    let text = if report.ends_with(".json") { profile_data(p, title, false) } else { profile_page(p, title) }
+    if write_file(report, str_to_bytes(text)) < 0 { eprintln(f"error: cannot write {report}"); return 1 }
+    eprintln(f"{report}: {bytes_len(str_to_bytes(text)) / 1024} KiB")
+    return trace.status
+}
+
+fn s1_cmd_wiki(args: Vec<str>) -> i64 {
+    if args.len() < 2 {
+        eprintln("Usage: rama wiki list | show <page>")
+        return 2
+    }
+    let sub = args[1]
+    if str_eq(sub, "list") {
+        let ents = list_dir("wiki")
+        mut i = 0
+        while i < vec_len(ents) {
+            let nm = vec_get(ents, i)
+            if s1_ends_with(nm, ".md") {
+                println(str_slice(nm, 0, str_len(nm) - 3))
+            }
+            i += 1
+        }
+        return 0
+    }
+    if str_eq(sub, "show") && args.len() >= 3 {
+        let pg = args[2]
+        if str_contains(pg, "..") || str_contains(pg, "/") || str_contains(pg, "\\") {
+            eprintln("error: invalid wiki page name")
+            return 1
+        }
+        let path = if s1_ends_with(pg, ".md") { str_concat("wiki/", pg) } else { str_concat3("wiki/", pg, ".md") }
+        let fb = read_file(path)
+        if fb == 0 { eprintln("wiki page not found"); return 1 }
+        print(bytes_to_str(fb))
+        return 0
+    }
+    eprintln("unknown wiki command")
+    return 2
+}
+
+trusted fn s1_cmd_ticket(args: Vec<str>) -> i64 {
+    if args.len() < 2 {
+        eprintln("Usage: rama ticket list | show <id>")
+        return 2
+    }
+    let sub = args[1]
+    if str_eq(sub, "show") && args.len() >= 3 {
+        let want = args[2]
+        if str_len(want) == 0 || str_contains(want, "..") || str_contains(want, "/") {
+            eprintln("error: invalid ticket id")
+            return 1
+        }
+        let ents = list_dir("tickets")
+        mut i = 0
+        while i < vec_len(ents) {
+            let nm: str = vec_get(ents, i)
+            let is_match = s1_ends_with(nm, ".txt") && (str_eq(nm, want) || str_starts_with(nm, str_concat(want, "-")))
+            if is_match {
+                let fb = read_file(str_concat("tickets/", nm))
+                if fb != 0 {
+                    print(bytes_to_str(fb))
+                    return 0
+                }
+            }
+            i += 1
+        }
+        eprintln("ticket not found")
+        return 1
+    }
+    if str_eq(sub, "list") {
+        let ents = list_dir("tickets")
+        mut i = 0
+        while i < vec_len(ents) {
+            let nm = vec_get(ents, i)
+            if s1_ends_with(nm, ".txt") {
+                let fb = read_file(str_concat("tickets/", nm))
+                if fb != 0 {
+                    let s = bytes_to_str(fb)
+                    mut id = ""
+                    mut st = "open"
+                    mut title = nm
+                    let slen = str_len(s)
+                    mut p = 0
+                    while p < slen {
+                        let ls = p
+                        while p < slen && load8(s, p) != 10 { p += 1 }
+                        let line = str_slice(s, ls, p - ls)
+                        if p < slen { p += 1 }
+                        if str_starts_with(line, "ID: ") { id = str_slice(line, 4, str_len(line) - 4) }
+                        else if str_starts_with(line, "STATUS: ") { st = str_slice(line, 8, str_len(line) - 8) }
+                        else if str_starts_with(line, "TITLE: ") { title = str_slice(line, 7, str_len(line) - 7) }
+                    }
+                    println(f"[{id}] {st}  {title}")
+                }
+            }
+            i += 1
+        }
+        return 0
+    }
+    eprintln("unknown ticket command")
+    return 2
+}
+
+const HELP = r#"rama COMMAND, or rama FILE.rama to run a program
+
+Projects
+  new NAME        create a project in the folder NAME
+  init            make the current folder a project
+  build [FILE]    write the program to build/NAME, or for a FILE to a.out (-o OUT);
+                  --static puts C libraries into the program
+  run [FILE]      run the program; its arguments follow after --
+  check [FILE]    look for mistakes without building
+  test [FILE]     run the tests
+  fmt [FILE]      bring the files into the standard format (--check only reports)
+
+More
+  -e CODE         run a line of code, or show the value of an expression
+  prove FILE      check the proofs
+  profile FILE    show where time and memory go, on the processor and the GPU
+  doc FILE        show the documentation (--html, --serve)
+  lsp             language server for editors
+  version         show the version
+
+Without FILE, a command works on the project around the current folder.
+"#
+
+// Is `code` a single expression, whose value `rama -e` shows?
+fn is_expression(code: str) -> bool {
+    for name in ["print", "println", "eprint", "eprintln"] { if code.starts_with(f"{name}(") { return false } }
+    let ast = s1_ast_new(s1_pool_new())
+    ast.capture_diags = 1
+    let text = f"fn eval() {{ let result = ({code}\n) }}"
+    let items: Vec<i64> = []
+    s1_parse_items(ast, s1_lex(text, text.len(), ast.pool), items)
+    return ast.had_err == 0
+}
+
+// Writes the code of `rama -e CODE` to a file and returns its path
+fn eval_file(code: str) -> str {
+    let path = f"/tmp/rama_eval_{clock_ns()}.rama"
+    let show = r#"if result is_a str { println(result) } else if result is_a json.Data { println(json.write(result)) } else { eprintln("this value has no text form") }"#
+    let text = if is_expression(code.trim()) { f"use ext/json@0.1.0 as json\nlet result = ({code})\n{show}\n" } else { f"{code}\n" }
+    write_file(path, Vec<u8>.from_str(text))
+    return path
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    if args.len() < 1 {
+        eprintln(f"rama {RAMA_VERSION} (self-hosted stage1)")
+        eprintln("Usage: rama COMMAND, or rama FILE.rama; `rama help` lists the commands")
+        return 2
+    }
+    let cmd = args[0]
+    if cmd == "help" || cmd == "--help" || cmd == "-h" { print(HELP); return 0 }
+    if cmd == "new" { return cmd_new(args) }
+    if cmd == "init" { return cmd_init(args) }
+    if str_eq(cmd, "version") || str_eq(cmd, "--version") {
+        println(f"rama {RAMA_VERSION} (self-hosted pure-Rama, direct x86-64 ELF64 + proof kernel with ring + versioned extensions + fmt + doc HTTP server + lsp + git + wiki + ticket)")
+        return 0
+    }
+    if str_eq(cmd, "doc") { return s1_cmd_doc(args) }
+    if str_eq(cmd, "lsp") { return s1_cmd_lsp() }
+    if str_eq(cmd, "fmt") {
+        mut chk = 0
+        let paths = vec_new()
+        mut fi = 1
+        while fi < args.len() {
+            let a = args[fi]
+            if str_eq(a, "--check") { chk = 1 }
+            else if load8(a, 0) != 45 { vec_push(paths, a) }
+            fi += 1
+        }
+        if vec_len(paths) == 0 {
+            let root = s1_project_root(".")
+            vec_push(paths, if root != "" { root } else { "." })
+        }
+        let cnt = alloc(8)
+        store64(cnt, 0, 0)
+        for p in paths {
+            let path: str = p
+            for file in if is_dir(path) { files_in(path) } else { [path] } { s1_fmt_file(file, chk, cnt) }
+        }
+        if chk != 0 && load64(cnt, 0) > 0 { return 1 }
+        return 0
+    }
+    if str_eq(cmd, "wiki") { return s1_cmd_wiki(args) }
+    if str_eq(cmd, "ticket") { return s1_cmd_ticket(args) }
+    if str_eq(cmd, "test") { return s1_cmd_test(args) }
+    if str_eq(cmd, "git") {
+        mut gbin = "apps/git/rama-git"
+        if !file_exists(gbin) && file_exists("../apps/git/rama-git") { gbin = "../apps/git/rama-git" }
+        if !file_exists(gbin) {
+            eprintln("rama git (self-hosted): apps/git/rama-git not built yet")
+            return 1
+        }
+        return s1_exec_args(gbin, args[1..], false)
+    }
+
+    mut is_build = 0
+    mut is_run = 0
+    mut is_profile = 0
+    mut is_check = 0
+    mut is_prove = 0
+    mut allow_unfmt = 0
+    mut input_path = ""
+    mut out_path = ""
+    mut unknown = ""
+    mut target = ""
+    mut is_inc = 0
+    mut is_static = false
+    mut opt_lvl = 2
+    let watch = Watch { cpu: true, memory: true, gpu: true, chosen: false, rate: 3989 }
+    mut no_prelude = 0
+    mut strict = 1
+    mut show_stats = 0
+    mut against = ""
+    mut cert_path = ""
+    mut arg_start = args.len()
+
+    let is_eval = cmd == "-e" && args.len() > 1
+    if is_eval {
+        is_run = 1
+        allow_unfmt = 1
+        input_path = eval_file(args[1])
+        arg_start = if args.len() > 2 && args[2] == "--" { 3 } else { 2 }
+    } else if str_eq(cmd, "build") {
+        is_build = 1
+    } else if str_eq(cmd, "run") {
+        is_run = 1
+        allow_unfmt = 1
+    } else if str_eq(cmd, "profile") {
+        is_profile = 1
+        allow_unfmt = 1
+    } else if str_eq(cmd, "check") || str_eq(cmd, "verify") {
+        is_check = 1
+    } else if str_eq(cmd, "prove") {
+        is_prove = 1
+        allow_unfmt = 1
+    } else if load8(cmd, 0) != '-' && (str_ends_with(cmd, ".rama") || (file_exists(cmd) && !is_dir(cmd))) {
+        is_run = 1
+        allow_unfmt = 1
+        input_path = cmd
+        arg_start = 1
+    } else {
+        eprintln(f"error: `{cmd}` is not a command; `rama help` lists them")
+        return 2
+    }
+
+    if str_len(input_path) == 0 {
+        mut i = 1
+        while i < args.len() {
+            let a = args[i]
+            if str_eq(a, "--") {
+                arg_start = i + 1
+                break
+            } else if str_eq(a, "-o") && i + 1 < args.len() {
+                i += 1
+                out_path = args[i]
+            } else if str_eq(a, "--target") && i + 1 < args.len() {
+                i += 1
+                target = args[i]
+            } else if is_profile != 0 && a == "--against" && i + 1 < args.len() {
+                i += 1
+                against = args[i]
+            } else if is_profile != 0 && watch.option(a, if i + 1 < args.len() { args[i + 1] } else { "" }) {
+                if a == "--rate" { i += 1 }
+            } else if a == "--static" {
+                is_static = true
+            } else if str_eq(a, "--incremental") || str_eq(a, "-i") {
+                is_inc = 1
+            } else if str_eq(a, "-O0") {
+                opt_lvl = 0
+            } else if str_eq(a, "-O2") || str_eq(a, "-O3") {
+                opt_lvl = 2
+            } else if str_eq(a, "--no-prelude") {
+                no_prelude = 1
+            } else if str_eq(a, "--allow-sorry") {
+                strict = 0
+            } else if str_eq(a, "--emit-cert") && i + 1 < args.len() {
+                i += 1
+                cert_path = args[i]
+            } else if str_starts_with(a, "--emit-cert=") {
+                cert_path = str_slice(a, 12, str_len(a) - 12)
+            } else if str_eq(a, "--allow-unformatted") {
+                allow_unfmt = 1
+            } else if str_eq(a, "--stats") {
+                show_stats = 1
+            } else if load8(a, 0) != 45 && str_len(input_path) == 0 {
+                input_path = a
+            } else if (is_run != 0 || is_profile != 0) && str_len(input_path) > 0 {
+                arg_start = i
+                break
+            } else {
+                unknown = a
+            }
+            i += 1
+        }
+    }
+    if unknown != "" { eprintln(f"error: unknown option {unknown}; arguments for the program follow after `--`"); return 2 }
+    if input_path == "" {
+        let project = find_project() else { return 2 }
+        input_path = project.main_file() else { return 2 }
+        if is_build != 0 && out_path == "" { out_path = project.program() }
+    }
+    if is_profile != 0 && out_path != "" && !out_path.ends_with(".html") && !out_path.ends_with(".json") && !out_path.ends_with(".sums") { // the last one is for `profile_compare`
+        eprintln(f"error: a report is a page or data, so its name ends with .html or .json: {out_path}")
+        return 2
+    }
+    if against != "" {
+        if out_path != "" { eprintln("error: `--against` prints its result, without a report"); return 2 }
+        let options = ["--rate", f"{watch.rate}", if opt_lvl == 0 { "-O0" } else { "-O2" }]
+        return profile_compare(against, input_path, options, args[arg_start..])
+    }
+    if out_path == "" && is_profile == 0 { out_path = "a.out" }
+
+    let user_fb = read_file(input_path)
+    if user_fb == 0 {
+        eprint("error: cannot read ")
+        eprintln(input_path)
+        return 1
+    }
+    if allow_unfmt == 0 && (is_build != 0 || is_check != 0) {
+        if !s1_check_formatted(input_path, user_fb) { return 1 }
+    }
+
+    let t0 = clock_ns()
+    let pool = s1_pool_new()
+    let ast = s1_ast_new(pool)
+    ast.filename = input_path
+    ast.is_static = is_static
+    ast.marks.on = is_profile != 0
+    if is_profile != 0 && watch.gpu { ast.marks.cupti = s1_find_cupti() }
+    let items = vec_new()
+
+    if no_prelude == 0 {
+        let pre = s1_find_prelude_path(input_path)
+        if str_len(pre) > 0 {
+            load_file_into(ast, pre, items)
+        }
+    }
+    load_file_into(ast, input_path, items)
+    if is_eval { remove_file(input_path) }
+    if ast.had_err != 0 { return 1 }
+    s1_modules_resolve(ast, items)
+    if ast.had_err != 0 { return 1 }
+
+    s1_lint(ast, items, s1_find_prelude_path(input_path))
+    s1_sema_run(ast, items)
+    if ast.had_err != 0 { return 1 }
+
+    let pstats = alloc(24)
+    s1_proof_run_ex(ast, items, strict, pstats, cert_path)
+    if ast.had_err != 0 { return 1 }
+
+    mut rc = 0
+    if is_prove != 0 {
+        print("rama prove (self-hosted): ")
+        print(int_to_str(load64(pstats, 0)))
+        print(" theorem(s) proved, ")
+        print(int_to_str(load64(pstats, 8)))
+        print(" axiom(s), ")
+        print(int_to_str(load64(pstats, 16)))
+        println(" hole(s)")
+    } else if is_build != 0 {
+        if str_len(target) > 0 && target != "x86_64-linux" {
+            if s1_codegen_target(ast, items, target, out_path) == 0 { return 1 }
+        } else {
+            if s1_codegen_elf_inc(ast, items, out_path, opt_lvl, if is_static { 0 } else { is_inc }, show_stats) == 0 { return 1 }
+        }
+    } else if is_run != 0 {
+        let pid_s = int_to_str(syscall0(39))
+        let tmp_bin = str_concat3("/tmp", f"/rama_s1_run_{pid_s}_", str_concat(int_to_str(clock_ns() & 1048575), ".bin"))
+        if s1_codegen_elf(ast, items, tmp_bin, opt_lvl) == 0 { return 1 }
+        chmod_exec(tmp_bin)
+        rc = s1_exec_args(tmp_bin, args[arg_start..], false)
+        remove_file(tmp_bin)
+    } else if is_profile != 0 {
+        let pid_s = int_to_str(syscall0(39))
+        let tmp_bin = str_concat3("/tmp", f"/rama_s1_prof_{pid_s}_", str_concat(int_to_str(clock_ns() & 1048575), ".bin"))
+        if s1_codegen_elf(ast, items, tmp_bin, opt_lvl) == 0 { return 1 }
+        chmod_exec(tmp_bin)
+        rc = s1_profile(ast, input_path, tmp_bin, args[arg_start..], watch, out_path)
+        remove_file(tmp_bin)
+    }
+
+    if show_stats != 0 {
+        let dt = (clock_ns() - t0) / 1000
+        eprint("[ramac self-hosted] total_us=")
+        eprintln(int_to_str(dt))
+    }
+    return rc
+}

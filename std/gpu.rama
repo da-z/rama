@@ -1,0 +1,250 @@
+//! # GPU runtime for NVIDIA (`std/gpu.rama`)
+//!
+//! Loads the kernels of a program and runs them. It talks to the driver (`libcuda.so.1`) directly, without C.
+//!
+//! ```rama
+//! @gpu fn double(x: Vec<f32>, n: i32) {
+//!     let i = gpu.group * gpu.threads + gpu.thread
+//!     if i < n { x[i] = x[i] * 2.0 }
+//! }
+//!
+//! fn main() {
+//!     let gpu = Gpu.open(0)
+//!     let double = gpu.load(#gpu_code()).kernel("double")
+//!     let x = gpu.alloc(4096)
+//!     gpu.queue.run(double, 4, 256, [x, 1024]) // 4 groups of 256 threads
+//!     gpu.queue.wait()
+//! }
+//! ```
+
+use std/gpu_trace
+
+extern "libcuda.so.1" {
+    fn cuInit(flags: i64) -> i64
+    fn cuDeviceGet(dev_out: ptr, ordinal: i64) -> i64
+    fn cuDeviceGetName(name_buf: ptr, max_len: i64, dev: i64) -> i64
+    fn cuCtxCreate_v2(ctx_out: ptr, flags: i64, dev: i64) -> i64
+    fn cuCtxDestroy_v2(ctx: ptr) -> i64
+    fn cuGetErrorName(code: i64, name_out: ptr) -> i64
+    fn cuModuleLoadDataEx(mod_out: ptr, code: str, n: i64, options: ptr, values: ptr) -> i64
+    fn cuModuleGetGlobal_v2(address_out: ptr, bytes_out: ptr, mod_h: ptr, name: str) -> i64
+    fn cuModuleGetFunction(fn_out: ptr, mod_h: ptr, name: str) -> i64
+    fn cuMemGetInfo_v2(free_out: ptr, all_out: ptr) -> i64
+    fn cuMemAlloc_v2(dptr_out: ptr, nbytes: i64) -> i64
+    fn cuMemFree_v2(dptr: i64) -> i64
+    fn cuMemHostAlloc(host_out: ptr, nbytes: i64, flags: i64) -> i64
+    fn cuMemsetD8_v2(dptr: i64, byte: i64, nbytes: i64) -> i64
+    fn cuMemcpyHtoD_v2(dst_dev: i64, src_host: ptr, nbytes: i64) -> i64
+    fn cuMemcpyDtoH_v2(dst_host: ptr, src_dev: i64, nbytes: i64) -> i64
+    fn cuMemcpyHtoDAsync_v2(dst_dev: i64, src_host: ptr, nbytes: i64, stream: ptr) -> i64
+    fn cuMemcpyDtoHAsync_v2(dst_host: ptr, src_dev: i64, nbytes: i64, stream: ptr) -> i64
+    fn cuMemcpyDtoDAsync_v2(dst_dev: i64, src_dev: i64, nbytes: i64, stream: ptr) -> i64
+    fn cuStreamCreate(stream_out: ptr, flags: i64) -> i64
+    fn cuStreamSynchronize(stream: ptr) -> i64
+    fn cuEventCreate(event_out: ptr, flags: i64) -> i64
+    fn cuEventRecord(event: ptr, stream: ptr) -> i64
+    fn cuStreamWaitEvent(stream: ptr, event: ptr, flags: i64) -> i64
+    fn cuStreamBeginCapture_v2(stream: ptr, mode: i64) -> i64
+    fn cuStreamEndCapture(stream: ptr, graph_out: ptr) -> i64
+    fn cuGraphInstantiateWithFlags(exec_out: ptr, graph: ptr, flags: i64) -> i64
+    fn cuGraphLaunch(exec: ptr, stream: ptr) -> i64
+    fn cuLaunchKernelEx(cfg: ptr, kfn: ptr, params: ptr, extra: ptr) -> i64
+}
+
+pub struct Gpu {
+    pub name: str,
+    pub queue: GpuQueue, // runs work in the order it was given
+    dev: i64,
+    ctx: ptr
+}
+
+pub struct GpuModule {
+    mod_h: ptr
+}
+
+pub struct GpuKernel {
+    pub name: str,
+    kfn: ptr,
+    waits: bool // it has `gpu.wait()`, so it may start early
+}
+
+pub struct GpuQueue {
+    stream: ptr
+}
+
+/// A point in a queue that another queue can wait for
+pub struct GpuMark {
+    event: ptr
+}
+
+/// Work recorded once, which the host can then repeat with a single call.
+pub struct GpuGraph {
+    exec: ptr
+}
+
+// Stops the program with the driver's name for the error.
+trusted fn gpu_check(result: i64, what: str) {
+    let code = result & 4294967295
+    if code == 0 { return }
+    let box = #alloc(8)
+    let name = if (cuGetErrorName(code, box) & 4294967295) == 0 { #load64(box, 0) } else { "unknown error" }
+    eprintln(f"error[gpu]: {what}: {name}")
+    exit_proc(1)
+}
+
+impl Gpu {
+    /// Opens a GPU by its number, starting at 0.
+    pub trusted fn open(ordinal: i64) -> Gpu {
+        #traced(gpu_trace_start())
+        gpu_check(cuInit(0), "start the driver")
+        let box = #alloc(8)
+        gpu_check(cuDeviceGet(box, ordinal), f"open GPU {ordinal}")
+        let dev = #load32(box, 0)
+        let name = #alloc(128)
+        gpu_check(cuDeviceGetName(name, 128, dev), "read the name of the GPU")
+        gpu_check(cuCtxCreate_v2(box, 4, dev), "create a context") // 4: a waiting thread sleeps
+        let ctx = #load64(box, 0)
+        gpu_check(cuStreamCreate(box, 0), "create a queue")
+        return Gpu { name, queue: GpuQueue { stream: #load64(box, 0) }, dev, ctx }
+    }
+
+    /// Compiles PTX text, such as `#gpu_code()`, for this GPU.
+    pub trusted fn load(self, code: str) -> GpuModule {
+        let log = #alloc(16384)
+        #store8(log, 0, 0)
+        let options = #alloc(8)
+        #store32(options, 0, 5) // error log
+        #store32(options, 4, 6) // size of the error log
+        let values = #alloc(16)
+        #store64(values, 0, log)
+        #store64(values, 8, 16384)
+        let box = #alloc(8)
+        let result = cuModuleLoadDataEx(box, code, 2, options, values)
+        if #load8(log, 0) != 0 { eprintln(log) }
+        gpu_check(result, "compile the kernels")
+        return GpuModule { mod_h: #load64(box, 0) }
+    }
+
+    /// A queue that runs next to the other ones.
+    pub trusted fn new_queue(self) -> GpuQueue {
+        let box = #alloc(8)
+        gpu_check(cuStreamCreate(box, 0), "create a queue")
+        return GpuQueue { stream: #load64(box, 0) }
+    }
+
+    /// Free GPU memory, in bytes.
+    pub trusted fn free_memory(self) -> i64 {
+        let box = #alloc(16)
+        gpu_check(cuMemGetInfo_v2(box, box + 8), "read the free memory")
+        return #load64(box, 0)
+    }
+
+    /// Reserves GPU memory, filled with zeros, and returns its address.
+    pub trusted fn alloc(self, bytes: i64) -> i64 {
+        let box = #alloc(8)
+        gpu_check(cuMemAlloc_v2(box, bytes), f"reserve {bytes} bytes")
+        #probe(1, #load64(box, 0), bytes)
+        self.clear(#load64(box, 0), bytes)
+        return #load64(box, 0)
+    }
+
+    /// Fills memory with zeros.
+    pub trusted fn clear(self, address: i64, bytes: i64) { gpu_check(cuMemsetD8_v2(address, 0, bytes), "clear memory") }
+
+    pub trusted fn free(self, address: i64) {
+        #probe(2, address, 0)
+        gpu_check(cuMemFree_v2(address), "free memory")
+    }
+
+    /// Host memory that the GPU can copy from and to on its own, and that kernels can use by its address.
+    pub trusted fn alloc_host(self, bytes: i64) -> ptr {
+        let box = #alloc(8)
+        gpu_check(cuMemHostAlloc(box, bytes, 2), f"reserve {bytes} bytes of host memory")
+        #probe(3, #load64(box, 0), bytes)
+        return #load64(box, 0)
+    }
+
+    /// Copies host memory to the GPU, and back with `read`. Both return when the copy is done.
+    pub trusted fn write(self, address: i64, host: ptr, bytes: i64) { gpu_check(cuMemcpyHtoD_v2(address, host, bytes), "copy to the GPU") }
+    pub trusted fn read(self, host: ptr, address: i64, bytes: i64) { gpu_check(cuMemcpyDtoH_v2(host, address, bytes), "copy from the GPU") }
+
+    pub trusted fn close(self) { cuCtxDestroy_v2(self.ctx) }
+}
+
+impl GpuModule {
+    pub trusted fn kernel(self, name: str) -> GpuKernel {
+        let box = #alloc(8)
+        gpu_check(cuModuleGetFunction(box, self.mod_h, name), f"find the kernel {name}")
+        let kfn = #load64(box, 0)
+        let waits = (cuModuleGetGlobal_v2(box, 0, self.mod_h, f"{name}__waits") & 4294967295) == 0
+        return GpuKernel { name, kfn, waits }
+    }
+}
+
+impl GpuQueue {
+    /// Starts `groups` groups of `threads` threads. Arguments are integers, addresses, or the bits of an `f32`.
+    /// Kernels run one after another. Only one with `gpu.wait()` may start before the one in front of it is done, and it
+    /// waits there.
+    pub trusted fn run(self, k: GpuKernel, groups: i64, threads: i64, args: Vec<i64>) {
+        gpu_check(if groups > 16777216 { 1 } else { 0 }, "run a kernel in more than 16,777,216 groups") // kernels count on it
+        let cfg = #alloc(56)
+        for i in 0..7 { #store64(cfg, i * 8, 0) }
+        #store32(cfg, 0, groups)
+        #store32(cfg, 4, 1)
+        #store32(cfg, 8, 1)
+        #store32(cfg, 12, threads)
+        #store32(cfg, 16, 1)
+        #store32(cfg, 20, 1)
+        #store64(cfg, 32, self.stream)
+        if k.waits {
+            let early = #alloc(72)
+            #store64(early, 0, 6) // the number of this option: start early
+            #store64(early, 8, 1)
+            #store64(cfg, 40, early)
+            #store32(cfg, 48, 1)
+        }
+        let n = args.len()
+        let box = #alloc(n * 16 + 8) // values, then pointers to them
+        for i in 0..n {
+            #store64(box, i * 8, args[i])
+            #store64(box, (n + i) * 8, box + i * 8)
+        }
+        gpu_check(cuLaunchKernelEx(cfg, k.kfn, box + n * 8, 0), f"run {k.name}")
+    }
+
+    /// Like `write` and `read` of `Gpu`, but in the order of the queue and without waiting. `host` comes from `alloc_host`.
+    pub trusted fn write(self, address: i64, host: ptr, bytes: i64) { gpu_check(cuMemcpyHtoDAsync_v2(address, host, bytes, self.stream), "copy to the GPU") }
+    pub trusted fn read(self, host: ptr, address: i64, bytes: i64) { gpu_check(cuMemcpyDtoHAsync_v2(host, address, bytes, self.stream), "copy from the GPU") }
+
+    /// Copies from one piece of GPU memory to another.
+    pub trusted fn copy(self, to: i64, from: i64, bytes: i64) { gpu_check(cuMemcpyDtoDAsync_v2(to, from, bytes, self.stream), "copy on the GPU") }
+
+    /// Marks the work given so far.
+    pub trusted fn mark(self) -> GpuMark {
+        let box = #alloc(8)
+        gpu_check(cuEventCreate(box, 2), "create a mark") // 2: no timing
+        let m = GpuMark { event: #load64(box, 0) }
+        gpu_check(cuEventRecord(m.event, self.stream), "mark the queue")
+        return m
+    }
+
+    /// Later work in this queue starts after everything before the mark of another queue is done. While
+    /// that queue records, this one joins the recording, and both run side by side when it is replayed.
+    pub trusted fn after(self, m: GpuMark) { gpu_check(cuStreamWaitEvent(self.stream, m.event, 0), "wait for a mark") }
+
+    /// Waits until everything in the queue is done.
+    pub trusted fn wait(self) { gpu_check(cuStreamSynchronize(self.stream), "wait for the GPU") }
+
+    /// From here until `finish`, work is recorded instead of started.
+    pub trusted fn record(self) { gpu_check(cuStreamBeginCapture_v2(self.stream, 0), "start recording") }
+
+    pub trusted fn finish(self) -> GpuGraph {
+        let box = #alloc(8)
+        gpu_check(cuStreamEndCapture(self.stream, box), "finish recording")
+        gpu_check(cuGraphInstantiateWithFlags(box, #load64(box, 0), 0), "prepare the recorded work")
+        return GpuGraph { exec: #load64(box, 0) }
+    }
+
+    /// Starts recorded work.
+    pub trusted fn replay(self, graph: GpuGraph) { gpu_check(cuGraphLaunch(graph.exec, self.stream), "repeat the recorded work") }
+}

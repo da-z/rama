@@ -1,0 +1,133 @@
+//! # ext/sql@0.1.0: SQL That the Compiler Checks, for Any Database
+//!
+//! `sql!(db) { .. }` is SQL inside of Rama. The compiler knows the tables and columns, finds mistakes before the
+//! program exists, and passes values separately from the text, so input from outside never becomes SQL.
+//!
+//! Each database has an extension of its own, with its dialect and its driver:
+//!
+//! | Extension | Database | Opens with |
+//! | --- | --- | --- |
+//! | `ext/sqlite@0.1.0` | SQLite | `sqlite_open("huts.db")` |
+//! | `ext/postgres@0.1.0` | PostgreSQL | `postgres_open("postgres://user:password@localhost/huts")` |
+//!
+//! Import the one of your database, and `sql!` knows its types, functions, and statements. This extension, `ext/sql`, is
+//! for code that runs on any of them: it accepts only what all databases know and lets each driver write it in its own
+//! way.
+//!
+//! ## Writing SQL
+//!
+//! | You write | It means |
+//! | --- | --- |
+//! | `sql!(db) { .. }` | Runs the statements on `db`: all of them, or none when one fails |
+//! | `sql! { .. }` | Returns the checked statements as an `SqlQuery`, for `db.exec(q)` or `db.query(q)` later |
+//! | `schema hut (id INT, name TEXT);` | Describes a table that already exists. It is never sent to the database |
+//! | `$price` | The value of the Rama name `price`. It also takes fields, indexes, and calls: `$hut.price`, `$ids[0]` |
+//! | `$(price + 1)` | The value of any Rama expression |
+//! | `$price:REAL` | The same with a type, where its place does not show one |
+//!
+//! A block that ends in a `SELECT`, or in a statement with `RETURNING`, gives a `Vec<SqlRow>`. Any other block gives a
+//! whole number: how many rows its last statement changed. A negative number is an error, and `db.error()` tells
+//! what happened.
+//!
+//! The compiler checks the names of tables and columns, also through joins, subqueries, and `WITH`; the types of all
+//! values and comparisons; the number of values in an `INSERT`, and that no `NOT NULL` column is missing; and the names
+//! of functions and types.
+//!
+//! ## Examples
+//!
+//! ### Code for Any Database
+//!
+//! `D: SqlDb` accepts every driver. The same function works with each of them, and the driver writes the parameters and
+//! the `LIMIT` the way its database wants them.
+//!
+//! ```rama
+//! use ext/sql@0.1.0
+//!
+//! fn cheapest<D: SqlDb>(db: D, area: str, count: i64) -> Vec<str> {
+//!     let rows = sql!(db) {
+//!         schema hut (id INT, name TEXT, area TEXT, price REAL);
+//!         SELECT name FROM hut WHERE area = $area ORDER BY price LIMIT $count;
+//!     }
+//!     return rows.map(|row| row.col(0))
+//! }
+//! ```
+//!
+//! ### A Query as a Value
+//!
+//! ```rama
+//! use ext/sql@0.1.0
+//!
+//! fn by_area(area: str) -> SqlQuery {
+//!     return sql! {
+//!         schema hut (id INT, name TEXT, area TEXT);
+//!         SELECT name FROM hut WHERE area = $area;
+//!     }
+//! }
+//!
+//! fn main() {
+//!     println(by_area("North Ridge").to_str()) // SELECT name FROM hut WHERE area = ?1
+//! }
+//! ```
+//!
+//! ### A Mistake Stops the Build
+//!
+//! This block is rejected: ``id` is INT, and `$name` is TEXT: they cannot be compared`.
+//!
+//! ```rama
+//! use ext/sql@0.1.0
+//!
+//! fn rejected<D: SqlDb>(db: D, name: str) -> Vec<SqlRow> {
+//!     return sql!(db) {
+//!         schema hut (id INT, name TEXT);
+//!         SELECT name FROM hut WHERE id = $name:TEXT;
+//!     }
+//! }
+//! ```
+//!
+//! ## Adding a Database
+//!
+//! An extension for a database has three parts: a `SqlDialect` that names what is different in its SQL, a type with
+//! `impl SqlDb` that runs an `SqlQuery`, and the hook `ext_dsl`, which passes the dialect to `sql_compile`. A dialect can
+//! start from another one. `ext/sqlite` is a complete example.
+
+use ext/sql/0.1.0/core
+use ext/sql/0.1.0/check
+use ext/sql/0.1.0/syntax
+
+//! ## Which Types Go Together
+//!
+//! Whole numbers can stand where a number with a fraction is expected, and not the other way around. The proofs below
+//! state this rule.
+
+inductive SqlKind { SqlInt, SqlReal, SqlText, SqlBool }
+
+total fn sql_kind_fits(want: SqlKind, got: SqlKind) -> bool {
+    match want {
+        SqlInt => match got { SqlInt => true, SqlReal => false, SqlText => false, SqlBool => false },
+        SqlReal => match got { SqlInt => true, SqlReal => true, SqlText => false, SqlBool => false },
+        SqlText => match got { SqlInt => false, SqlReal => false, SqlText => true, SqlBool => false },
+        SqlBool => match got { SqlInt => false, SqlReal => false, SqlText => false, SqlBool => true }
+    }
+}
+
+/// Every type fits its own place.
+proof sql_kind_fits_itself(k: SqlKind) : Eq(sql_kind_fits(k, k), true) {
+    match k { SqlInt => refl, SqlReal => refl, SqlText => refl, SqlBool => refl }
+}
+
+/// A whole number is a number.
+proof sql_int_fits_real() : Eq(sql_kind_fits(SqlReal, SqlInt), true) { refl }
+
+/// A fraction does not fit in a whole number.
+proof sql_real_needs_real() : Eq(sql_kind_fits(SqlInt, SqlReal), false) { refl }
+
+/// A text is never a number.
+proof sql_text_is_no_number() : Eq(sql_kind_fits(SqlReal, SqlText), false) { refl }
+
+/// Each parameter gets the next number, and no number is used twice.
+proof sql_param_numbers_grow(n: Int) : n < n + 1 { omega }
+
+pub comptime fn ext_version() -> str = "0.1.0"
+pub comptime fn ext_dsl_name() -> str = "sql"
+pub comptime fn ext_highlight(body: str) -> str = sql_syntax().highlight(body)
+pub comptime fn ext_dsl(_name: str, body: str) -> str = sql_compile(SqlDialect { }, "", body)

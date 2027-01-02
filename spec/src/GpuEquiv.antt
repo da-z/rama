@@ -1,0 +1,140 @@
+-- Core-Rama: Homoiconic CPU/GPU Data-Parallel Kernel Equivalence & Fusion Soundness.
+-- Models first-class homoiconic kernel ASTs, CPU loop evaluation, SPIR-V SSA lowering,
+-- SIMT global invocation execution, and homoiconic kernel fusion.
+
+from Prim.Native.Nat use suc, zero, ℕ, ◌+◌, ◌*◌, ◌-◌
+from std.List use List, [], ◌++◌, ◌∷◌
+from std.Option use Option, none, some
+from std.Path use refl, ◌∙◌, ◌≡◌
+
+pub data KExpr : Type 0 where
+  KGid : KExpr
+  KConst : ℕ → KExpr
+  KLoad : ℕ → KExpr → KExpr
+  KAdd : KExpr → KExpr → KExpr
+  KSub : KExpr → KExpr → KExpr
+  KMul : KExpr → KExpr → KExpr
+
+abbrev pub BufEnv : Type 0
+BufEnv = ℕ → ℕ → ℕ
+
+abbrev pub keval : KExpr → BufEnv → ℕ → ℕ
+keval KGid env gid = gid
+keval (KConst n) env gid = n
+keval (KLoad buf idx) env gid = env buf (keval idx env gid)
+keval (KAdd a b) env gid = keval a env gid + keval b env gid
+keval (KSub a b) env gid = keval a env gid - keval b env gid
+keval (KMul a b) env gid = keval a env gid * keval b env gid
+
+pub data SpvOp : Type 0 where
+  SpvGlobalInvocationId : SpvOp
+  SpvConst : ℕ → SpvOp
+  SpvLoadBuf : ℕ → SpvOp
+  SpvIAdd : SpvOp
+  SpvISub : SpvOp
+  SpvIMul : SpvOp
+
+abbrev pub SpvProg : Type 0
+SpvProg = List SpvOp
+
+abbrev pub spv-step : SpvOp → BufEnv → ℕ → List ℕ → Option (List ℕ)
+spv-step SpvGlobalInvocationId env gid stk = some (gid ∷ stk)
+spv-step (SpvConst n) env gid stk = some (n ∷ stk)
+spv-step (SpvLoadBuf buf) env gid (idx ∷ stk) = some (env buf idx ∷ stk)
+spv-step (SpvLoadBuf buf) env gid [] = none
+spv-step SpvIAdd env gid (b ∷ a ∷ stk) = some ((a + b) ∷ stk)
+spv-step SpvIAdd env gid _ = none
+spv-step SpvISub env gid (b ∷ a ∷ stk) = some ((a - b) ∷ stk)
+spv-step SpvISub env gid _ = none
+spv-step SpvIMul env gid (b ∷ a ∷ stk) = some ((a * b) ∷ stk)
+spv-step SpvIMul env gid _ = none
+
+abbrev spv-bind : Option (List ℕ) → (List ℕ → Option (List ℕ)) → Option (List ℕ)
+spv-bind none f = none
+spv-bind (some s) f = f s
+
+abbrev pub spv-exec : SpvProg → BufEnv → ℕ → List ℕ → Option (List ℕ)
+spv-exec [] env gid stk = some stk
+spv-exec (op ∷ rest) env gid stk = spv-bind (spv-step op env gid stk) (spv-exec rest env gid)
+
+abbrev pub compile-spv : KExpr → SpvProg
+compile-spv KGid = SpvGlobalInvocationId ∷ []
+compile-spv (KConst n) = SpvConst n ∷ []
+compile-spv (KLoad buf idx) = compile-spv idx ++ (SpvLoadBuf buf ∷ [])
+compile-spv (KAdd a b) = compile-spv a ++ (compile-spv b ++ (SpvIAdd ∷ []))
+compile-spv (KSub a b) = compile-spv a ++ (compile-spv b ++ (SpvISub ∷ []))
+compile-spv (KMul a b) = compile-spv a ++ (compile-spv b ++ (SpvIMul ∷ []))
+
+pub spv-exec-append :
+    (p q : SpvProg) (env : BufEnv) (gid : ℕ) (stk : List ℕ) →
+    spv-exec (p ++ q) env gid stk ≡ spv-bind (spv-exec p env gid stk) (spv-exec q env gid)
+spv-exec-append [] q env gid stk = refl
+spv-exec-append (op ∷ p) q env gid stk = go (spv-step op env gid stk) (λ s'. spv-exec-append p q env gid s')
+  where
+    go : (r : Option (List ℕ)) →
+      ((s' : List ℕ) → spv-exec (p ++ q) env gid s' ≡ spv-bind (spv-exec p env gid s') (spv-exec q env gid)) →
+      spv-bind r (spv-exec (p ++ q) env gid) ≡ spv-bind (spv-bind r (spv-exec p env gid)) (spv-exec q env gid)
+    go none ih = refl
+    go (some s') ih = ih s'
+
+-- Theorem 1 (CPU / GPU Semantic Equivalence):
+pub cpu-gpu-equiv :
+    (k : KExpr) (env : BufEnv) (gid : ℕ) (stk : List ℕ) →
+    spv-exec (compile-spv k) env gid stk ≡ some (keval k env gid ∷ stk)
+cpu-gpu-equiv KGid env gid stk = refl
+cpu-gpu-equiv (KConst n) env gid stk = refl
+cpu-gpu-equiv (KLoad buf idx) env gid stk =
+    spv-exec-append (compile-spv idx) (SpvLoadBuf buf ∷ []) env gid stk
+    ∙ rw (cpu-gpu-equiv idx env gid stk) refl
+cpu-gpu-equiv (KAdd a b) env gid stk =
+    spv-exec-append (compile-spv a) (compile-spv b ++ (SpvIAdd ∷ [])) env gid stk
+    ∙ rw (cpu-gpu-equiv a env gid stk)
+        (spv-exec-append (compile-spv b) (SpvIAdd ∷ []) env gid (keval a env gid ∷ stk)
+         ∙ rw (cpu-gpu-equiv b env gid (keval a env gid ∷ stk)) refl)
+cpu-gpu-equiv (KSub a b) env gid stk =
+    spv-exec-append (compile-spv a) (compile-spv b ++ (SpvISub ∷ [])) env gid stk
+    ∙ rw (cpu-gpu-equiv a env gid stk)
+        (spv-exec-append (compile-spv b) (SpvISub ∷ []) env gid (keval a env gid ∷ stk)
+         ∙ rw (cpu-gpu-equiv b env gid (keval a env gid ∷ stk)) refl)
+cpu-gpu-equiv (KMul a b) env gid stk =
+    spv-exec-append (compile-spv a) (compile-spv b ++ (SpvIMul ∷ [])) env gid stk
+    ∙ rw (cpu-gpu-equiv a env gid stk)
+        (spv-exec-append (compile-spv b) (SpvIMul ∷ []) env gid (keval a env gid ∷ stk)
+         ∙ rw (cpu-gpu-equiv b env gid (keval a env gid ∷ stk)) refl)
+
+abbrev pub spv-top : Option (List ℕ) → Option ℕ
+spv-top none = none
+spv-top (some []) = none
+spv-top (some (v ∷ _)) = some v
+
+abbrev pub dispatch-cpu-range : KExpr → BufEnv → ℕ → ℕ → List ℕ
+dispatch-cpu-range k env base zero = []
+dispatch-cpu-range k env base (suc count) =
+    keval k env base ∷ dispatch-cpu-range k env (suc base) count
+
+abbrev pub dispatch-gpu-range : KExpr → BufEnv → ℕ → ℕ → List (Option ℕ)
+dispatch-gpu-range k env base zero = []
+dispatch-gpu-range k env base (suc count) =
+    spv-top (spv-exec (compile-spv k) env base []) ∷ dispatch-gpu-range k env (suc base) count
+
+abbrev pub lift-some : List ℕ → List (Option ℕ)
+lift-some [] = []
+lift-some (x ∷ xs) = some x ∷ lift-some xs
+
+-- Theorem 2 (Full Dispatch Parity across N threads):
+pub dispatch-cpu-gpu-parity :
+    (k : KExpr) (env : BufEnv) (base count : ℕ) →
+    dispatch-gpu-range k env base count ≡ lift-some (dispatch-cpu-range k env base count)
+dispatch-cpu-gpu-parity k env base zero = refl
+dispatch-cpu-gpu-parity k env base (suc count) =
+    rw (cpu-gpu-equiv k env base [], dispatch-cpu-gpu-parity k env (suc base) count) refl
+
+-- Theorem 3 (Homoiconic Kernel Fusion Soundness):
+abbrev pub fuse-add : KExpr → KExpr → KExpr
+fuse-add k1 k2 = KAdd k1 k2
+
+pub fusion-gpu-sound :
+    (k1 k2 : KExpr) (env : BufEnv) (gid : ℕ) →
+    spv-exec (compile-spv (fuse-add k1 k2)) env gid [] ≡
+      some ((keval k1 env gid + keval k2 env gid) ∷ [])
+fusion-gpu-sound k1 k2 env gid = cpu-gpu-equiv (KAdd k1 k2) env gid []

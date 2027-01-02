@@ -1,0 +1,151 @@
+-- Core-Rama: Quantitative Typing Rules, Context Splitting, and Linearity Exclusivity.
+-- Follows Atkey (2018) QTT context scaling: G = G1 + (m * G2), ruling out both
+-- duplication of linear (M1) bindings under MW and silent discard of M1 bindings.
+
+from Prim.Native.Nat use suc, zero, ℕ
+from rama_spec.Syntax use
+    EAdd, EApp, EBool, EFst, EIf, EInt, ELam, ELt, EMul, EPair, EProof, EQuote, ESnd, ESplice,
+    EUnit, EVar, Expr, M0, M1, MW, Mult, TBool, TCode, TFun, TInt, TPair, TProp, TUnit, Ty,
+    mult-mul
+from std.Bool use Bool
+from std.List use List, [], cons≢nil, ◌∷◌
+from std.Path use refl, ◌≡◌
+
+pub record Binding : Type 0 where
+  mult : Mult
+  ty : Ty
+
+abbrev pub Ctx : Type 0
+Ctx = List Binding
+
+-- A context has no unconsumed linear (M1) resources.
+pub data CtxZero : Ctx → Type 0 where
+  cz-nil : CtxZero []
+  cz-m0 : {t : Ty} {g : Ctx} → CtxZero g → CtxZero (record { mult = M0; ty = t } ∷ g)
+  cz-mw : {t : Ty} {g : Ctx} → CtxZero g → CtxZero (record { mult = MW; ty = t } ∷ g)
+
+-- Only M0 and MW multiplicities may be discarded (projections cannot drop linear M1 components).
+pub data Discardable : Mult → Type 0 where
+  disc-m0 : Discardable M0
+  disc-mw : Discardable MW
+
+-- Quantitative context split: G = G1 + G2.
+-- Linear M1 bindings go to EXACTLY ONE side (M1 + M0 or M0 + M1), never both.
+pub data MultSplit : Mult → Mult → Mult → Type 0 where
+  ms-00 : MultSplit M0 M0 M0
+  ms-1l : MultSplit M1 M1 M0
+  ms-1r : MultSplit M1 M0 M1
+  ms-ww : MultSplit MW MW MW
+  ms-w0 : MultSplit MW MW M0
+  ms-0w : MultSplit MW M0 MW
+
+pub data CtxSplit : Ctx → Ctx → Ctx → Type 0 where
+  cs-nil : CtxSplit [] [] []
+  cs-cons :
+      {m m1 m2 : Mult} {t : Ty} {g g1 g2 : Ctx} →
+      MultSplit m m1 m2 → CtxSplit g g1 g2 →
+      CtxSplit
+        (record { mult = m; ty = t } ∷ g)
+        (record { mult = m1; ty = t } ∷ g1)
+        (record { mult = m2; ty = t } ∷ g2)
+
+-- Scale every multiplicity in a context by k (used on the conclusion split G = G1 + k * G2).
+abbrev pub ctx-scale : Mult → Ctx → Ctx
+ctx-scale k [] = []
+ctx-scale k (b ∷ g) = record { mult = mult-mul k b.mult; ty = b.ty } ∷ ctx-scale k g
+
+-- Variable lookup in a quantitative context.
+pub data Lookup : Ctx → ℕ → Ty → Type 0 where
+  lk-here-1 : {t : Ty} {g : Ctx} → CtxZero g → Lookup (record { mult = M1; ty = t } ∷ g) zero t
+  lk-here-w : {t : Ty} {g : Ctx} → CtxZero g → Lookup (record { mult = MW; ty = t } ∷ g) zero t
+  lk-there-0 : {t s : Ty} {x : ℕ} {g : Ctx} → Lookup g x t → Lookup (record { mult = M0; ty = s } ∷ g) (suc x) t
+  lk-there-w : {t s : Ty} {x : ℕ} {g : Ctx} → Lookup g x t → Lookup (record { mult = MW; ty = s } ∷ g) (suc x) t
+
+-- Quantitative typing judgment: G |- e : T.
+-- In t-app and t-pair, the split scales the argument's context in the conclusion
+-- (G = G1 + m * G2), so an M1 resource in G cannot satisfy an MW demand in arg.
+pub data HasType : Ctx → Expr → Ty → Type 0 where
+  t-var : {g : Ctx} {x : ℕ} {t : Ty} → Lookup g x t → HasType g (EVar x) t
+  t-int : {g : Ctx} {n : ℕ} → CtxZero g → HasType g (EInt n) TInt
+  t-bool : {g : Ctx} {b : Bool} → CtxZero g → HasType g (EBool b) TBool
+  t-unit : {g : Ctx} → CtxZero g → HasType g EUnit TUnit
+  t-proof : {g : Ctx} → CtxZero g → HasType g EProof TProp
+  t-add :
+      {g g1 g2 : Ctx} {a b : Expr} →
+      CtxSplit g g1 g2 → HasType g1 a TInt → HasType g2 b TInt → HasType g (EAdd a b) TInt
+  t-mul :
+      {g g1 g2 : Ctx} {a b : Expr} →
+      CtxSplit g g1 g2 → HasType g1 a TInt → HasType g2 b TInt → HasType g (EMul a b) TInt
+  t-lt :
+      {g g1 g2 : Ctx} {a b : Expr} →
+      CtxSplit g g1 g2 → HasType g1 a TInt → HasType g2 b TInt → HasType g (ELt a b) TBool
+  t-if :
+      {g g1 g2 : Ctx} {c t e : Expr} {ty : Ty} →
+      CtxSplit g g1 g2 →
+      HasType g1 c TBool → HasType g2 t ty → HasType g2 e ty →
+      HasType g (EIf c t e) ty
+  t-lam :
+      {g : Ctx} {m : Mult} {a b : Ty} {body : Expr} →
+      HasType (record { mult = m; ty = a } ∷ g) body b →
+      HasType g (ELam m a body) (TFun m a b)
+  t-app :
+      {g g1 g2 : Ctx} {m : Mult} {a b : Ty} {f arg : Expr} →
+      CtxSplit g g1 (ctx-scale m g2) →
+      HasType g1 f (TFun m a b) →
+      HasType g2 arg a →
+      HasType g (EApp m f arg) b
+  t-pair :
+      {g g1 g2 : Ctx} {m : Mult} {a b : Ty} {e1 e2 : Expr} →
+      CtxSplit g (ctx-scale m g1) g2 →
+      HasType g1 e1 a →
+      HasType g2 e2 b →
+      HasType g (EPair m e1 e2) (TPair m a b)
+  t-fst :
+      {g : Ctx} {a b : Ty} {p : Expr} →
+      HasType g p (TPair MW a b) → HasType g (EFst p) a
+  t-snd :
+      {g : Ctx} {m : Mult} {a b : Ty} {p : Expr} →
+      Discardable m → HasType g p (TPair m a b) → HasType g (ESnd p) b
+  t-quote :
+      {g : Ctx} {e : Expr} {a : Ty} →
+      CtxZero g → HasType [] e a → HasType g (EQuote e) (TCode a)
+  t-splice :
+      {g : Ctx} {e : Expr} {a : Ty} →
+      HasType g e (TCode a) → HasType g (ESplice e) a
+
+pub mult-split-comm : {m m1 m2 : Mult} → MultSplit m m1 m2 → MultSplit m m2 m1
+mult-split-comm ms-00 = ms-00
+mult-split-comm ms-1l = ms-1r
+mult-split-comm ms-1r = ms-1l
+mult-split-comm ms-ww = ms-ww
+mult-split-comm ms-w0 = ms-0w
+mult-split-comm ms-0w = ms-w0
+
+pub ctx-split-comm : {g g1 g2 : Ctx} → CtxSplit g g1 g2 → CtxSplit g g2 g1
+ctx-split-comm cs-nil = cs-nil
+ctx-split-comm (cs-cons ms cs) = cs-cons (mult-split-comm ms) (ctx-split-comm cs)
+
+pub linear-exclusivity-left : {m2 : Mult} → MultSplit M1 M1 m2 → m2 ≡ M0
+linear-exclusivity-left ms-1l = refl
+
+pub linear-exclusivity-right : {m1 : Mult} → MultSplit M1 m1 M1 → m1 ≡ M0
+linear-exclusivity-right ms-1r = refl
+
+pub ctx-scale-zero-is-zero : (g : Ctx) → CtxZero (ctx-scale M0 g)
+ctx-scale-zero-is-zero [] = cz-nil
+ctx-scale-zero-is-zero (b ∷ g) = cz-m0 (ctx-scale-zero-is-zero g)
+
+pub split-nil-left : {g1 g2 : Ctx} → CtxSplit [] g1 g2 → g1 ≡ []
+split-nil-left cs-nil = refl
+
+pub split-nil-right : {g1 g2 : Ctx} → CtxSplit [] g1 g2 → g2 ≡ []
+split-nil-right cs-nil = refl
+
+-- Inverse lemma: scaling a context to empty forces the unscaled context to be empty.
+pub ctx-scale-nil-inv : {m : Mult} {g : Ctx} → ctx-scale m g ≡ [] → g ≡ []
+ctx-scale-nil-inv {g = []} eq = refl
+ctx-scale-nil-inv {g = b ∷ rest} eq = absurd (cons≢nil eq)
+
+-- Proof that linear M1 is not discardable (t-snd cannot drop a linear first component).
+pub m1-not-discardable : Discardable M1 → ⊥
+m1-not-discardable d = elim d [ ]

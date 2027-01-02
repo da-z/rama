@@ -1,0 +1,508 @@
+//! # Formal Specification of Rama-Rune (`apps/rune/spec.rama`)
+//!
+//! Machine-checked specification of the core invariants of Rune
+//! (`https://github.com/anomalyco/rune`), expressed in pure Rama:
+//!
+//! | Subsystem | Verified invariant |
+//! | --- | --- |
+//! | `rune-layout` | Box padding conservation, exact even-slack centering, row gap span, HiDPI scaling, finite tree node counts |
+//! | `rune-motion` | Damped spring equilibrium (`F = 0` at rest), restoring and damping antisymmetry, unit-damping sign opposition, `motion_snappy` force witnesses |
+//! | `rune-core` | Scaled sRGB channel interpolation endpoints, constant invariance, midpoint symmetry |
+//! | `rune-headless` / `rune-a11y` | Exhaustive WAI-ARIA role interactivity, switch toggle involution and target landing |
+//! | `rune-runtime` | Idle-window draw-nothing invariant (`dirty = false`, `active_springs = false` -> `FPIdle`), spatial hit-index bucket parity, clip containment, scroll shifts, and UTF-8 text-caret safety |
+
+// =============================================================================
+// 1. Layout Geometry & Tree Structure (`rune-layout`)
+// =============================================================================
+
+/// Peano natural numbers for structural layout tree cardinality proofs.
+inductive LayoutNat {
+    LZ,
+    LS(n: LayoutNat)
+}
+
+total fn lnat_add(a: LayoutNat, b: LayoutNat) -> LayoutNat {
+    match a {
+        LZ => b,
+        LS(k) => LS(lnat_add(k, b))
+    }
+}
+
+/// Abstract element tree shape (single leaf or binary container).
+inductive ElTree {
+    ElLeaf,
+    ElBranch(left: ElTree, right: ElTree)
+}
+
+/// Total node count of an element tree (guarantees finite tree cardinality).
+total fn el_count(t: ElTree) -> LayoutNat {
+    match t {
+        ElLeaf => LS(LZ),
+        ElBranch(l, r) => LS(lnat_add(el_count(l), el_count(r)))
+    }
+}
+
+/// Mirroring a binary container tree preserves symmetry for RTL / row-reverse layouts.
+total fn el_mirror(t: ElTree) -> ElTree {
+    match t {
+        ElLeaf => ElLeaf,
+        ElBranch(l, r) => ElBranch(el_mirror(r), el_mirror(l))
+    }
+}
+
+proof lnat_add_zero_r(a: LayoutNat) : Eq(lnat_add(a, LZ), a) {
+    match a {
+        LZ => refl,
+        LS(k) => rw(lnat_add_zero_r(k), refl)
+    }
+}
+
+proof lnat_add_succ_r(a: LayoutNat, b: LayoutNat) : Eq(lnat_add(a, LS(b)), LS(lnat_add(a, b))) {
+    match a {
+        LZ => refl,
+        LS(k) => rw(lnat_add_succ_r(k, b), refl)
+    }
+}
+
+proof lnat_add_comm(a: LayoutNat, b: LayoutNat) : Eq(lnat_add(a, b), lnat_add(b, a)) {
+    match a {
+        LZ => sym(lnat_add_zero_r(b)),
+        LS(k) => rw(lnat_add_comm(k, b), sym(lnat_add_succ_r(b, k)))
+    }
+}
+
+/// Mirroring any element tree is an involution (`el_mirror(el_mirror(t)) == t`).
+proof el_mirror_involutive(t: ElTree) : Eq(el_mirror(el_mirror(t)), t) {
+    match t {
+        ElLeaf => refl,
+        ElBranch(l, r) => rw(el_mirror_involutive(l), rw(el_mirror_involutive(r), refl))
+    }
+}
+
+/// Mirroring a layout tree preserves its exact node count.
+proof el_mirror_preserves_count(t: ElTree) : Eq(el_count(el_mirror(t)), el_count(t)) {
+    match t {
+        ElLeaf => refl,
+        ElBranch(l, r) => rw(
+        el_mirror_preserves_count(l),
+        rw(el_mirror_preserves_count(r), rw(lnat_add_comm(el_count(r), el_count(l)), refl))
+        )
+    }
+}
+
+/// Concrete witness: a 2-leaf container has 3 nodes (root + 2 children).
+proof el_count_pair() : Eq(el_count(ElBranch(ElLeaf, ElLeaf)), LS(LS(LS(LZ)))) {
+    refl
+}
+
+/// Outer box width from left padding, inner content width, and right padding.
+total fn box_outer_w(pad_l: i64, content: i64, pad_r: i64) -> i64 {
+    return pad_l + content + pad_r
+}
+
+/// Centered span with equal margins on both sides (exact for even slack; odd slack floors by 1px in integer layout).
+total fn center_span(margin: i64, child: i64) -> i64 {
+    return margin + child + margin
+}
+
+/// Next cursor coordinate along a flex row or column axis after placing a child and gap.
+total fn flex_next(cursor: i64, span: i64, gap: i64) -> i64 {
+    return cursor + span + gap
+}
+
+/// Logical points scaled by integer HiDPI factor.
+total fn hidpi_px(pt: i64, scale: i64) -> i64 {
+    return pt * scale
+}
+
+/// Absolute child coordinate relative to its parent origin.
+total fn abs_child_pos(parent_pos: i64, offset: i64) -> i64 {
+    return parent_pos + offset
+}
+
+/// Box-model conservation: subtracting both paddings from `box_outer_w` recovers `content`.
+proof box_model_conservation(pad_l: i64, content: i64, pad_r: i64)
+: Eq(box_outer_w(pad_l, content, pad_r) - pad_l - pad_r, content) {
+    ring
+}
+
+/// Centering symmetry: removing `child` from `center_span(margin, child)` leaves `2 * margin`.
+proof center_margin_symmetry(child: i64, margin: i64)
+: Eq(center_span(margin, child) - child, 2 * margin) {
+    ring
+}
+
+/// Row/column flex cursor advance across two children equals `w1 + gap + w2`.
+proof flex_two_span(x0: i64, w1: i64, gap: i64, w2: i64)
+: Eq(flex_next(flex_next(x0, w1, gap), w2, 0) - x0, w1 + gap + w2) {
+    ring
+}
+
+/// HiDPI scaling distributes over adjacent logical spans.
+proof hidpi_scale_distributes(scale: i64, a: i64, b: i64)
+: Eq(hidpi_px(a + b, scale), hidpi_px(a, scale) + hidpi_px(b, scale)) {
+    ring
+}
+
+/// Translating a parent container shifts an absolute child by the exact same delta.
+proof absolute_translation_invariance(px: i64, dx: i64, ax: i64)
+: Eq(abs_child_pos(px + dx, ax) - abs_child_pos(px, ax), dx) {
+    ring
+}
+
+/// Increasing an absolute child's local offset shifts its resolved coordinate by the same delta.
+proof absolute_offset_shift(px: i64, ax: i64, da: i64)
+: Eq(abs_child_pos(px, ax + da) - abs_child_pos(px, ax), da) {
+    ring
+}
+
+// =============================================================================
+// 2. Damped Harmonic Spring Physics (`rune-motion`)
+// =============================================================================
+
+/// Exact restoring and damping force of a spring: `F = -k * (pos - target) - c * vel`.
+total fn spring_force(k: i64, c: i64, pos: i64, target: i64, vel: i64) -> i64 {
+    return -k * (pos - target) - c * vel
+}
+
+/// Equilibrium fixed point: a settled spring (`pos == target`, `vel == 0`) exerts zero force.
+proof spring_equilibrium_zero_force(k: i64, c: i64, target: i64)
+: Eq(spring_force(k, c, target, target, 0), 0) {
+    ring
+}
+
+/// Restoring-force antisymmetry: symmetric displacements `+d` and `-d` exert opposite forces.
+proof spring_restoring_antisymmetry(k: i64, c: i64, target: i64, d: i64)
+: Eq(spring_force(k, c, target + d, target, 0) + spring_force(k, c, target - d, target, 0), 0) {
+    ring
+}
+
+/// Velocity-damping antisymmetry: opposite velocities exert opposite damping forces.
+proof spring_damping_antisymmetry(k: i64, c: i64, target: i64, v: i64)
+: Eq(spring_force(k, c, target, target, v) + spring_force(k, c, target, target, -v), 0) {
+    ring
+}
+
+/// Unit-damping force at equilibrium (`-v`), matching `spring_force(k, 1, target, target, v)`.
+total fn spring_unit_damp(v: i64) -> i64 {
+    return -v
+}
+
+/// Bridge lemma: unit-damping equilibrium force equals `spring_unit_damp(v)` for every stiffness `k`.
+proof spring_unit_damp_matches(k: i64, target: i64, v: i64)
+: Eq(spring_force(k, 1, target, target, v), spring_unit_damp(v)) {
+    ring
+}
+
+/// Damping opposition (`c = 1 > 0`): positive velocity at equilibrium yields strictly negative damping force.
+proof spring_damping_opposes_positive_vel(v: i64, hv: 0 < v)
+: spring_unit_damp(v) < 0 {
+    omega
+}
+
+/// Damping opposition (`c = 1 > 0`): negative velocity at equilibrium yields strictly positive damping force.
+proof spring_damping_opposes_negative_vel(v: i64, hv: v < 0, hmin: -9223372036854775807 <= v)
+: 0 < spring_unit_damp(v) {
+    omega
+}
+
+/// Concrete `motion_snappy()` witness (`k = 320, c = 28, pos = 2, target = 18, vel = 0` -> `+5120`).
+proof spring_switch_initial_pull()
+: Eq(spring_force(320, 28, 2, 18, 0), 5120) {
+    refl
+}
+
+/// Concrete `motion_snappy()` damping witness (`k = 320, c = 28, pos = 18, target = 18, vel = 10` -> `-280`).
+proof spring_switch_damping_pull()
+: Eq(spring_force(320, 28, 18, 18, 10), -280) {
+    refl
+}
+
+// =============================================================================
+// 3. Scaled sRGB Channel Interpolation (`rune-core` / `rune-kit-core`)
+// =============================================================================
+
+/// Fixed-point sRGB channel interpolation numerator scaled by 1000 (`t` in `0..1000`, matching `col_mix` before `/ 1000`).
+total fn color_lerp_1000(a: i64, b: i64, t: i64) -> i64 {
+    return a * (1000 - t) + b * t
+}
+
+/// Endpoint `t = 0` reproduces channel `a` scaled by 1000.
+proof color_lerp_zero(a: i64, b: i64) : Eq(color_lerp_1000(a, b, 0), 1000 * a) {
+    ring
+}
+
+/// Endpoint `t = 1000` reproduces channel `b` scaled by 1000.
+proof color_lerp_one(a: i64, b: i64) : Eq(color_lerp_1000(a, b, 1000), 1000 * b) {
+    ring
+}
+
+/// Blending identical channel values leaves the scaled value invariant for every `t`.
+proof color_lerp_constant(a: i64, t: i64) : Eq(color_lerp_1000(a, a, t), 1000 * a) {
+    ring
+}
+
+/// Midpoint symmetry: blending `a -> b` and `b -> a` at `t = 500` yields the same value.
+proof color_lerp_midpoint_comm(a: i64, b: i64)
+: Eq(color_lerp_1000(a, b, 500), color_lerp_1000(b, a, 500)) {
+    ring
+}
+
+// =============================================================================
+// 4. Accessibility Roles, Toggle State Machines & Idle Frame Invariant
+// =============================================================================
+
+/// WAI-ARIA semantic roles exposed in Rune's accessibility tree (`--tree`).
+inductive AriaRole {
+    RRegion,
+    RHeading,
+    RText,
+    RButton,
+    RSwitch,
+    RSlider,
+    RTextbox
+}
+
+/// Whether a WAI-ARIA role accepts interactive user activation or focus.
+total fn role_is_interactive(r: AriaRole) -> bool {
+    match r {
+        RRegion => false,
+        RHeading => false,
+        RText => false,
+        RButton => true,
+        RSwitch => true,
+        RSlider => true,
+        RTextbox => true
+    }
+}
+
+proof role_region_static() : Eq(role_is_interactive(RRegion), false) { refl }
+proof role_heading_static() : Eq(role_is_interactive(RHeading), false) { refl }
+proof role_text_static() : Eq(role_is_interactive(RText), false) { refl }
+proof role_button_interactive() : Eq(role_is_interactive(RButton), true) { refl }
+proof role_switch_interactive() : Eq(role_is_interactive(RSwitch), true) { refl }
+proof role_slider_interactive() : Eq(role_is_interactive(RSlider), true) { refl }
+proof role_textbox_interactive() : Eq(role_is_interactive(RTextbox), true) { refl }
+
+/// Binary switch state machine (`examples/hello`).
+inductive SwitchState {
+    SwOff,
+    SwOn
+}
+
+total fn switch_toggle(s: SwitchState) -> SwitchState {
+    match s {
+        SwOff => SwOn,
+        SwOn => SwOff
+    }
+}
+
+/// Switch knob target X coordinate for off and on states.
+total fn switch_knob_target(off_x: i64, travel: i64, s: SwitchState) -> i64 {
+    match s {
+        SwOff => off_x,
+        SwOn => off_x + travel
+    }
+}
+
+/// Pressing a switch twice restores its original state.
+proof switch_toggle_involutive(s: SwitchState) : Eq(switch_toggle(switch_toggle(s)), s) {
+    match s {
+        SwOff => refl,
+        SwOn => refl
+    }
+}
+
+/// Turning a switch on advances the knob target by exact `travel` points.
+proof switch_knob_landing(off: i64, travel: i64)
+: Eq(switch_knob_target(off, travel, SwOn) - switch_knob_target(off, travel, SwOff), travel) {
+    ring
+}
+
+/// Boolean flag inductive type for total frame-scheduler verification.
+inductive Flag {
+    FNo,
+    FYes
+}
+
+/// Frame scheduling phase for Rune's single-thread retained runtime.
+inductive FramePhase {
+    FPIdle,
+    FPAnimate,
+    FPCommit
+}
+
+/// Rune frame scheduler: commits on dirty state, animates active springs, otherwise idles.
+total fn schedule_frame(dirty: Flag, active_springs: Flag) -> FramePhase {
+    match dirty {
+        FYes => FPCommit,
+        FNo => match active_springs {
+            FYes => FPAnimate,
+            FNo => FPIdle
+        }
+    }
+}
+
+/// Idle-window draw-nothing invariant: clean state with settled springs produces `FPIdle`.
+proof idle_window_draws_nothing() : Eq(schedule_frame(FNo, FNo), FPIdle) {
+    refl
+}
+
+/// Views never run just to animate: clean state with active springs enters `FPAnimate` only.
+proof animation_skips_view_commit() : Eq(schedule_frame(FNo, FYes), FPAnimate) {
+    refl
+}
+
+/// State mutation triggers a full view commit regardless of active springs.
+proof dirty_state_triggers_commit(sp: Flag) : Eq(schedule_frame(FYes, sp), FPCommit) {
+    match sp {
+        FYes => refl,
+        FNo => refl
+    }
+}
+
+// =============================================================================
+// 5. Spatial Hit-Testing Index Parity (`rune-runtime`)
+// =============================================================================
+
+/// Sound per-target classification for a query point `(px, py)` under a monotone spatial grid:
+/// because cell mapping is monotone (`min <= p <= max => cell(min) <= cell(p) <= cell(max)`),
+/// any target whose rect contains `(px, py)` is guaranteed to reside in the queried cell (`HHitIn`).
+inductive HitOutcome {
+    HMissOut,
+    HMissIn,
+    HHitIn
+}
+
+/// Interactive targets ordered in reverse paint order (topmost first).
+inductive HitList {
+    HitNil,
+    HitCons(outcome: HitOutcome, action: LayoutNat, rest: HitList)
+}
+
+/// Reference reverse-paint-order linear scan: ignores cell membership and returns the first hit.
+total fn hit_scan_linear(xs: HitList) -> LayoutNat {
+    match xs {
+        HitNil => LZ,
+        HitCons(o, act, rest) => match o {
+            HMissOut => hit_scan_linear(rest),
+            HMissIn => hit_scan_linear(rest),
+            HHitIn => act
+        }
+    }
+}
+
+/// Spatial bucket extraction: retains only targets residing in the queried cell while preserving reverse paint order.
+total fn hit_filter_bucket(xs: HitList) -> HitList {
+    match xs {
+        HitNil => HitNil,
+        HitCons(o, act, rest) => match o {
+            HMissOut => hit_filter_bucket(rest),
+            HMissIn => HitCons(HMissIn, act, hit_filter_bucket(rest)),
+            HHitIn => HitCons(HHitIn, act, hit_filter_bucket(rest))
+        }
+    }
+}
+
+/// Structural parity theorem: filtering to the queried spatial bucket and scanning it returns
+/// the exact same action as scanning every node linearly in reverse paint order.
+proof hit_index_matches_linear(xs: HitList)
+: Eq(hit_scan_linear(hit_filter_bucket(xs)), hit_scan_linear(xs)) {
+    match xs {
+        HitNil => refl,
+        HitCons(o, act, rest) => match o {
+            HMissOut => hit_index_matches_linear(rest),
+            HMissIn => hit_index_matches_linear(rest),
+            HHitIn => refl
+        }
+    }
+}
+
+/// Topmost Z-order dominance: a topmost hit always wins regardless of lower layers.
+proof hit_topmost_wins(act: LayoutNat, rest: HitList)
+: Eq(hit_scan_linear(hit_filter_bucket(HitCons(HHitIn, act, rest))), act) {
+    refl
+}
+
+/// Half-open hit interval invariant: `x <= p` and `p < x2` implies non-empty interval `x < x2`.
+proof hit_half_open_nonempty(x: i64, p: i64, x2: i64, hlo: x <= p, hhi: p < x2)
+: x < x2 {
+    omega
+}
+
+/// Monotone interval containment: if `c0 <= c` and `c <= c1`, then `c0 <= c1` (cell range non-empty).
+proof hit_cell_range_nonempty(c0: i64, c: i64, c1: i64, hlo: c0 <= c, hhi: c <= c1)
+: c0 <= c1 {
+    omega
+}
+
+/// Cell-index row offset invariant: advancing X within a row increases flat cell index by the exact same delta.
+total fn hit_flat_cell(cx: i64, cy: i64, cols: i64) -> i64 {
+    return cy * cols + cx
+}
+
+proof hit_flat_cell_step_x(cx: i64, cy: i64, cols: i64)
+: Eq(hit_flat_cell(cx + 1, cy, cols) - hit_flat_cell(cx, cy, cols), 1) {
+    ring
+}
+
+proof hit_flat_cell_step_y(cx: i64, cy: i64, cols: i64)
+: Eq(hit_flat_cell(cx, cy + 1, cols) - hit_flat_cell(cx, cy, cols), cols) {
+    ring
+}
+
+// =============================================================================
+// 6. Clipping Containers, Scroll Shifts & UTF-8 Text-Input Caret Safety (`rune-ui`)
+// =============================================================================
+
+/// Scroll coordinate transform: scrolling content by `sy` shifts a child's viewport Y by `-sy`.
+total fn scroll_child_y(content_y: i64, sy: i64) -> i64 {
+    return content_y - sy
+}
+
+/// Scrolling forward by `dy` shifts every child's viewport coordinate by `-dy`.
+proof scroll_delta_shift(cy: i64, sy: i64, dy: i64)
+: Eq(scroll_child_y(cy, sy + dy) - scroll_child_y(cy, sy), -dy) {
+    ring
+}
+
+/// Zero scroll offset leaves child coordinates unchanged.
+proof scroll_zero_identity(cy: i64) : Eq(scroll_child_y(cy, 0), cy) {
+    ring
+}
+
+/// Clipped intersection containment: any point inside tightened intersection `[ix0, ix1)`
+/// stays inside the enclosing parent clip `[px0, px1)`.
+proof clip_point_in_parent(px0: i64, ix0: i64, p: i64, h1: px0 <= ix0, h2: ix0 <= p)
+: px0 <= p {
+    omega
+}
+
+proof clip_point_below_parent_hi(ix1: i64, p: i64, px1: i64, h1: p < ix1, h2: ix1 <= px1)
+: p < px1 {
+    omega
+}
+
+/// Text-input caret insert invariants: advancing by 1 byte preserves non-negativity (`0 <= caret + 1`),
+/// and inserting any `k` bytes preserves the upper bound `caret + k <= len + k`.
+proof caret_insert_step_nonneg(caret: Int, h1: 0 <= caret)
+: 0 <= caret + 1 {
+    omega
+}
+
+proof caret_insert_upper(caret: Int, len: Int, k: Int, h1: caret <= len)
+: caret + k <= len + k {
+    omega
+}
+
+/// UTF-8 codepoint backspace invariant: removing a `d`-byte codepoint (`d <= caret <= len`)
+/// keeps `0 <= caret - d <= len - d`.
+proof caret_backspace_nonneg(caret: Int, d: Int, h1: d <= caret)
+: 0 <= caret - d {
+    omega
+}
+
+proof caret_backspace_upper(caret: Int, len: Int, d: Int, h1: caret <= len)
+: caret - d <= len - d {
+    omega
+}

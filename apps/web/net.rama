@@ -1,0 +1,394 @@
+//! # rama-web Zero-Libc Non-Blocking Linux `epoll` HTTP/1.1 Server (`apps/web/net.rama`)
+//!
+//! Uses `std/sys.rama` OS wrappers (`epoll`, non-blocking `accept4`, `TCP_NODELAY`,
+//! `CLOCK_MONOTONIC`, `MSG_NOSIGNAL`) with zero raw `load*`/`store*` in application code.
+
+use apps/web/core
+use apps/web/http
+use std/sys
+
+/// An app that answers requests. What it needs to remember between requests are its fields.
+pub proto HttpHandler {
+    fn handle(self, cx: Cx)
+}
+
+pub struct Config {
+    host_a: i64,
+    host_b: i64,
+    host_c: i64,
+    host_d: i64,
+    port: i64,
+    backlog: i64,
+    max_body: i64,
+    max_requests: i64,
+    keep_alive_max: i64,
+    io_timeout_sec: i64
+}
+
+impl Config {
+    pub fn loopback(port: i64) -> Config {
+        return Config {
+            host_a: 127,
+            host_b: 0,
+            host_c: 0,
+            host_d: 1,
+            port,
+            backlog: 1_024,
+            max_body: MAX_BODY_BYTES,
+            max_requests: 0,
+            keep_alive_max: 64,
+            io_timeout_sec: 5
+        }
+    }
+
+    /// Like `loopback`, but `--port N` and `--max-requests N` on the command line come first.
+    pub fn from_args(args: Vec<str>, port: i64) -> Config {
+        let cfg = Config.loopback(port)
+        for i in 1..args.len() {
+            let n = args[i].to_int()
+            if args[i - 1] == "--port" && args[i].is_uint() && n <= 65535 { cfg.port = n }
+            if args[i - 1] == "--max-requests" && args[i].is_uint() { cfg.max_requests = n }
+        }
+        return cfg
+    }
+
+    pub fn any(port: i64) -> Config {
+        return Config {
+            host_a: 0,
+            host_b: 0,
+            host_c: 0,
+            host_d: 0,
+            port,
+            backlog: 1_024,
+            max_body: MAX_BODY_BYTES,
+            max_requests: 0,
+            keep_alive_max: 64,
+            io_timeout_sec: 5
+        }
+    }
+}
+
+/// Returned by `listen` when another program uses the port, or this one may not use it.
+pub struct CannotListen { port: i64 }
+
+impl Error for CannotListen { fn message(self) -> str = f"cannot listen on port {self.port}; is another server already running?" }
+
+/// A server whose port is open. With port 0 in the configuration, `port` is the one that the system chose.
+pub struct Server { socket: i64, port: i64, cfg: Config }
+
+pub fn listen(cfg: Config) -> Server | CannotListen {
+    let socket = sys_tcp_listen(cfg.host_a, cfg.host_b, cfg.host_c, cfg.host_d, cfg.port, cfg.backlog, false)
+    if socket < 0 { return CannotListen { port: cfg.port } }
+    return Server { socket, port: sys_tcp_bound_port(socket), cfg }
+}
+
+fn net_bytes_shift(buf: Vec<u8>, drop_n: i64) -> Vec<u8> {
+    let cur = buf.len()
+    if drop_n <= 0 { return buf }
+    if drop_n >= cur { return Vec<u8>.with_cap(256) }
+    return buf.slice(drop_n, cur - drop_n)
+}
+
+fn net_make_400_bytes() -> Vec<u8> {
+    return """
+        HTTP/1.1 400 Bad Request
+        Content-Type: application/json; charset=utf-8
+        Content-Length: 23
+        Connection: close
+
+        {"error":"bad request"}
+        """.crlf().to_bytes()
+}
+
+struct Conn {
+    fd: i64,
+    in_buf: Vec<u8>,
+    need_len: i64,
+    ka_cnt: i64,
+    deadline_ns: i64,
+    out_buf: Vec<u8>,
+    out_pos: i64,
+    close_after: bool,
+    source: i64, // where another task writes the answer, or -1
+    paused: bool // the client reads slower than the source writes
+}
+
+fn net_conn_find(conns: Vec, fd: i64) -> i64 {
+    for i in 0..conns.len() {
+        let c: Conn = conns[i]
+        if c.fd == fd || c.source == fd { return i }
+    }
+    return -1
+}
+
+/// Nothing is left to send, and the connection is not used again.
+fn net_conn_done(c: Conn) -> bool = c.close_after && c.out_buf == 0 && c.source < 0
+
+fn net_end_stream(epfd: i64, c: Conn) {
+    if c.source < 0 { return }
+    if !c.paused { sys_epoll_ctl(epfd, SYS_EPOLL_DEL, c.source, 0) }
+    sys_close(c.source)
+    c.source = -1
+    c.paused = false
+}
+
+/// Passes on what another task wrote. Returns the same as `net_conn_flush`.
+fn net_forward(epfd: i64, c: Conn, cfg: Config) -> i64 {
+    if c.out_buf != 0 || c.source < 0 { return 1 }
+    let piece = Vec<u8>.with_cap(4_096)
+    let n = sys_fd_read_into(c.source, piece, 16_384)
+    if n == SYS_EAGAIN || n == SYS_EINTR { return 1 }
+    if n <= 0 {
+        net_end_stream(epfd, c)
+        net_set_deadline(c, cfg)
+        return 1
+    }
+    c.out_buf = piece
+    c.out_pos = 0
+    let fl = net_conn_flush(epfd, c)
+    if fl == 0 {
+        sys_epoll_ctl(epfd, SYS_EPOLL_DEL, c.source, 0)
+        c.paused = true
+    }
+    net_set_deadline(c, cfg)
+    return fl
+}
+
+/// A connection is closed when it is idle for too long. While a stream waits for its source, it may take any time.
+fn net_set_deadline(c: Conn, cfg: Config) {
+    let waits = c.source >= 0 && c.out_buf == 0
+    c.deadline_ns = if waits || cfg.io_timeout_sec <= 0 { 0 } else { sys_clock_monotonic_ns() + cfg.io_timeout_sec * 1_000_000_000 }
+}
+
+fn net_conn_close_at(epfd: i64, conns: Vec, idx: i64) -> i64 {
+    let c: Conn = conns[idx]
+    net_end_stream(epfd, c)
+    sys_epoll_ctl(epfd, SYS_EPOLL_DEL, c.fd, 0)
+    sys_close(c.fd)
+    let last = conns.len() - 1
+    if idx < last { conns[idx] = conns[last] }
+    conns.pop()
+    return 0
+}
+
+/// Flushes pending response bytes non-blockingly. Returns: 1 = all sent, 0 = would block, -1 = error.
+fn net_conn_flush(epfd: i64, c: Conn) -> i64 {
+    if c.out_buf == 0 { return 1 }
+    let tot = c.out_buf.len()
+    while c.out_pos < tot {
+        let nw = sys_send_slice(c.fd, c.out_buf, c.out_pos, tot - c.out_pos)
+        if nw == SYS_EAGAIN {
+            sys_epoll_ctl(epfd, SYS_EPOLL_MOD, c.fd, SYS_EPOLLIN | SYS_EPOLLOUT)
+            return 0
+        }
+        if nw <= 0 { return -1 }
+        c.out_pos += nw
+    }
+    c.out_buf = 0
+    c.out_pos = 0
+    sys_epoll_ctl(epfd, SYS_EPOLL_MOD, c.fd, SYS_EPOLLIN)
+    return 1
+}
+
+/// Listens to the source of a stream again, after everything so far was sent.
+fn net_resume(epfd: i64, c: Conn) {
+    if c.source < 0 || !c.paused { return }
+    c.paused = false
+    sys_epoll_ctl(epfd, SYS_EPOLL_ADD, c.source, SYS_EPOLLIN)
+}
+
+/// Processes complete buffered request(s) on `c` in O(1) parse passes per request.
+/// Returns number of valid requests dispatched, or `-1` if connection should close immediately.
+fn net_conn_process<T: HttpHandler>(app: T, epfd: i64, c: Conn, cfg: Config, tot_served: i64) -> i64 {
+    let max_ka = if cfg.keep_alive_max > 0 { cfg.keep_alive_max } else { 1 }
+    let max_buf = MAX_HEADER_BYTES + cfg.max_body + 64
+    mut dispatched = 0
+    while c.out_buf == 0 && c.source < 0 {
+        let blen = c.in_buf.len()
+        if blen == 0 { break }
+        if c.need_len > 0 && blen < c.need_len { break }
+        if blen > max_buf {
+            c.out_buf = net_make_400_bytes()
+            c.out_pos = 0
+            c.close_after = true
+            let fl = net_conn_flush(epfd, c)
+            return if fl != 0 { -1 } else { dispatched }
+        }
+        let req = parse_http_bytes(c.in_buf, cfg.max_body)
+        if req.status == PARSE_NEED_MORE {
+            if req.total_consumed > 0 { c.need_len = req.total_consumed }
+            break
+        }
+        if req.status != PARSE_OK {
+            c.out_buf = net_make_400_bytes()
+            c.out_pos = 0
+            c.close_after = true
+            let fl = net_conn_flush(epfd, c)
+            return if fl != 0 { -1 } else { dispatched }
+        }
+        c.in_buf = net_bytes_shift(c.in_buf, req.total_consumed)
+        c.need_len = 0
+        c.ka_cnt += 1
+        dispatched += 1
+        let cx = Cx.new(req)
+        let hit_limit = cfg.max_requests > 0 && (tot_served + dispatched) >= cfg.max_requests
+        if !req.keep_alive || c.ka_cnt >= max_ka || hit_limit {
+            cx.force_close = true
+            c.close_after = true
+        }
+        app.handle(cx)
+        cx.finish()
+        if cx.source >= 0 {
+            c.source = cx.source
+            c.paused = true
+            if req.version != "HTTP/1.1" { c.close_after = true }
+            net_resume(epfd, c)
+            net_set_deadline(c, cfg)
+            return dispatched
+        }
+        c.out_buf = cx.to_http_bytes()
+        c.out_pos = 0
+        let fl = net_conn_flush(epfd, c)
+        net_set_deadline(c, cfg)
+        if fl < 0 { return -1 }
+        if fl == 0 { break } // wait for EPOLLOUT
+        if net_conn_done(c) { return dispatched }
+    }
+    return dispatched
+}
+
+/// Answers requests with `app`, as in `web.serve(server, HutsApi { huts })`, and returns how many it answered, or a
+/// negative number when the system refuses. It runs forever, unless `max_requests` is set.
+pub fn serve<T: HttpHandler>(server: Server, app: T) -> i64 {
+    let served = net_loop(app, server.socket, server.cfg)
+    sys_close(server.socket)
+    return served
+}
+
+fn net_loop<T: HttpHandler>(app: T, sfd: i64, cfg: Config) -> i64 {
+    let epfd = sys_epoll_create()
+    if epfd < 0 { return epfd }
+    if sys_epoll_ctl(epfd, SYS_EPOLL_ADD, sfd, SYS_EPOLLIN) < 0 {
+        sys_close(epfd)
+        return -1
+    }
+
+    let raw_ev = Vec<u8>.with_cap(64 * 12)
+    let evs: Vec = []
+    let conns: Vec = []
+    mut tot_served = 0
+
+    loop {
+        if cfg.max_requests > 0 && tot_served >= cfg.max_requests && conns.is_empty() { break }
+        let nfds = sys_epoll_wait(epfd, raw_ev, 64, 250, evs)
+        if nfds == SYS_EINTR { continue }
+        if nfds < 0 { break }
+
+        for i in 0..nfds {
+            let ev: SysEpollEvent = evs[i]
+            let ev_m = ev.events
+            let fd = ev.fd
+            if fd == sfd {
+                loop {
+                    if cfg.max_requests > 0 && tot_served >= cfg.max_requests { break }
+                    let cfd = sys_tcp_accept_nb(sfd)
+                    if cfd == SYS_EINTR { continue }
+                    if cfd < 0 { break }
+                    sys_tcp_set_nodelay(cfd)
+                    if sys_epoll_ctl(epfd, SYS_EPOLL_ADD, cfd, SYS_EPOLLIN) < 0 {
+                        sys_close(cfd)
+                        continue
+                    }
+                    let dl = if cfg.io_timeout_sec > 0 { sys_clock_monotonic_ns() + cfg.io_timeout_sec * 1_000_000_000 } else { 0 }
+                    conns.push(Conn {
+                        fd: cfd,
+                        in_buf: Vec<u8>.with_cap(1_024),
+                        need_len: 0,
+                        ka_cnt: 0,
+                        deadline_ns: dl,
+                        out_buf: 0,
+                        out_pos: 0,
+                        close_after: false,
+                        source: -1,
+                        paused: false
+                    })
+                }
+            } else {
+                let ci = net_conn_find(conns, fd)
+                if ci < 0 { continue }
+                let c: Conn = conns[ci]
+                if fd == c.source {
+                    let fl = net_forward(epfd, c, cfg)
+                    let d = if fl > 0 && c.source < 0 { net_conn_process(app, epfd, c, cfg, tot_served) } else { 0 }
+                    if d > 0 { tot_served += d }
+                    if fl < 0 || d < 0 || net_conn_done(c) { net_conn_close_at(epfd, conns, ci) }
+                    continue
+                }
+                if (ev_m & (SYS_EPOLLERR | SYS_EPOLLHUP)) != 0 {
+                    net_conn_close_at(epfd, conns, ci)
+                    continue
+                }
+                if (ev_m & SYS_EPOLLOUT) != 0 {
+                    let fl = net_conn_flush(epfd, c)
+                    if fl > 0 {
+                        net_resume(epfd, c)
+                        net_set_deadline(c, cfg)
+                    }
+                    if fl < 0 || net_conn_done(c) {
+                        net_conn_close_at(epfd, conns, ci)
+                        continue
+                    }
+                }
+                if (ev_m & SYS_EPOLLIN) != 0 && c.out_buf == 0 {
+                    mut closed = false
+                    loop {
+                        let nr = sys_fd_read_into(c.fd, c.in_buf, 4_096)
+                        if nr == SYS_EAGAIN { break }
+                        if nr <= 0 { closed = true; break }
+                        if c.in_buf.len() > MAX_HEADER_BYTES + cfg.max_body + 64 { break }
+                    }
+                    let d = net_conn_process(app, epfd, c, cfg, tot_served)
+                    if d > 0 { tot_served += d }
+                    if d < 0 || closed || net_conn_done(c) {
+                        net_conn_close_at(epfd, conns, ci)
+                    }
+                }
+            }
+        }
+
+        // Sweep idle/slowloris connections past their deadline
+        if cfg.io_timeout_sec > 0 && !conns.is_empty() {
+            let now = sys_clock_monotonic_ns()
+            mut si = conns.len() - 1
+            while si >= 0 {
+                let c: Conn = conns[si]
+                if c.deadline_ns > 0 && now > c.deadline_ns {
+                    net_conn_close_at(epfd, conns, si)
+                }
+                si -= 1
+            }
+        }
+    }
+
+    while !conns.is_empty() { net_conn_close_at(epfd, conns, conns.len() - 1) }
+    sys_close(epfd)
+    return tot_served
+}
+
+/// Zero-libc loopback HTTP/1.1 client for integration testing against `127.0.0.1:port`.
+pub fn http_client_exchange(port: i64, raw_req: str) -> str {
+    let cfd = sys_tcp_connect(127, 0, 0, 1, port, 3)
+    if cfd < 0 { return "" }
+    if !sys_send_all_str(cfd, raw_req) {
+        sys_close(cfd)
+        return ""
+    }
+    let out = Vec<u8>.with_cap(1_024)
+    loop {
+        let nr = sys_fd_read_into(cfd, out, 4_096)
+        if nr <= 0 { break }
+        if out.len() > 1_048_576 { break }
+    }
+    sys_close(cfd)
+    return out.to_str()
+}

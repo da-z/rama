@@ -1,0 +1,777 @@
+//! # Rama Spec-Driven Multi-Format Syntax Generator (`tools/syntax_gen.rama`)
+//!
+//! Reads the canonical grammar specification in `spec/grammar_spec.rama` and the extension
+//! syntax definitions in `spec/ext_syntax.rama`, and emits syntax definitions for all supported editors in lockstep:
+//!   - Tree-sitter (`editors/tree-sitter/grammar.js`, `queries/*.scm`, metadata)
+//!   - TextMate / VS Code / Shiki (`editors/textmate/rama.tmLanguage.json`)
+//!   - Zed (`editors/zed/extension.toml`, `languages/rama/*`)
+//!   - Neovim (`editors/nvim/ftdetect/rama.lua`, `queries/rama/highlights.scm`)
+//!   - Emacs (`editors/emacs/rama-mode.el`)
+//!
+//! Usage:
+//!   rama tools/syntax_gen.rama [output_root]
+
+use spec/grammar_spec
+use spec/ext_syntax
+
+fn sg_write(path: str, content: str) -> i64 {
+    write_file(path, str_to_bytes(content))
+    println(f"  wrote {path}")
+    return 0
+}
+
+fn sg_join_words(words_str: str, sep: str, quote_l: str, quote_r: str) -> str {
+    let parts = str_split_byte(words_str, ' ')
+    let out = bytes_new(256)
+    mut first = true
+    mut i = 0
+    while i < vec_len(parts) {
+        let w = str_trim(vec_get(parts, i))
+        if str_len(w) > 0 {
+            if !first { bytes_push_str(out, sep) }
+            bytes_push_str(out, quote_l)
+            bytes_push_str(out, w)
+            bytes_push_str(out, quote_r)
+            first = false
+        }
+        i += 1
+    }
+    return bytes_to_str(out)
+}
+
+fn sg_filter_out(words_str: str, exclude_csv: str) -> str {
+    let parts = str_split_byte(words_str, ' ')
+    let excl = str_split_byte(exclude_csv, ',')
+    let out = bytes_new(128)
+    mut first = true
+    mut i = 0
+    while i < vec_len(parts) {
+        let w = str_trim(vec_get(parts, i))
+        if str_len(w) > 0 {
+            mut skip = false
+            mut j = 0
+            while j < vec_len(excl) {
+                if str_eq(w, str_trim(vec_get(excl, j))) { skip = true; break }
+                j += 1
+            }
+            if !skip {
+                if !first { bytes_push(out, ' ') }
+                bytes_push_str(out, w)
+                first = false
+            }
+        }
+        i += 1
+    }
+    return bytes_to_str(out)
+}
+
+fn sg_regex_alt(words_str: str) -> str {
+    return sg_join_words(words_str, "|", "", "")
+}
+
+// --- Shared Tree-sitter Query Emitters (reused by Tree-sitter, Zed, and Neovim) ---
+
+fn sg_emit_highlights_scm() -> str {
+    let decl_list = sg_join_words(grammar_kw_decl(), "\n  ", "\"", "\"")
+    let ctrl_list = sg_join_words(grammar_kw_control(), "\n  ", "\"", "\"")
+    let mem_list = sg_join_words(grammar_kw_memory(), "\n  ", "\"", "\"")
+    let prf_list = sg_join_words(grammar_kw_proof(), "\n  ", "\"", "\"")
+    let log_list = sg_join_words(grammar_kw_logic(), "\n  ", "\"", "\"")
+    let ty_list = sg_join_words(grammar_kw_types(), "\n  ", "\"", "\"")
+    let out = bytes_new(2048)
+    bytes_push_str(out, r#"
+;;; Generated from spec/grammar_spec.rama — do not hand-edit.
+
+;;; Comments
+(doc_comment) @comment.doc
+(line_comment) @comment
+(block_comment) @comment
+(shebang) @comment
+
+;;; Strings and characters
+(string) @string
+(multiline_string) @string
+(f_string) @string.special
+(f_multiline_string) @string.special
+(raw_string) @string
+(raw_multiline_string) @string
+(char_literal) @string
+
+;;; Literals
+(number) @number
+(boolean) @boolean
+
+;;; Declarations and definitions
+(fn_item name: (_) @function)
+(proof_item name: (_) @function.special)
+(struct_item name: (_) @type)
+(enum_item name: (_) @type)
+(inductive_item name: (_) @type)
+(proto_item name: (_) @type)
+(impl_item proto: (_) @type type: (_) @type)
+(use_item (module_path) @string.special)
+
+;;; Annotations and raw primitives
+(attribute) @attribute
+(primitive) @function.builtin
+
+;;; Calls and internal DSL macros
+(call_expression function: (_) @function)
+(dsl_call function: (_) @function)
+(dsl_hex_color) @constant
+(dsl_single_string) @string
+(dsl_keyword) @keyword
+(dsl_block name: (_) @function.macro)
+(dsl_block "!" @punctuation.special)
+
+;;; Keywords — declarations
+[
+  "#)
+    bytes_push_str(out, decl_list)
+    bytes_push_str(out, "\n] @keyword\n\n;;; Keywords — control flow\n[\n  ")
+    bytes_push_str(out, ctrl_list)
+    bytes_push_str(out, "\n] @keyword\n\n;;; Keywords — memory, capabilities, and contracts\n[\n  ")
+    bytes_push_str(out, mem_list)
+    bytes_push_str(out, "\n] @keyword\n\n;;; Keywords — proofs and tactics\n[\n  ")
+    bytes_push_str(out, prf_list)
+    bytes_push_str(out, "\n] @keyword\n\n;;; Keywords — declarative Datalog\n[\n  ")
+    bytes_push_str(out, log_list)
+    bytes_push_str(out, "\n] @keyword\n\n;;; Primitive and user types\n[\n  ")
+    bytes_push_str(out, ty_list)
+    bytes_push_str(out, r#"
+] @type.builtin
+(type_identifier) @type
+
+;;; Operators and punctuation
+(operator) @operator
+(quote_prefix) @operator
+["(" ")" "[" "]" "{" "}"] @punctuation.bracket
+["." "," ":" ";" "?"] @punctuation.delimiter
+"#)
+    return bytes_to_str(out)
+}
+
+fn sg_emit_brackets_scm() -> str {
+    return r#"("(" @open ")" @close)
+("[" @open "]" @close)
+("{" @open "}" @close)
+"#
+}
+
+fn sg_emit_indents_scm() -> str {
+    return r#"(block) @indent
+(parenthesized) @indent
+(bracketed) @indent
+(dsl_body) @indent
+
+("}" @outdent)
+("]" @outdent)
+(")" @outdent)
+"#
+}
+
+fn sg_emit_outline_scm() -> str {
+    return r#"(fn_item "fn" @context name: (_) @name) @item
+(proof_item "proof" @context name: (_) @name) @item
+(struct_item "struct" @context name: (_) @name) @item
+(enum_item "enum" @context name: (_) @name) @item
+(inductive_item "inductive" @context name: (_) @name) @item
+(proto_item "proto" @context name: (_) @name) @item
+(impl_item "impl" @context proto: (_) @name "for" @context type: (_) @context.extra) @item
+"#
+}
+
+fn sg_emit_raw_string_js(max_hashes: i64) -> str {
+    let out = bytes_new(512)
+    bytes_push_str(out, "      seq('r\"', /[^\"]*/, '\"'),\n")
+    mut h = 1
+    while h <= max_hashes {
+        let hs = bytes_new(16)
+        mut k = 0
+        while k < h { bytes_push(hs, '#'); k += 1 }
+        let hstr = bytes_to_str(hs)
+        if h == 1 {
+            bytes_push_str(out, "      /r#\"([^\"]|\"+[^\"#])*\"+#/,\n")
+        } else {
+            let sub_b = bytes_new(32)
+            mut p = 1
+            while p < h {
+                if p > 1 { bytes_push(sub_b, '|') }
+                bytes_push_str(sub_b, str_slice(hstr, 0, p))
+                p += 1
+            }
+            let sub = bytes_to_str(sub_b)
+            bytes_push_str(out, f"      /r{hstr}\"([^\"]|\"+(({sub})\"+)*({sub})?[^\"#])*\"+(({sub})\"+)*{hstr}/,\n")
+        }
+        h += 1
+    }
+    return bytes_to_str(out)
+}
+
+// --- Tree-sitter Grammar Emitter (`editors/tree-sitter/grammar.js`) ---
+
+fn sg_emit_grammar_js() -> str {
+    let decl_mods = sg_filter_out(grammar_kw_decl(), "fn,struct,enum,inductive,proof,proto,impl,use")
+    let kw_decl_js = sg_join_words(decl_mods, ", ", "'", "'")
+    let kw_ctrl_js = sg_join_words(grammar_kw_control(), ", ", "'", "'")
+    let kw_mem_js = sg_join_words(grammar_kw_memory(), ", ", "'", "'")
+    let kw_prf_js = sg_join_words(grammar_kw_proof(), ", ", "'", "'")
+    let kw_log_js = sg_join_words(grammar_kw_logic(), ", ", "'", "'")
+    let kw_ty_js = sg_join_words(grammar_kw_types(), ", ", "'", "'")
+    let ops_js = sg_join_words(grammar_operators(), ", ", "'", "'")
+    let raw_str_js = sg_emit_raw_string_js(4)
+
+    let out = bytes_new(4096)
+    bytes_push_str(out, r##"// Generated from spec/grammar_spec.rama — do not hand-edit.
+// Regenerate via: rama tools/syntax_gen.rama
+
+module.exports = grammar({
+  name: 'rama',
+
+  extras: $ => [
+    /\s+/,
+    $.doc_comment,
+    $.line_comment,
+    $.block_comment,
+  ],
+
+  word: $ => $.identifier,
+
+  rules: {
+    source_file: $ => seq(
+      optional($.shebang),
+      repeat($._node),
+    ),
+
+    shebang: $ => /#![^\n]*/,
+
+    doc_comment: $ => token(prec(2, seq(choice('///', '//!'), /[^\n]*/))),
+    line_comment: $ => token(prec(1, seq('//', /[^\n]*/))),
+    block_comment: $ => token(seq('/*', /[^*]*\*+([^/*][^*]*\*+)*/, '/')),
+
+    _node: $ => choice(
+      $.fn_item,
+      $.struct_item,
+      $.enum_item,
+      $.inductive_item,
+      $.proof_item,
+      $.proto_item,
+      $.attribute,
+      $.primitive,
+      $.impl_item,
+      $.use_item,
+      $.dsl_block,
+      $.call_expression,
+      $.block,
+      $.parenthesized,
+      $.bracketed,
+      $.raw_multiline_string,
+      $.f_multiline_string,
+      $.multiline_string,
+      $.raw_string,
+      $.f_string,
+      $.string,
+      $.char_literal,
+      $.number,
+      $.boolean,
+      $.keyword_decl,
+      $.keyword_control,
+      $.keyword_memory,
+      $.keyword_proof,
+      $.keyword_logic,
+      $.primitive_type,
+      $.type_identifier,
+      $.identifier,
+      $.operator,
+      $.quote_prefix,
+      '.', ',', ':', ';', '?', '#',
+    ),
+
+    fn_item: $ => prec(3, seq('fn', field('name', choice($.identifier, $.type_identifier)))),
+    struct_item: $ => prec(3, seq('struct', field('name', choice($.identifier, $.type_identifier)))),
+    enum_item: $ => prec(3, seq('enum', field('name', choice($.identifier, $.type_identifier)))),
+    inductive_item: $ => prec(3, seq('inductive', field('name', choice($.identifier, $.type_identifier)))),
+    proof_item: $ => prec(3, seq('proof', field('name', choice($.identifier, $.type_identifier)))),
+    proto_item: $ => prec(3, seq('proto', field('name', choice($.identifier, $.type_identifier)))),
+    impl_item: $ => prec(3, seq('impl', optional($._prefix), field('proto', choice($.identifier, $.type_identifier)), 'for', optional($._prefix), field('type', choice($.identifier, $.type_identifier)))),
+    attribute: $ => /@[a-z_][A-Za-z0-9_]*/,
+    primitive: $ => /#[a-z_][A-Za-z0-9_]*/,
+    _prefix: $ => seq($.identifier, '.'),
+    use_item: $ => prec.right(3, seq('use', $.module_path, optional(seq('as', field('prefix', $.identifier))))),
+    module_path: $ => /[A-Za-z0-9_.@\/-]+/,
+
+    dsl_block: $ => prec(4, seq(field('name', $.identifier), '!', optional(field('args', $.dsl_paren)), field('body', $.dsl_body))),
+    dsl_body: $ => seq('{', repeat($._dsl_atom), '}'),
+    dsl_paren: $ => seq('(', repeat($._dsl_atom), ')'),
+    dsl_bracket: $ => seq('[', repeat($._dsl_atom), ']'),
+    dsl_call: $ => prec(2, seq(field('function', $.identifier), $.dsl_paren)),
+    dsl_hex_color: $ => token(prec(5, /#[0-9a-fA-F]{3,8}/)),
+    dsl_single_string: $ => token(prec(3, /'[^'\n]*'/)),
+    dsl_keyword: $ => choice(
+      'SELECT', 'FROM', 'WHERE', 'CREATE', 'TABLE', 'INSERT', 'INTO', 'VALUES',
+      'UPDATE', 'SET', 'DELETE', 'ORDER', 'BY', 'GROUP', 'JOIN', 'ON', 'AS', 'AND', 'OR', 'NOT',
+      'theorem', 'given', 'by', 'rec', 'fun', 'with', 'then', 'def', 'defn', 'cond', 'recur',
+    ),
+    _dsl_atom: $ => choice(
+      $.dsl_body,
+      $.dsl_paren,
+      $.dsl_bracket,
+      $.dsl_call,
+      $.dsl_hex_color,
+      $.string,
+      $.dsl_single_string,
+      $.number,
+      $.boolean,
+      $.keyword_control,
+      $.keyword_decl,
+      $.keyword_proof,
+      $.dsl_keyword,
+      $.type_identifier,
+      $.identifier,
+      $.operator,
+      /[^{}()\[\]"'A-Za-z0-9_#\/\s]+/,
+      '#',
+      "'",
+    ),
+
+    call_expression: $ => prec(2, seq(field('function', $.identifier), $.parenthesized)),
+
+    block: $ => seq('{', repeat($._node), '}'),
+    parenthesized: $ => seq('(', repeat($._node), ')'),
+    bracketed: $ => seq('[', repeat($._node), ']'),
+
+    raw_multiline_string: $ => token(prec(5, choice(
+      seq('r"""', repeat(choice(/[^"]+/, /"[^"]/, /""[^"]/)), '"""'),
+      seq('r#"""', repeat(choice(/[^"]+/, /"[^"]/, /""[^"]/, /"""[^#]/)), '"""#'),
+    ))),
+
+    f_multiline_string: $ => token(prec(5, seq(
+      'f"""',
+      repeat(choice(/[^"\\]+/, /\\./, /"[^"]/, /""[^"]/)),
+      '"""',
+    ))),
+
+    multiline_string: $ => token(prec(4, seq(
+      '"""',
+      repeat(choice(/[^"\\]+/, /\\./, /"[^"]/, /""[^"]/)),
+      '"""',
+    ))),
+
+    raw_string: $ => token(prec(4, choice(
+"##)
+    bytes_push_str(out, raw_str_js)
+    bytes_push_str(out, r##"    ))),
+
+    f_string: $ => token(prec(4, seq(
+      'f"',
+      repeat(choice(/[^"\\{]/, /\\./, '{{', /\{([^"{}\\\n]|"([^"\\\n]|\\.)*")*\}/, '{')),
+      '"',
+    ))),
+    string: $ => token(prec(3, seq('"', repeat(choice(/[^"\\]+/, /\\./)), '"'))),
+    char_literal: $ => token(prec(3, seq("'", choice(/[^'\\\n]/, /\\./), "'"))),
+    quote_prefix: $ => "'",
+
+    number: $ => token(choice(
+      /0[xX][0-9a-fA-F_]+/,
+      /[0-9][0-9_]*(\.[0-9_]+)?/,
+    )),
+
+    boolean: $ => choice('true', 'false'),
+
+    keyword_decl: $ => choice("##)
+    bytes_push_str(out, kw_decl_js)
+    bytes_push_str(out, "),\n    keyword_control: $ => choice(")
+    bytes_push_str(out, kw_ctrl_js)
+    bytes_push_str(out, "),\n    keyword_memory: $ => choice(")
+    bytes_push_str(out, kw_mem_js)
+    bytes_push_str(out, "),\n    keyword_proof: $ => choice(")
+    bytes_push_str(out, kw_prf_js)
+    bytes_push_str(out, "),\n    keyword_logic: $ => choice(")
+    bytes_push_str(out, kw_log_js)
+    bytes_push_str(out, "),\n    primitive_type: $ => choice(")
+    bytes_push_str(out, kw_ty_js)
+    bytes_push_str(out, "),\n    operator: $ => choice(")
+    bytes_push_str(out, ops_js)
+    bytes_push_str(out, r###"),
+
+    type_identifier: $ => /[A-Z][A-Za-z0-9_]*/,
+    identifier: $ => /[a-z_][A-Za-z0-9_]*/,
+  },
+});
+"###)
+    return bytes_to_str(out)
+}
+
+fn sg_emit_raw_string_tm(max_hashes: i64) -> str {
+    let out = bytes_new(512)
+    mut h = max_hashes
+    while h >= 0 {
+        let hs = bytes_new(16)
+        mut k = 0
+        while k < h { bytes_push(hs, '#'); k += 1 }
+        let hstr = bytes_to_str(hs)
+        bytes_push_str(out, f"        {{ \"name\": \"string.quoted.double.raw.rama\", \"begin\": \"r{hstr}\\\"\", \"end\": \"\\\"{hstr}\" }},\n")
+        h -= 1
+    }
+    return bytes_to_str(out)
+}
+
+// --- TextMate / VS Code Grammar Emitter (`editors/textmate/rama.tmLanguage.json`) ---
+
+/// Returns a regex character class matching any byte of `chars`.
+fn sg_char_class(chars: str) -> str {
+    let out: Vec<u8> = []
+    out.append("[")
+    for i in 0..chars.len() {
+        out.append("\\")
+        out.append(chars[i..i + 1])
+    }
+    out.append("]")
+    return out.to_str()
+}
+
+fn sg_tm_rule(name: str, regex: str) -> str {
+    return f"            {{ \"name\": \"{name}\", \"match\": {syntax_json_str(regex)} }}"
+}
+
+/// Emits the TextMate rule that colors `name! { ... }` blocks from an extension's `Syntax`.
+fn sg_emit_ext_syntax_tm(s: Syntax) -> str {
+    let names = sg_regex_alt(s.names)
+    let flag = if s.any_case { "(?i)" } else { "" }
+    let lang: str = s.names.split(' ')[0]
+    let rules: Vec<str> = []
+    let plain = s.embedded_scope.len() == 0
+    if !plain { rules.push(f"            {{ \"include\": \"{s.embedded_scope}\" }}") }
+    if plain && s.comment_start.len() > 0 { rules.push(sg_tm_rule(f"comment.line.{lang}.rama", f"{s.comment_start}.*$")) }
+    if plain && s.quote_chars.len() > 0 {
+        let q = sg_char_class(s.quote_chars)
+        rules.push(sg_tm_rule(f"string.quoted.{lang}.rama", f"({q}).*?(\\1|$)"))
+    }
+    if s.param_char.len() > 0 {
+        rules.push(sg_tm_rule(f"variable.parameter.{lang}.rama", f"{sg_char_class(s.param_char)}[A-Za-z0-9_.:]+"))
+    }
+    if plain { rules.push(sg_tm_rule(f"constant.numeric.{lang}.rama", "\\b[0-9]+(\\.[0-9]+)?\\b")) }
+    if s.keyword_list.len() > 0 { rules.push(sg_tm_rule(f"keyword.other.{lang}.rama", f"{flag}\\b({sg_regex_alt(s.keyword_list)})\\b")) }
+    if s.type_list.len() > 0 { rules.push(sg_tm_rule(f"support.type.{lang}.rama", f"{flag}\\b({sg_regex_alt(s.type_list)})\\b")) }
+    if s.operator_chars.len() > 0 { rules.push(sg_tm_rule(f"keyword.operator.{lang}.rama", sg_char_class(s.operator_chars))) }
+    let begin = syntax_json_str(f"\\b({names})(!)\\s*(\\(.*?\\))?\\s*(\\{{)")
+    let out: Vec<u8> = []
+    out.append(f"        {{\n          \"name\": \"meta.embedded.{lang}.rama\",\n          \"begin\": {begin},\n")
+    out.append("          \"end\": \"\\\\}\",\n          \"beginCaptures\": {\n")
+    out.append("            \"1\": { \"name\": \"entity.name.function.macro.rama\" },\n")
+    out.append("            \"2\": { \"name\": \"punctuation.definition.macro.rama\" }\n          },\n")
+    out.append("          \"patterns\": [\n")
+    for i in 0..rules.len() { out.append(if i > 0 { f",\n{rules[i]}" } else { rules[i] }) }
+    out.append("\n          ]\n        },\n")
+    return out.to_str()
+}
+
+fn sg_emit_textmate_json() -> str {
+    let decl_rx = sg_regex_alt(grammar_kw_decl())
+    let ctrl_rx = sg_regex_alt(grammar_kw_control())
+    let mem_rx = sg_regex_alt(grammar_kw_memory())
+    let prf_rx = sg_regex_alt(grammar_kw_proof())
+    let log_rx = sg_regex_alt(grammar_kw_logic())
+    let ty_rx = sg_regex_alt(grammar_kw_types())
+    let bool_rx = sg_regex_alt(grammar_kw_bools())
+    let raw_tm = sg_emit_raw_string_tm(4)
+    let out = bytes_new(4096)
+    bytes_push_str(out, r##"{
+  "$schema": "https://raw.githubusercontent.com/martinring/tmlanguage/master/tmlanguage.json",
+  "name": "Rama",
+  "scopeName": "source.rama",
+  "fileTypes": ["rama"],
+  "patterns": [
+    { "include": "#comments" },
+    { "include": "#strings" },
+    { "include": "#dsl" },
+    { "include": "#declarations" },
+    { "include": "#keywords" },
+    { "include": "#types" },
+    { "include": "#literals" },
+    { "include": "#functions" },
+    { "include": "#operators" }
+  ],
+  "repository": {
+    "comments": {
+      "patterns": [
+        { "name": "comment.line.documentation.rama", "match": "^\\s*(///|//!).*$" },
+        { "name": "comment.line.shebang.rama", "match": "^#!.*$" },
+        { "name": "comment.line.double-slash.rama", "match": "//.*$" },
+        { "name": "comment.block.rama", "begin": "/\\*", "end": "\\*/" }
+      ]
+    },
+    "strings": {
+      "patterns": [
+        { "name": "string.quoted.triple.raw.rama", "begin": "r#\"\"\"", "end": "\"\"\"#" },
+        { "name": "string.quoted.triple.raw.rama", "begin": "r\"\"\"", "end": "\"\"\"" },
+        { "name": "string.quoted.triple.interpolated.rama", "begin": "f\"\"\"", "end": "\"\"\"" },
+        { "name": "string.quoted.triple.rama", "begin": "\"\"\"", "end": "\"\"\"" },
+"##)
+    bytes_push_str(out, raw_tm)
+    bytes_push_str(out, r##"        {
+          "name": "string.quoted.double.interpolated.rama",
+          "begin": "f\"",
+          "end": "\"",
+          "patterns": [
+            { "name": "constant.character.escape.rama", "match": "\\\\." },
+            { "match": "\\{\\{" },
+            { "name": "meta.embedded.expression.rama", "begin": "\\{(?=[^\"]*\\}|[^}]*\"[^\"]*\"[^}]*\\})", "end": "\\}", "patterns": [{ "include": "#strings" }] }
+          ]
+        },
+        {
+          "name": "string.quoted.double.rama",
+          "begin": "\"",
+          "end": "\"",
+          "patterns": [{ "name": "constant.character.escape.rama", "match": "\\\\." }]
+        },
+        { "name": "string.quoted.single.char.rama", "match": "'(?:[^'\\\\]|\\\\.)'" }
+      ]
+    },
+    "dsl": {
+      "patterns": [
+"##)
+    for s in ext_syntaxes() { out.append(sg_emit_ext_syntax_tm(s)) }
+    bytes_push_str(out, r##"        {
+          "match": "\\b([a-z_][A-Za-z0-9_]*)(!)(?=\\s*[({])",
+          "captures": {
+            "1": { "name": "entity.name.function.macro.rama" },
+            "2": { "name": "punctuation.definition.macro.rama" }
+          }
+        }
+      ]
+    },
+    "declarations": {
+      "patterns": [
+        {
+          "match": "\\b(fn|proof)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.rama" },
+            "2": { "name": "entity.name.function.rama" }
+          }
+        },
+        {
+          "match": "\\b(struct|enum|inductive|proto|impl)\\s+([A-Za-z_][A-Za-z0-9_]*)",
+          "captures": {
+            "1": { "name": "keyword.declaration.rama" },
+            "2": { "name": "entity.name.type.rama" }
+          }
+        }
+      ]
+    },
+    "keywords": {
+      "patterns": [
+        { "name": "keyword.declaration.rama", "match": "\\b("##)
+    bytes_push_str(out, decl_rx)
+    bytes_push_str(out, ")\\\\b\" },\n        { \"name\": \"keyword.control.rama\", \"match\": \"\\\\b(")
+    bytes_push_str(out, ctrl_rx)
+    bytes_push_str(out, ")\\\\b\" },\n        { \"name\": \"keyword.other.memory.rama\", \"match\": \"\\\\b(")
+    bytes_push_str(out, mem_rx)
+    bytes_push_str(out, ")\\\\b\" },\n        { \"name\": \"keyword.other.proof.rama\", \"match\": \"\\\\b(")
+    bytes_push_str(out, prf_rx)
+    bytes_push_str(out, ")\\\\b\" },\n        { \"name\": \"keyword.other.logic.rama\", \"match\": \"\\\\b(")
+    bytes_push_str(out, log_rx)
+    bytes_push_str(out, ")\\\\b\" }\n      ]\n    },\n    \"types\": {\n      \"patterns\": [\n        { \"name\": \"storage.type.primitive.rama\", \"match\": \"\\\\b(")
+    bytes_push_str(out, ty_rx)
+    bytes_push_str(out, ")\\\\b\" },\n        { \"name\": \"entity.name.type.rama\", \"match\": \"\\\\b[A-Z][A-Za-z0-9_]*\\\\b\" }\n      ]\n    },\n    \"literals\": {\n      \"patterns\": [\n        { \"name\": \"constant.language.boolean.rama\", \"match\": \"\\\\b(")
+    bytes_push_str(out, bool_rx)
+    bytes_push_str(out, r###")\\b" },
+        { "name": "constant.numeric.hex.rama", "match": "\\b0[xX][0-9a-fA-F_]+\\b" },
+        { "name": "constant.numeric.decimal.rama", "match": "\\b[0-9][0-9_]*(?:\\.[0-9_]+)?\\b" }
+      ]
+    },
+    "functions": {
+      "patterns": [
+        { "name": "entity.name.function.decorator.rama", "match": "@[a-z_][A-Za-z0-9_]*" },
+        { "name": "support.function.primitive.rama", "match": "#[a-z_][A-Za-z0-9_]*" },
+        { "name": "entity.name.function.call.rama", "match": "\\b([a-z_][A-Za-z0-9_]*)(?=\\s*\\()" }
+      ]
+    },
+    "operators": {
+      "patterns": [
+        { "name": "keyword.operator.rama", "match": "(\\|>|->|=>|:-|\\.\\.|<=|>=|==|!=|&&|\\|\\||<<|>>|\\+=|-=|[+\\-*/%<>=!&|^~@])" }
+      ]
+    }
+  }
+}
+"###)
+    return bytes_to_str(out)
+}
+
+// --- Emacs Major Mode Emitter (`editors/emacs/rama-mode.el`) ---
+
+fn sg_emit_emacs_el() -> str {
+    let all_kw = str_concat3(grammar_kw_decl(), " ", str_concat3(grammar_kw_control(), " ", str_concat3(grammar_kw_memory(), " ", str_concat3(grammar_kw_proof(), " ", grammar_kw_logic()))))
+    let kw_el = sg_join_words(all_kw, " ", "\"", "\"")
+    let ty_el = sg_join_words(grammar_kw_types(), " ", "\"", "\"")
+    return f""";;; rama-mode.el --- Major mode for Rama (generated from spec/grammar_spec.rama) -*- lexical-binding: t; -*-
+
+(defconst rama-keywords '({kw_el}))
+(defconst rama-types '({ty_el}))
+
+(defvar rama-mode-syntax-table
+  (let ((st (make-syntax-table)))
+    (modify-syntax-entry ?/ ". 124b" st)
+    (modify-syntax-entry ?* ". 23" st)
+    (modify-syntax-entry ?\\n "> b" st)
+    st))
+
+(defvar rama-font-lock-keywords
+  `((,(regexp-opt rama-keywords 'words) . font-lock-keyword-face)
+    (,(regexp-opt rama-types 'words) . font-lock-type-face)
+    ("\\\\b\\\\([a-z_][A-Za-z0-9_]*\\\\)!" 1 font-lock-preprocessor-face)
+    ("\\\\b[A-Z][A-Za-z0-9_]*\\\\b" . font-lock-type-face)))
+
+;;;###autoload
+(define-derived-mode rama-mode prog-mode "Rama"
+  "Major mode for editing Rama source files."
+  :syntax-table rama-mode-syntax-table
+  (setq-local font-lock-defaults '(rama-font-lock-keywords))
+  (setq-local comment-start "// ")
+  (setq-local tab-width 4))
+
+;;;###autoload
+(add-to-list 'auto-mode-alist '("\\\\.rama\\\\'" . rama-mode))
+
+(provide 'rama-mode)
+"""
+}
+
+fn main(args: Vec<str>) -> i64 {
+    let root = if args.len() >= 1 { args[0] } else { "editors" }
+    let ver = grammar_version()
+
+    println(f"[syntax_gen] Generating syntax definitions for Rama {ver} -> {root}/")
+
+    // Create output directory tree
+    mkdir_all(f"{root}/tree-sitter/queries")
+    mkdir_all(f"{root}/textmate")
+    mkdir_all(f"{root}/zed/languages/rama")
+    mkdir_all(f"{root}/nvim/ftdetect")
+    mkdir_all(f"{root}/nvim/queries/rama")
+    mkdir_all(f"{root}/emacs")
+
+    let hl = sg_emit_highlights_scm()
+    let br = sg_emit_brackets_scm()
+    let ind = sg_emit_indents_scm()
+    let outl = sg_emit_outline_scm()
+
+    // 1. Tree-sitter
+    sg_write(f"{root}/tree-sitter/grammar.js", sg_emit_grammar_js())
+    sg_write(f"{root}/tree-sitter/package.json", f"""{{
+  "name": "tree-sitter-rama",
+  "version": "{ver}",
+  "description": "Tree-sitter grammar for Rama (generated from spec/grammar_spec.rama)",
+  "license": "MIT",
+  "tree-sitter": [{{ "scope": "source.rama", "file-types": ["rama"] }}]
+}}
+""")
+    sg_write(f"{root}/tree-sitter/tree-sitter.json", f"""{{
+  "grammars": [
+    {{
+      "name": "rama",
+      "camelcase": "Rama",
+      "scope": "source.rama",
+      "file-types": ["rama"],
+      "highlights": "queries/highlights.scm"
+    }}
+  ],
+  "metadata": {{
+    "version": "{ver}",
+    "license": "MIT",
+    "description": "Rama programming language grammar"
+  }}
+}}
+""")
+    sg_write(f"{root}/tree-sitter/queries/highlights.scm", hl)
+    sg_write(f"{root}/tree-sitter/queries/brackets.scm", br)
+    sg_write(f"{root}/tree-sitter/queries/indents.scm", ind)
+    sg_write(f"{root}/tree-sitter/queries/outline.scm", outl)
+
+    // 2. TextMate / VS Code / Shiki
+    sg_write(f"{root}/textmate/rama.tmLanguage.json", sg_emit_textmate_json())
+    sg_write(f"{root}/textmate/language-configuration.json", r#"{
+  "comments": { "lineComment": "//", "blockComment": ["/*", "*/"] },
+  "brackets": [["{", "}"], ["[", "]"], ["(", ")"]],
+  "autoClosingPairs": [
+    { "open": "{", "close": "}" },
+    { "open": "[", "close": "]" },
+    { "open": "(", "close": ")" },
+    { "open": "\"", "close": "\"", "notIn": ["string"] },
+    { "open": "'", "close": "'", "notIn": ["string", "comment"] }
+  ]
+}
+"#)
+    sg_write(f"{root}/textmate/package.json", f"""{{
+  "name": "rama-language",
+  "displayName": "Rama",
+  "version": "{ver}",
+  "publisher": "rama",
+  "engines": {{ "vscode": "^1.80.0" }},
+  "contributes": {{
+    "languages": [{{
+      "id": "rama",
+      "aliases": ["Rama", "rama"],
+      "extensions": [".rama"],
+      "configuration": "./language-configuration.json"
+    }}],
+    "grammars": [{{
+      "language": "rama",
+      "scopeName": "source.rama",
+      "path": "./rama.tmLanguage.json"
+    }}]
+  }}
+}}
+""")
+
+    // 3. Zed Extension
+    sg_write(f"{root}/zed/extension.toml", f"""id = "rama"
+name = "Rama"
+description = "Rama language support with dynamic LSP semantic tokens (generated from spec/grammar_spec.rama)"
+version = "{ver}"
+schema_version = 1
+authors = ["Rama Contributors"]
+repository = "https://github.com/da-z/rama"
+
+[lib]
+kind = "Rust"
+version = "0.7.0"
+
+[grammars.rama]
+repository = "https://github.com/da-z/rama"
+rev = "local"
+path = "editors/tree-sitter"
+
+[language_servers.rama-lsp]
+name = "Rama LSP"
+languages = ["Rama"]
+""")
+    sg_write(f"{root}/zed/languages/rama/config.toml", r#"name = "Rama"
+grammar = "rama"
+path_suffixes = ["rama"]
+line_comments = ["// ", "/// ", "//! "]
+block_comment = ["/*", "*/"]
+tab_size = 4
+
+brackets = [
+  { start = "(", end = ")", close = true, newline = true },
+  { start = "[", end = "]", close = true, newline = true },
+  { start = "{", end = "}", close = true, newline = true },
+  { start = "\"", end = "\"", close = true, newline = false, not_in = ["string"] },
+]
+"#)
+    sg_write(f"{root}/zed/languages/rama/highlights.scm", hl)
+    sg_write(f"{root}/zed/languages/rama/brackets.scm", br)
+    sg_write(f"{root}/zed/languages/rama/indents.scm", ind)
+    sg_write(f"{root}/zed/languages/rama/outline.scm", outl)
+
+    // 4. Neovim
+    sg_write(f"{root}/nvim/ftdetect/rama.lua", "vim.filetype.add({ extension = { rama = 'rama' } })\n")
+    sg_write(f"{root}/nvim/queries/rama/highlights.scm", hl)
+
+    // 5. Emacs
+    sg_write(f"{root}/emacs/rama-mode.el", sg_emit_emacs_el())
+
+    println("[syntax_gen] Done.")
+    return 0
+}

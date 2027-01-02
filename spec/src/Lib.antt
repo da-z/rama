@@ -1,0 +1,110 @@
+-- Core-Rama Formal Specification Root Module & Proved Theorem Seal.
+
+pub mod Syntax
+pub mod Typing
+pub mod Semantics
+pub mod Soundness
+pub mod Lowering
+pub mod GpuEquiv
+
+from Prim.Native.Nat use ℕ, zero, suc, ◌+◌, ◌<◌
+from native.List use length
+from rama_spec.GpuEquiv use
+    BufEnv, KExpr, compile-spv, cpu-gpu-equiv, dispatch-cpu-gpu-parity, dispatch-cpu-range,
+    dispatch-gpu-range, fuse-add, fusion-gpu-sound, keval, lift-some, spv-exec
+from rama_spec.Lowering use
+    AExpr, aeval, cfold, cfold-sound, compile, compile-sound, exec, opt-compile-sound
+from rama_spec.Semantics use
+    DataStack, ds-bce-sound, ds-push, ds-push-preserves-read, ds-read, ds-reset,
+    ds-reset-preserves-outer, subst-expr, subst-preserves-bound-under-lam,
+    subst-shifts-free-var-once
+from rama_spec.Soundness use
+    ProgressResult, erase-preserves-val, extension-soundness, pres-fst, pres-if-f, pres-if-t,
+    pres-snd, pres-splice-quote, progress
+from rama_spec.Syntax use
+    EIf, EInt, ELam, EPair, EQuote, ESplice, EFst, ESnd, EBool, EVar, Expr, M0, M1, MW, Mult, Ty,
+    erase, erase-idempotent, is-val, mult-add, mult-add-assoc, mult-add-comm, mult-distrib-l,
+    mult-mul, mult-mul-comm
+from rama_spec.Typing use
+    Ctx, CtxSplit, CtxZero, Discardable, HasType, MultSplit, ctx-scale, ctx-scale-zero-is-zero,
+    ctx-split-comm, linear-exclusivity-left, linear-exclusivity-right, m1-not-discardable
+from std.Bool use false, true
+from std.List use List, [], ◌∷◌
+from std.Option use Option, some
+from std.Path use ◌≡◌
+
+pub record RamaSpecSeal : Type 1 where
+  s-mult-add-comm : (a b : Mult) → mult-add a b ≡ mult-add b a
+  s-mult-add-assoc : (a b c : Mult) → mult-add (mult-add a b) c ≡ mult-add a (mult-add b c)
+  s-mult-mul-comm : (a b : Mult) → mult-mul a b ≡ mult-mul b a
+  s-mult-distrib-l : (a b c : Mult) → mult-mul a (mult-add b c) ≡ mult-add (mult-mul a b) (mult-mul a c)
+  s-erase-idempotent : (e : Expr) → erase (erase e) ≡ erase e
+  s-ctx-split-comm : {g g1 g2 : Ctx} → CtxSplit g g1 g2 → CtxSplit g g2 g1
+  s-linear-excl-l : {m2 : Mult} → MultSplit M1 M1 m2 → m2 ≡ M0
+  s-linear-excl-r : {m1 : Mult} → MultSplit M1 m1 M1 → m1 ≡ M0
+  s-ctx-scale-zero : (g : Ctx) → CtxZero (ctx-scale M0 g)
+  s-ds-push : (s : DataStack) (v p : ℕ) → p < length s → ds-read (ds-push s v) p ≡ ds-read s p
+  s-ds-reset : (s : DataStack) (mark p : ℕ) → p < mark → ds-read (ds-reset s mark) p ≡ ds-read s p
+  s-ds-bce : (s : DataStack) (i : ℕ) → i < length s → (v : ℕ) × (ds-read s i ≡ some v)
+  s-progress : {e : Expr} {t : Ty} → HasType [] e t → ProgressResult e
+  s-pres-if-t : {t e : Expr} {ty : Ty} → HasType [] (EIf (EBool true) t e) ty → HasType [] t ty
+  s-pres-if-f : {t e : Expr} {ty : Ty} → HasType [] (EIf (EBool false) t e) ty → HasType [] e ty
+  s-pres-splice-quote : {e : Expr} {a : Ty} → HasType [] (ESplice (EQuote e)) a → HasType [] e a
+  s-pres-fst : {v1 v2 : Expr} {a b : Ty} → HasType [] (EFst (EPair MW v1 v2)) a → HasType [] v1 a
+  s-pres-snd : {m : Mult} {v1 v2 : Expr} {a b : Ty} → HasType [] (ESnd (EPair m v1 v2)) b → HasType [] v2 b
+  s-erase-val : (e : Expr) → is-val e ≡ true → is-val (erase e) ≡ true
+  s-ext-sound :
+      {Surface : Type 0} {t : Ty}
+      (elab : Surface → Option Expr) (src : Surface) (out : Expr) →
+      elab src ≡ some out → HasType [] out t → ProgressResult out
+  s-cfold-sound : (e : AExpr) → aeval (cfold e) ≡ aeval e
+  s-compile-sound : (e : AExpr) (stk : List ℕ) → exec (compile e) stk ≡ some (aeval e ∷ stk)
+  s-opt-compile-sound : (e : AExpr) (stk : List ℕ) → exec (compile (cfold e)) stk ≡ some (aeval e ∷ stk)
+  s-cpu-gpu-equiv : (k : KExpr) (env : BufEnv) (gid : ℕ) (stk : List ℕ) →
+      spv-exec (compile-spv k) env gid stk ≡ some (keval k env gid ∷ stk)
+  s-dispatch-parity : (k : KExpr) (env : BufEnv) (base count : ℕ) →
+      dispatch-gpu-range k env base count ≡ lift-some (dispatch-cpu-range k env base count)
+  s-fusion-gpu-sound : (k1 k2 : KExpr) (env : BufEnv) (gid : ℕ) →
+      spv-exec (compile-spv (fuse-add k1 k2)) env gid [] ≡
+        some ((keval k1 env gid + keval k2 env gid) ∷ [])
+  s-m1-not-discardable : Discardable M1 → ⊥
+  s-subst-bound-lam : (m1 m2 : Mult) (t1 t2 : Ty) →
+      subst-expr zero (EInt 42) (ELam m1 t1 (ELam m2 t2 (EVar (suc zero)))) ≡
+        ELam m1 t1 (ELam m2 t2 (EVar (suc zero)))
+  s-subst-free-once : (m1 : Mult) (t1 : Ty) →
+      subst-expr zero (EVar zero) (ELam m1 t1 (EVar (suc zero))) ≡
+        ELam m1 t1 (EVar (suc zero))
+
+-- Master theorem seal verified by `antt-core --kernel proved --show rama_spec.seal`.
+pub seal : RamaSpecSeal
+seal = record
+  { s-mult-add-comm = mult-add-comm
+  ; s-mult-add-assoc = mult-add-assoc
+  ; s-mult-mul-comm = mult-mul-comm
+  ; s-mult-distrib-l = mult-distrib-l
+  ; s-erase-idempotent = erase-idempotent
+  ; s-ctx-split-comm = λ cs. ctx-split-comm cs
+  ; s-linear-excl-l = λ ms. linear-exclusivity-left ms
+  ; s-linear-excl-r = λ ms. linear-exclusivity-right ms
+  ; s-ctx-scale-zero = ctx-scale-zero-is-zero
+  ; s-ds-push = ds-push-preserves-read
+  ; s-ds-reset = ds-reset-preserves-outer
+  ; s-ds-bce = ds-bce-sound
+  ; s-progress = λ ht. progress ht
+  ; s-pres-if-t = λ ht. pres-if-t ht
+  ; s-pres-if-f = λ ht. pres-if-f ht
+  ; s-pres-splice-quote = λ ht. pres-splice-quote ht
+  ; s-pres-fst = λ {v1} {v2} {a} {b} ht. pres-fst {b = b} ht
+  ; s-pres-snd = λ {m} {v1} {v2} {a} {b} ht. pres-snd {a = a} ht
+  ; s-erase-val = erase-preserves-val
+  ; s-ext-sound = λ elab src out eq ht. extension-soundness elab src out eq ht
+  ; s-cfold-sound = cfold-sound
+  ; s-compile-sound = compile-sound
+  ; s-opt-compile-sound = opt-compile-sound
+  ; s-cpu-gpu-equiv = cpu-gpu-equiv
+  ; s-dispatch-parity = dispatch-cpu-gpu-parity
+  ; s-fusion-gpu-sound = fusion-gpu-sound
+  ; s-m1-not-discardable = m1-not-discardable
+  ; s-subst-bound-lam = subst-preserves-bound-under-lam
+  ; s-subst-free-once = subst-shifts-free-var-once
+  }

@@ -1,0 +1,759 @@
+// =============================================================================
+// Rama Stage-1 Pure-Rama Proved Compile-Time Extension & Internal DSL Engine
+// Written 100% in Rama (zero C plugins, zero libc).
+// Verifies every loaded extension's proofs strictly (0 axioms, 0 holes),
+// compiles it once using stage1's own ELF emitter, executes it via pure Linux
+// syscalls (`exec_capture`), elaborates `<dsl>! { ... }` blocks into Core-Rama,
+// and runs `ext_check` static checks.
+// =============================================================================
+
+use std/sys
+use stage1/codegen
+use stage1/compiler
+use stage1/lex
+use stage1/modules
+use stage1/parse
+use stage1/proof
+use stage1/sema
+
+struct S1ExtReg {
+    names: ptr,
+    src_paths: ptr,
+    bin_paths: ptr,
+    has_checks: ptr,
+    has_dsls: ptr,
+    has_hls: ptr,
+    dsl_names: ptr,
+    versions: ptr,
+    prefixes: Vec<i64>, // pairs for `use ext/x as m`: symbol `m`, number of the extension
+    seq: i64
+}
+
+pub fn s1_ext_reg_new() -> S1ExtReg {
+    return S1ExtReg {
+        names: vec_new(),
+        src_paths: vec_new(),
+        bin_paths: vec_new(),
+        has_checks: vec_new(),
+        has_dsls: vec_new(),
+        has_hls: vec_new(),
+        dsl_names: vec_new(),
+        versions: vec_new(),
+        prefixes: [],
+        seq: 0
+    }
+}
+
+pub trusted fn s1_rama_home() -> str {
+    let env_h = env_get("RAMA_HOME")
+    if str_len(env_h) > 0 { return env_h }
+    let buf = alloc(1024)
+    let len = syscall3(89, "/proc/self/exe", buf, 1023)
+    if len <= 0 { return "" }
+    store8(buf, len, 0)
+    mut sl = len - 1
+    while sl >= 0 && load8(buf, sl) != '/' { sl -= 1 }
+    if sl <= 0 { return "" }
+    mut sl2 = sl - 1
+    while sl2 >= 0 && load8(buf, sl2) != '/' { sl2 -= 1 }
+    if sl2 <= 0 { return str_slice(buf, 0, sl) }
+    return str_slice(buf, 0, sl2)
+}
+
+// --- Where a `use` line leads ---
+//
+// `use apps/web/web as web` is a path from the root of the project: the nearest folder above the importing file that
+// contains `project.rama`, or the folder of the main file when there is none. `std` and `ext` come from the project when
+// it has them, and otherwise from the installation of the compiler. `use ext/json@0.1.0` is `ext/json/0.1.0/ext.rama`.
+
+pub fn s1_join_path(dir: str, rel: str) -> str = if dir == "." { rel } else if dir == "/" { f"/{rel}" } else { f"{dir}/{rel}" }
+
+// A file, not a folder with the name of a file
+pub fn s1_is_file(path: str) -> bool = file_exists(path) && !is_dir(path)
+
+// The path of a folder from `/`, without `.`, `..`, and symbolic links
+pub trusted fn s1_absolute_path(dir: str) -> str {
+    let fd = syscall3(2, dir, 2097152, 0) // O_PATH
+    if fd < 0 { return "/" }
+    let buf = alloc(4096)
+    let n = syscall3(89, f"/proc/self/fd/{fd}", buf, 4095)
+    syscall1(3, fd)
+    return if n > 0 { str_slice(buf, 0, n) } else { "/" }
+}
+
+// The nearest folder from `dir` upwards that contains `project.rama`, or ""
+pub fn s1_project_root(dir: str) -> str {
+    mut d = if dir.contains("..") { s1_absolute_path(dir) } else if dir == "" { "." } else { dir }
+    loop {
+        if s1_is_file(s1_join_path(d, "project.rama")) { return d }
+        if d == "/" { return "" }
+        d = if d == "." { s1_absolute_path(".") } else { path_dirname(d) }
+    }
+    return ""
+}
+
+// The places where `rel` can be: the project, then the compiler for `std` and `ext`
+fn s1_use_roots(rel: str, dir: str, main_dir: str) -> Vec<str> {
+    let roots: Vec<str> = []
+    let project = s1_project_root(dir)
+    roots.push(if project != "" { project } else if main_dir != "" { main_dir } else { "." })
+    if rel.starts_with("std/") || rel.starts_with("ext/") {
+        let home = s1_rama_home()
+        if home != "" { roots.push(home) }
+    }
+    return roots
+}
+
+// The path of a file of the compiler, such as `std/prelude.rama`, for the file `user` of a program, or ""
+pub fn s1_find_std(rel: str, user: str, main_dir: str) -> str {
+    for root in s1_use_roots(rel, path_dirname(user), main_dir) {
+        let path = s1_join_path(root, rel)
+        if s1_is_file(path) { return path }
+    }
+    return ""
+}
+
+pub fn s1_find_prelude_path(main_path: str) -> str = s1_find_std("std/prelude.rama", main_path, path_dirname(main_path))
+
+pub fn s1_parse_semver_part(s: str, part: i64) -> i64 {
+    let segs = str_split_byte(s, '.')
+    if part >= vec_len(segs) { return 0 }
+    return str_to_int(vec_get(segs, part))
+}
+
+fn s1_semver_gt(a: str, b: str) -> bool {
+    if str_len(b) == 0 { return true }
+    let a0 = s1_parse_semver_part(a, 0)
+    let b0 = s1_parse_semver_part(b, 0)
+    if a0 != b0 { return a0 > b0 }
+    let a1 = s1_parse_semver_part(a, 1)
+    let b1 = s1_parse_semver_part(b, 1)
+    if a1 != b1 { return a1 > b1 }
+    return s1_parse_semver_part(a, 2) > s1_parse_semver_part(b, 2)
+}
+
+fn s1_find_latest_ver_ext(dir: str) -> str {
+    if !is_dir(dir) { return "" }
+    let ents = list_dir(dir)
+    mut best_ver = ""
+    mut best_path = ""
+    mut i = 0
+    while i < vec_len(ents) {
+        let nm: str = vec_get(ents, i)
+        if str_len(nm) > 0 && is_digit(str_byte(nm, 0)) {
+            let cand = str_concat3(dir, "/", str_concat(nm, "/ext.rama"))
+            if s1_is_file(cand) && s1_semver_gt(nm, best_ver) {
+                best_ver = nm
+                best_path = cand
+            }
+        }
+        i += 1
+    }
+    return best_path
+}
+
+fn s1_is_use_path(path: str) -> bool {
+    if path == "" || path.ends_with("/") || path.ends_with(".rama") { return false }
+    mut starts = true
+    for i in 0..path.len() {
+        let c = str_byte(path, i)
+        if starts && (c == '/' || c == '.') { return false }
+        if !is_alnum(c) && c != '_' && c != '-' && c != '.' && c != '/' { return false }
+        starts = c == '/'
+    }
+    return true
+}
+
+// Numbers with dots between them, such as `0.1.0`
+fn s1_is_version(ver: str) -> bool {
+    for part in ver.split('.') {
+        if part == "" { return false }
+        for i in 0..part.len() { if !is_digit(str_byte(part, i)) { return false } }
+    }
+    return true
+}
+
+// The path and the version in `ext/json@0.1.0`; the version is "" when there is no `@`
+fn s1_use_path(spec: str) -> str = if spec.contains("@") { spec[..str_find_byte(spec, 0, '@')] } else { spec }
+fn s1_use_version(spec: str) -> str = if spec.contains("@") { spec[str_find_byte(spec, 0, '@') + 1..] } else { "" }
+
+// The file that `use spec` in a file of the folder `dir` stands for, or "". `s1_use_mistake` says what is wrong.
+pub trusted fn s1_resolve_use_path(spec: str, dir: str, main_dir: str, req_ver_box: ptr) -> str {
+    let (rel, ver) = (s1_use_path(spec), s1_use_version(spec))
+    store64(req_ver_box, 0, ver)
+    if s1_use_mistake(spec) != "" { return "" }
+    for root in s1_use_roots(rel, dir, main_dir) {
+        let base = s1_join_path(root, rel)
+        if ver != "" {
+            if s1_is_file(f"{base}/{ver}/ext.rama") { return f"{base}/{ver}/ext.rama" }
+            continue
+        }
+        if s1_is_file(f"{base}.rama") { return f"{base}.rama" }
+        if s1_is_file(f"{base}/ext.rama") { return f"{base}/ext.rama" }
+        let latest = s1_find_latest_ver_ext(base)
+        if latest != "" { return latest }
+    }
+    return ""
+}
+
+// What is wrong with the text after `use`, or ""
+pub fn s1_use_mistake(spec: str) -> str {
+    let (rel, ver) = (s1_use_path(spec), s1_use_version(spec))
+    if !s1_is_use_path(rel) { return f"`use {spec}`: an import is a path from the root of the project, as in `use apps/web/web`, without quotes, `::`, `..`, and `.rama`" }
+    if rel != spec && !s1_is_version(ver) { return f"`use {spec}`: the version after `@` must be one like `0.1.0`" }
+    return ""
+}
+
+pub fn s1_missing_use(spec: str, dir: str, main_dir: str) -> str {
+    let roots = s1_use_roots(spec, dir, main_dir)
+    let start = f"cannot find `{spec}` in the project folder `{s1_absolute_path(roots[0])}`"
+    if roots.len() > 1 { return f"{start} or in the folder of the compiler, `{roots[1]}`" }
+    return if s1_project_root(dir) != "" { start } else { f"{start}: a file `project.rama` marks the folder where imports start" }
+}
+
+pub fn s1_ext_derive_name(src_path: str, hint: str) -> str {
+    if str_len(hint) > 0 { return hint }
+    let n = str_len(src_path)
+    mut last_sl = -1
+    mut prev_sl = -1
+    mut prev2_sl = -1
+    mut i = 0
+    while i < n {
+        if str_byte(src_path, i) == '/' {
+            prev2_sl = prev_sl
+            prev_sl = last_sl
+            last_sl = i
+        }
+        i += 1
+    }
+    let fname = if last_sl >= 0 { str_slice(src_path, last_sl + 1, n - last_sl - 1) } else { src_path }
+    if str_eq(fname, "ext.rama") && last_sl > 0 {
+        let st = if prev_sl >= 0 { prev_sl + 1 } else { 0 }
+        let pnm = str_slice(src_path, st, last_sl - st)
+        if str_len(pnm) > 0 && is_digit(str_byte(pnm, 0)) && prev_sl > 0 {
+            let st2 = if prev2_sl >= 0 { prev2_sl + 1 } else { 0 }
+            return str_slice(src_path, st2, prev_sl - st2)
+        }
+        return pnm
+    }
+    if str_len(fname) > 5 { return str_slice(fname, 0, str_len(fname) - 5) }
+    return fname
+}
+
+fn s1_ext_dsl_csv_contains(csv: str, needle: str) -> bool {
+    let parts = str_split_byte(csv, ',')
+    mut i = 0
+    while i < vec_len(parts) {
+        if str_eq(str_trim(vec_get(parts, i)), needle) { return true }
+        i += 1
+    }
+    return false
+}
+
+fn s1_ext_parse_meta_val(ms: str, key: str) -> str {
+    let lines = str_split_byte(ms, '\n')
+    let klen = str_len(key)
+    mut i = 0
+    while i < vec_len(lines) {
+        let ln: str = vec_get(lines, i)
+        if str_starts_with(ln, key) {
+            return str_slice(ln, klen, str_len(ln) - klen)
+        }
+        i += 1
+    }
+    return ""
+}
+
+trusted fn s1_ext_cache_dir() -> str {
+    let rc = env_get("RAMA_CACHE")
+    if str_len(rc) > 0 {
+        mkdir_all(rc)
+        return rc
+    }
+    let hm = env_get("HOME")
+    if str_len(hm) > 0 {
+        let dir = str_concat(hm, "/.cache/rama/ext")
+        mkdir_all(dir)
+        syscall2(90, dir, 448) // chmod 0700
+        return dir
+    }
+    let uid = syscall0(102) // SYS_getuid
+    let fallback = str_concat("/tmp/rama-ext-", int_to_str(uid))
+    mkdir_all(fallback)
+    syscall2(90, fallback, 448)
+    return fallback
+}
+
+trusted fn s1_ext_hash128(data: ptr, len: i64, seed1: i64, seed2: i64) -> str {
+    mut h1 = seed1
+    mut h2 = seed2
+    mut i = 0
+    while i < len {
+        let b = load8(data, i)
+        h1 = ((h1 ^ b) * 16777619) & 4294967295
+        h2 = ((h2 * 131 + b + 17) ^ (h1 >> 3)) & 4294967295
+        i += 1
+    }
+    return f"{h1}_{h2}"
+}
+
+// Adds the text of a file and of all files it imports, which decides whether a compiled extension is still current.
+// Every word `use` counts, also one in a comment: a file too many does no harm, a missing one leaves old code in use.
+trusted fn s1_ext_add_sources(path: str, main_dir: str, out: Vec<u8>, seen: Vec<str>) {
+    for s in seen { if s == path { return } }
+    seen.push(path)
+    let fb = read_file(path)
+    if fb == 0 { return }
+    bytes_push_str(out, f"{path}\n")
+    let src = bytes_to_str(fb)
+    bytes_push_str(out, src)
+    bytes_push(out, 10)
+    let (dir, box, n) = (path_dirname(path), alloc(8), src.len())
+    mut at = str_find(src, 0, "use")
+    while at >= 0 {
+        mut from = at + 3
+        while from < n && (str_byte(src, from) == ' ' || str_byte(src, from) == '\t') { from += 1 }
+        let is_word = from > at + 3 && (at == 0 || !(is_alnum(str_byte(src, at - 1)) || str_byte(src, at - 1) == '_'))
+        if is_word {
+            mut to = from
+            while to < n && !" \t\r\n;".contains(src[to..to + 1]) { to += 1 }
+            let dep = s1_resolve_use_path(src[from..to], dir, main_dir, box)
+            if dep != "" { s1_ext_add_sources(dep, main_dir, out, seen) }
+        }
+        at = str_find(src, from, "use")
+    }
+}
+
+fn s1_ext_key(known: Vec<str>, path: str, prelude: str, main_dir: str) -> str {
+    for i in 0..known.len() / 2 { if known[i * 2] == path { return known[i * 2 + 1] } }
+    let sources: Vec<u8> = []
+    let seen: Vec<str> = []
+    if prelude != "" { s1_ext_add_sources(prelude, main_dir, sources, seen) }
+    s1_ext_add_sources(path, main_dir, sources, seen)
+    let key = s1_ext_hash128(bytes_ptr(sources), sources.len(), 2166136261, 3735928559 ^ sources.len())
+    known.push(path)
+    known.push(key)
+    return key
+}
+
+pub trusted fn s1_ext_register(reg: S1ExtReg, src_path: str, hint: str, req_ver: str, parent_ast: S1Ast, ln: i64) -> i64 {
+    let n_ex = vec_len(reg.src_paths)
+    mut i = 0
+    while i < n_ex {
+        if str_eq(vec_get(reg.src_paths, i), src_path) && file_exists(vec_get(reg.bin_paths, i)) {
+            let dv: str = vec_get(reg.versions, i)
+            if str_len(req_ver) > 0 && !str_eq(req_ver, dv) {
+                s1_err(parent_ast, ln, "ext_version_mismatch",
+                f"extension '{src_path}' declares version '{dv}', requested '{req_ver}'")
+                return -1
+            }
+            return i
+        }
+        i += 1
+    }
+    let fb = read_file(src_path)
+    if fb == 0 {
+        s1_err(parent_ast, ln, "ext_load", "cannot read pure-Rama extension source")
+        return -1
+    }
+    let main_dir = s1_main_dir(parent_ast)
+    let prelude = s1_find_std("std/prelude.rama", src_path, main_dir)
+    let hkey = s1_ext_key(parent_ast.mods.ext_keys, src_path, prelude, main_dir)
+    let nocache = str_len(env_get("RAMA_EXT_NOCACHE")) > 0
+    let cdir = s1_ext_cache_dir()
+    let bin_path = str_concat3(cdir, "/s1_ext_v9_", str_concat(hkey, ".bin"))
+    let meta_path = str_concat3(cdir, "/s1_ext_v9_", str_concat(hkey, ".meta"))
+    let nm = s1_ext_derive_name(src_path, hint)
+
+    if !nocache && file_exists(bin_path) && file_exists(meta_path) {
+        let mb = read_file(meta_path)
+        if mb != 0 {
+            let ms = bytes_to_str(mb)
+            let hc = if str_contains(ms, "CHECK=1") { 1 } else { 0 }
+            let hd = if str_contains(ms, "HAS_DSL=1") { 1 } else { 0 }
+            let hh = if str_contains(ms, "HAS_HL=1") { 1 } else { 0 }
+            mut dn = s1_ext_parse_meta_val(ms, "DSL=")
+            if str_len(dn) == 0 { dn = nm }
+            let decl_ver = s1_ext_parse_meta_val(ms, "VER=")
+            if str_len(req_ver) > 0 && !str_eq(req_ver, decl_ver) {
+                s1_err(parent_ast, ln, "ext_version_mismatch",
+                f"extension '{src_path}' declares version '{decl_ver}', requested '{req_ver}'")
+                return -1
+            }
+            let idx = vec_len(reg.names)
+            vec_push(reg.names, nm)
+            vec_push(reg.src_paths, src_path)
+            vec_push(reg.bin_paths, bin_path)
+            vec_push(reg.has_checks, hc)
+            vec_push(reg.has_dsls, hd)
+            vec_push(reg.has_hls, hh)
+            vec_push(reg.dsl_names, dn)
+            vec_push(reg.versions, decl_ver)
+            return idx
+        }
+    }
+
+    // Cache miss: parse extension + prelude, strictly verify proofs (0 axioms, 0 holes), compile AOT!
+    let epool = s1_pool_new()
+    let east = s1_ast_new(epool)
+    let eitems = vec_new()
+    east.mods.main_dir = main_dir
+    if prelude != "" { load_file_into(east, prelude, eitems) }
+    load_file_into(east, src_path, eitems)
+    if east.had_err == 0 { s1_modules_resolve(east, eitems) }
+    if east.had_err != 0 {
+        s1_err(parent_ast, ln, "ext_parse", "failed to parse pure-Rama extension")
+        return -1
+    }
+
+    mut has_chk = 0
+    mut has_dsl = 0
+    mut has_dnm = 0
+    mut has_ver = 0
+    mut has_hl = 0
+    let sym_chk = s1_intern(epool, "ext_check")
+    let sym_dsl = s1_intern(epool, "ext_dsl")
+    let sym_dnm = s1_intern(epool, "ext_dsl_name")
+    let sym_ver = s1_intern(epool, "ext_version")
+    let sym_hl = s1_intern(epool, "ext_highlight")
+    mut k = 0
+    while k < vec_len(eitems) {
+        let nd = vec_get(eitems, k)
+        if nd_kind(east, nd) == ND1_FN && (nd_flags(east, nd) & 128) != 0 {
+            let fs = nd_sym(east, nd)
+            if fs == sym_chk { has_chk = 1 }
+            else if fs == sym_dsl { has_dsl = 1 }
+            else if fs == sym_dnm { has_dnm = 1 }
+            else if fs == sym_ver { has_ver = 1 }
+            else if fs == sym_hl { has_hl = 1 }
+        }
+        k += 1
+    }
+
+    // Append CLI harness calling ext_version / ext_check / ext_dsl / ext_dsl_name / ext_highlight
+    let hb = bytes_new(1024)
+    bytes_push_str(hb, "\nfn main(args: Vec<str>) -> i64 {\n    if args.len() < 1 { return 2 }\n    let cmd = args[0]\n")
+    if has_ver != 0 {
+        bytes_push_str(hb, "    if str_eq(cmd, \"--version\") { print(ext_version()); return 0 }\n")
+    }
+    if has_dnm != 0 {
+        bytes_push_str(hb, "    if str_eq(cmd, \"--dsl-name\") { print(ext_dsl_name()); return 0 }\n")
+    }
+    if has_chk != 0 {
+        bytes_push_str(hb, "    if str_eq(cmd, \"--check\") && args.len() >= 2 {\n        let b = read_file(args[1])\n        if b == 0 { return 1 }\n        print(ext_check(bytes_to_str(b)))\n        return 0\n    }\n")
+    }
+    if has_dsl != 0 {
+        bytes_push_str(hb, "    if str_eq(cmd, \"--dsl\") && args.len() >= 3 {\n        let b = read_file(args[2])\n        if b == 0 { return 1 }\n        print(ext_dsl(args[1], bytes_to_str(b)))\n        return 0\n    }\n")
+    }
+    if has_hl != 0 {
+        bytes_push_str(hb, "    if str_eq(cmd, \"--highlight\") && args.len() >= 2 {\n        let b = read_file(args[1])\n        if b == 0 { return 1 }\n        print(ext_highlight(bytes_to_str(b)))\n        return 0\n    }\n")
+    }
+    bytes_push_str(hb, "    return 2\n}\n")
+
+    let htoks = s1_lex(bytes_ptr(hb), bytes_len(hb), epool)
+    if htoks.had_err != 0 {
+        s1_err(parent_ast, ln, "ext_compile", "failed to lex extension harness")
+        return -1
+    }
+    s1_parse_items(east, htoks, eitems)
+    s1_sema_run(east, eitems) // once: it changes the program
+    let pstats = alloc(24)
+    s1_proof_run(east, eitems, 1, pstats)
+    if east.had_err != 0 || load64(pstats, 8) != 0 || load64(pstats, 16) != 0 {
+        s1_err(parent_ast, ln, "ext_proof_failed", "pure-Rama extension failed strict proof verification")
+        return -1
+    }
+    let pid_s = int_to_str(syscall0(39))
+    let tmp_bin = str_concat3(bin_path, ".tmp.", pid_s)
+    if east.had_err != 0 || s1_codegen_elf(east, eitems, tmp_bin, 2) == 0 {
+        remove_file(tmp_bin)
+        s1_err(parent_ast, ln, "ext_compile", "failed to compile pure-Rama extension binary")
+        return -1
+    }
+    chmod_exec(tmp_bin)
+    if syscall2(82, tmp_bin, bin_path) != 0 {
+        remove_file(tmp_bin)
+        s1_err(parent_ast, ln, "ext_cache", "failed to install compiled extension binary")
+        return -1
+    }
+
+    mut dn = nm
+    if has_dsl != 0 && has_dnm != 0 {
+        let (raw_nm, code) = exec_capture_rc(bin_path, "--dsl-name", "", "")
+        if code != 0 {
+            s1_err(parent_ast, ln, "ext_hook_failed", "extension ext_dsl_name() hook failed")
+            return -1
+        }
+        let nl_nm = str_find_byte(raw_nm, 0, '\n')
+        let out_nm = if nl_nm >= 0 { str_trim(str_slice(raw_nm, 0, nl_nm)) } else { str_trim(raw_nm) }
+        if str_len(out_nm) > 0 { dn = out_nm }
+    }
+    mut decl_ver = ""
+    if has_ver != 0 {
+        let (raw_v, code) = exec_capture_rc(bin_path, "--version", "", "")
+        if code != 0 {
+            s1_err(parent_ast, ln, "ext_hook_failed", "extension ext_version() hook failed")
+            return -1
+        }
+        let nl_v = str_find_byte(raw_v, 0, '\n')
+        decl_ver = if nl_v >= 0 { str_trim(str_slice(raw_v, 0, nl_v)) } else { str_trim(raw_v) }
+    }
+    if str_len(req_ver) > 0 && !str_eq(req_ver, decl_ver) {
+        s1_err(parent_ast, ln, "ext_version_mismatch",
+        f"extension '{src_path}' declares version '{decl_ver}', requested '{req_ver}'")
+        return -1
+    }
+
+    let mb = bytes_new(128)
+    bytes_push_str(mb, f"CHECK={has_chk}\nHAS_DSL={has_dsl}\nHAS_HL={has_hl}\nDSL={dn}\nVER={decl_ver}\n")
+    let tmp_meta = str_concat3(meta_path, ".tmp.", pid_s)
+    write_file(tmp_meta, mb)
+    if syscall2(82, tmp_meta, meta_path) != 0 { remove_file(tmp_meta) }
+
+    let idx = vec_len(reg.names)
+    vec_push(reg.names, nm)
+    vec_push(reg.src_paths, src_path)
+    vec_push(reg.bin_paths, bin_path)
+    vec_push(reg.has_checks, has_chk)
+    vec_push(reg.has_dsls, has_dsl)
+    vec_push(reg.has_hls, has_hl)
+    vec_push(reg.dsl_names, dn)
+    vec_push(reg.versions, decl_ver)
+    return idx
+}
+
+pub fn s1_ext_find_dsl(reg: S1ExtReg, dname: str) -> i64 {
+    let n = vec_len(reg.names)
+    mut i = 0
+    while i < n {
+        if vec_get(reg.has_dsls, i) != 0 && s1_ext_dsl_csv_contains(vec_get(reg.dsl_names, i), dname) { return i }
+        i += 1
+    }
+    i = 0
+    while i < n {
+        if vec_get(reg.has_dsls, i) != 0 && str_eq(vec_get(reg.names, i), dname) { return i }
+        i += 1
+    }
+    return -1
+}
+
+fn s1_ext_has_prefix(reg: S1ExtReg, ei: i64) -> bool {
+    for i in 0..reg.prefixes.len() / 2 { if reg.prefixes[i * 2 + 1] == ei { return true } }
+    return false
+}
+
+// The extension for a block: the one behind the prefix of `m.name! { ... }`, or the only one that handles `name`.
+fn s1_ext_pick_dsl(reg: S1ExtReg, ast: S1Ast, nd: i64) -> i64 {
+    let dname = s1_sym_str(ast.pool, nd_sym(ast, nd))
+    let prefix = nd_ival(ast, nd)
+    let ln = nd_line(ast, nd)
+    if prefix != 0 {
+        let m = s1_sym_str(ast.pool, prefix)
+        for i in 0..reg.prefixes.len() / 2 {
+            if reg.prefixes[i * 2] != prefix { continue }
+            let ei = reg.prefixes[i * 2 + 1]
+            if s1_ext_handles(reg, ei, dname) { return ei }
+            s1_err(ast, ln, "unknown_dsl", f"extension `{m}` has no block {dname}!")
+            return -1
+        }
+        s1_err(ast, ln, "unknown_prefix", f"no `use ext/... as {m}` in this file")
+        return -1
+    }
+    // An extension imported without `as` comes before those that have a prefix
+    mut plain = -1
+    mut plains = 0
+    for i in 0..vec_len(reg.names) {
+        if s1_ext_handles(reg, i, dname) && !s1_ext_has_prefix(reg, i) { plain = i; plains += 1 }
+    }
+    if plains == 1 { return plain }
+    let ei = s1_ext_find_dsl(reg, dname)
+    if ei < 0 { s1_err(ast, ln, "unknown_dsl", f"no loaded extension handles {dname}!") }
+    for j in ei + 1..vec_len(reg.names) {
+        if ei < 0 || !s1_ext_handles(reg, j, dname) { continue }
+        let p1: str = vec_get(reg.src_paths, ei)
+        let p2: str = vec_get(reg.src_paths, j)
+        s1_err(ast, ln, "ambiguous", f"{dname}! is handled by {p1} and by {p2}; import them with `as` and write the prefix")
+        return -1
+    }
+    return ei
+}
+
+fn s1_ext_handles(reg: S1ExtReg, ei: i64, dname: str) -> bool {
+    return vec_get(reg.has_dsls, ei) != 0 && (s1_ext_dsl_csv_contains(vec_get(reg.dsl_names, ei), dname) || str_eq(vec_get(reg.names, ei), dname))
+}
+
+// Remembers which extension wrote the nodes, so that its names keep their meaning in the file that uses it.
+fn s1_mark_generated(reg: S1ExtReg, ast: S1Ast, ei: i64, gen: str, from: i64, to: i64) {
+    let ext = s1_module_of(ast, vec_get(reg.src_paths, ei))
+    let has_prefix = gen.contains("__ext.")
+    if has_prefix { ast.mods.prefixed = 1 }
+    ast.mods.generated.push(S1Generated { from, to, ext, has_prefix })
+}
+
+pub trusted fn s1_ext_invoke_highlight(reg: S1ExtReg, ei: i64, body: str) -> str {
+    if ei < 0 || ei >= vec_len(reg.has_hls) || vec_get(reg.has_hls, ei) == 0 { return "" }
+    reg.seq = reg.seq + 1
+    let tmp = f"{s1_ext_cache_dir()}/hl_{getpid()}_{reg.seq}.tmp"
+    let bb = str_to_bytes(body)
+    if write_file(tmp, bb) != bytes_len(bb) { remove_file(tmp); return "" }
+    let bin = vec_get(reg.bin_paths, ei)
+    let (res, code) = exec_capture_rc(bin, "--highlight", tmp, "")
+    remove_file(tmp)
+    if code != 0 { return "" }
+    return res
+}
+
+trusted fn s1_ext_invoke_dsl(reg: S1ExtReg, ei: i64, dname: str, body: str) -> str {
+    reg.seq = reg.seq + 1
+    let tmp = f"/tmp/rama_s1_dsl_{getpid()}_{reg.seq}.tmp"
+    write_file(tmp, str_to_bytes(body))
+    let bin = vec_get(reg.bin_paths, ei)
+    let (res, code) = exec_capture_rc(bin, "--dsl", dname, tmp)
+    remove_file(tmp)
+    if code != 0 {
+        return f"ERR:extension '{dname}' exited with status {code}\n"
+    }
+    return res
+}
+
+// Parses code that the extension block on line `ln` generated. Errors in it point to the block.
+trusted fn s1_parse_generated(reg: S1ExtReg, ast: S1Ast, ei: i64, gen: str, toks: S1Toks, out: ptr, ln: i64) {
+    let first = vec_len(ast.nodes)
+    ast.block_line = ln
+    s1_parse_items(ast, toks, out)
+    ast.block_line = 0
+    for i in first..vec_len(ast.nodes) { store64(nd_ptr(ast, i), 24, ln) }
+    s1_mark_generated(reg, ast, ei, gen, first, vec_len(ast.nodes))
+}
+
+// Replaces a block such as `json! { .. }` in an expression by the code that its extension generates.
+fn s1_ext_expand_block(reg: S1ExtReg, ast: S1Ast, nd: i64) {
+    while ast.had_err == 0 && nd_kind(ast, nd) == ND1_DSL_BLOCK && nd_op(ast, nd) == 1 {
+        let dname = s1_sym_str(ast.pool, nd_sym(ast, nd))
+        let body = s1_sym_str(ast.pool, nd_sym2(ast, nd))
+        let ln = nd_line(ast, nd)
+        let ei = s1_ext_pick_dsl(reg, ast, nd)
+        if ei < 0 { return }
+        let gen = s1_ext_invoke_dsl(reg, ei, dname, body)
+        if str_starts_with(gen, "ERR:") {
+            s1_err(ast, ln, "dsl_error", gen)
+            return
+        }
+        let wrap = str_concat3("fn __s1_dsl_wrap() {\n", gen, "\n}\n")
+        let dtoks = s1_lex(wrap, str_len(wrap), ast.pool)
+        let ditems = vec_new()
+        s1_parse_generated(reg, ast, ei, gen, dtoks, ditems, ln)
+        s1_mark_generated(reg, ast, ei, gen, nd, nd + 1)
+        if vec_len(ditems) > 0 {
+            let blk = nd_a(ast, vec_get(ditems, 0))
+            if nd_kind(ast, blk) == ND1_BLOCK && nd_klen(ast, blk) == 1 {
+                mut only = nd_kid(ast, blk, 0)
+                if nd_kind(ast, only) == ND1_EXPR_STMT { only = nd_a(ast, only) }
+                nd_copy(ast, nd, only)
+                nd_set_kind(ast, only, ND1_INT) // it has moved
+            } else {
+                nd_copy(ast, nd, blk)
+            }
+        }
+    }
+}
+
+// Runs the extensions that module `mi` uses on its items.
+pub trusted fn s1_ext_process_all(reg: S1ExtReg, ast: S1Ast, mi: i64, items: ptr, user_src: str) -> ptr {
+    // 1. Register all pure-Rama extensions (`ND1_USE` with `op == 1`) scoped to THIS file
+    let n = vec_len(items)
+    mut i = 0
+    while i < n {
+        let nd = vec_get(items, i)
+        if nd_kind(ast, nd) == ND1_USE && nd_op(ast, nd) == 1 {
+            let spath = s1_sym_str(ast.pool, nd_sym(ast, nd))
+            let rver = if nd_ival(ast, nd) != 0 { s1_sym_str(ast.pool, nd_ival(ast, nd)) } else { "" }
+            let ei = s1_ext_register(reg, spath, "", rver, ast, nd_line(ast, nd))
+            if ei >= 0 && nd_sym2(ast, nd) != 0 { reg.prefixes.push(nd_sym2(ast, nd)); reg.prefixes.push(ei) }
+        }
+        i += 1
+    }
+    if ast.had_err != 0 { return items }
+
+    let generated = vec_len(ast.nodes)
+    // 2. Expand top-level `ND1_DSL_BLOCK` (`op == 0`) and strip local `ND1_USE`
+    let out = vec_new()
+    i = 0
+    while i < n {
+        let nd = vec_get(items, i)
+        if nd_kind(ast, nd) == ND1_USE && nd_op(ast, nd) == 1 {
+            i += 1
+            continue
+        }
+        if nd_kind(ast, nd) == ND1_DSL_BLOCK && nd_op(ast, nd) == 0 {
+            let dname = s1_sym_str(ast.pool, nd_sym(ast, nd))
+            let body = s1_sym_str(ast.pool, nd_sym2(ast, nd))
+            let ln = nd_line(ast, nd)
+            let ei = s1_ext_pick_dsl(reg, ast, nd)
+            if ei < 0 { return out }
+            let gen = s1_ext_invoke_dsl(reg, ei, dname, body)
+            if str_starts_with(gen, "ERR:") {
+                s1_err(ast, ln, "dsl_error", gen)
+                return out
+            }
+            let dtoks = s1_lex(gen, str_len(gen), ast.pool)
+            s1_parse_generated(reg, ast, ei, gen, dtoks, out, ln)
+        } else {
+            vec_push(out, nd)
+        }
+        i += 1
+    }
+
+    // 3. Expand the blocks in expressions, wherever they are, and then those in the code generated for them
+    for nd in s1_module(ast, mi).from..s1_module(ast, mi).to { s1_ext_expand_block(reg, ast, nd) }
+    i = generated
+    while i < vec_len(ast.nodes) { s1_ext_expand_block(reg, ast, i); i += 1 }
+
+    // 4. Run all `ext_check` pure-Rama hooks over user_src
+    let ne = vec_len(reg.names)
+    mut any_chk = 0
+    i = 0
+    while i < ne {
+        if vec_get(reg.has_checks, i) != 0 { any_chk = 1 }
+        i += 1
+    }
+    if any_chk != 0 && str_len(user_src) > 0 {
+        reg.seq = reg.seq + 1
+        let tmp = f"/tmp/rama_s1_chk_{getpid()}_{reg.seq}.tmp"
+        write_file(tmp, str_to_bytes(user_src))
+        i = 0
+        while i < ne {
+            if vec_get(reg.has_checks, i) != 0 {
+                let (res, code) = exec_capture_rc(vec_get(reg.bin_paths, i), "--check", tmp, "")
+                if code != 0 {
+                    s1_err(ast, 1, "ext_check_crash", f"extension checker exited with status {code}")
+                    i += 1
+                    continue
+                }
+                let rl = str_len(res)
+                mut p = 0
+                while p < rl {
+                    let st = p
+                    while p < rl && load8(res, p) != 10 { p += 1 }
+                    let line_s = str_slice(res, st, p - st)
+                    if p < rl { p += 1 }
+                    if str_starts_with(line_s, "ERR:") {
+                        let c1 = str_find_byte(line_s, 4, 58)
+                        let c2 = if c1 > 4 { str_find_byte(line_s, c1 + 1, 58) } else { 0 - 1 }
+                        if c1 > 4 && c2 > c1 {
+                            let eln = str_to_int(str_slice(line_s, 4, c1 - 4))
+                            let code = str_slice(line_s, c1 + 1, c2 - c1 - 1)
+                            let msg = str_slice(line_s, c2 + 1, str_len(line_s) - c2 - 1)
+                            s1_err(ast, eln, code, msg)
+                        } else {
+                            s1_err(ast, 1, "ext_check", line_s)
+                        }
+                    }
+                }
+            }
+            i += 1
+        }
+        remove_file(tmp)
+    }
+    return out
+}

@@ -1,0 +1,466 @@
+// =============================================================================
+// Rama Stage-1 Self-Hosted Compiler — First-Class Test & Fuzz Runner (`rama test`)
+// Supports unit tests, DI via `provide { Clock = MockClock }`, parameterized
+// table tests, and deterministic boundary-first binary-search-shrinking `fuzz`.
+// =============================================================================
+
+use stage1/projects
+use stage1/codegen
+use stage1/compiler
+use stage1/lint
+use stage1/modules
+use stage1/proof
+use stage1/sema
+
+fn s1_append_parsed_str(ast: S1Ast, items: ptr, src: str) -> i64 {
+    let b = str_to_bytes(src)
+    let toks = s1_lex(bytes_ptr(b), bytes_len(b), ast.pool)
+    s1_lex_ok(ast, toks)
+    if ast.had_err != 0 { return 0 }
+    s1_parse_items(ast, toks, items)
+    return if ast.had_err == 0 { 1 } else { 0 }
+}
+
+fn s1_test_emit_fprobe(sb: ptr, idx: i64, fnm: str, ptys: ptr) -> i64 {
+    let np = vec_len(ptys)
+    bytes_push_str(sb, f"trusted fn __rama_fprobe_{idx}(")
+    mut p = 0
+    while p < np {
+        let pt = vec_get(ptys, p)
+        let ts = if pt == 1 { "bool" } else if pt == 2 { "str" } else { "i64" }
+        bytes_push_str(sb, f"p{p}: {ts}, ")
+        p += 1
+    }
+    bytes_push_str(sb, "quiet: i64) -> i64 {\n    let pid = syscall0(57)\n    if pid == 0 {\n")
+    bytes_push_str(sb, "        __rama_test_reset_mocks()\n        if quiet != 0 { __rama_test_silence_stderr() }\n        ")
+    bytes_push_str(sb, f"{fnm}(")
+    p = 0
+    while p < np {
+        if p > 0 { bytes_push_str(sb, ", ") }
+        bytes_push_str(sb, f"p{p}")
+        p += 1
+    }
+    bytes_push_str(sb, ")\n        syscall1(231, 0)\n    }\n    return __rama_test_wait_status(pid)\n}\n")
+    return 0
+}
+
+fn s1_test_emit_unit_block(sb: ptr, fnm: str) -> i64 {
+    bytes_push_str(sb, "            let pid = syscall0(57)\n            if pid == 0 {\n")
+    bytes_push_str(sb, f"                __rama_test_reset_mocks()\n                {fnm}()\n                syscall1(231, 0)\n            }}\n")
+    bytes_push_str(sb, "            let ws = __rama_test_wait_status(pid)\n            if ws == 0 {\n                passed += 1\n")
+    bytes_push_str(sb, "                if is_json == 0 { println(f\"  [PASS] {tname}\") }\n")
+    bytes_push_str(sb, "                else { if jcnt > 0 { bytes_push_str(jbuf, \",\") }; bytes_push_str(jbuf, \"{\\\"name\\\":\\\"\"); bytes_push_str(jbuf, __rama_json_escape(tname)); bytes_push_str(jbuf, \"\\\",\\\"status\\\":\\\"pass\\\"}\"); jcnt += 1 }\n")
+    bytes_push_str(sb, "            } else {\n                failed += 1\n                let lbl = __rama_test_status_label(ws)\n")
+    bytes_push_str(sb, "                if is_json == 0 { println(f\"  [FAIL] {tname} ({lbl})\") }\n")
+    bytes_push_str(sb, "                else { if jcnt > 0 { bytes_push_str(jbuf, \",\") }; bytes_push_str(jbuf, \"{\\\"name\\\":\\\"\"); bytes_push_str(jbuf, __rama_json_escape(tname)); bytes_push_str(jbuf, \"\\\",\\\"status\\\":\\\"fail\\\",\\\"reason\\\":\\\"\"); bytes_push_str(jbuf, __rama_json_escape(lbl)); bytes_push_str(jbuf, \"\\\"}\"); jcnt += 1 }\n")
+    bytes_push_str(sb, "            }\n")
+    return 0
+}
+
+fn s1_test_emit_shrink_param(sb: ptr, idx: i64, p: i64, pt: i64, np: i64) -> i64 {
+    if pt == 0 {
+        bytes_push_str(sb, f"                if s{p} != 0 && __rama_fprobe_{idx}(")
+        mut q = 0
+        while q < np { bytes_push_str(sb, if q == p { "0, " } else { f"s{q}, " }); q += 1 }
+        bytes_push_str(sb, f"1) != 0 {{\n                    s{p} = 0\n                }} else if s{p} != 0 {{\n")
+        bytes_push_str(sb, f"                    mut lo = 0\n                    mut hi = s{p}\n                    mut sh{p} = 0\n")
+        bytes_push_str(sb, f"                    while sh{p} < 64 {{\n                        let mid = lo + (hi - lo) / 2\n")
+        bytes_push_str(sb, f"                        if mid == lo || mid == hi {{ break }}\n                        if __rama_fprobe_{idx}(")
+        q = 0
+        while q < np { bytes_push_str(sb, if q == p { "mid, " } else { f"s{q}, " }); q += 1 }
+        bytes_push_str(sb, f"1) != 0 {{ hi = mid }} else {{ lo = mid }}\n                        sh{p} += 1\n                    }}\n")
+        bytes_push_str(sb, f"                    s{p} = hi\n                }}\n")
+    } else if pt == 1 {
+        bytes_push_str(sb, f"                if s{p} && __rama_fprobe_{idx}(")
+        mut q = 0
+        while q < np { bytes_push_str(sb, if q == p { "false, " } else { f"s{q}, " }); q += 1 }
+        bytes_push_str(sb, f"1) != 0 {{ s{p} = false }}\n")
+    } else {
+        bytes_push_str(sb, f"                if str_len(s{p}) > 0 && __rama_fprobe_{idx}(")
+        mut q = 0
+        while q < np { bytes_push_str(sb, if q == p { "\"\", " } else { f"s{q}, " }); q += 1 }
+        bytes_push_str(sb, f"1) != 0 {{ s{p} = \"\" }}\n                mut sh{p} = 0\n                while sh{p} < 24 && str_len(s{p}) > 1 {{\n")
+        bytes_push_str(sb, f"                    let slen = str_len(s{p})\n                    let c1 = __rama_utf8_safe_prefix(s{p}, slen / 2)\n")
+        bytes_push_str(sb, f"                    let c1n = str_len(c1)\n                    let c2 = str_slice(s{p}, c1n, slen - c1n)\n")
+        bytes_push_str(sb, f"                    let c3 = __rama_utf8_safe_prefix(s{p}, slen - 1)\n                    if str_len(c1) < slen && __rama_fprobe_{idx}(")
+        q = 0
+        while q < np { bytes_push_str(sb, if q == p { "c1, " } else { f"s{q}, " }); q += 1 }
+        bytes_push_str(sb, f"1) != 0 {{ s{p} = c1 }} else if str_len(c2) < slen && __rama_fprobe_{idx}(")
+        q = 0
+        while q < np { bytes_push_str(sb, if q == p { "c2, " } else { f"s{q}, " }); q += 1 }
+        bytes_push_str(sb, f"1) != 0 {{ s{p} = c2 }} else if str_len(c3) < slen && __rama_fprobe_{idx}(")
+        q = 0
+        while q < np { bytes_push_str(sb, if q == p { "c3, " } else { f"s{q}, " }); q += 1 }
+        bytes_push_str(sb, f"1) != 0 {{ s{p} = c3 }} else {{ break }}\n                    sh{p} += 1\n                }}\n")
+    }
+    return 0
+}
+
+trusted fn s1_test_emit_fuzz_block(sb: ptr, idx: i64, fnm: str, ptys: ptr, input_path: str) -> i64 {
+    let np = vec_len(ptys)
+    bytes_push_str(sb, "            store64(shm, 0, 0)\n            let pid = syscall0(57)\n            if pid == 0 {\n")
+    bytes_push_str(sb, "                __rama_test_silence_stderr()\n")
+    bytes_push_str(sb, "                mut fk = 0\n                while fk < fruns {\n")
+    bytes_push_str(sb, "                    store64(shm, 0, fk)\n                    __rama_test_reset_mocks()\n")
+    bytes_push_str(sb, "                    store64(st, 0, __rama_fuzz_seed_state(seed, fk))\n")
+    mut p = 0
+    while p < np {
+        let pt = vec_get(ptys, p)
+        let gfn = if pt == 1 { "__rama_fuzz_bool" } else if pt == 2 { "__rama_fuzz_str" } else { "__rama_fuzz_i64" }
+        bytes_push_str(sb, f"                    let a{p} = {gfn}(st, fk, {p})\n")
+        p += 1
+    }
+    bytes_push_str(sb, f"                    {fnm}(")
+    p = 0
+    while p < np {
+        if p > 0 { bytes_push_str(sb, ", ") }
+        bytes_push_str(sb, f"a{p}")
+        p += 1
+    }
+    bytes_push_str(sb, ")\n                    fk += 1\n                }\n                syscall1(231, 0)\n            }\n")
+    bytes_push_str(sb, "            let ws = __rama_test_wait_status(pid)\n            if ws == 0 {\n                passed += 1\n")
+    bytes_push_str(sb, "                if is_json == 0 { println(f\"  [PASS] fuzz \\\"{tname}\\\" ({fruns} runs, seed={seed})\") }\n")
+    bytes_push_str(sb, "                else { if jcnt > 0 { bytes_push_str(jbuf, \",\") }; bytes_push_str(jbuf, \"{\\\"name\\\":\\\"\"); bytes_push_str(jbuf, __rama_json_escape(tname)); bytes_push_str(jbuf, \"\\\",\\\"kind\\\":\\\"fuzz\\\",\\\"status\\\":\\\"pass\\\",\\\"runs\\\":\"); bytes_push_str(jbuf, int_to_str(fruns)); bytes_push_str(jbuf, \",\\\"seed\\\":\"); bytes_push_str(jbuf, int_to_str(seed)); bytes_push_str(jbuf, \"}\"); jcnt += 1 }\n")
+    bytes_push_str(sb, "            } else {\n                failed += 1\n                let fail_k = load64(shm, 0)\n")
+    bytes_push_str(sb, "                store64(st, 0, __rama_fuzz_seed_state(seed, fail_k))\n")
+    p = 0
+    while p < np {
+        let pt = vec_get(ptys, p)
+        let gfn = if pt == 1 { "__rama_fuzz_bool" } else if pt == 2 { "__rama_fuzz_str" } else { "__rama_fuzz_i64" }
+        bytes_push_str(sb, f"                mut s{p} = {gfn}(st, fail_k, {p})\n")
+        p += 1
+    }
+    p = 0
+    while p < np {
+        s1_test_emit_shrink_param(sb, idx, p, vec_get(ptys, p), np)
+        p += 1
+    }
+    bytes_push_str(sb, "                let abuf = bytes_new(128)\n")
+    p = 0
+    while p < np {
+        if p > 0 { bytes_push_str(sb, "                bytes_push_str(abuf, \", \")\n") }
+        let pt = vec_get(ptys, p)
+        if pt == 1 { bytes_push_str(sb, f"                bytes_push_str(abuf, if s{p} {{ \"true\" }} else {{ \"false\" }})\n") }
+        else if pt == 2 { bytes_push_str(sb, f"                bytes_push_str(abuf, \"\\\"\"); bytes_push_str(abuf, str_escape_rama(s{p})); bytes_push_str(abuf, \"\\\"\")\n") }
+        else { bytes_push_str(sb, f"                bytes_push_str(abuf, int_to_str(s{p}))\n") }
+        p += 1
+    }
+    bytes_push_str(sb, f"                let astr = bytes_to_str(abuf)\n                if is_json == 0 {{\n                    __rama_fprobe_{idx}(")
+    p = 0
+    while p < np { bytes_push_str(sb, f"s{p}, "); p += 1 }
+    bytes_push_str(sb, "0)\n                    println(f\"  [FAIL] fuzz \\\"{tname}\\\" (seed={seed}, iter={fail_k}, shrunk=({astr}))\")\n")
+    bytes_push_str(sb, "                    let rbuf = bytes_new(128)\n")
+    bytes_push_str(sb, "                    bytes_push_str(rbuf, \"    replay: rama test \\\"\")\n")
+    bytes_push_str(sb, "                    bytes_push_str(rbuf, \"")
+    bytes_push_str(sb, str_escape_rama(input_path))
+    bytes_push_str(sb, "\")\n                    bytes_push_str(rbuf, \"\\\" --seed \")\n")
+    bytes_push_str(sb, "                    bytes_push_str(rbuf, int_to_str(seed))\n")
+    bytes_push_str(sb, "                    bytes_push_str(rbuf, \" --filter \\\"\")\n")
+    bytes_push_str(sb, "                    bytes_push_str(rbuf, str_escape_rama(tname))\n")
+    bytes_push_str(sb, "                    bytes_push_str(rbuf, \"\\\"\")\n")
+    bytes_push_str(sb, "                    println(bytes_to_str(rbuf))\n")
+    bytes_push_str(sb, "                } else {\n                    if jcnt > 0 { bytes_push_str(jbuf, \",\") }\n")
+    bytes_push_str(sb, "                    bytes_push_str(jbuf, \"{\\\"name\\\":\\\"\"); bytes_push_str(jbuf, __rama_json_escape(tname))\n")
+    bytes_push_str(sb, "                    bytes_push_str(jbuf, \"\\\",\\\"kind\\\":\\\"fuzz\\\",\\\"status\\\":\\\"fail\\\",\\\"seed\\\":\"); bytes_push_str(jbuf, int_to_str(seed))\n")
+    bytes_push_str(sb, "                    bytes_push_str(jbuf, \",\\\"iter\\\":\"); bytes_push_str(jbuf, int_to_str(fail_k))\n")
+    bytes_push_str(sb, "                    bytes_push_str(jbuf, \",\\\"shrunk\\\":\\\"\"); bytes_push_str(jbuf, __rama_json_escape(astr)); bytes_push_str(jbuf, \"\\\"}\")\n")
+    bytes_push_str(sb, "                    jcnt += 1\n                }\n            }\n")
+    return 0
+}
+
+// Does `nd` come from a file that the tested one imports? Its tests run when that file is tested.
+fn is_imported(ast: S1Ast, nd: i64) -> bool {
+    for i in 0..ast.mods.list.len() {
+        let m = s1_module(ast, i)
+        if i != ast.mods.main && nd >= m.from && nd < m.to { return true }
+    }
+    return false
+}
+
+fn s1_elaborate_tests(ast: S1Ast, items: ptr, input_path: str, flt: str, seed: i64, fruns: i64, is_json: i64, is_list: i64) -> i64 {
+    let rt_path = s1_find_std("std/test_rt.rama", ast.filename, path_dirname(ast.filename))
+    if str_len(rt_path) == 0 {
+        s1_err(ast, 1, "missing_test_rt", "cannot find std/test_rt.rama")
+        return 0
+    }
+    let rfb = read_file(rt_path)
+    if rfb == 0 {
+        s1_err(ast, 1, "missing_test_rt", "cannot read std/test_rt.rama")
+        return 0
+    }
+    let rtoks = s1_lex(bytes_ptr(rfb), bytes_len(rfb), ast.pool)
+    if rtoks.had_err != 0 { ast.had_err = 1; return 0 }
+    s1_parse_items(ast, rtoks, items)
+    if ast.had_err != 0 { return 0 }
+
+    let sym_main = s1_intern(ast.pool, "main")
+    let sym_umain = s1_intern(ast.pool, "__rama_user_main")
+    let sym_i64 = s1_intern(ast.pool, "i64")
+    let sym_bool = s1_intern(ast.pool, "bool")
+    let sym_str = s1_intern(ast.pool, "str")
+
+    let it_fuzz = vec_new()
+    let it_name = vec_new()
+    let it_fn = vec_new()
+    let it_ptys = vec_new()
+    let kept = vec_new()
+    let extra = vec_new()
+
+    let orig_n = vec_len(items)
+    mut t_idx = 0
+    mut f_idx = 0
+    mut i = 0
+    while i < orig_n {
+        let nd = vec_get(items, i)
+        let k = nd_kind(ast, nd)
+        if k == ND1_FN && nd_sym(ast, nd) == sym_main {
+            nd_set_sym(ast, nd, sym_umain)
+            vec_push(kept, nd)
+        } else if (k == ND1_TEST || k == ND1_FUZZ) && is_imported(ast, nd) {
+            i += 1
+            continue
+        } else if k == ND1_TEST {
+            let tname = s1_sym_str(ast.pool, nd_sym(ast, nd))
+            let pl = nd_b(ast, nd)
+            if pl == 0 {
+                let fnm = f"__rama_t_{t_idx}"
+                let fnd = s1_nd_new(ast, ND1_FN, nd_line(ast, nd))
+                nd_set_sym(ast, fnd, s1_intern(ast.pool, fnm))
+                nd_set_sym2(ast, fnd, sym_i64)
+                nd_set_a(ast, fnd, nd_a(ast, nd))
+                vec_push(extra, fnd)
+                vec_push(it_fuzz, 0); vec_push(it_name, tname); vec_push(it_fn, fnm); vec_push(it_ptys, vec_new())
+            } else {
+                let pfnm = f"__rama_tp_{t_idx}"
+                let pfsym = s1_intern(ast.pool, pfnm)
+                let pfnd = s1_nd_new(ast, ND1_FN, nd_line(ast, nd))
+                nd_set_sym(ast, pfnd, pfsym)
+                nd_set_sym2(ast, pfnd, sym_i64)
+                nd_set_a(ast, pfnd, nd_a(ast, nd))
+                let pkids = vec_new()
+                let np_t = nd_klen(ast, pl)
+                mut pi = 0
+                while pi < np_t { vec_push(pkids, nd_kid(ast, pl, pi)); pi += 1 }
+                nd_set_kids(ast, pfnd, pkids)
+                vec_push(extra, pfnd)
+
+                mut r = 0
+                while r < nd_klen(ast, nd) {
+                    let rnd = nd_kid(ast, nd, r)
+                    let rln = nd_line(ast, rnd)
+                    if nd_klen(ast, rnd) != np_t {
+                        s1_err(ast, rln, "test_row_arity", "parameterized test row has wrong number of arguments")
+                    }
+                    let rkids = vec_new()
+                    mut ri = 0
+                    while ri < nd_klen(ast, rnd) { vec_push(rkids, nd_kid(ast, rnd, ri)); ri += 1 }
+                    let cnd = s1_nd_new(ast, ND1_CALL, rln)
+                    nd_set_sym(ast, cnd, pfsym)
+                    nd_set_kids(ast, cnd, rkids)
+                    let snd = s1_nd_new(ast, ND1_EXPR_STMT, rln)
+                    nd_set_a(ast, snd, cnd)
+                    let bnd = s1_nd_new(ast, ND1_BLOCK, rln)
+                    let bs = vec_new(); vec_push(bs, snd)
+                    nd_set_kids(ast, bnd, bs)
+                    let rfnm = f"__rama_t_{t_idx}_r{r}"
+                    let rfnd = s1_nd_new(ast, ND1_FN, rln)
+                    nd_set_sym(ast, rfnd, s1_intern(ast.pool, rfnm))
+                    nd_set_sym2(ast, rfnd, sym_i64)
+                    nd_set_a(ast, rfnd, bnd)
+                    vec_push(extra, rfnd)
+                    vec_push(it_fuzz, 0); vec_push(it_name, f"{tname}[{r}]"); vec_push(it_fn, rfnm); vec_push(it_ptys, vec_new())
+                    r += 1
+                }
+            }
+            t_idx += 1
+        } else if k == ND1_FUZZ {
+            let fname = s1_sym_str(ast.pool, nd_sym(ast, nd))
+            let fnm = f"__rama_f_{f_idx}"
+            let pl = nd_b(ast, nd)
+            let pkids = vec_new()
+            let ptys = vec_new()
+            mut pi = 0
+            while pi < nd_klen(ast, pl) {
+                let pnd = nd_kid(ast, pl, pi)
+                vec_push(pkids, pnd)
+                let ts = nd_sym2(ast, pnd)
+                if ts == sym_bool { vec_push(ptys, 1) }
+                else if ts == sym_str { vec_push(ptys, 2) }
+                else if ts == 0 || ts == sym_i64 { vec_push(ptys, 0) }
+                else {
+                    s1_err(ast, nd_line(ast, nd), "unsupported_fuzz_type", "fuzz parameters support i64, bool, and str")
+                    return 0
+                }
+                pi += 1
+            }
+            let fnd = s1_nd_new(ast, ND1_FN, nd_line(ast, nd))
+            nd_set_sym(ast, fnd, s1_intern(ast.pool, fnm))
+            nd_set_sym2(ast, fnd, sym_i64)
+            nd_set_a(ast, fnd, nd_a(ast, nd))
+            nd_set_kids(ast, fnd, pkids)
+            vec_push(extra, fnd)
+            vec_push(it_fuzz, 1); vec_push(it_name, fname); vec_push(it_fn, fnm); vec_push(it_ptys, ptys)
+            f_idx += 1
+        } else {
+            vec_push(kept, nd)
+        }
+        i += 1
+    }
+    if ast.had_err != 0 { return 0 }
+
+    // Replace items in-place without original ND1_TEST / ND1_FUZZ nodes so sema checks bodies once
+    while vec_len(items) > 0 { vec_pop(items) }
+    i = 0
+    while i < vec_len(kept) { vec_push(items, vec_get(kept, i)); i += 1 }
+    i = 0
+    while i < vec_len(extra) { vec_push(items, vec_get(extra, i)); i += 1 }
+
+    let sb = bytes_new(4096)
+    let nt = vec_len(it_name)
+    i = 0
+    while i < nt {
+        if vec_get(it_fuzz, i) != 0 {
+            s1_test_emit_fprobe(sb, i, vec_get(it_fn, i), vec_get(it_ptys, i))
+        }
+        i += 1
+    }
+
+    bytes_push_str(sb, "trusted fn main() -> i64 {\n    let flt = \"")
+    bytes_push_str(sb, str_escape_rama(flt))
+    bytes_push_str(sb, "\"\n")
+    if seed == (0 - 9223372036854775807) - 1 {
+        bytes_push_str(sb, "    let seed = (0 - 9223372036854775807) - 1\n")
+    } else {
+        bytes_push_str(sb, f"    let seed = {seed}\n")
+    }
+    bytes_push_str(sb, f"    let fruns = {fruns}\n    let is_json = {is_json}\n    let is_list = {is_list}\n")
+    bytes_push_str(sb, "    let shm = __rama_test_shm_new()\n    if shm == 0 { eprintln(\"error: test runner mmap failed\"); return 1 }\n")
+    bytes_push_str(sb, "    let st = alloc(8)\n    let jbuf = bytes_new(512)\n    mut jcnt = 0\n")
+    bytes_push_str(sb, "    mut passed = 0\n    mut failed = 0\n    mut skipped = 0\n")
+
+    i = 0
+    while i < nt {
+        let tname: str = vec_get(it_name, i)
+        let fnm: str = vec_get(it_fn, i)
+        bytes_push_str(sb, "    {\n        let tname = \"")
+        bytes_push_str(sb, str_escape_rama(tname))
+        bytes_push_str(sb, "\"\n        if str_len(flt) > 0 && !str_contains(tname, flt) {\n            skipped += 1\n")
+        bytes_push_str(sb, "        } else if is_list != 0 {\n            println(tname)\n        } else {\n")
+        if vec_get(it_fuzz, i) == 0 {
+            s1_test_emit_unit_block(sb, fnm)
+        } else {
+            s1_test_emit_fuzz_block(sb, i, fnm, vec_get(it_ptys, i), input_path)
+        }
+        bytes_push_str(sb, "        }\n    }\n")
+        i += 1
+    }
+
+    bytes_push_str(sb, "    __rama_test_shm_free(shm)\n    if is_list == 0 {\n        if is_json != 0 {\n")
+    bytes_push_str(sb, "            let out = bytes_new(512)\n            bytes_push_str(out, \"{\\\"passed\\\":\"); bytes_push_str(out, int_to_str(passed))\n")
+    bytes_push_str(sb, "            bytes_push_str(out, \",\\\"failed\\\":\"); bytes_push_str(out, int_to_str(failed))\n")
+    bytes_push_str(sb, "            bytes_push_str(out, \",\\\"skipped\\\":\"); bytes_push_str(out, int_to_str(skipped))\n")
+    bytes_push_str(sb, "            bytes_push_str(out, \",\\\"tests\\\":[\"); bytes_push_bytes(out, jbuf); bytes_push_str(out, \"]}\")\n")
+    bytes_push_str(sb, "            println(bytes_to_str(out))\n        } else {\n")
+    bytes_push_str(sb, "            println(f\"rama test: {passed} passed, {failed} failed, {skipped} skipped\")\n        }\n    }\n")
+    bytes_push_str(sb, "    return if failed == 0 { 0 } else { 1 }\n}\n")
+
+    return s1_append_parsed_str(ast, items, bytes_to_str(sb))
+}
+
+trusted fn s1_src_has_top_test(s: str) -> bool {
+    let n = str_len(s)
+    mut i = 0
+    while i < n {
+        while i < n && (load8(s, i) == 32 || load8(s, i) == 9) { i += 1 }
+        if i + 5 < n {
+            let is_t = load8(s, i) == 't' && load8(s, i + 1) == 'e' && load8(s, i + 2) == 's' && load8(s, i + 3) == 't'
+            let is_f = load8(s, i) == 'f' && load8(s, i + 1) == 'u' && load8(s, i + 2) == 'z' && load8(s, i + 3) == 'z'
+            if (is_t || is_f) && (load8(s, i + 4) == 32 || load8(s, i + 4) == 9) {
+                mut q = i + 4
+                while q < n && (load8(s, q) == 32 || load8(s, q) == 9) { q += 1 }
+                if q < n && load8(s, q) == 34 { return true }
+            }
+        }
+        while i < n && load8(s, i) != 10 { i += 1 }
+        if i < n { i += 1 }
+    }
+    return false
+}
+
+trusted fn s1_run_single_test_file(path: str, flt: str, seed: i64, fruns: i64, is_json: i64, is_list: i64, opt_lvl: i64, strict: i64, show_stats: i64) -> i64 {
+    let t0 = clock_ns()
+    let pool = s1_pool_new()
+    let ast = s1_ast_new(pool)
+    ast.filename = path
+    let items = vec_new()
+    let pre = s1_find_prelude_path(path)
+    if str_len(pre) > 0 { load_file_into(ast, pre, items) }
+    load_file_into(ast, path, items)
+    if ast.had_err != 0 { return 1 }
+    s1_modules_resolve(ast, items)
+    if ast.had_err != 0 { return 1 }
+    s1_lint(ast, items, s1_find_prelude_path(path))
+    if s1_elaborate_tests(ast, items, path, flt, seed, fruns, is_json, is_list) == 0 { return 1 }
+    s1_sema_run(ast, items)
+    if ast.had_err != 0 { return 1 }
+    let pstats = alloc(24)
+    s1_proof_run(ast, items, strict, pstats)
+    if ast.had_err != 0 { return 1 }
+    let pid_s = int_to_str(syscall0(39))
+    let tmp_bin = str_concat3("/tmp", f"/rama_s1_test_{pid_s}_", str_concat(int_to_str(clock_ns() & 1048575), ".bin"))
+    if s1_codegen_elf(ast, items, tmp_bin, opt_lvl) == 0 { return 1 }
+    chmod_exec(tmp_bin)
+    let rc = s1_exec_args(tmp_bin, [], false)
+    remove_file(tmp_bin)
+    if show_stats != 0 {
+        let dt = (clock_ns() - t0) / 1000
+        eprintln(f"[ramac self-hosted test] total_us={dt}")
+    }
+    return rc
+}
+
+pub trusted fn s1_cmd_test(args: Vec<str>) -> i64 {
+    mut path = ""
+    mut flt = ""
+    mut seed = 1337
+    mut fruns = 1000
+    mut is_json = 0
+    mut is_list = 0
+    mut opt_lvl = 2
+    mut strict = 1
+    mut show_stats = 0
+    mut i = 1
+    while i < args.len() {
+        let a = args[i]
+        if str_eq(a, "--filter") && i + 1 < args.len() { i += 1; flt = args[i] }
+        else if str_eq(a, "--seed") && i + 1 < args.len() { i += 1; seed = str_to_int(args[i]) }
+        else if str_eq(a, "--fuzz-runs") && i + 1 < args.len() { i += 1; fruns = str_to_int(args[i]) }
+        else if str_eq(a, "--json") { is_json = 1 }
+        else if str_eq(a, "--list") { is_list = 1 }
+        else if str_eq(a, "-O0") { opt_lvl = 0 }
+        else if str_eq(a, "-O2") || str_eq(a, "-O3") { opt_lvl = 2 }
+        else if str_eq(a, "--allow-sorry") { strict = 0 }
+        else if str_eq(a, "--allow-unformatted") { i += 0 }
+        else if str_eq(a, "--stats") { show_stats = 1 }
+        else if str_eq(a, "--no-prelude") {
+            eprintln("error: --no-prelude is not supported with 'rama test'")
+            return 2
+        }
+        else if load8(a, 0) != 45 && str_len(path) == 0 { path = a }
+        else { eprintln(f"unknown option: {a}"); return 2 }
+        i += 1
+    }
+    if path != "" && !is_dir(path) { return s1_run_single_test_file(path, flt, seed, fruns, is_json, is_list, opt_lvl, strict, show_stats) }
+    if path == "" {
+        let project = find_project() else { return 2 }
+        path = project.root
+    }
+    mut any_fail = 0
+    for file in files_in(path) {
+        let text: Vec<u8> = read_file(file)
+        if #same(text, 0) || !s1_src_has_top_test(text.to_str()) { continue }
+        if is_json == 0 && is_list == 0 { println(f"=== {file} ===") }
+        if s1_run_single_test_file(file, flt, seed, fruns, is_json, is_list, opt_lvl, strict, show_stats) != 0 { any_fail = 1 }
+    }
+    return any_fail
+}

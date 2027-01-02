@@ -1,0 +1,52 @@
+use benchmarks/goose_suite/rama/rng
+
+const DEPTH = 20
+const PASSES = 8
+
+trusted fn build(nodes: Vec, depth: i64, seed: i64) -> i64 {
+    if depth == 0 {
+        let id = nodes.len()
+        nodes.push(xs_mod(seed, 1000))
+        return id
+    }
+    if depth == 1 {
+        let l = nodes.len()
+        let dp = #load64(nodes, 0) + (l << 3)
+        #store64(dp, 0, xs_mod(xs_next(seed), 1000))
+        #store64(dp, 8, xs_mod(xs_next(seed + 1), 1000))
+        #store64(dp, 16, xs_mod(seed, 1000) | ((l + 1) << 10) | ((l + 1) << 32))
+        #store64(nodes, 8, l + 3)
+        return l + 2
+    }
+    let l = build(nodes, depth - 1, xs_next(seed))
+    let r = build(nodes, depth - 1, xs_next(seed + 1))
+    let id = nodes.len()
+    nodes.push(xs_mod(seed, 1000) | ((l + 1) << 10) | (r << 32))
+    return id
+}
+
+trusted fn sum_tree(dp: ptr, id: i64, p: i64) -> i64 {
+    let w = #load64(dp, id << 3)
+    let l = ((w >> 10) & 4194303) - 1
+    let r = w >> 32
+    let wl = #load64(dp, l << 3)
+    let wr = #load64(dp, r << 3)
+    if ((wl | wr) >> 10) == 0 {
+        return ((w & 1023) ^ p) + ((wl & 1023) ^ p) + ((wr & 1023) ^ p)
+    }
+    return ((w & 1023) ^ p) + sum_tree(dp, l, p) + sum_tree(dp, r, p)
+}
+
+trusted fn main() -> i64 {
+    let cap = 1 << (DEPTH + 1)
+    let nodes = Vec.with_cap(cap)
+    let root = build(nodes, DEPTH, 12345)
+    let dp = #load64(nodes, 0)
+    mut acc = 0
+    for p in 0..PASSES {
+        acc += sum_tree(dp, root, p)
+    }
+    println(f"{nodes.len()}")
+    println(f"{acc}")
+    return 0
+}

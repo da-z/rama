@@ -1,0 +1,197 @@
+//! # Rama-Rune `knobs` Example (`apps/rune/examples/knobs.rama`)
+//!
+//! Direct pure-Rama port of `anomalyco/rune/examples/knobs` (`560x340`):
+//! live-tuning a `"Tune me"` card (`radius`, `padding`, `tint`, `shadow`, `"Round"` preset)
+//! from a side-column `rune-knobs` inspector panel.
+
+use apps/rune/rune
+
+const ACT_RAD_DEC = 1
+const ACT_RAD_INC = 2
+const ACT_PAD_DEC = 3
+const ACT_PAD_INC = 4
+const ACT_TINT_PLAIN = 10
+const ACT_TINT_ACCENT = 11
+const ACT_TINT_RAISED = 12
+const ACT_SHADOW = 20
+const ACT_PRESET_ROUND = 30
+
+struct KnobsState {
+    radius: i64,
+    pad: i64,
+    tint: i64,
+    shadow: bool
+}
+
+fn knobs_default() -> KnobsState {
+    return KnobsState { radius: 14, pad: 24, tint: 0, shadow: false }
+}
+
+fn knobs_apply(s: KnobsState, act: i64) -> bool {
+    if act == ACT_RAD_DEC { s.radius = if s.radius >= 4 { s.radius - 4 } else { 0 }; return true }
+    if act == ACT_RAD_INC { s.radius = if s.radius <= 28 { s.radius + 4 } else { 32 }; return true }
+    if act == ACT_PAD_DEC { s.pad = if s.pad >= 12 { s.pad - 4 } else { 8 }; return true }
+    if act == ACT_PAD_INC { s.pad = if s.pad <= 44 { s.pad + 4 } else { 48 }; return true }
+    if act == ACT_TINT_PLAIN { s.tint = 0; return true }
+    if act == ACT_TINT_ACCENT { s.tint = 1; return true }
+    if act == ACT_TINT_RAISED { s.tint = 2; return true }
+    if act == ACT_SHADOW { s.shadow = !s.shadow; return true }
+    if act == ACT_PRESET_ROUND { s.radius = 28; return true }
+    return false
+}
+
+fn stepper_row(k: Kit, lbl: str, val_s: str, dec_k: str, inc_k: str, dec_a: i64, inc_a: i64) -> El {
+    let hdr = el_child(
+    el_child(el_justify_between(el_w(row(), 252)), el_color(el_font(text(lbl), 11, false), k.text_muted)),
+    el_color(el_font(text(val_s), 11, true), k.text_base)
+    )
+    let btns = el_child(
+    el_child(el_gap(row(), 6), kit_button(k, dec_k, "-", false, dec_a)),
+    kit_button(k, inc_k, "+", false, inc_a)
+    )
+    return el_child(el_child(el_gap(col(), 4), hdr), btns)
+}
+
+fn knobs_view(s: KnobsState) -> El {
+    let k = kit_neutral(true)
+    let fill = if s.tint == 1 { k.accent } else if s.tint == 2 { k.control_off } else { k.knob }
+    let ink = if s.tint == 0 { k.page } else { k.text_base }
+    let card = el_child(
+    el_child(
+    el_motion(
+    el_shadow(
+    el_fill(el_radius(el_gap(el_pad(el_w(el_key(col(), "card"), 216), s.pad), 6), s.radius), fill),
+    s.shadow
+    ),
+    motion_snappy()
+    ),
+    el_color(el_font(text("Card knobs panel ->"), 12, false), ink)
+    ),
+    el_color(el_font(text("Tune me"), 22, true), ink)
+    )
+    let stage = el_child(el_fill(el_center(el_size(col(), 276, 340)), k.page), card)
+
+    let tint_row = el_child(
+    el_child(
+    el_child(el_gap(row(), 6), kit_button(k, "tint_0", "Plain", s.tint == 0, ACT_TINT_PLAIN)),
+    kit_button(k, "tint_1", "Accent", s.tint == 1, ACT_TINT_ACCENT)
+    ),
+    kit_button(k, "tint_2", "Raised", s.tint == 2, ACT_TINT_RAISED)
+    )
+    let sh_row = el_child(
+    el_child(el_align_center(el_justify_between(el_w(row(), 252))), el_color(el_font(text("Card shadow"), 12, false), k.text_muted)),
+    kit_switch(k, "sw_shadow", "Card shadow", s.shadow, ACT_SHADOW)
+    )
+    let panel = el_child(
+    el_child(
+    el_child(
+    el_child(
+    el_child(
+    el_child(
+    el_stroke(el_fill(el_gap(el_pad(el_size(col(), 284, 340), 16), 14), k.layer_01), k.border_base),
+    el_child(
+    el_child(el_align_center(el_justify_between(el_w(row(), 252))), el_color(el_font(text("Card Knobs"), 14, true), k.text_base)),
+    kit_button(k, "preset_round", "Round", s.radius == 28, ACT_PRESET_ROUND)
+    )
+    ),
+    stepper_row(k, "Card radius", f"{s.radius}pt", "rad_dec", "rad_inc", ACT_RAD_DEC, ACT_RAD_INC)
+    ),
+    stepper_row(k, "Card padding", f"{s.pad}pt", "pad_dec", "pad_inc", ACT_PAD_DEC, ACT_PAD_INC)
+    ),
+    el_color(el_font(text("Card tint"), 11, false), k.text_muted)
+    ),
+    tint_row
+    ),
+    sh_row
+    )
+    return el_child(el_child(el_size(row(), 560, 340), stage), panel)
+}
+
+fn run_test() -> i64 {
+    let s = knobs_default()
+    let rt = rt_new(560, 340, 2)
+    rt_commit(rt, knobs_view(s))
+    let rx = rt_find_x(rt, "preset_round"); let ry = rt_find_y(rt, "preset_round")
+    if rx < 0 || !knobs_apply(s, rt_hit_action(rt, rx, ry)) { eprintln("FAIL: preset_round hit"); return 1 }
+    let tx = rt_find_x(rt, "tint_1"); let ty = rt_find_y(rt, "tint_1")
+    if tx < 0 || !knobs_apply(s, rt_hit_action(rt, tx, ty)) { eprintln("FAIL: tint_1 hit"); return 1 }
+    let sx = rt_find_x(rt, "sw_shadow"); let sy = rt_find_y(rt, "sw_shadow")
+    if sx < 0 || !knobs_apply(s, rt_hit_action(rt, sx, sy)) { eprintln("FAIL: sw_shadow hit"); return 1 }
+    rt_commit(rt, knobs_view(s))
+    rt_settle(rt, 90)
+    if s.radius != 28 || s.tint != 1 || !s.shadow || !rt_is_idle(rt) {
+        eprintln(f"FAIL: knobs r={s.radius} tint={s.tint} shadow={s.shadow}")
+        return 1
+    }
+    println(f"[knobs] PASS Round preset (r={s.radius}), Accent tint, shadow=true, idle=true")
+    return 0
+}
+
+fn run_gpu_ipc() -> i64 {
+    let s = knobs_default()
+    let rt = rt_new(560, 340, 2)
+    let k = kit_neutral(true)
+    rt_commit(rt, knobs_view(s))
+    loop {
+        let line = str_trim(rune_read_stdin_line())
+        if str_len(line) == 0 || line == "QUIT" { break }
+        if str_starts_with(line, "CLICK ") {
+            let p = str_split_byte(line, ' ')
+            if vec_len(p) >= 3 && knobs_apply(s, rt_hit_action(rt, str_to_int(vec_get(p, 1)), str_to_int(vec_get(p, 2)))) {
+                rt_commit(rt, knobs_view(s))
+            }
+        } else if str_starts_with(line, "FRAME ") {
+            rt_frame(rt, str_to_int(str_slice(line, 6, str_len(line) - 6)))
+        } else if str_starts_with(line, "SCENE ") {
+            let sc = str_trim(str_slice(line, 6, str_len(line) - 6))
+            match sc {
+                "open" | "round" => { s.radius = 28; s.tint = 1; s.shadow = true }
+                "default" => { s.radius = 14; s.pad = 24; s.tint = 0; s.shadow = false }
+                _ => { eprintln(f"[knobs] unknown scene '{sc}'"); return 2 }
+            }
+            rt_commit(rt, knobs_view(s))
+        }
+        if rune_write_bytes_stdout(rt_emit_paint_frame(rt, k.page)) < 0 { break }
+    }
+    return 0
+}
+
+fn main(args: Vec<str>) -> i64 {
+    mut snap = ""; mut tree = ""; mut scene = "default"
+    mut do_test = false; mut do_gpu = false
+    mut i = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--test" => do_test = true
+            "--gpu-ipc" => do_gpu = true
+            "--snap" => {
+                if i + 1 >= args.len() { eprintln("[knobs] missing path after --snap"); return 2 }
+                i += 1; snap = args[i]
+            }
+            "--tree" => {
+                if i + 1 >= args.len() { eprintln("[knobs] missing path after --tree"); return 2 }
+                i += 1; tree = args[i]
+            }
+            "--scene" => {
+                if i + 1 >= args.len() { eprintln("[knobs] missing value after --scene"); return 2 }
+                i += 1; scene = args[i]
+            }
+            _ => { eprintln(f"[knobs] unknown arg: {a}"); return 2 }
+        }
+        i += 1
+    }
+    if do_gpu { return run_gpu_ipc() }
+    if do_test || (str_len(snap) == 0 && str_len(tree) == 0) { return run_test() }
+    if scene != "default" && scene != "open" && scene != "round" {
+        eprintln(f"[knobs] unknown scene '{scene}' (expected 'default', 'open', or 'round')")
+        return 2
+    }
+    let s = knobs_default()
+    if scene == "open" || scene == "round" { s.radius = 28; s.tint = 1; s.shadow = true }
+    let rt = rt_new(560, 340, 2)
+    rt_commit(rt, knobs_view(s))
+    if str_len(snap) > 0 && !rune_write_checked("knobs", snap, str_to_bytes(rt_render_svg(rt))) { return 1 }
+    if str_len(tree) > 0 && !rune_write_checked("knobs", tree, str_to_bytes(rt_dump_tree_json(rt))) { return 1 }
+    return 0
+}

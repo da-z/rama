@@ -1,0 +1,64 @@
+//! # Packed Vectors (`tests/test_packed_vec.rama`)
+//!
+//! `Vec<u8>` stores one byte per element and `Vec<i32>` four, including in array literals.
+
+fn checksum(data: Vec<u8>) -> i64 {
+    mut sum = 0
+    for b in data { sum += b }
+    return sum
+}
+
+fn both(data: Vec<u8>) -> (Vec<u8>, Vec<u8>) {
+    return data.split_at(1)
+}
+
+struct Message {
+    body: Vec<u8>
+}
+
+fn main() {
+    let text: Vec<u8> = []
+    text.append("hello")
+    text.push('!')
+    assert_eq(text.to_str(), "hello!")
+    assert_eq(text[1..4].to_str(), "ell")
+
+    let word: Vec<u8> = [72, 105, 300]
+    assert_eq(word.len(), 3)
+    assert_eq(word[1], 105)
+    assert_eq(word[2], 44)
+    assert_eq(word[..2].to_str(), "Hi")
+    assert_eq(checksum(word), 221)
+    let (head, tail) = both(word)
+    assert_eq(head.len() + tail.len(), 3)
+
+    let none: Vec<u8> = []
+    assert_eq(none.len(), 0)
+
+    mut small: Vec<i32> = [-5, 7]
+    small.push(9)
+    assert_eq(small[0], -5)
+    assert_eq(small[2], 9)
+    assert_eq(small.len(), 3)
+    let parts: Vec<Vec<u8>> = [word, text]
+    assert_eq(parts[1].len(), 6)
+
+    // Appending accepts any expression of type `Vec<u8>` as well as a `str`.
+    let msg = Message { body: text }
+    let out: Vec<u8> = []
+    out.append(text)
+    out.append(msg.body)
+    out.append(Vec<u8>.from_str("?"))
+    out.append(".")
+    assert_eq(out.to_str(), "hello!hello!?.")
+
+    // Elements read from a packed vector are ordinary integers.
+    assert_eq(word.map(|b| b + 1)[1], 106)
+    assert_eq(word.filter(|b| b > 50)[1], 105)
+    assert_eq(word.fold(0, |a, b| a + b), 221)
+    let first = [word[0], word[1]]
+    assert_eq(first[1], 105)
+    assert_eq(small.map(|x| x)[1], 7)
+    assert_eq(small.filter(|x| x > 0)[1], 9)
+    println("packed vec ok")
+}

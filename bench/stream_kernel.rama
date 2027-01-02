@@ -1,0 +1,26 @@
+//! # Mission-Critical Memory Stream Triad Workload
+//! Streams 32 MiB of contiguous memory to measure RAM saturation under `rama bench`.
+
+trusted fn main() -> i64 {
+    let n = 4194304 // 4M x 8B = 32 MiB per array -> 96 MiB triad traffic
+    let a = alloc(n * 8)
+    let b = alloc(n * 8)
+    let c = alloc(n * 8)
+    mut i = 0
+    while i < n {
+        store64(b, i * 8, i + 1)
+        store64(c, i * 8, i + 2)
+        i += 1
+    }
+    mut it = 0
+    while it < 4 {
+        mut j = 0
+        while j < n {
+            let v = load64(b, j * 8) + load64(c, j * 8) * 3
+            store64(a, j * 8, v)
+            j += 1
+        }
+        it += 1
+    }
+    return 0
+}

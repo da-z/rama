@@ -1,0 +1,809 @@
+//! # ext/clj@0.1.0: Clojure in Rama
+//!
+//! `clj! { .. }` holds Clojure code. It becomes ordinary Rama functions and values before the compiler checks the
+//! program, so it is as fast as Rama, and both languages can call each other.
+//!
+//! | You write | You get |
+//! | --- | --- |
+//! | `(defn area [w h] (* w h))` | A function. `defn-` keeps it inside of the file |
+//! | `(defn greet ^str [^str name] (str "Hi " name))` | Types are hints, as in Clojure. Without a hint a value is an `i64` |
+//! | `(def limit 30)` | A constant |
+//! | `(let [x 1 y 2] (+ x y))` | Names for values |
+//! | `(if c a b)`, `(cond a 1 b 2 :else 3)`, `(when c ..)` | Decisions. `when` has no value, so it cannot come last in a function |
+//! | `(loop [i 0] (if (< i 9) (recur (inc i)) i))` | A loop. `recur` in a `defn` without `loop` starts the function again |
+//! | `(fn [x] (* x 2))`, `#(* % 2)` | A small function for `map`, `filter`, and `reduce` |
+//! | `(->> xs (filter even?) (map inc) (reduce + 0))` | Steps from left to right. `->` puts the value first, `->>` last |
+//! | `(doseq [x xs] (println x))`, `(do a b)` | Work for every item, several steps in a row |
+//! | `(:name hut)`, `(.trim text)`, `(json/write hut)` | A field, a method, and a function of an import |
+//! | `(ns shop.prices)` | The names below belong to `shop.prices`, in this block and in every other one that starts like this |
+//! | `[1 2 3]`, `"text"`, `\a`, `true` | Lists, texts, characters, and truth values |
+//!
+//! These functions are always there: `+ - * / = not= < <= > >= and or not inc dec rem quot mod min max abs zero? pos?
+//! neg? even? odd? str println count first rest nth empty? range map filter reduce`.
+//!
+//! Names follow the habits of each language: `total-price` is `total_price` in Rama, `prime?` is `is_prime`, and
+//! `save!` is `save`. `/` divides whole numbers without a rest. There are no maps, macros, or `nil`.
+//!
+//! ## Examples
+//!
+//! Functions for your Rama program:
+//!
+//! ```rama
+//! use ext/clj@0.1.0
+//!
+//! clj! {
+//!     (defn square [x] (* x x))
+//!
+//!     (defn sign
+//!         "Returns -1, 0, or 1."
+//!         [n]
+//!         (cond
+//!             (neg? n)  -1
+//!             (zero? n) 0
+//!             :else     1))
+//!
+//!     (defn greet ^str [^str name]
+//!         (str "Hello, " name "!"))
+//! }
+//!
+//! test "called from Rama" {
+//!     assert_eq(square(5), 25)
+//!     assert_eq(sign(-4), -1)
+//!     assert_eq(greet("Ada"), "Hello, Ada!")
+//! }
+//! ```
+//!
+//! Lists, step by step:
+//!
+//! ```rama
+//! use ext/clj@0.1.0
+//!
+//! struct Hut { name: str, price: i64 }
+//!
+//! clj! {
+//!     ; The sum of the squares of all even numbers
+//!     (defn even-squares [^Vec<i64> numbers]
+//!         (->> numbers
+//!             (filter even?)
+//!             (map #(* % %))
+//!             (reduce + 0)))
+//!
+//!     (defn cheap-names ^Vec<str> [^Vec<Hut> huts limit]
+//!         (->> huts
+//!             (filter #(< (:price %) limit))
+//!             (map :name)))
+//! }
+//!
+//! test "lists" {
+//!     assert_eq(even_squares([1, 2, 3, 4]), 20)
+//!     let huts = [Hut { name: "Reed", price: 28 }, Hut { name: "Cloud", price: 95 }]
+//!     assert_eq(cheap_names(huts, 30), ["Reed"])
+//! }
+//! ```
+//!
+//! Loops, and a block as a value:
+//!
+//! ```rama
+//! use ext/clj@0.1.0
+//!
+//! clj! {
+//!     (defn prime? ^bool [n]
+//!         (loop [d 2]
+//!             (cond
+//!                 (> (* d d) n)     (> n 1)
+//!                 (zero? (rem n d)) false
+//!                 :else             (recur (inc d)))))
+//!
+//!     (defn factorial [n]
+//!         (loop [n n, result 1]
+//!             (if (<= n 1)
+//!                 result
+//!                 (recur (dec n) (* result n)))))
+//! }
+//!
+//! test "loops" {
+//!     assert(is_prime(97))
+//!     assert_eq(factorial(10), 3628800)
+//!     let count = clj! { (->> (range 100) (filter prime?) (count)) }
+//!     assert_eq(count, 25)
+//! }
+//! ```
+//!
+//! ## Namespaces
+//!
+//! Without `ns`, a `defn` is a function of the file, like any `fn`. All blocks and the Rama code of the file see it, in
+//! any order, and other files get it with `use`.
+//!
+//! `(ns shop.prices)` puts the names below it into a namespace. A block can have several, a namespace can go on in
+//! other blocks and files, and a name can exist once in each:
+//!
+//! ```rama
+//! use ext/clj@0.1.0
+//!
+//! clj! {
+//!     (ns shop.shapes)
+//!     (def sides 4)
+//!     (defn area [w h] (* w h))
+//!
+//!     (ns shop.prices (:require [shop.shapes :as shapes]))
+//!     (defn area [w h] (* (rate) (shapes/area w h)))
+//! }
+//!
+//! clj! {
+//!     (ns shop.prices)
+//!     (defn rate [] 3)
+//! }
+//!
+//! test "namespaces" {
+//!     assert_eq(shop_prices.area(2, 5), 30)
+//!     assert_eq(shop_shapes.sides, 4)
+//!     assert_eq(clj! { (shop.shapes/area 2 5) }, 10)
+//! }
+//! ```
+//!
+//! - Inside of a namespace, a plain name such as `rate` is a name of the same namespace. Names of another one need
+//!   `shop.shapes/area`, the short form `shapes/area` after `:as`, or `area` after `:refer [area]`.
+//! - `user` is the namespace of everything without `ns`, so `(user/round-up x)` calls `fn round_up` of the file.
+//! - In Rama, `shop.prices` is `shop_prices`.
+//! - Files are still imported with `use` at the top of the file. `:require` only gives short names.
+
+use ext/clj/0.1.0/syntax
+
+// --- Run time ---
+
+/// The remainder with the sign of `b`, as `mod` in Clojure.
+pub fn floor_mod(a: i64, b: i64) -> i64 {
+    let rest = a % b
+    return if rest != 0 && (rest < 0) != (b < 0) { rest + b } else { rest }
+}
+
+// --- Compile time ---
+
+pub comptime fn ext_version() -> str = "0.1.0"
+
+pub comptime fn ext_dsl_name() -> str = "clj"
+
+pub comptime fn ext_highlight(body: str) -> str = clj_highlight(body)
+
+enum Kind { Word, Number, Text, Char, Type, List, Vector }
+
+// One piece of code. A `Type` is a hint such as `^str` with the form behind it in `items`.
+struct Form { kind: Kind, text: str = "", items: Vec<Form> = [], from: i64 = 0, to: i64 = 0 }
+
+struct Reader {
+    text: str,
+    at: i64 = 0,
+    problem: str = "", // the first mistake
+    loop_size: i64 = -1, // how many values `recur` needs here, or -1
+    loop_id: i64 = 0,
+    names: i64 = 0, // how many helper names exist
+    space: str = "", // the namespace as a Rama name, or ""
+    spaces: Vec<str> = [], // `:as` and `:refer`: a name, then what it stands for
+    locals: Vec<str> = [] // parameters and the names of `let`, `loop`, `fn`, and `doseq` that are visible here
+}
+
+/// Turns the Clojure code of a block into Rama.
+pub comptime fn ext_dsl(_name: str, body: str) -> str {
+    mut r = Reader { text: body }
+    let forms: Vec<Form> = []
+    while skip_space(mut r) { forms.push(read_form(mut r)) }
+    let out = Vec<u8>.with_cap(body.len() * 2)
+    mut has_def = false
+    for f in forms { if head(f).starts_with("def") { has_def = true } }
+    if has_def {
+        for f in forms {
+            if head(f) == "ns" { enter_space(mut r, f); continue }
+            out.append(if head(f).starts_with("def") { definition(mut r, f) } else { step(mut r, f) }).append("\n")
+        }
+    } else {
+        let has_space = forms.len() > 0 && head(forms[0]) == "ns"
+        if has_space { enter_space(mut r, forms[0]) }
+        let first = if has_space { 1 } else { 0 }
+        if forms.len() > first { out.append(block(mut r, forms, first)) }
+    }
+    return if r.problem.len() > 0 { f"ERR:clj!: {r.problem}\n" } else { out.to_str() }
+}
+
+fn fail(mut r: Reader, from: i64, problem: str) -> str {
+    if r.problem.len() > 0 { return "0" }
+    // The code up to its closing bracket, but at most 40 bytes of its first line
+    mut to = from
+    mut depth = 0
+    while to < r.text.len() && to < from + 40 && r.text[to] != '\n' {
+        let c = r.text[to]
+        if c == '(' || c == '[' { depth += 1 } else if c == ')' || c == ']' { depth -= 1 }
+        if depth < 0 && to > from { break }
+        to += 1
+        if depth <= 0 && (c == ')' || c == ']') { break }
+    }
+    r.problem = if to > from { f"{problem}, at `{r.text[from..to].trim()}`" } else { problem }
+    return "0"
+}
+
+// --- Reading ---
+
+// Skips spaces, commas, and comments. Returns whether more code follows.
+fn skip_space(mut r: Reader) -> bool {
+    while r.problem.len() == 0 && r.at < r.text.len() {
+        let c = r.text[r.at]
+        if c == ';' { while r.at < r.text.len() && r.text[r.at] != '\n' { r.at += 1 } }
+        else if is_ws(c) || c == ',' { r.at += 1 }
+        else { return true }
+    }
+    return false
+}
+
+fn read_form(mut r: Reader) -> Form {
+    let from = r.at
+    if !skip_space(mut r) { fail(mut r, from, "expected a value"); return Form { kind: Word } }
+    let c = r.text[r.at]
+    let start = r.at
+    if c == '(' { return read_items(mut r, List, ')') }
+    if c == '[' { return read_items(mut r, Vector, ']') }
+    if c == '"' {
+        let end = str_skip_quoted(r.text, start)
+        r.at = end
+        return Form { kind: Text, text: r.text[start + 1..end - 1], from: start, to: end }
+    }
+    if c == '#' && start + 1 < r.text.len() && r.text[start + 1] == '(' {
+        r.at += 1
+        return short_fn(read_items(mut r, List, ')'), start)
+    }
+    r.at += if c == '\\' { 2 } else { 0 } // `\(` is a character
+    while r.at < r.text.len() && !clj_is_end(r.text[r.at]) { r.at += 1 }
+    let word = r.text[start..min(r.at, r.text.len())]
+    if word.len() == 0 {
+        let what = if c == '{' { "there are no maps in `clj!`; use a struct" } else { "this bracket closes nothing" }
+        r.at += 1
+        fail(mut r, start, what)
+    }
+    if c == '^' {
+        let inner = read_form(mut r)
+        return Form { kind: Type, text: word[1..], items: [inner], from: start, to: r.at }
+    }
+    let is_number = is_digit(c) || (c == '-' && word.len() > 1 && is_digit(word[1]))
+    let kind = if is_number { Number } else if c == '\\' { Char } else { Word }
+    return Form { kind, text: word, from: start, to: r.at }
+}
+
+fn read_items(mut r: Reader, kind: Kind, close: i64) -> Form {
+    let from = r.at
+    let items: Vec<Form> = []
+    r.at += 1
+    while skip_space(mut r) {
+        if r.text[r.at] == close {
+            r.at += 1
+            return Form { kind, items, from, to: r.at }
+        }
+        if ")]}".find_byte(r.text[r.at]) >= 0 { fail(mut r, from, "another bracket closes this one"); break }
+        items.push(read_form(mut r))
+    }
+    fail(mut r, from, "the closing bracket is missing")
+    return Form { kind, items, from, to: r.at }
+}
+
+fn word(text: str, at: Form) -> Form = Form { kind: Word, text, from: at.from, to: at.to }
+
+fn list(items: Vec<Form>, at: Form) -> Form = Form { kind: List, items, from: at.from, to: at.to }
+
+// `#(* % 2)` is short for `(fn [%] (* % 2))`.
+fn short_fn(body: Form, from: i64) -> Form {
+    let count = params_used(body)
+    let params: Vec<Form> = []
+    for i in 0..count { params.push(word(f"%{i + 1}", body)) }
+    let vector = Form { kind: Vector, items: params, from, to: body.to }
+    return Form { kind: List, items: [word("fn", body), vector, body], from, to: body.to }
+}
+
+// The highest parameter in a short function: 1 for `%` and `%1`, 2 for `%2`
+fn params_used(f: Form) -> i64 {
+    mut most = 0
+    if f.kind == Word && f.text.starts_with("%") { most = if f.text.len() > 1 { f.text[1] - '0' } else { 1 } }
+    for item in f.items { most = max(most, params_used(item)) }
+    return most
+}
+
+// The first word of a list, or ""
+fn head(f: Form) -> str = if f.kind == List && f.items.len() > 0 && f.items[0].kind == Word { f.items[0].text } else { "" }
+
+// --- Namespaces ---
+
+// `(ns shop.prices (:require [shop.shapes :as shapes :refer [area]]))`
+fn enter_space(mut r: Reader, f: Form) {
+    let usage = "write `(ns name)` or `(ns name (:require [other :as short]))`"
+    if f.items.len() < 2 || f.items[1].kind != Word { fail(mut r, f.from, usage); return }
+    r.spaces.clear()
+    r.space = space_name(mut r, f.items[1])
+    for i in 2..f.items.len() {
+        let part = f.items[i]
+        if part.kind == Text { continue } // the description
+        if head(part) != ":require" { fail(mut r, part.from, usage); return }
+        for k in 1..part.items.len() {
+            let wanted = part.items[k]
+            if wanted.kind == Word { continue }
+            let n = wanted.items.len()
+            if wanted.kind != Vector || n % 2 == 0 { fail(mut r, wanted.from, "write `[other :as short]` or `[other :refer [name]]`"); return }
+            let other = space_name(mut r, wanted.items[0])
+            for at in 1..n {
+                if at % 2 == 0 { continue }
+                let (option, given) = (wanted.items[at].text, wanted.items[at + 1])
+                if option == ":as" && given.kind == Word { r.spaces.push(f"{given.text}/"); r.spaces.push(other) }
+                else if option == ":refer" && given.kind == Vector {
+                    for name in given.items { r.spaces.push(name.text); r.spaces.push(other) }
+                } else { fail(mut r, wanted.from, "write `[other :as short]` or `[other :refer [name]]`"); return }
+            }
+        }
+    }
+}
+
+// The Rama name of a namespace, or "" for `user`, where everything without `ns` lives
+fn space_name(mut r: Reader, f: Form) -> str {
+    if f.text == "user" { return "" }
+    return name_of(mut r, word(f.text.replace(".", "-"), f))
+}
+
+struct NotFound
+
+// The namespace that `:as` or `:refer` gives for `name`
+fn short_for(r: Reader, name: str) -> str | NotFound {
+    mut i = 0
+    while i < r.spaces.len() {
+        if r.spaces[i] == name { return r.spaces[i + 1] }
+        i += 2
+    }
+    return NotFound
+}
+
+fn in_space(space: str, name: str) -> str = if space.len() > 0 { f"{space}.{name}" } else { name }
+
+// The Rama name of something that the code uses: a local name, a name of this namespace, or `other/name`
+fn used_name(mut r: Reader, f: Form) -> str {
+    let cut = f.text.find("/")
+    if cut > 0 && cut + 1 < f.text.len() {
+        let (before, name) = (f.text[..cut], name_of(mut r, word(f.text[cut + 1..], f)))
+        let short = short_for(r, f"{before}/")
+        let space = if short is_a str { short } else { space_name(mut r, word(before, f)) }
+        return in_space(space, name)
+    }
+    let name = name_of(mut r, f)
+    if r.space.len() == 0 || name == "true" || name == "false" || f.text[0] == '%' { return name }
+    for local in r.locals { if local == f.text { return name } }
+    let referred = short_for(r, f.text)
+    if referred is_a str { return in_space(referred, name) }
+    let is_rama = (name[0] >= 'A' && name[0] <= 'Z') || name.contains(".") // `Hut.new` or `Red`
+    return if is_rama { name } else { f"{r.space}.{name}" }
+}
+
+// Makes the names in a list of parameters visible
+fn add_locals(mut r: Reader, names: Vec<Form>) {
+    for f in names { r.locals.push(if f.kind == Type { f.items[0].text } else { f.text }) }
+}
+
+// Forgets the names after the first `count`
+fn forget(mut r: Reader, count: i64) { while r.locals.len() > count { r.locals.pop() } }
+
+// --- Definitions ---
+
+fn definition(mut r: Reader, f: Form) -> str {
+    let what = head(f)
+    let n = f.items.len()
+    if !syntax_has_word("def defn defn-", what, false) { return unknown_form(mut r, f) }
+    if n < 3 || f.items[1].kind != Word {
+        return fail(mut r, f.from, if what == "def" { "write `(def name value)`" } else { "write `(defn name [a b] body)`" })
+    }
+    if syntax_has_word(CLJ_CORE, f.items[1].text, false) || syntax_has_word(CLJ_FORMS, f.items[1].text, false) {
+        return fail(mut r, f.from, f"`{f.items[1].text}` is a part of the language; choose another name")
+    }
+    let name = name_of(mut r, f.items[1])
+    if what == "def" {
+        if n != 3 { return fail(mut r, f.from, "write `(def name value)`") }
+        return member(r, f"pub const {name} = {value(mut r, f.items[2])}", "")
+    }
+    mut at = 2
+    mut doc = ""
+    if f.items[at].kind == Text { let text = f.items[at].text.replace("\n", " ")
+        doc = f"/// {text}\n"
+        at += 1 }
+    mut result = "i64"
+    mut params = if at < n { f.items[at] } else { f }
+    if params.kind == Type { result = params.text; params = params.items[0] }
+    if params.kind != Vector { return fail(mut r, f.from, "the parameters come in square brackets: `(defn name [a b] body)`") }
+    if at + 1 >= n { return fail(mut r, f.from, "this function has no body") }
+    let list = Vec<u8>.with_cap(64)
+    for p in params.items { list.append(if list.len() > 0 { ", " } else { "" }).append(typed_name(mut r, p, "i64")) }
+    let start = if what == "defn" { "pub fn" } else { "fn" }
+    add_locals(mut r, params.items)
+    let body = if has_recur(f) { loop_code(mut r, params.items, [], f.items, at + 1) } else { tail_block(mut r, f.items, at + 1) }
+    forget(mut r, 0)
+    return member(r, f"{start} {name}({list.to_str()}) -> {result} {{ {body} }}", doc)
+}
+
+// A definition as a part of the current namespace
+fn member(r: Reader, code: str, doc: str) -> str = if r.space.len() > 0 { f"impl {r.space} {{\n{doc}{code}\n}}" } else { f"{doc}{code}" }
+
+// Whether `recur` in this code starts the function again
+fn has_recur(f: Form) -> bool {
+    let h = head(f)
+    if h == "recur" { return true }
+    if h == "loop" || h == "fn" { return false }
+    for item in f.items { if has_recur(item) { return true } }
+    return false
+}
+
+// The Rama name: `total-price` is `total_price`, and `prime?` is `is_prime`.
+fn name_of(mut r: Reader, f: Form) -> str {
+    if f.kind != Word { return fail(mut r, f.from, "expected a name") }
+    let text = f.text
+    let is_question = text.ends_with("?")
+    let end = if is_question || text.ends_with("!") { text.len() - 1 } else { text.len() }
+    if end <= 0 || !(is_ident_start(text[0]) || text[0] == '%') { return fail(mut r, f.from, f"`{text}` cannot be a name here") }
+    let out = Vec<u8>.with_cap(text.len() + 4)
+    if is_question { out.append("is_") }
+    for i in 0..end {
+        let c = text[i]
+        if c == '%' { out.append(if text.len() == 1 { "arg1" } else { "arg" }) }
+        else if c == '-' { out.append("_") }
+        else if is_ident_char(c) || c == '.' { out.append(text[i..i + 1]) }
+        else { return fail(mut r, f.from, f"`{text}` cannot be a name here") }
+    }
+    return out.to_str()
+}
+
+// `name: type` for `^type name`, or `name` alone when there is no hint and no `default`
+fn typed_name(mut r: Reader, f: Form, default: str) -> str {
+    if f.kind == Type { return f"{name_of(mut r, f.items[0])}: {f.text}" }
+    return if default.len() > 0 { f"{name_of(mut r, f)}: {default}" } else { name_of(mut r, f) }
+}
+
+// --- Steps: code whose value nobody uses ---
+
+fn steps(mut r: Reader, forms: Vec<Form>, from: i64, to: i64) -> str {
+    let out = Vec<u8>.with_cap(64)
+    for i in from..to { out.append(step(mut r, forms[i])).append("; ") }
+    return out.to_str()
+}
+
+fn step(mut r: Reader, f: Form) -> str {
+    let (h, n) = (head(f), f.items.len())
+    if h == "if" && (n == 3 || n == 4) {
+        let other = if n == 4 { f" else {{ {step(mut r, f.items[3])} }}" } else { "" }
+        return f"if {value(mut r, f.items[1])} {{ {step(mut r, f.items[2])} }}{other}"
+    }
+    if h == "when" && n >= 3 { return f"if {value(mut r, f.items[1])} {{ {steps(mut r, f.items, 2, n)} }}" }
+    if h == "do" { return steps(mut r, f.items, 1, n) }
+    let visible = r.locals.len()
+    if h == "let" && n >= 2 {
+        let code = f"if true {{ {bindings(mut r, f)}{steps(mut r, f.items, 2, n)} }}"
+        forget(mut r, visible)
+        return code
+    }
+    if h == "doseq" {
+        if n < 3 || f.items[1].kind != Vector || f.items[1].items.len() != 2 { return fail(mut r, f.from, "write `(doseq [x xs] body)`") }
+        let pair = f.items[1].items
+        let list = value(mut r, pair[1])
+        add_locals(mut r, [pair[0]])
+        let code = f"for {name_of(mut r, pair[0])} in {list} {{ {steps(mut r, f.items, 2, n)} }}"
+        forget(mut r, visible)
+        return code
+    }
+    return value(mut r, f)
+}
+
+// --- Tails: code whose value is the result of the function ---
+
+fn tail_block(mut r: Reader, forms: Vec<Form>, from: i64) -> str {
+    let last = forms.len() - 1
+    return f"{steps(mut r, forms, from, last)}{tail(mut r, forms[last])}"
+}
+
+fn tail(mut r: Reader, f: Form) -> str {
+    let (h, n) = (head(f), f.items.len())
+    if h == "if" && n == 4 {
+        return f"if {value(mut r, f.items[1])} {{ {tail(mut r, f.items[2])} }} else {{ {tail(mut r, f.items[3])} }}"
+    }
+    if h == "cond" { return cond_code(mut r, f, true) }
+    if h == "do" && n >= 2 { return tail_block(mut r, f.items, 1) }
+    if h == "let" && n >= 3 {
+        let visible = r.locals.len()
+        let code = f"if true {{ {bindings(mut r, f)}{tail_block(mut r, f.items, 2)} }}"
+        forget(mut r, visible)
+        return code
+    }
+    if h == "loop" {
+        if n < 3 || !are_pairs(f.items[1]) { return fail(mut r, f.from, "write `(loop [name start] body)`") }
+        let names: Vec<Form> = []
+        let starts: Vec<Form> = []
+        for i in 0..f.items[1].items.len() { (if i % 2 == 0 { names } else { starts }).push(f.items[1].items[i]) }
+        return loop_code(mut r, names, starts, f.items, 2)
+    }
+    if h == "recur" {
+        if r.loop_size < 0 { return fail(mut r, f.from, "`recur` must be the last step of a `loop` or `defn`") }
+        if n - 1 != r.loop_size { return fail(mut r, f.from, f"`recur` needs {counted(r.loop_size)} here and got {n - 1}") }
+        // All values first, then the new turn: `(recur b a)` swaps.
+        let (out, id) = (Vec<u8>.with_cap(64), r.loop_id)
+        for i in 1..n { out.append(f"let new{id}_{i - 1} = {value(mut r, f.items[i])}; ") }
+        for i in 1..n { out.append(f"loop{id}_{i - 1} = new{id}_{i - 1}; ") }
+        return f"{out.to_str()}continue"
+    }
+    return f"return {value(mut r, f)}"
+}
+
+// A loop over `names`. They start with the values of `starts`, or as the parameters of the function.
+fn loop_code(mut r: Reader, names: Vec<Form>, starts: Vec<Form>, forms: Vec<Form>, from: i64) -> str {
+    let before = Vec<u8>.with_cap(64)
+    let (old_size, old_id, visible) = (r.loop_size, r.loop_id, r.locals.len())
+    r.names += 1
+    let id = r.names
+    // A start can use the names before it, as in `(loop [a 1 b (inc a)] ..)`.
+    for i in 0..names.len() {
+        let f = names[i]
+        let (name, hint) = if f.kind == Type { (f.items[0], f": {f.text}") } else { (f, "") }
+        let text = name_of(mut r, name)
+        let start = if starts.len() > 0 { value(mut r, starts[i]) } else { text }
+        before.append(f"mut loop{id}_{i}{hint} = {start}; ")
+        add_locals(mut r, [f])
+        if starts.len() > 0 && i + 1 < names.len() { before.append(f"let {text} = loop{id}_{i}; ") }
+    }
+    let body = Vec<u8>.with_cap(64)
+    for i in 0..names.len() {
+        let name = if names[i].kind == Type { names[i].items[0] } else { names[i] }
+        body.append(f"let {name_of(mut r, name)} = loop{id}_{i}; ")
+    }
+    r.loop_size = names.len()
+    r.loop_id = id
+    body.append(tail_block(mut r, forms, from))
+    forget(mut r, visible)
+    r.loop_size = old_size
+    r.loop_id = old_id
+    return f"{before.to_str()}loop {{ {body.to_str()} }}"
+}
+
+// --- Values ---
+
+// `forms` from `from` on as one value: a value alone, or a block with steps before it
+fn block(mut r: Reader, forms: Vec<Form>, from: i64) -> str {
+    let last = forms.len() - 1
+    if from == last { return value(mut r, forms[last]) }
+    return f"({{ {steps(mut r, forms, from, last)}{value(mut r, forms[last])} }})"
+}
+
+fn values(mut r: Reader, forms: Vec<Form>, from: i64) -> str {
+    let out = Vec<u8>.with_cap(64)
+    for i in from..forms.len() { out.append(if i > from { ", " } else { "" }).append(value(mut r, forms[i])) }
+    return out.to_str()
+}
+
+fn value(mut r: Reader, f: Form) -> str {
+    if r.problem.len() > 0 { return "0" }
+    return match f.kind {
+        Number => f.text,
+        Text => f"\"{one_line(f.text)}\"",
+        Char => char_code(mut r, f),
+        Type => fail(mut r, f.from, "a type hint belongs to a parameter or a name in `let` and `loop`"),
+        Vector => f"[{values(mut r, f.items, 0)}]",
+        List => call(mut r, f),
+        Word => word_code(mut r, f)
+    }
+}
+
+// A text over several lines, as the inside of a Rama text
+fn one_line(text: str) -> str = text.replace("\n", "\\n")
+
+fn word_code(mut r: Reader, f: Form) -> str {
+    if f.text == "nil" { return fail(mut r, f.from, "there is no `nil` in Rama") }
+    if syntax_has_word(CLJ_CORE, f.text, false) || syntax_has_word(CLJ_FORMS, f.text, false) {
+        return fail(mut r, f.from, f"write `({f.text} ..)` to use `{f.text}`")
+    }
+    return used_name(mut r, f)
+}
+
+fn char_code(mut r: Reader, f: Form) -> str {
+    let c = f.text[1..]
+    if c == "space" { return "' '" }
+    if c == "newline" { return "'\\n'" }
+    if c == "tab" { return "'\\t'" }
+    if c.len() != 1 { return fail(mut r, f.from, "expected a character such as `\\a`, `\\space`, or `\\newline`") }
+    return if c == "'" || c == "\\" { f"'\\{c}'" } else { f"'{c}'" }
+}
+
+fn are_pairs(f: Form) -> bool = f.kind == Vector && f.items.len() % 2 == 0
+
+// `let a = 1; let b = 2; ` for the names of a `let`
+fn bindings(mut r: Reader, f: Form) -> str {
+    if !are_pairs(f.items[1]) { return fail(mut r, f.from, "write the names in square brackets: `(let [x 1 y 2] body)`") }
+    let (out, pairs, no_type) = (Vec<u8>.with_cap(64), f.items[1].items, "")
+    mut i = 0
+    while i < pairs.len() {
+        out.append(f"let {typed_name(mut r, pairs[i], no_type)} = {value(mut r, pairs[i + 1])}; ")
+        add_locals(mut r, [pairs[i]])
+        i += 2
+    }
+    return out.to_str()
+}
+
+fn cond_code(mut r: Reader, f: Form, is_tail: bool) -> str {
+    let (out, n) = (Vec<u8>.with_cap(64), f.items.len())
+    if n < 5 || n % 2 == 0 || f.items[n - 2].text != ":else" { return fail(mut r, f.from, "write `(cond test value .. :else value)`") }
+    mut i = 1
+    while i < n {
+        let code = if is_tail { tail(mut r, f.items[i + 1]) } else { value(mut r, f.items[i + 1]) }
+        out.append(if i == n - 2 { f"{{ {code} }}" } else { f"if {value(mut r, f.items[i])} {{ {code} }} else " })
+        i += 2
+    }
+    return out.to_str()
+}
+
+fn infix(mut r: Reader, f: Form, op: str) -> str {
+    let out = Vec<u8>.with_cap(64)
+    for i in 1..f.items.len() { out.append(if i > 1 { f" {op} " } else { "" }).append(value(mut r, f.items[i])) }
+    return f"({out.to_str()})"
+}
+
+// `(< a b c)` is `a < b && b < c`, and every value is computed once.
+fn compare(mut r: Reader, f: Form, op: str) -> str {
+    let n = f.items.len()
+    if n < 3 { return fail(mut r, f.from, f"`{head(f)}` needs at least two values") }
+    if n == 3 { return infix(mut r, f, op) }
+    r.names += 1
+    let (before, tests, id) = (Vec<u8>.with_cap(64), Vec<u8>.with_cap(64), r.names)
+    for i in 1..n {
+        before.append(f"let item{id}_{i} = {value(mut r, f.items[i])}; ")
+        if i > 1 { tests.append(if i > 2 { " && " } else { "" }).append(f"item{id}_{i - 1} {op} item{id}_{i}") }
+    }
+    return f"({{ {before.to_str()}({tests.to_str()}) }})"
+}
+
+// The items as one text, with `between` after each but the last
+fn text_code(mut r: Reader, f: Form, between: str) -> str {
+    r.names += 1
+    let (before, text, id) = (Vec<u8>.with_cap(64), Vec<u8>.with_cap(64), r.names)
+    for i in 1..f.items.len() {
+        let item = f.items[i]
+        if i > 1 { text.append(between) }
+        if item.kind == Text { text.append(one_line(item.text).replace("{", "{{").replace("}", "}}")); continue }
+        before.append(f"let item{id}_{i} = {value(mut r, item)}; ")
+        text.append(f"{{item{id}_{i}}}")
+    }
+    return if before.len() == 0 { f"f\"{text.to_str()}\"" } else { f"({{ {before.to_str()}f\"{text.to_str()}\" }})" }
+}
+
+// A function with `n` parameters for `map`, `filter`, and `reduce`: `(fn [x] ..)`, `#(..)`, `inc`, or `:name`
+fn function(mut r: Reader, f: Form, n: i64) -> str {
+    if head(f) == "fn" {
+        if f.items.len() < 3 || f.items[1].kind != Vector { return fail(mut r, f.from, "write `(fn [x] body)`") }
+        let params = Vec<u8>.with_cap(32)
+        for p in f.items[1].items { params.append(if params.len() > 0 { ", " } else { "" }).append(name_of(mut r, p)) }
+        if n >= 0 && f.items[1].items.len() != n {
+            return fail(mut r, f.from, if n == 1 { "this function needs one parameter" } else { "this function needs two parameters" })
+        }
+        let visible = r.locals.len()
+        add_locals(mut r, f.items[1].items)
+        let code = f"|{params.to_str()}| {block(mut r, f.items, 2)}"
+        forget(mut r, visible)
+        return code
+    }
+    if f.kind != Word { return fail(mut r, f.from, "expected a function such as `inc`, `#(* % 2)`, or `(fn [x] ..)`") }
+    let (sum, it) = (word("sum", f), word("it", f))
+    let visible = r.locals.len()
+    add_locals(mut r, [sum, it])
+    let code = if n == 1 { f"|it| {call(mut r, list([f, it], f))}" } else { f"|sum, it| {call(mut r, list([f, sum, it], f))}" }
+    forget(mut r, visible)
+    return code
+}
+
+// `(-> x (f a))` is `(f x a)`, and `(->> x (f a))` is `(f a x)`.
+fn thread(mut r: Reader, f: Form) -> str {
+    if f.items.len() < 2 { return fail(mut r, f.from, "expected a value and steps") }
+    let is_last = head(f) == "->>"
+    mut acc = f.items[1]
+    for i in 2..f.items.len() {
+        let s = f.items[i]
+        let items: Vec<Form> = []
+        if s.kind == List && head(s) != "fn" && s.items.len() > 0 { for item in s.items { items.push(item) } } else { items.push(s) }
+        if is_last { items.push(acc) } else {
+            items.push(acc)
+            for k in 0..items.len() - 2 { items[items.len() - 1 - k] = items[items.len() - 2 - k] }
+            items[1] = acc
+        }
+        acc = list(items, s)
+    }
+    return value(mut r, acc)
+}
+
+fn unknown_form(mut r: Reader, f: Form) -> str {
+    let h = head(f)
+    let better = match h {
+        "define" | "defun" => "(defn name [a b] body)",
+        "lambda" => "(fn [x] body)",
+        "begin" | "progn" => "(do a b)",
+        "let*" | "letrec" => "(let [x 1 y 2] body)",
+        "set!" | "setq" => "(let [x 1] body)` or `(loop [x 1] body)",
+        "def" | "defn" | "defn-" => "",
+        _ => ""
+    }
+    if better.len() > 0 { return fail(mut r, f.from, f"`{h}` is not Clojure; write `{better}`") }
+    return fail(mut r, f.from, if syntax_has_word("def defn defn-", h, false) { f"`{h}` stands alone in a block, outside of other code" } else { f"`{h}` is not supported" })
+}
+
+// How many values a core function takes, or -1 when that is checked elsewhere
+fn values_wanted(h: str) -> i64 {
+    return match h {
+        "not" | "inc" | "dec" | "abs" | "zero?" | "pos?" | "neg?" | "even?" | "odd?" | "count" | "first" | "rest" | "empty?" => 1,
+        "rem" | "quot" | "mod" | "nth" | "map" | "filter" | "not=" => 2,
+        _ => -1
+    }
+}
+
+fn counted(n: i64) -> str = if n == 1 { "one value" } else { f"{n} values" }
+
+fn call(mut r: Reader, f: Form) -> str {
+    let (h, n) = (head(f), f.items.len())
+    if h.len() == 0 { return fail(mut r, f.from, if n == 0 { "`()` is empty" } else { "a list starts with a function; write a list of values as `[1 2 3]`" }) }
+    let wanted = values_wanted(h)
+    if wanted >= 0 && n - 1 != wanted { return fail(mut r, f.from, f"`{h}` needs {counted(wanted)} and got {n - 1}") }
+    if h[0] == ':' {
+        if n != 2 { return fail(mut r, f.from, f"write `({h} value)` for a field") }
+        return f"{value(mut r, f.items[1])}.{name_of(mut r, word(h[1..], f))}"
+    }
+    if h[0] == '.' && h.len() > 1 {
+        if n < 2 { return fail(mut r, f.from, f"write `({h} value)` for a method") }
+        return f"({value(mut r, f.items[1])}).{name_of(mut r, word(h[1..], f))}({values(mut r, f.items, 2)})"
+    }
+    return match h {
+        "+" | "*" => if n >= 2 { infix(mut r, f, h) } else { fail(mut r, f.from, f"`{h}` needs a value") },
+        "-" => if n == 2 { f"(-({value(mut r, f.items[1])}))" } else if n > 2 { infix(mut r, f, "-") } else { fail(mut r, f.from, "`-` needs a value") },
+        "/" => if n >= 3 { infix(mut r, f, "/") } else { fail(mut r, f.from, "`/` needs at least two values") },
+        "quot" => infix(mut r, f, "/"),
+        "rem" => infix(mut r, f, "%"),
+        "mod" => f"__ext.floor_mod({values(mut r, f.items, 1)})",
+        "=" => compare(mut r, f, "=="),
+        "not=" => infix(mut r, f, "!="),
+        "<" | "<=" | ">" | ">=" => compare(mut r, f, h),
+        "and" | "or" => if n >= 2 { infix(mut r, f, if h == "and" { "&&" } else { "||" }) } else { fail(mut r, f.from, f"`{h}` needs a value") },
+        "not" => f"(!({value(mut r, f.items[1])}))",
+        "inc" => f"({value(mut r, f.items[1])} + 1)",
+        "dec" => f"({value(mut r, f.items[1])} - 1)",
+        "zero?" => f"({value(mut r, f.items[1])} == 0)",
+        "pos?" => f"({value(mut r, f.items[1])} > 0)",
+        "neg?" => f"({value(mut r, f.items[1])} < 0)",
+        "even?" => f"({value(mut r, f.items[1])} % 2 == 0)",
+        "odd?" => f"({value(mut r, f.items[1])} % 2 != 0)",
+        "min" | "max" => {
+            if n < 2 { return fail(mut r, f.from, f"`{h}` needs a value") }
+            mut code = value(mut r, f.items[1])
+            for i in 2..n { code = f"{h}({code}, {value(mut r, f.items[i])})" }
+            code
+        },
+        "str" => text_code(mut r, f, ""),
+        "println" => {
+            let text = text_code(mut r, f, " ")
+            f"println({text})"
+        },
+        "count" => f"({value(mut r, f.items[1])}).len()",
+        "empty?" => f"({value(mut r, f.items[1])}).is_empty()",
+        "first" => f"({value(mut r, f.items[1])})[0]",
+        "rest" => f"({value(mut r, f.items[1])})[1..]",
+        "nth" => f"({value(mut r, f.items[1])})[{value(mut r, f.items[2])}]",
+        "range" => if n == 2 { f"(0..{value(mut r, f.items[1])})" } else if n == 3 { f"({value(mut r, f.items[1])}..{value(mut r, f.items[2])})" } else { fail(mut r, f.from, "write `(range end)` or `(range start end)`") },
+        "map" | "filter" => f"({value(mut r, f.items[2])}).{h}({function(mut r, f.items[1], 1)})",
+        "reduce" => if n == 4 { f"({value(mut r, f.items[3])}).fold({value(mut r, f.items[2])}, {function(mut r, f.items[1], 2)})" } else { fail(mut r, f.from, "write `(reduce f start values)`, as in `(reduce + 0 xs)`") },
+        "->" | "->>" => thread(mut r, f),
+        "fn" => function(mut r, f, -1),
+        "if" => if n == 4 { f"(if {value(mut r, f.items[1])} {{ {value(mut r, f.items[2])} }} else {{ {value(mut r, f.items[3])} }})" } else { fail(mut r, f.from, "a value needs both cases: `(if test a b)`") },
+        "cond" => f"({cond_code(mut r, f, false)})",
+        "do" => if n >= 2 { block(mut r, f.items, 1) } else { fail(mut r, f.from, "`do` needs a value") },
+        "let" => {
+            if n < 3 { return fail(mut r, f.from, "write `(let [x 1] body)`") }
+            let visible = r.locals.len()
+            let code = f"({{ {bindings(mut r, f)}{steps(mut r, f.items, 2, n - 1)}{value(mut r, f.items[n - 1])} }})"
+            forget(mut r, visible)
+            code
+        },
+        "ns" => fail(mut r, f.from, "`ns` stands alone in a block, before the code of the namespace"),
+        "when" | "doseq" => fail(mut r, f.from, f"`{h}` has no value, so it cannot stand here"),
+        "loop" => fail(mut r, f.from, "a `loop` must come last in its `defn`; give it a function of its own"),
+        "recur" => fail(mut r, f.from, "`recur` must be the last step of a `loop` or `defn`"),
+        "def" | "defn" | "defn-" | "define" | "defun" | "lambda" | "begin" | "progn" | "let*" | "letrec" | "set!" | "setq" => unknown_form(mut r, f),
+        _ => f"{used_name(mut r, f.items[0])}({values(mut r, f.items, 1)})"
+    }
+}

@@ -1,0 +1,1097 @@
+// =============================================================================
+// Vector functions: `@simd fn` (AVX-512 on x86-64)
+//
+// A `@simd fn` is ordinary Rama restricted to integers, addresses, loops, and vector values. Every value
+// lives in a register: 32 vector registers and 13 general registers. The compiler reports an error when a
+// function needs more, so a hot loop never touches memory that the source does not mention.
+//
+//     @simd fn dot(a: ptr, b: ptr, n: i64) -> f64 {
+//         mut acc = f32x16.zero()
+//         for i in 0..n / 16 {
+//             acc = acc.add_mul(f32x16.load(a, i * 64), f32x16.load(b, i * 64))
+//         }
+//         return acc.sum()
+//     }
+// =============================================================================
+
+// Value types
+
+use stage1/codegen
+use stage1/ir
+use stage1/lex
+use stage1/parse
+
+const VS_KNOWN = -2 // register of a name whose value is known at compile time (kept in `structs`)
+const VT_NONE = 0
+const VT_I64 = 1 // integers, addresses, booleans
+const VT_F64 = 2 // f64 bits in a general register, as in every other Rama function
+const VT_F32X16 = 3
+const VT_I32X16 = 4
+const VT_U8X64 = 5
+const VT_I8X64 = 6
+
+// Instructions
+const VI_LABEL = 1
+const VI_IMM = 2
+const VI_MOV = 3 // general register copy
+const VI_ALU = 4 // dst = a <x> b; aux: 0 add, 1 sub, 2 mul, 3 and, 4 or, 5 xor
+const VI_ALU_IMM = 5 // dst = a <x> imm; aux as above, 6 shl, 7 shr, 8 div by a power of two
+const VI_LOAD = 6 // aux: bytes (1, 2, 4, 8)
+const VI_STORE = 7
+const VI_JMP = 8
+const VI_JCC = 9 // compare a with b (or imm when b < 0), jump on aux
+const VI_RET = 10
+const VI_VEC = 11 // one EVEX instruction, described by aux
+
+// Shape of an EVEX instruction, packed in `aux`:
+//   bits 0..8 opcode, 8..12 map, 12..14 prefix, 14 W, 15..17 length, 17 has imm8, 18..24 bytes of memory / 4,
+//   24 ModRM.reg is a source (store), 25 first operand is a general register in rm, 26 dst is a general
+//   register in rm, 27 opcode extension in ModRM.reg (28..31) and dst in vvvv, 31 dst is also an input
+const VE_IMM = 131072
+const VE_STORE = 16777216
+const VE_GPR_SRC = 33554432
+const VE_GPR_DST = 67108864
+const VE_EXT = 134217728
+const VE_INPLACE = 2147483648
+
+fn ve(opcode: i64, map: i64, pp: i64, w: i64, len: i64, mem: i64) -> i64 {
+    return opcode | (map << 8) | (pp << 12) | (w << 14) | (len << 15) | ((mem / 4) << 18)
+}
+
+struct S1Simd {
+    g: S1Cg,
+    places: Vec<i64>, // where each instruction comes from, see `marks.rama`
+    ins: Vec<i64>, // 10 values each: op, aux, dst, a, b, base, index, scale bits, disp, imm
+    vty: Vec<i64>, // type of each virtual register
+    start: Vec<i64>,
+    stop: Vec<i64>,
+    reg: Vec<i64>,
+    names: Vec<i64>,
+    regs: Vec<i64>,
+    structs: Vec<i64>, // struct type of a name, or 0; the value when the register is VS_KNOWN
+    muts: Vec<i64>,
+    loops: Vec<i64>, // first and last instruction of each loop, inner loops first
+    loop_next: Vec<i64>,
+    loop_end: Vec<i64>,
+    consts: Vec<i64>, // pairs: 32-bit pattern, virtual register (filled at function entry)
+    labels: i64,
+    nparams: i64,
+    result: i64, // type of the returned value
+    scope: i64, // names below this index belong to the caller of an inlined function
+    depth: i64,
+    trusted: i64 // whether the function that holds the code may use raw memory
+}
+
+fn vs_err(v: S1Simd, nd: i64, msg: str) -> i64 {
+    s1_err(v.g.ast, nd_line(v.g.ast, nd), "simd", msg)
+    return 0
+}
+
+fn vs_type_name(t: i64) -> str {
+    return match t {
+        1 => "i64"
+        2 => "f64"
+        3 => "f32x16"
+        4 => "i32x16"
+        5 => "u8x64"
+        6 => "i8x64"
+        _ => "nothing"
+    }
+}
+
+fn vs_type_of(nm: str) -> i64 {
+    if nm == "f32x16" { return VT_F32X16 }
+    if nm == "i32x16" { return VT_I32X16 }
+    if nm == "u8x64" { return VT_U8X64 }
+    if nm == "i8x64" { return VT_I8X64 }
+    return VT_NONE
+}
+
+fn vs_reg(v: S1Simd, ty: i64) -> i64 {
+    v.vty.push(ty)
+    return v.vty.len() - 1
+}
+
+fn vs_label(v: S1Simd) -> i64 {
+    v.labels += 1
+    return v.labels - 1
+}
+
+fn vs_emit(v: S1Simd, op: i64, aux: i64, dst: i64, a: i64, b: i64, imm: i64) {
+    if v.g.ast.marks.on { v.places.push(v.g.ast.marks.now) }
+    for x in [op, aux, dst, a, b, -1, -1, 0, 0, imm] { v.ins.push(x) }
+}
+
+// Where a value in memory lives: base + (index << scale) + disp
+struct VMem {
+    base: i64,
+    index: i64,
+    scale: i64,
+    disp: i64
+}
+
+fn vs_emit_mem(v: S1Simd, op: i64, aux: i64, dst: i64, a: i64, b: i64, m: VMem, imm: i64) {
+    if v.g.ast.marks.on { v.places.push(v.g.ast.marks.now) }
+    for x in [op, aux, dst, a, b, m.base, m.index, m.scale, m.disp, imm] { v.ins.push(x) }
+}
+
+trusted fn vs_const(v: S1Simd, nd: i64, out: Vec<i64>) -> bool {
+    let a = v.g.ast
+    let k = nd_kind(a, nd)
+    if k == ND1_IDENT {
+        let i = vs_find(v, nd_sym(a, nd))
+        if i >= 0 {
+            if v.regs[i] != VS_KNOWN { return false }
+            out.push(v.structs[i])
+            return true
+        }
+        if !cg1_const_value(v.g, nd_sym(a, nd), v.g.const_box) { return false }
+        out.push(load64(v.g.const_box, 0))
+        return true
+    }
+    if k == ND1_UNOP || k == ND1_BINOP {
+        // The names inside are looked up here, so that a local variable hides a constant of the same name
+        let x: Vec<i64> = []
+        if !vs_const(v, nd_a(a, nd), x) { return false }
+        if k == ND1_BINOP && !vs_const(v, nd_b(a, nd), x) { return false }
+        let c = s1_nd_new(a, k, nd_line(a, nd))
+        nd_set_op(a, c, nd_op(a, nd))
+        nd_set_a(a, c, vs_number(a, x[0], nd_line(a, nd)))
+        if k == ND1_BINOP { nd_set_b(a, c, vs_number(a, x[1], nd_line(a, nd))) }
+        return vs_const_global(v, c, out)
+    }
+    return vs_const_global(v, nd, out)
+}
+
+trusted fn vs_const_global(v: S1Simd, nd: i64, out: Vec<i64>) -> bool {
+    let box = v.g.const_box
+    if cg1_eval_const_g(v.g, nd, 0, box) == 0 { return false }
+    out.push(load64(box, 0))
+    return true
+}
+
+fn vs_number(a: S1Ast, x: i64, line: i64) -> i64 {
+    let n = s1_nd_new(a, ND1_INT, line)
+    nd_set_ival(a, n, x)
+    return n
+}
+
+// A constant that fits in the signed 32 bits of an instruction
+fn vs_const32(v: S1Simd, nd: i64, out: Vec<i64>) -> bool {
+    return vs_const(v, nd, out) && out[out.len() - 1] >= -2147483648 && out[out.len() - 1] <= 2147483647
+}
+
+fn vs_find(v: S1Simd, sm: i64) -> i64 {
+    mut i = v.names.len() - 1
+    while i >= v.scope {
+        if v.names[i] == sm { return i }
+        i -= 1
+    }
+    return -1
+}
+
+fn vs_bind(v: S1Simd, sm: i64, r: i64, st: i64, is_mut: i64) {
+    v.names.push(sm); v.regs.push(r); v.structs.push(st); v.muts.push(is_mut)
+}
+
+fn vs_unbind(v: S1Simd, n: i64) {
+    while v.names.len() > n { v.names.pop(); v.regs.pop(); v.structs.pop(); v.muts.pop() }
+}
+
+trusted fn vs_f32_bits(bits: i64) -> i64 {
+    let p = alloc(8)
+    store_f32(p, 0, bits_to_f64(bits))
+    return load32(p, 0) & 4294967295
+}
+
+// A vector whose 16 lanes hold the same 32-bit pattern, loaded once at function entry.
+fn vs_pattern(v: S1Simd, bits: i64, ty: i64) -> i64 {
+    mut i = 0
+    while i < v.consts.len() {
+        if v.consts[i] == bits && v.vty[v.consts[i + 1]] == ty { return v.consts[i + 1] }
+        i += 2
+    }
+    let r = vs_reg(v, ty)
+    v.consts.push(bits); v.consts.push(r)
+    return r
+}
+
+fn vs_address(v: S1Simd, p: i64, off: i64) -> VMem {
+    let a = v.g.ast
+    if v.trusted == 0 { s1_err(a, nd_line(a, p), "unsafe_op", "reading or writing a vector by address is a raw operation, which the compiler cannot check: use it only in a `trusted fn`") }
+    let m = VMem { base: vs_int(v, p), index: -1, scale: 0, disp: 0 }
+    let k: Vec<i64> = []
+    mut o = off
+    if vs_const32(v, o, k) { m.disp = k[0]; return m }
+    if nd_kind(a, o) == ND1_BINOP && nd_op(a, o) == TK_PLUS && vs_const32(v, nd_b(a, o), k) {
+        m.disp = k[0]
+        o = nd_a(a, o)
+    }
+    if nd_kind(a, o) == ND1_BINOP && nd_op(a, o) == TK_STAR {
+        k.clear()
+        if vs_const(v, nd_b(a, o), k) && (k[0] == 2 || k[0] == 4 || k[0] == 8) {
+            m.index = vs_int(v, nd_a(a, o))
+            m.scale = match k[0] { 2 => 1, 4 => 2, _ => 3 }
+            return m
+        }
+    }
+    m.index = vs_int(v, o)
+    return m
+}
+
+fn vs_int(v: S1Simd, nd: i64) -> i64 {
+    let r = vs_expr(v, nd, -1)
+    if r >= 0 && v.vty[r] != VT_I64 { vs_err(v, nd, f"expected i64, found {vs_type_name(v.vty[r])}"); return 0 }
+    return if r < 0 { 0 } else { r }
+}
+
+// The register that receives a result: the caller's choice if its type fits, else a new one.
+fn vs_dst(v: S1Simd, want: i64, ty: i64) -> i64 {
+    return if want >= 0 && v.vty[want] == ty { want } else { vs_reg(v, ty) }
+}
+
+fn vs_vec(v: S1Simd, want: i64, ty: i64, aux: i64, a: i64, b: i64, imm: i64) -> i64 {
+    let d = vs_dst(v, want, ty)
+    vs_emit(v, VI_VEC, aux, d, a, b, imm)
+    return d
+}
+
+fn vs_copy(v: S1Simd, dst: i64, src: i64) {
+    if v.vty[dst] <= VT_F64 { vs_emit(v, VI_MOV, 0, dst, src, -1, 0) }
+    else { vs_emit(v, VI_VEC, ve(0x28, 1, 0, 0, 2, 64), dst, -1, src, 0) }
+}
+
+// acc <op> (a, b), where the instruction overwrites its accumulator
+fn vs_accumulate(v: S1Simd, want: i64, aux: i64, acc: i64, a: i64, b: i64) -> i64 {
+    let ty = v.vty[acc]
+    mut d = vs_dst(v, want, ty)
+    if d != acc {
+        if d == a || d == b { d = vs_reg(v, ty) }
+        vs_copy(v, d, acc)
+    }
+    vs_emit(v, VI_VEC, aux | VE_INPLACE, d, a, b, 0)
+    return d
+}
+
+// A number such as 0.5 or -0.5
+fn vs_is_float(a: S1Ast, nd: i64) -> bool {
+    return nd_kind(a, nd) == ND1_FLOAT || (nd_kind(a, nd) == ND1_UNOP && nd_op(a, nd) == TK_MINUS && nd_kind(a, nd_a(a, nd)) == ND1_FLOAT)
+}
+
+fn vs_float_bits(a: S1Ast, nd: i64) -> i64 {
+    return if nd_kind(a, nd) == ND1_FLOAT { nd_ival(a, nd) } else { nd_ival(a, nd_a(a, nd)) ^ (1 << 63) }
+}
+
+fn vs_operand(v: S1Simd, nd: i64, ty: i64) -> i64 {
+    let a = v.g.ast
+    // A number next to a vector means the same number in every lane
+    if ty == VT_F32X16 && vs_is_float(a, nd) { return vs_pattern(v, vs_f32_bits(vs_float_bits(a, nd)), ty) }
+    if ty == VT_I32X16 || ty == VT_U8X64 || ty == VT_I8X64 {
+        let k: Vec<i64> = []
+        if nd_kind(a, nd) != ND1_IDENT && vs_const(v, nd, k) {
+            let (lo, hi) = if ty == VT_I32X16 { (-2147483648, 4294967295) } else { (-128, 255) }
+            if k[0] < lo || k[0] > hi { return vs_err(v, nd, f"{k[0]} does not fit in a lane of {vs_type_name(ty)}") }
+            return vs_pattern(v, if ty == VT_I32X16 { k[0] & 4294967295 } else { (k[0] & 255) * 16843009 }, ty)
+        }
+    }
+    let r = vs_expr(v, nd, -1)
+    if r < 0 { return 0 }
+    if v.vty[r] != ty { vs_err(v, nd, f"expected {vs_type_name(ty)}, found {vs_type_name(v.vty[r])}") }
+    return r
+}
+
+fn vs_binary(v: S1Simd, nd: i64, want: i64) -> i64 {
+    let a = v.g.ast
+    let op = nd_op(a, nd)
+    let l = vs_expr(v, nd_a(a, nd), -1)
+    if l < 0 { return 0 }
+    let ty = v.vty[l]
+    let k: Vec<i64> = []
+    if ty == VT_F64 { return vs_err(v, nd, "a @simd fn has no arithmetic on f64; use f32x16") }
+    if ty == VT_I64 {
+        let has_k = vs_const(v, nd_b(a, nd), k) && k[0] >= -2147483648 && k[0] <= 2147483647
+        let alu = if op == TK_PLUS { 0 } else if op == TK_MINUS { 1 } else if op == TK_STAR { 2 } else if op == TK_AMP { 3 }
+        else if op == TK_PIPE { 4 } else if op == TK_CARET { 5 } else if op == TK_SHL { 6 } else if op == TK_SHR { 7 }
+        else if op == TK_SLASH { 8 } else { -1 }
+        if alu < 0 { return vs_err(v, nd, "this operator is not available for integers in a @simd fn") }
+        if (alu == 6 || alu == 7) && has_k && (k[0] < 0 || k[0] > 63) { return vs_err(v, nd, "a shift is between 0 and 63") }
+        if alu >= 6 && !has_k { return vs_err(v, nd, "shifts and divisions need a constant on the right in a @simd fn") }
+        mut c = if has_k { k[0] } else { 0 }
+        if alu == 8 {
+            c = ir1_log2_pow2(c)
+            if c < 0 { return vs_err(v, nd, "only division by a power of two is available in a @simd fn") }
+        }
+        if has_k {
+            let d = vs_dst(v, want, ty)
+            vs_emit(v, VI_ALU_IMM, alu, d, l, -1, c)
+            return d
+        }
+        let r = vs_int(v, nd_b(a, nd))
+        let d = vs_dst(v, want, ty)
+        vs_emit(v, VI_ALU, alu, d, l, r, 0)
+        return d
+    }
+    if (op == TK_SHL || op == TK_SHR) && ty > VT_F32X16 {
+        if !vs_const(v, nd_b(a, nd), k) { // each lane by its own number of bits
+            let by = vs_expr(v, nd_b(a, nd), -1)
+            if by < 0 { return 0 }
+            if ty != VT_I32X16 || v.vty[by] != VT_I32X16 { return vs_err(v, nd, "vector shifts need a constant on the right, or an i32x16 on both sides") }
+            return vs_vec(v, want, ty, ve(if op == TK_SHL { 0x47 } else { 0x46 }, 2, 1, 0, 2, 64), l, by, 0)
+        }
+        if k[0] < 0 || k[0] >= (if ty == VT_I32X16 { 32 } else { 8 }) { return vs_err(v, nd, "this shift is wider than a lane") }
+        if ty == VT_I32X16 { // `>>` keeps the sign of an i32 lane
+            return vs_vec(v, want, ty, ve(0x72, 1, 1, 0, 2, 0) | VE_IMM | VE_EXT | ((if op == TK_SHL { 6 } else { 4 }) << 28), -1, l, k[0])
+        }
+        // No instruction shifts single bytes: shift 16-bit lanes, then clear the bits that crossed over
+        let t = vs_vec(v, -1, ty, ve(0x71, 1, 1, 0, 2, 0) | VE_IMM | VE_EXT | ((if op == TK_SHL { 6 } else { 2 }) << 28), -1, l, k[0])
+        if ty == VT_I8X64 && op == TK_SHR { return vs_err(v, nd, "`>>` on i8x64 is not available") }
+        let keep = if op == TK_SHL { (255 << k[0]) & 255 } else { 255 >> k[0] }
+        return vs_vec(v, want, ty, ve(0xDB, 1, 1, 0, 2, 64), t, vs_pattern(v, keep * 16843009, ty), 0)
+    }
+    let r = vs_operand(v, nd_b(a, nd), ty)
+    mut e = 0
+    if ty == VT_F32X16 {
+        e = if op == TK_PLUS { 0x58 } else if op == TK_MINUS { 0x5C } else if op == TK_STAR { 0x59 } else if op == TK_SLASH { 0x5E } else { 0 }
+        if e != 0 { return vs_vec(v, want, ty, ve(e, 1, 0, 0, 2, 64), l, r, 0) }
+    }
+    if ty == VT_I32X16 {
+        if op == TK_STAR { return vs_vec(v, want, ty, ve(0x40, 2, 1, 0, 2, 64), l, r, 0) }
+        e = if op == TK_PLUS { 0xFE } else if op == TK_MINUS { 0xFA } else { 0 }
+    } else if ty != VT_F32X16 {
+        e = if op == TK_PLUS { 0xFC } else if op == TK_MINUS { 0xF8 } else { 0 }
+    }
+    if ty != VT_F32X16 && e == 0 {
+        e = if op == TK_AMP { 0xDB } else if op == TK_PIPE { 0xEB } else if op == TK_CARET { 0xEF } else { 0 }
+    }
+    if e == 0 { return vs_err(v, nd, f"this operator is not available for {vs_type_name(ty)}") }
+    return vs_vec(v, want, ty, ve(e, 1, 1, 0, 2, 64), l, r, 0)
+}
+
+// `f32x16.load(p, off)` and the other ways to create a vector
+fn vs_create(v: S1Simd, nd: i64, ty: i64, name: str, want: i64) -> i64 {
+    let a = v.g.ast
+    let n = nd_klen(a, nd) - 1
+    let load = match name { "load" => 1, "splat_at" => 2, "load_f16" => 3, "load_i8" => 4, "load_u8" => 5, _ => 0 }
+    if load != 0 {
+        if n != 2 { return vs_err(v, nd, f"{name} takes an address and an offset") }
+        if (load == 3 && ty != VT_F32X16) || (load >= 4 && ty != VT_I32X16) {
+            return vs_err(v, nd, f"{vs_type_name(ty)} has no {name}")
+        }
+        let m = vs_address(v, nd_kid(a, nd, 1), nd_kid(a, nd, 2))
+        let e = match load {
+            1 => ve(0x10, 1, 0, 0, 2, 64)
+            2 => ve(0x18, 2, 1, 0, 2, 4)
+            3 => ve(0x13, 2, 1, 0, 2, 32)
+            4 => ve(0x21, 2, 1, 0, 2, 16)
+            _ => ve(0x31, 2, 1, 0, 2, 16)
+        }
+        let d = vs_dst(v, want, ty)
+        vs_emit_mem(v, VI_VEC, e, d, -1, -1, m, 0)
+        return d
+    }
+    if name == "zero" && n == 0 {
+        let d = vs_dst(v, want, ty)
+        vs_emit(v, VI_VEC, ve(0xEF, 1, 1, 0, 2, 64), d, -2, -2, 0) // xor of any register with itself
+        return d
+    }
+    if name == "splat" && n == 1 {
+        let x = nd_kid(a, nd, 1)
+        let k: Vec<i64> = []
+        if vs_is_float(a, x) || vs_const(v, x, k) { return vs_operand(v, x, ty) }
+        let r = vs_expr(v, x, -1)
+        if r < 0 { return 0 }
+        if ty == VT_F32X16 && v.vty[r] == VT_F64 {
+            let t = vs_reg(v, ty)
+            vs_emit(v, VI_VEC, ve(0x6E, 1, 1, 1, 0, 0) | VE_GPR_SRC, t, -1, r, 0) // vmovq
+            let s = vs_vec(v, -1, ty, ve(0x5A, 1, 3, 1, 0, 0), t, t, 0) // vcvtsd2ss
+            return vs_vec(v, want, ty, ve(0x18, 2, 1, 0, 2, 0), -1, s, 0)
+        }
+        if ty == VT_I32X16 && v.vty[r] == VT_I64 {
+            let d = vs_dst(v, want, ty)
+            vs_emit(v, VI_VEC, ve(0x7C, 2, 1, 0, 2, 0) | VE_GPR_SRC, d, -1, r, 0)
+            return d
+        }
+    }
+    return vs_err(v, nd, f"{vs_type_name(ty)} has no {name} with {n} arguments")
+}
+
+// Combines all lanes by folding the vector in half four times. Every lane ends up with the result.
+fn vs_fold(v: S1Simd, x: i64, op: i64) -> i64 {
+    let ty = v.vty[x]
+    mut s = x
+    for fold in [0x4E, 0xB1] {
+        let t = vs_vec(v, -1, ty, ve(0x43, 3, 1, 1, 2, 0) | VE_IMM, s, s, fold) // swap 128-bit parts
+        s = vs_vec(v, -1, ty, op, t, s, 0)
+    }
+    for fold in [0x4E, 0xB1] {
+        let t = vs_vec(v, -1, ty, ve(0x70, 1, 1, 0, 2, 0) | VE_IMM, -1, s, fold) // swap 32-bit lanes
+        s = vs_vec(v, -1, ty, op, t, s, 0)
+    }
+    return s
+}
+
+fn vs_sum(v: S1Simd, x: i64) -> i64 {
+    let ty = v.vty[x]
+    let s = vs_fold(v, x, vs_add_op(ty))
+    if ty == VT_F32X16 {
+        let d = vs_vec(v, -1, ty, ve(0x5A, 1, 2, 0, 0, 0), s, s, 0) // vcvtss2sd
+        let r = vs_reg(v, VT_F64)
+        vs_emit(v, VI_VEC, ve(0x7E, 1, 1, 1, 0, 0) | VE_GPR_DST, r, -1, d, 0)
+        return r
+    }
+    let r = vs_reg(v, VT_I64)
+    vs_emit(v, VI_VEC, ve(0x7E, 1, 1, 0, 0, 0) | VE_GPR_DST, r, -1, s, 0)
+    vs_emit(v, VI_ALU_IMM, 9, r, r, -1, 0) // sign-extend 32 bits
+    return r
+}
+
+fn vs_add_op(ty: i64) -> i64 {
+    return if ty == VT_F32X16 { ve(0x58, 1, 0, 0, 2, 64) } else { ve(0xFE, 1, 1, 0, 2, 64) }
+}
+
+fn vs_max_op(ty: i64, hi: bool) -> i64 {
+    return if ty == VT_F32X16 { ve(if hi { 0x5F } else { 0x5D }, 1, 0, 0, 2, 64) } else { ve(if hi { 0x3D } else { 0x39 }, 2, 1, 0, 2, 64) }
+}
+
+fn vs_method(v: S1Simd, nd: i64, want: i64) -> i64 {
+    let a = v.g.ast
+    let name = s1_sym_str(a.pool, nd_sym(a, nd))
+    let recv = nd_kid(a, nd, 0)
+    if nd_kind(a, recv) == ND1_IDENT && vs_find(v, nd_sym(a, recv)) < 0 {
+        let ty = vs_type_of(s1_sym_str(a.pool, nd_sym(a, recv)))
+        if ty != VT_NONE { return vs_create(v, nd, ty, name, want) }
+    }
+    let x = vs_expr(v, recv, -1)
+    if x < 0 { return 0 }
+    let ty = v.vty[x]
+    let n = nd_klen(a, nd) - 1
+    let is_f = ty == VT_F32X16
+    if name == "store" || name == "store_one" || (is_f && name == "store_f16") || (ty == VT_I32X16 && name == "store_i8") {
+        if ty <= VT_F64 || n != 2 { return vs_err(v, nd, f"{name} needs a vector, an address, and an offset") }
+        let m = vs_address(v, nd_kid(a, nd, 1), nd_kid(a, nd, 2))
+        let e = match name {
+            "store" => ve(0x11, 1, 0, 0, 2, 64)
+            "store_one" => ve(0x11, 1, 2, 0, 0, 4)
+            "store_f16" => ve(0x1D, 3, 1, 0, 2, 32) | VE_IMM
+            _ => ve(0x21, 2, 2, 0, 2, 16) // saturates to i8
+        }
+        vs_emit_mem(v, VI_VEC, e | VE_STORE, -1, x, -1, m, 0)
+        return -1
+    }
+    if n == 0 && (is_f || ty == VT_I32X16) {
+        if name == "sum" { return vs_sum(v, x) }
+        if name == "sum_all" { return vs_fold(v, x, vs_add_op(ty)) }
+        if name == "max_all" { return vs_fold(v, x, vs_max_op(ty, true)) }
+    }
+    if is_f && n == 2 && (name == "add_mul" || name == "sub_mul") {
+        let p = vs_operand(v, nd_kid(a, nd, 1), ty)
+        let q = vs_operand(v, nd_kid(a, nd, 2), ty)
+        return vs_accumulate(v, want, ve(if name == "add_mul" { 0xB8 } else { 0xBC }, 2, 1, 0, 2, 64), x, p, q)
+    }
+    if ty == VT_I32X16 && n == 2 && name == "add_dot" {
+        let p = vs_operand(v, nd_kid(a, nd, 1), VT_U8X64)
+        let q = vs_operand(v, nd_kid(a, nd, 2), VT_I8X64)
+        return vs_accumulate(v, want, ve(0x50, 2, 1, 0, 2, 64), x, p, q)
+    }
+    if n == 1 && (name == "max" || name == "min") && (is_f || ty == VT_I32X16) {
+        let y = vs_operand(v, nd_kid(a, nd, 1), ty)
+        return vs_vec(v, want, ty, vs_max_op(ty, name == "max"), x, y, 0)
+    }
+    if n == 1 && name == "pick" && ty == VT_I8X64 { // the same 16 bytes in each quarter of the table
+        return vs_vec(v, want, ty, ve(0x00, 2, 1, 0, 2, 64), x, vs_operand(v, nd_kid(a, nd, 1), VT_U8X64), 0)
+    }
+    if n == 1 && name == "pick" && (is_f || ty == VT_I32X16) { // a table of 16 values: each lane gets the one with its number
+        return vs_vec(v, want, ty, ve(0x16, 2, 1, 0, 2, 64), vs_operand(v, nd_kid(a, nd, 1), VT_I32X16), x, 0)
+    }
+    if is_f && n == 1 && name == "scale2" { // x * 2^floor(y)
+        return vs_vec(v, want, ty, ve(0x2C, 2, 1, 0, 2, 64), x, vs_operand(v, nd_kid(a, nd, 1), ty), 0)
+    }
+    if n == 0 {
+        if is_f && name == "round" { return vs_vec(v, want, ty, ve(0x08, 3, 1, 0, 2, 64) | VE_IMM, -1, x, 8) }
+        if is_f && name == "sqrt" { return vs_vec(v, want, ty, ve(0x51, 1, 0, 0, 2, 64), -1, x, 0) }
+        if is_f && name == "abs" { return vs_vec(v, want, ty, ve(0xDB, 1, 1, 0, 2, 64), x, vs_pattern(v, 0x7FFFFFFF, VT_I32X16), 0) }
+        if is_f && name == "to_i32" { return vs_vec(v, want, VT_I32X16, ve(0x5B, 1, 1, 0, 2, 64), -1, x, 0) }
+        if ty == VT_I32X16 && name == "to_f32" { return vs_vec(v, want, VT_F32X16, ve(0x5B, 1, 0, 0, 2, 64), -1, x, 0) }
+        // The same 64 bytes seen as another type
+        let to = match name { "as_i8x64" => VT_I8X64, "as_u8x64" => VT_U8X64, "as_i32x16" => VT_I32X16, "as_f32x16" => VT_F32X16, _ => VT_NONE }
+        if to != VT_NONE && ty >= VT_F32X16 {
+            let d = vs_dst(v, want, to)
+            vs_copy(v, d, x)
+            return d
+        }
+    }
+    return vs_err(v, nd, f"{vs_type_name(ty)} has no method {name} with {n} arguments")
+}
+
+// A @simd fn that returns a vector has no code of its own. It is expanded where it is called.
+fn vs_find_fn(v: S1Simd, sm: i64) -> i64 {
+    let id = cg1_find_fn(v.g, sm)
+    if id < 0 { return 0 }
+    let fnd = vec_get(v.g.fn_nodes, id)
+    let inline = (nd_flags(v.g.ast, fnd) & FN1_FLAG_SIMD) != 0 && vs_type_of(s1_sym_str(v.g.ast.pool, nd_sym2(v.g.ast, fnd))) != VT_NONE
+    return if inline { fnd } else { 0 }
+}
+
+fn vs_param_type(v: S1Simd, p: i64) -> i64 {
+    let name = s1_sym_str(v.g.ast.pool, nd_sym2(v.g.ast, p))
+    let ty = vs_type_of(name)
+    return if ty != VT_NONE { ty } else if name == "f64" { VT_F64 } else { VT_I64 }
+}
+
+fn vs_inline(v: S1Simd, call: i64, fnd: i64) -> i64 {
+    let a = v.g.ast
+    let n = nd_klen(a, fnd)
+    if nd_klen(a, call) != n || v.depth >= 8 { return vs_err(v, call, "wrong number of arguments, or calls nested too deeply") }
+    let args: Vec<i64> = []
+    let known: Vec<i64> = [] // values of constant arguments, which stay constants
+    for i in 0..n {
+        known.push(0)
+        let k: Vec<i64> = []
+        if vs_const(v, nd_kid(a, call, i), k) { known[i] = k[0]; args.push(VS_KNOWN) }
+        else { args.push(vs_expr(v, nd_kid(a, call, i), -1)) }
+    }
+    if a.had_err != 0 { return 0 }
+    let outer = v.names.len()
+    let scope = v.scope
+    for i in 0..n {
+        let p = nd_kid(a, fnd, i)
+        let found = if args[i] == VS_KNOWN { VT_I64 } else if args[i] < 0 { VT_NONE } else { v.vty[args[i]] }
+        let pty = vs_param_type(v, p)
+        if pty != found { return vs_err(v, call, f"expected {vs_type_name(pty)}, found {vs_type_name(found)}") }
+        vs_bind(v, nd_sym(a, p), args[i], if args[i] == VS_KNOWN { known[i] } else { nd_sym2(a, p) }, 0)
+    }
+    v.scope = outer
+    v.depth += 1
+    let trusted = v.trusted
+    v.trusted = nd_flags(a, fnd) & FN1_FLAG_TRUSTED
+    let ends = v.loop_end // a `break` must not leave the loop of the caller
+    let nexts = v.loop_next
+    v.loop_end = []
+    v.loop_next = []
+    let body = nd_a(a, fnd)
+    let last = nd_klen(a, body) - 1
+    let before = a.marks.now
+    if a.marks.on { a.marks.enter(nd_sym(a, call), nd_line(a, fnd)) }
+    for i in 0..last { vs_stmt(v, nd_kid(a, body, i)) }
+    let ret = nd_kid(a, body, last)
+    let r = if nd_kind(a, ret) == ND1_RETURN && nd_a(a, ret) != 0 { vs_expr(v, nd_a(a, ret), -1) } else { -1 }
+    a.marks.now = before
+    v.loop_end = ends
+    v.loop_next = nexts
+    v.depth -= 1
+    v.trusted = trusted
+    v.scope = scope
+    vs_unbind(v, outer)
+    return if r < 0 { vs_err(v, fnd, "a @simd fn that returns a vector ends with one return") } else { r }
+}
+
+// Evaluates an expression. The result may be placed in `want` when that is at least 0 and the type fits.
+// Returns the register, or -1 when there is no value.
+fn vs_expr(v: S1Simd, nd: i64, want: i64) -> i64 {
+    let m = v.g.ast.marks
+    if !m.on || nd == 0 { return vs_expr_at(v, nd, want) }
+    let before = m.now
+    m.go_to(nd_line(v.g.ast, nd))
+    let out = vs_expr_at(v, nd, want)
+    m.now = before
+    return out
+}
+
+fn vs_expr_at(v: S1Simd, nd: i64, want: i64) -> i64 {
+    let a = v.g.ast
+    let k = nd_kind(a, nd)
+    if k == ND1_IDENT {
+        let i = vs_find(v, nd_sym(a, nd))
+        if i >= 0 && v.regs[i] != VS_KNOWN { return v.regs[i] }
+    }
+    let c: Vec<i64> = []
+    if k != ND1_FLOAT && vs_const(v, nd, c) {
+        let d = vs_dst(v, want, VT_I64)
+        vs_emit(v, VI_IMM, 0, d, -1, -1, c[0])
+        return d
+    }
+    if vs_is_float(a, nd) {
+        let d = vs_dst(v, want, VT_F64)
+        vs_emit(v, VI_IMM, 0, d, -1, -1, vs_float_bits(a, nd))
+        return d
+    }
+    if k == ND1_BINOP { return vs_binary(v, nd, want) }
+    if k == ND1_FIELD_GET && nd_kind(a, nd_a(a, nd)) == ND1_IDENT {
+        let i = vs_find(v, nd_sym(a, nd_a(a, nd)))
+        if i >= 0 && v.structs[i] != 0 {
+            let d = vs_dst(v, want, VT_I64)
+            let off = cg1_field_off(v.g, v.structs[i], nd_sym(a, nd), nd_line(a, nd))
+            vs_emit_mem(v, VI_LOAD, 8, d, -1, -1, VMem { base: v.regs[i], index: -1, scale: 0, disp: off }, 0)
+            return d
+        }
+    }
+    if k == ND1_CALL {
+        if nd_op(a, nd) == 1 { return vs_method(v, nd, want) }
+        let name = s1_sym_str(a.pool, nd_sym(a, nd))
+        let bytes = match name { "load8" => 1, "load16" => 2, "load32" => 4, "load64" => 8, _ => 0 }
+        if bytes != 0 && nd_klen(a, nd) == 2 {
+            let m = vs_address(v, nd_kid(a, nd, 0), nd_kid(a, nd, 1))
+            let d = vs_dst(v, want, VT_I64)
+            vs_emit_mem(v, VI_LOAD, bytes, d, -1, -1, m, 0)
+            return d
+        }
+        let sb = match name { "store8" => 1, "store16" => 2, "store32" => 4, "store64" => 8, _ => 0 }
+        if sb != 0 && nd_klen(a, nd) == 3 {
+            let m = vs_address(v, nd_kid(a, nd, 0), nd_kid(a, nd, 1))
+            let x = vs_expr(v, nd_kid(a, nd, 2), -1)
+            if x < 0 || (v.vty[x] != VT_I64 && !(sb == 8 && v.vty[x] == VT_F64)) { return vs_err(v, nd, f"{name} stores an integer") }
+            vs_emit_mem(v, VI_STORE, sb, -1, x, -1, m, 0)
+            return -1
+        }
+        let callee = vs_find_fn(v, nd_sym(a, nd))
+        if callee != 0 { return vs_inline(v, nd, callee) }
+        return vs_err(v, nd, f"a @simd fn cannot call {name}; only another @simd fn that returns a vector")
+    }
+    return vs_err(v, nd, "this expression is not available in a @simd fn")
+}
+
+fn vs_branch(v: S1Simd, cond: i64, target: i64, when: bool) {
+    let a = v.g.ast
+    if nd_kind(a, cond) == ND1_UNOP && nd_op(a, cond) == TK_BANG { vs_branch(v, nd_a(a, cond), target, !when); return }
+    if nd_kind(a, cond) == ND1_BINOP {
+        let op = nd_op(a, cond)
+        if op == TK_ANDAND || op == TK_OROR {
+            if (op == TK_OROR) == when {
+                vs_branch(v, nd_a(a, cond), target, when)
+                vs_branch(v, nd_b(a, cond), target, when)
+            } else {
+                let skip = vs_label(v)
+                vs_branch(v, nd_a(a, cond), skip, !when)
+                vs_branch(v, nd_b(a, cond), target, when)
+                vs_emit(v, VI_LABEL, 0, -1, -1, -1, skip)
+            }
+            return
+        }
+        let cc = ir1_cc_for_op(op, when)
+        if cc != 0 {
+            let l = vs_int(v, nd_a(a, cond))
+            let k: Vec<i64> = []
+            if vs_const(v, nd_b(a, cond), k) && k[0] >= -2147483648 && k[0] <= 2147483647 {
+                vs_emit_mem(v, VI_JCC, cc, -1, l, -1, VMem { base: -1, index: -1, scale: 0, disp: k[0] }, target)
+            } else {
+                vs_emit(v, VI_JCC, cc, -1, l, vs_int(v, nd_b(a, cond)), target)
+            }
+            return
+        }
+    }
+    vs_err(v, cond, "a condition in a @simd fn compares two integers")
+}
+
+fn vs_assign(v: S1Simd, nd: i64) {
+    let a = v.g.ast
+    let t = nd_a(a, nd)
+    let i = if nd_kind(a, t) == ND1_IDENT { vs_find(v, nd_sym(a, t)) } else { -1 }
+    if i < 0 { vs_err(v, nd, "only a variable can be assigned in a @simd fn"); return }
+    if v.muts[i] == 0 { vs_err(v, nd, f"{s1_sym_str(a.pool, nd_sym(a, t))} is not mut"); return }
+    let d = v.regs[i]
+    mut value = nd_b(a, nd)
+    if nd_op(a, nd) != TK_ASSIGN {
+        value = s1_nd_new(a, ND1_BINOP, nd_line(a, nd))
+        nd_set_op(a, value, if nd_op(a, nd) == TK_PLUS_EQ { TK_PLUS } else { TK_MINUS })
+        nd_set_a(a, value, t)
+        nd_set_b(a, value, nd_b(a, nd))
+    }
+    let r = vs_expr(v, value, d)
+    if r < 0 { vs_err(v, nd, "this expression has no value"); return }
+    if v.vty[r] != v.vty[d] { vs_err(v, nd, f"expected {vs_type_name(v.vty[d])}, found {vs_type_name(v.vty[r])}"); return }
+    if r != d { vs_copy(v, d, r) }
+}
+
+fn vs_ins_count(v: S1Simd) -> i64 = v.ins.len() / 10
+
+fn vs_block(v: S1Simd, nd: i64) {
+    let n = v.names.len()
+    for i in 0..nd_klen(v.g.ast, nd) {
+        if v.g.ast.had_err != 0 { return }
+        vs_stmt(v, nd_kid(v.g.ast, nd, i))
+    }
+    vs_unbind(v, n)
+}
+
+// Repeats the body of a loop with at most 8 rounds, known at compile time, instead of looping.
+fn vs_unroll(v: S1Simd, nd: i64) -> bool {
+    let a = v.g.ast
+    let k: Vec<i64> = []
+    if !vs_const(v, nd_a(a, nd), k) || !vs_const(v, nd_b(a, nd), k) || k[1] - k[0] > 8 { return false }
+    let end = vs_label(v)
+    v.loop_end.push(end)
+    for i in k[0]..k[1] {
+        let next = vs_label(v)
+        v.loop_next.push(next)
+        vs_bind(v, nd_sym(a, nd), VS_KNOWN, i, 0) // the loop variable is a constant here
+        vs_stmt(v, nd_c(a, nd))
+        vs_unbind(v, v.names.len() - 1)
+        v.loop_next.pop()
+        vs_emit(v, VI_LABEL, 0, -1, -1, -1, next)
+    }
+    v.loop_end.pop()
+    vs_emit(v, VI_LABEL, 0, -1, -1, -1, end)
+    return true
+}
+
+fn vs_stmt(v: S1Simd, nd: i64) {
+    let m = v.g.ast.marks
+    if !m.on || nd == 0 { vs_stmt_at(v, nd); return }
+    let before = m.now
+    m.go_to(nd_line(v.g.ast, nd))
+    vs_stmt_at(v, nd)
+    m.now = before
+}
+
+fn vs_stmt_at(v: S1Simd, nd: i64) {
+    let a = v.g.ast
+    let k = nd_kind(a, nd)
+    if k == ND1_LET {
+        let r = vs_expr(v, nd_a(a, nd), -1)
+        if r < 0 { vs_err(v, nd, "this expression has no value"); return }
+        // Other names must not change with this one
+        mut kept = r
+        let is_mut = nd_flags(a, nd) & 1
+        for x in v.regs { if x == r { kept = -1 } }
+        mut i = 1
+        while i < v.consts.len() { if v.consts[i] == r { kept = -1 }; i += 2 }
+        if kept < 0 { kept = vs_reg(v, v.vty[r]); vs_copy(v, kept, r) }
+        vs_bind(v, nd_sym(a, nd), kept, nd_sym2(a, nd), is_mut)
+        return
+    }
+    if k == ND1_ASSIGN { vs_assign(v, nd); return }
+    if k == ND1_EXPR_STMT {
+        let e = nd_a(a, nd)
+        if nd_kind(a, e) == ND1_IF || nd_kind(a, e) == ND1_BLOCK { vs_stmt(v, e) } else { vs_expr(v, e, -1) }
+        return
+    }
+    if k == ND1_BLOCK { vs_block(v, nd); return }
+    if k == ND1_IF {
+        let other = vs_label(v)
+        vs_branch(v, nd_a(a, nd), other, false)
+        vs_stmt(v, nd_b(a, nd))
+        if nd_c(a, nd) == 0 { vs_emit(v, VI_LABEL, 0, -1, -1, -1, other); return }
+        let done = vs_label(v)
+        vs_emit(v, VI_JMP, 0, -1, -1, -1, done)
+        vs_emit(v, VI_LABEL, 0, -1, -1, -1, other)
+        vs_stmt(v, nd_c(a, nd))
+        vs_emit(v, VI_LABEL, 0, -1, -1, -1, done)
+        return
+    }
+    if k == ND1_RETURN {
+        let r = if nd_a(a, nd) != 0 { vs_expr(v, nd_a(a, nd), -1) } else { -1 }
+        if v.depth > 0 { vs_err(v, nd, "a @simd fn that returns a vector has one return, at its end"); return }
+        let found = if r >= 0 { v.vty[r] } else { VT_NONE }
+        if found != v.result && a.had_err == 0 { vs_err(v, nd, f"expected to return {vs_type_name(v.result)}, found {vs_type_name(found)}") }
+        vs_emit(v, VI_RET, 0, -1, r, -1, 0)
+        return
+    }
+    if k == ND1_BREAK || k == ND1_CONTINUE {
+        if v.loop_end.len() == 0 { vs_err(v, nd, "not inside a loop"); return }
+        let n = v.loop_end.len() - 1
+        vs_emit(v, VI_JMP, 0, -1, -1, -1, if k == ND1_BREAK { v.loop_end[n] } else { v.loop_next[n] })
+        return
+    }
+    if k == ND1_WHILE || (k == ND1_FOR && nd_op(a, nd) == 0) {
+        if k == ND1_FOR && vs_unroll(v, nd) { return }
+        let n = v.names.len()
+        let body = vs_label(v); let next = vs_label(v); let end = vs_label(v)
+        mut i = -1
+        mut limit = -1
+        let fixed: Vec<i64> = []
+        if k == ND1_FOR {
+            i = vs_reg(v, VT_I64)
+            let s = vs_expr(v, nd_a(a, nd), i)
+            if s != i { vs_copy(v, i, s) }
+            if !vs_const32(v, nd_b(a, nd), fixed) {
+                fixed.clear()
+                let e = vs_int(v, nd_b(a, nd))
+                limit = vs_reg(v, VT_I64)
+                vs_copy(v, limit, e)
+            }
+            vs_bind(v, nd_sym(a, nd), i, 0, 0)
+        }
+        let at = VMem { base: -1, index: -1, scale: 0, disp: if fixed.len() > 0 { fixed[0] } else { 0 } }
+        if k == ND1_FOR { vs_emit_mem(v, VI_JCC, 0x8D, -1, i, limit, at, end) } else { vs_branch(v, nd_a(a, nd), end, false) }
+        let first = vs_ins_count(v)
+        vs_emit(v, VI_LABEL, 1, -1, -1, -1, body)
+        v.loop_next.push(next); v.loop_end.push(end)
+        vs_stmt(v, if k == ND1_FOR { nd_c(a, nd) } else { nd_b(a, nd) })
+        v.loop_next.pop(); v.loop_end.pop()
+        vs_emit(v, VI_LABEL, 0, -1, -1, -1, next)
+        if k == ND1_FOR {
+            vs_emit(v, VI_ALU_IMM, 0, i, i, -1, 1)
+            vs_emit_mem(v, VI_JCC, 0x8C, -1, i, limit, at, body)
+        } else {
+            vs_branch(v, nd_a(a, nd), body, true)
+        }
+        v.loops.push(first); v.loops.push(vs_ins_count(v) - 1)
+        vs_emit(v, VI_LABEL, 0, -1, -1, -1, end)
+        vs_unbind(v, n)
+        return
+    }
+    vs_err(v, nd, "this statement is not available in a @simd fn")
+}
+
+// Positions: instruction i reads at 2 * i and writes at 2 * i + 1. Parameters and constants exist at -1.
+fn vs_touch(v: S1Simd, r: i64, at: i64) {
+    if r < 0 { return }
+    if at < v.start[r] { v.start[r] = at }
+    if at > v.stop[r] { v.stop[r] = at }
+}
+
+fn vs_lifetimes(v: S1Simd) {
+    for _ in 0..v.vty.len() { v.start.push(1 << 40); v.stop.push(-2) }
+    for r in 0..v.nparams { v.start[r] = -1; v.stop[r] = -1 }
+    mut c = 1
+    while c < v.consts.len() { vs_touch(v, v.consts[c], -1); c += 2 }
+    for i in 0..vs_ins_count(v) {
+        let p = i * 10
+        vs_touch(v, v.ins[p + 2], i * 2 + 1)
+        if (v.ins[p] == VI_VEC && (v.ins[p + 1] & VE_INPLACE) != 0) { vs_touch(v, v.ins[p + 2], i * 2) }
+        for f in 3..7 { vs_touch(v, v.ins[p + f], i * 2) }
+    }
+    // A value from before a loop that is used inside it must survive every round
+    mut l = 0
+    while l < v.loops.len() {
+        let first = v.loops[l] * 2
+        let last = v.loops[l + 1] * 2 + 1
+        for r in 0..v.vty.len() {
+            if v.start[r] < first && v.stop[r] >= first && v.stop[r] < last { v.stop[r] = last }
+        }
+        l += 2
+    }
+}
+
+fn vs_gpr(i: i64) -> i64 {
+    return match i { 0 => R_RDI, 1 => R_RSI, 2 => R_RDX, 3 => R_RCX, 4 => R_R8, 5 => R_R9, 6 => R_R10, 7 => R_R11,
+        8 => R_RBX, 9 => R_R12, 10 => R_R13, 11 => R_R14, _ => R_RBP }
+}
+
+fn vs_allocate(v: S1Simd, fnd: i64) {
+    let order: Vec<i64> = []
+    for r in 0..v.vty.len() {
+        v.reg.push(-1)
+        if v.stop[r] == -2 { continue }
+        order.push(r)
+        mut j = order.len() - 1
+        while j > 0 && v.start[order[j - 1]] > v.start[r] { order[j] = order[j - 1]; j -= 1 }
+        order[j] = r
+    }
+    let busy_g: Vec<i64> = [] // last position at which each register is taken
+    let busy_v: Vec<i64> = []
+    for _ in 0..13 { busy_g.push(-2) }
+    for _ in 0..32 { busy_v.push(-2) }
+    for r in 0..v.nparams { v.reg[r] = vs_gpr(r); busy_g[r] = v.stop[r] }
+    for r in order {
+        if r < v.nparams { continue }
+        let busy = if v.vty[r] <= VT_F64 { busy_g } else { busy_v }
+        mut pick = -1
+        for i in 0..busy.len() { if busy[i] < v.start[r] { pick = i; break } }
+        if pick < 0 {
+            let what = if v.vty[r] <= VT_F64 { "13 integers" } else { "32 vectors" }
+            vs_err(v, fnd, f"more than {what} are in use at once; a @simd fn keeps every value in a register")
+            return
+        }
+        busy[pick] = v.stop[r]
+        v.reg[r] = if v.vty[r] <= VT_F64 { vs_gpr(pick) } else { pick }
+    }
+}
+
+// ModRM, SIB, and displacement. `unit` is the size that an EVEX 8-bit displacement counts in.
+fn vs_mem_bytes(cb: ptr, field: i64, base: i64, index: i64, scale: i64, disp: i64, unit: i64) {
+    let short = disp % unit == 0 && x1_is_i8(disp / unit)
+    let mode = if disp == 0 && (base & 7) != R_RBP { 0 } else if short { 64 } else { 128 }
+    if index >= 0 || (base & 7) == R_RSP {
+        e1(cb, mode | ((field & 7) << 3) | 4)
+        e1(cb, (scale << 6) | ((if index >= 0 { index & 7 } else { 4 }) << 3) | (base & 7))
+    } else {
+        e1(cb, mode | ((field & 7) << 3) | (base & 7))
+    }
+    if mode == 64 { e1(cb, (disp / unit) & 255) }
+    if mode == 128 { eu32(cb, disp) }
+}
+
+// EVEX stores most register bits inverted.
+fn vs_inv(bit: i64) -> i64 = (bit ^ 1) & 1
+
+fn vs_emit_evex(cb: ptr, aux: i64, field: i64, vvvv: i64, rm: i64, base: i64, index: i64, scale: i64, disp: i64, imm: i64) {
+    let is_mem = base >= 0
+    let b = if is_mem { base } else { rm }
+    let x4 = if is_mem { if index >= 8 { 1 } else { 0 } } else { (rm >> 4) & 1 }
+    e1(cb, 0x62)
+    e1(cb, (vs_inv(field >> 3) << 7) | (vs_inv(x4) << 6) | (vs_inv(b >> 3) << 5) | (vs_inv(field >> 4) << 4) | ((aux >> 8) & 7))
+    e1(cb, (((aux >> 14) & 1) << 7) | (((vvvv ^ 15) & 15) << 3) | 4 | ((aux >> 12) & 3))
+    e1(cb, (((aux >> 15) & 3) << 5) | (vs_inv(vvvv >> 4) << 3))
+    e1(cb, aux & 255)
+    if is_mem { vs_mem_bytes(cb, field, base, index, scale, disp, ((aux >> 18) & 63) * 4) }
+    else { e1(cb, 192 | ((field & 7) << 3) | (rm & 7)) }
+    if (aux & VE_IMM) != 0 { e1(cb, imm & 255) }
+}
+
+fn vs_rex_mem(cb: ptr, wide: i64, field: i64, base: i64, index: i64) {
+    let r = 64 | (wide << 3) | ((field >> 3) << 2) | ((if index >= 8 { 1 } else { 0 }) << 1) | (base >> 3)
+    if r != 64 || wide != 0 { e1(cb, r) }
+}
+
+fn vs_emit_alu(cb: ptr, op: i64, d: i64, a: i64, b: i64) {
+    // d = a <op> b, where d may be either operand; rax is free
+    if op == 1 {
+        x1_mov_rr(cb, R_RAX, a); x1_sub_rr(cb, R_RAX, b); x1_mov_rr(cb, d, R_RAX)
+        return
+    }
+    mut other = b
+    if d == b { other = a } else if d != a { x1_mov_rr(cb, d, a) }
+    if op == 0 { x1_add_rr(cb, d, other) }
+    else if op == 2 { x1_imul_rr(cb, d, other) }
+    else if op == 3 { x1_and_rr(cb, d, other) }
+    else if op == 4 { x1_or_rr(cb, d, other) }
+    else { x1_xor_rr(cb, d, other) }
+}
+
+fn vs_phys(v: S1Simd, field: i64) -> i64 {
+    let r = v.ins[field]
+    return if r < 0 { r } else { v.reg[r] }
+}
+
+fn vs_generate(v: S1Simd) {
+    let cb = v.g.code
+    let saved: Vec<i64> = []
+    mut uses_vec = false
+    for i in 0..v.reg.len() {
+        if v.reg[i] < 0 { continue }
+        if v.vty[i] > VT_F64 { uses_vec = true; continue }
+        let r = v.reg[i]
+        if r == R_RBX || r == R_RBP || (r >= R_R12 && r <= R_R14) {
+            mut seen = false
+            for s in saved { if s == r { seen = true } }
+            if !seen { saved.push(r) }
+        }
+    }
+    for r in saved { x1_push(cb, r) }
+    mut c = 0
+    while c < v.consts.len() {
+        let d = v.reg[v.consts[c + 1]]
+        x1_mov_ri(cb, R_RAX, v.consts[c])
+        vs_emit_evex(cb, ve(0x7C, 2, 1, 0, 2, 0), d, 0, R_RAX, -1, -1, 0, 0, 0) // vpbroadcastd zmm, eax
+        c += 2
+    }
+    let at: Vec<i64> = []
+    for _ in 0..v.labels { at.push(0) }
+    let fix_pos: Vec<i64> = []
+    let fix_lbl: Vec<i64> = []
+    for i in 0..vs_ins_count(v) {
+        if v.g.ast.marks.on { v.g.ast.marks.mark(bytes_len(cb), v.places[i]) }
+        let p = i * 10
+        let op = v.ins[p]
+        let aux = v.ins[p + 1]
+        let d = vs_phys(v, p + 2); let a = vs_phys(v, p + 3); let b = vs_phys(v, p + 4)
+        let base = vs_phys(v, p + 5); let index = vs_phys(v, p + 6); let scale = v.ins[p + 7]; let disp = v.ins[p + 8]
+        let imm = v.ins[p + 9]
+        if op == VI_LABEL {
+            if aux == 1 { while (bytes_len(cb) & 15) != 0 { e1(cb, 0x90) } } // loop starts are aligned
+            at[imm] = bytes_len(cb)
+        } else if op == VI_IMM {
+            x1_mov_ri(cb, d, imm)
+        } else if op == VI_MOV {
+            if d != a { x1_mov_rr(cb, d, a) }
+        } else if op == VI_ALU {
+            vs_emit_alu(cb, aux, d, a, b)
+        } else if op == VI_ALU_IMM {
+            if aux == 2 { x1_imul_ri(cb, d, a, imm); continue }
+            if aux == 9 { e3(cb, rex_b(1, d, 0, a), 0x63, 192 | ((d & 7) << 3) | (a & 7)); continue } // movsxd
+            if aux == 0 && d != a { x1_lea_disp(cb, d, a, imm); continue }
+            if d != a { x1_mov_rr(cb, d, a) }
+            if aux == 0 { x1_add_ri(cb, d, imm) }
+            else if aux == 1 { x1_sub_ri(cb, d, imm) }
+            else if aux == 3 { x1_alu_ri(cb, 4, d, imm) }
+            else if aux == 4 { x1_alu_ri(cb, 1, d, imm) }
+            else if aux == 5 { x1_alu_ri(cb, 6, d, imm) }
+            else if aux == 6 { x1_shift_ri(cb, 4, d, imm) }
+            else if aux == 7 { x1_shift_ri(cb, 5, d, imm) }
+            else if imm > 0 {
+                // Division rounds toward zero: add 2^n - 1 to negative values first
+                x1_mov_rr(cb, R_RAX, d); x1_shift_ri(cb, 7, R_RAX, 63); x1_shift_ri(cb, 5, R_RAX, 64 - imm)
+                x1_add_rr(cb, d, R_RAX); x1_shift_ri(cb, 7, d, imm)
+            }
+        } else if op == VI_LOAD {
+            vs_rex_mem(cb, if aux == 8 { 1 } else { 0 }, d, base, index)
+            if aux >= 4 { e1(cb, 0x8B) } else { e2(cb, 0x0F, if aux == 1 { 0xB6 } else { 0xB7 }) }
+            vs_mem_bytes(cb, d, base, index, scale, disp, 1)
+        } else if op == VI_STORE {
+            x1_mov_rr(cb, R_RAX, a) // rax needs no extra prefix for its low byte
+            if aux == 2 { e1(cb, 0x66) }
+            vs_rex_mem(cb, if aux == 8 { 1 } else { 0 }, R_RAX, base, index)
+            e1(cb, if aux == 1 { 0x88 } else { 0x89 })
+            vs_mem_bytes(cb, R_RAX, base, index, scale, disp, 1)
+        } else if op == VI_JMP {
+            fix_pos.push(x1_jmp(cb)); fix_lbl.push(imm)
+        } else if op == VI_JCC {
+            if b >= 0 { x1_cmp_rr(cb, a, b) } else { x1_alu_ri(cb, 7, a, disp) }
+            fix_pos.push(x1_jcc(cb, aux)); fix_lbl.push(imm)
+        } else if op == VI_RET {
+            if a >= 0 { x1_mov_rr(cb, R_RAX, a) }
+            vs_epilogue(cb, saved, uses_vec)
+        } else if op == VI_VEC {
+            let none = if a < 0 { 0 } else { a }
+            if a == -2 { vs_emit_evex(cb, aux, d, d, d, -1, -1, 0, 0, 0) }
+            else if (aux & VE_STORE) != 0 { vs_emit_evex(cb, aux, a, 0, 0, base, index, scale, disp, imm) }
+            else if (aux & VE_GPR_DST) != 0 { vs_emit_evex(cb, aux, b, 0, d, -1, -1, 0, 0, imm) }
+            else if (aux & VE_EXT) != 0 { vs_emit_evex(cb, aux, (aux >> 28) & 7, d, b, -1, -1, 0, 0, imm) }
+            else if (aux & 255) == 0x28 && d == b { } // copy to itself
+            else { vs_emit_evex(cb, aux, d, none, if b < 0 { 0 } else { b }, base, index, scale, disp, imm) }
+        }
+    }
+    vs_epilogue(cb, saved, uses_vec)
+    for i in 0..fix_pos.len() { patch_rel(cb, fix_pos[i], at[fix_lbl[i]]) }
+}
+
+fn vs_epilogue(cb: ptr, saved: Vec<i64>, uses_vec: bool) {
+    if uses_vec { e3(cb, 0xC5, 0xF8, 0x77) } // vzeroupper
+    mut i = saved.len() - 1
+    while i >= 0 { x1_pop(cb, saved[i]); i -= 1 }
+    e1(cb, 0xC3)
+}
+
+// Does every path through this statement end in a `return`?
+fn vs_returns(a: S1Ast, nd: i64) -> bool {
+    if nd == 0 { return false }
+    return match nd_kind(a, nd) {
+        ND1_RETURN => true
+        ND1_BLOCK => nd_klen(a, nd) > 0 && vs_returns(a, nd_kid(a, nd, nd_klen(a, nd) - 1))
+        ND1_EXPR_STMT => vs_returns(a, nd_a(a, nd))
+        ND1_IF => vs_returns(a, nd_b(a, nd)) && vs_returns(a, nd_c(a, nd))
+        _ => false
+    }
+}
+
+pub fn cg1_emit_simd_fn(g: S1Cg, fnd: i64) {
+    let a = g.ast
+    let v = S1Simd {
+        g,
+        places: [], ins: [], vty: [], start: [], stop: [], reg: [],
+        names: [], regs: [], structs: [], muts: [],
+        loops: [], loop_next: [], loop_end: [], consts: [],
+        labels: 0, nparams: nd_klen(a, fnd), result: VT_NONE, scope: 0, depth: 0,
+        trusted: nd_flags(a, fnd) & FN1_FLAG_TRUSTED
+    }
+    cg1_pop_locs(g, 0)
+    g.loc_base = 0
+    let result = if nd_sym2(a, fnd) != 0 { s1_sym_str(a.pool, nd_sym2(a, fnd)) } else { "unit" }
+    if vs_type_of(result) != VT_NONE { return } // expanded by its callers
+    v.result = match result { "unit" => VT_NONE, "f64" => VT_F64, _ => VT_I64 }
+    if v.result != VT_NONE && !vs_returns(a, nd_a(a, fnd)) { vs_err(v, fnd, "this @simd fn must return a value on every path"); return }
+    if v.nparams > 6 { vs_err(v, fnd, "a @simd fn takes at most 6 parameters; pass a struct"); return }
+    for i in 0..v.nparams {
+        let p = nd_kid(a, fnd, i)
+        let ty = s1_sym_str(a.pool, nd_sym2(a, p))
+        let r = vs_reg(v, if ty == "f64" { VT_F64 } else { VT_I64 })
+        vs_bind(v, nd_sym(a, p), r, nd_sym2(a, p), 0)
+    }
+    vs_stmt(v, nd_a(a, fnd))
+    if a.had_err != 0 { return }
+    vs_lifetimes(v)
+    vs_allocate(v, fnd)
+    if a.had_err != 0 { return }
+    vs_generate(v)
+}

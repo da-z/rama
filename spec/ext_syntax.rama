@@ -1,0 +1,42 @@
+//! # Extension Syntax Registry (`spec/ext_syntax.rama`)
+//!
+//! Lists the syntax of extension blocks for the generated editor grammars and for the website. To add a
+//! language, import its definition and add one entry. The language server needs no entry: it asks the
+//! extension that a file imports.
+
+use std/syntax
+use ext/sql/0.1.0/syntax
+use ext/sqlite/0.1.0/dialect
+use ext/postgres/0.1.0/dialect
+use ext/xml/0.1.0/xml_core
+use ext/html/0.1.0/outline
+use ext/clj/0.1.0/syntax
+
+// Editors and the site see only the name `sql`, so they color the words of all databases.
+fn sql_everywhere() -> Syntax {
+    let pg = postgres_dialect()
+    return sql_dialect_syntax(sqlite_dialect()).keywords(pg.keywords).keywords(pg.statements).types(f"{pg.ints} {pg.reals} {pg.texts} {pg.bools} {pg.times}")
+}
+
+/// Returns every registered extension syntax for the TextMate grammar.
+pub fn ext_syntaxes() -> Vec<Syntax> {
+    return [
+    sql_everywhere(),
+    Syntax.new("html html_into xml xml_str").embeds("text.html.basic"),
+    Syntax.new("haml haml_into").embeds("text.haml"),
+    Syntax.new("pug pug_into").embeds("text.pug"),
+    clj_syntax()
+    ]
+}
+
+/// Returns the colors of `body` inside a `name! { .. }` block, or `""` when the extension is not registered.
+pub fn ext_color(name: str, body: str) -> str {
+    return match name {
+        "sql" => sql_everywhere().highlight(body),
+        "html" | "html_into" | "xml" | "xml_str" => xml2_highlight_markup(body),
+        "haml" | "haml_into" => outline_highlight(body, false),
+        "pug" | "pug_into" => outline_highlight(body, true),
+        "clj" => clj_highlight(body),
+        _ => ""
+    }
+}

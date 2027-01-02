@@ -1,0 +1,1439 @@
+//! Reads the SQL of a block at compile time, checks names and types, and writes the code that runs it.
+
+use ext/sql/0.1.0/core
+
+// Kinds of tokens
+const WORD = 1
+const NAME = 2 // in quotes: "order"
+const TEXT = 3
+const NUMBER = 4
+const PARAM = 5
+const SIGN = 6
+const END = 7
+
+struct Token {
+    kind: i64,
+    text: str, // without quotes; of a parameter, its Rama expression
+    ty: str, // type after a parameter, or ""
+    from: i64,
+    to: i64
+}
+
+// Types are words: INT, REAL, TEXT, BOOL, TIME, NULL, ANY when it is unknown, and `?3` for parameter 3, whose type
+// comes from its place.
+struct Column { name: str, ty: str, is_required: bool }
+
+// A table, or the result of a query. In an open one, every name is a column of type ANY.
+struct Table { name: str, cols: Vec<Column>, is_open: bool }
+
+struct Param { code: str, ty: str, token: i64 }
+
+// Tokens `from..to` are written as `text`.
+struct Change { from: i64, to: i64, text: str }
+
+struct Reader {
+    d: SqlDialect,
+    src: str,
+    toks: Vec<Token>,
+    pos: i64,
+    tables: Vec<Table>,
+    scopes: Vec<Vec<Table>>, // what `FROM` shows, the innermost query last
+    params: Vec<Param>,
+    changes: Vec<Change>,
+    returned: Table, // what the last `RETURNING` gives
+    error: str
+}
+
+// --- Words ---
+
+fn has_word(list: str, word: str) -> bool {
+    for w in list.split(' ') { if w.eq_ci(word) && w != "" { return true } }
+    return false
+}
+
+fn is_space(c: i64) -> bool = c == ' ' || c == '\n' || c == '\t' || c == '\r'
+
+// The index after the quoted text that starts at `i`, where a doubled quote stands for itself, or -1
+fn quoted_end(s: str, i: i64, close: i64) -> i64 {
+    mut j = i + 1
+    while j < s.len() {
+        if s[j] == close {
+            if j + 1 >= s.len() || s[j + 1] != close { return j + 1 }
+            j += 1
+        }
+        j += 1
+    }
+    return -1
+}
+
+// The index after the bracket that closes the one at `i`, in Rama code, or -1
+fn bracket_end(s: str, i: i64) -> i64 {
+    mut depth = 0
+    mut j = i
+    while j < s.len() {
+        let c = s[j]
+        if c == '"' {
+            j += 1
+            while j < s.len() && s[j] != '"' { j += if s[j] == '\\' { 2 } else { 1 } }
+        } else if c == '(' || c == '[' || c == '{' { depth += 1 } else if c == ')' || c == ']' || c == '}' {
+            depth -= 1
+            if depth == 0 { return j + 1 }
+        }
+        j += 1
+    }
+    return -1
+}
+
+// The index after the Rama expression of a parameter: a name, fields, indexes, and calls, or anything in parentheses
+fn expression_end(s: str, i: i64) -> i64 {
+    mut j = i
+    if j < s.len() && s[j] == '(' { j = bracket_end(s, j); if j < 0 { return -1 } }
+    while j < s.len() {
+        if is_ident_char(s[j]) || (s[j] == '.' && j + 1 < s.len() && is_ident_char(s[j + 1])) { j += 1; continue }
+        if (s[j] == '[' || s[j] == '(') && j > i {
+            j = bracket_end(s, j)
+            if j < 0 { return -1 }
+            continue
+        }
+        break
+    }
+    return j
+}
+
+const PARAM_TYPES = "INT INTEGER I64 TEXT STR REAL F64 FLOAT BOOL TIME DATE TIMESTAMP"
+
+fn param_type(word: str) -> str {
+    return if has_word("INT INTEGER I64", word) { "INT" } else if has_word("TEXT STR", word) { "TEXT" }
+    else if has_word("REAL F64 FLOAT", word) { "REAL" } else if word.eq_ci("BOOL") { "BOOL" } else { "TIME" }
+}
+
+fn add_param(r: Reader, i: i64) -> i64 {
+    let s = r.src
+    let end = expression_end(s, i + 1)
+    if end <= i + 1 { fail(r, "`$` needs a Rama name or an expression in parentheses, as in `$id` or `$(n + 1)`"); return -1 }
+    let code = s[i + 1..end]
+    mut to = end
+    mut ty = ""
+    if to + 1 < s.len() && s[to] == ':' && is_ident_start(s[to + 1]) {
+        let word = str_read_ident(s, to + 1)
+        if !has_word(PARAM_TYPES, word) {
+            fail(r, f"`{word}` is not a type for a value: write INT, REAL, TEXT, BOOL, or TIME, or leave the type out")
+            return -1
+        }
+        ty = param_type(word)
+        to += 1 + word.len()
+    }
+    r.toks.push(Token { kind: PARAM, text: code, ty, from: i, to })
+    return to
+}
+
+fn add_token(r: Reader, kind: i64, text: str, from: i64, to: i64) -> i64 {
+    r.toks.push(Token { kind, text, ty: "", from, to })
+    return to
+}
+
+fn read_tokens(r: Reader) {
+    let s = r.src
+    let n = s.len()
+    mut i = 0
+    while i >= 0 && i < n {
+        let c = s[i]
+        let next = if i + 1 < n { s[i + 1] } else { 0 }
+        if is_space(c) { i += 1 }
+        else if c == '-' && next == '-' { while i < n && s[i] != '\n' { i += 1 } }
+        else if c == '/' && next == '*' {
+            i = s.find_from(i + 2, "*/")
+            if i < 0 { fail(r, "a comment has no `*/`"); return }
+            i += 2
+        } else if c == '\'' {
+            let end = quoted_end(s, i, '\'')
+            if end < 0 { fail(r, "a text has no closing `'`"); return }
+            i = add_token(r, TEXT, s[i..end], i, end)
+        } else if c == '"' || c == '`' || (c == '[' && r.d.quotes == "[]") {
+            let end = quoted_end(s, i, if c == '[' { ']' } else { c })
+            if end < 0 { fail(r, "a name in quotes has no closing quote"); return }
+            i = add_token(r, NAME, s[i + 1..end - 1], i, end)
+        } else if c == '$' { i = add_param(r, i) }
+        else if is_ident_start(c) {
+            let w = str_read_ident(s, i)
+            i = add_token(r, WORD, w, i, i + w.len())
+        } else if is_digit(c) {
+            mut j = i
+            while j < n && (is_ident_char(s[j]) || s[j] == '.' || ((s[j] == '-' || s[j] == '+') && (s[j - 1] == 'e' || s[j - 1] == 'E'))) { j += 1 }
+            i = add_token(r, NUMBER, s[i..j], i, j)
+        } else {
+            let two = if i + 1 < n { s[i..i + 2] } else { "" }
+            let len = if s.slice(i, 3) == "->>" { 3 } else if has_word("<= >= <> != || :: == -> @>", two) { 2 } else { 1 }
+            i = add_token(r, SIGN, s[i..i + len], i, i + len)
+        }
+    }
+    add_token(r, END, "", n, n)
+}
+
+// --- Reading ---
+
+// The first mistake ends the check.
+fn fail(r: Reader, message: str) {
+    if r.error == "" { r.error = message }
+    if r.toks.len() > 0 { r.pos = r.toks.len() - 1 }
+}
+
+fn token(r: Reader, ahead: i64) -> Token = r.toks[min(r.pos + ahead, r.toks.len() - 1)]
+
+fn min(a: i64, b: i64) -> i64 = if a < b { a } else { b }
+
+fn step(r: Reader) { if r.pos < r.toks.len() - 1 { r.pos += 1 } }
+
+fn at_word(r: Reader, word: str) -> bool = word_at(r, 0, word)
+
+fn word_at(r: Reader, ahead: i64, word: str) -> bool {
+    let t = token(r, ahead)
+    return t.kind == WORD && t.text.eq_ci(word)
+}
+
+fn at_sign(r: Reader, sign: str) -> bool {
+    let t = token(r, 0)
+    return t.kind == SIGN && t.text == sign
+}
+
+fn take_word(r: Reader, word: str) -> bool {
+    let found = at_word(r, word)
+    if found { step(r) }
+    return found
+}
+
+fn take_sign(r: Reader, sign: str) -> bool {
+    let found = at_sign(r, sign)
+    if found { step(r) }
+    return found
+}
+
+// The next words, for messages
+fn near(r: Reader) -> str {
+    let t = token(r, 0)
+    if t.kind == END || at_sign(r, ";") { return "at the end of the statement" }
+    return f"at `{r.src[t.from..t.to]}`"
+}
+
+fn need_word(r: Reader, word: str) { if !take_word(r, word) { fail(r, f"`{word}` is missing {near(r)}") } }
+
+fn need_sign(r: Reader, sign: str) { if !take_sign(r, sign) { fail(r, f"`{sign}` is missing {near(r)}") } }
+
+// The source from token `from` up to the current one
+fn since(r: Reader, from: i64) -> str {
+    if r.pos <= from { return "" }
+    let (a, b) = (r.toks[from], r.toks[r.pos - 1])
+    return r.src[a.from..b.to]
+}
+
+fn has(r: Reader, feature: str) -> bool = has_word(r.d.features, feature)
+
+// Checks that the dialect has a part of SQL that others lack.
+fn need_feature(r: Reader, feature: str, what: str) {
+    if !has(r, feature) { fail(r, if r.d.name == "SQL" { f"not every database has {what}; use the extension of yours, such as `ext/sqlite`" } else { f"{r.d.name} has no {what}" }) }
+}
+
+fn change(r: Reader, from: i64, text: str) { r.changes.push(Change { from, to: r.pos, text }) }
+
+// Words that cannot be the name of a column or a table without quotes
+const RESERVED = "SELECT FROM WHERE GROUP HAVING ORDER LIMIT OFFSET FETCH UNION INTERSECT EXCEPT MINUS JOIN INNER LEFT RIGHT FULL CROSS NATURAL ON USING SET VALUES AND OR NOT AS WHEN THEN ELSE END CASE IN IS LIKE ILIKE BETWEEN RETURNING INTO WITH ASC DESC BY DISTINCT EXISTS WINDOW FOR TABLE CREATE INSERT UPDATE DELETE"
+
+fn is_name(t: Token) -> bool = t.kind == NAME || (t.kind == WORD && !has_word(RESERVED, t.text))
+
+fn name(r: Reader, what: str) -> str {
+    let t = token(r, 0)
+    if !is_name(t) {
+        fail(r, if t.kind == WORD { f"`{t.text}` is a word of SQL and cannot be {what}; put it in quotes, as in `\"{t.text}\"`" } else { f"the name of {what} is missing {near(r)}" })
+        return ""
+    }
+    step(r)
+    if t.kind == NAME { change(r, r.pos - 1, f"\x01N{t.text};") }
+    return t.text
+}
+
+// --- Types ---
+
+fn type_of_word(d: SqlDialect, word: str) -> str {
+    if has_word(d.ints, word) { return "INT" }
+    if has_word(d.reals, word) { return "REAL" }
+    if has_word(d.texts, word) { return "TEXT" }
+    if has_word(d.bools, word) { return "BOOL" }
+    return if has_word(d.times, word) { "TIME" } else { "" }
+}
+
+fn type_name(r: Reader) -> str {
+    let t = token(r, 0)
+    if t.kind != WORD { fail(r, f"a type is missing {near(r)}"); return "ANY" }
+    mut ty = type_of_word(r.d, t.text)
+    if ty == "" && !has(r, "ANY_TYPE") { fail(r, f"`{t.text}` is not a type of {r.d.name}"); return "ANY" }
+    step(r)
+    while has_word("PRECISION VARYING LARGE OBJECT UNSIGNED", token(r, 0).text) { step(r) }
+    if at_sign(r, "(") { skip_brackets(r) }
+    if (at_word(r, "WITH") || at_word(r, "WITHOUT")) && word_at(r, 1, "TIME") { for _ in 0..3 { step(r) } }
+    if at_word(r, "WITH") && word_at(r, 1, "LOCAL") { for _ in 0..4 { step(r) } }
+    if take_sign(r, "[") { take_sign(r, "]"); ty = "ANY" }
+    return if ty == "" { "ANY" } else { ty }
+}
+
+fn skip_brackets(r: Reader) {
+    need_sign(r, "(")
+    mut depth = 1
+    while depth > 0 && token(r, 0).kind != END {
+        if at_sign(r, "(") { depth += 1 } else if at_sign(r, ")") { depth -= 1 }
+        step(r)
+    }
+    if depth > 0 { fail(r, "a `(` has no `)`") }
+}
+
+fn is_open_type(ty: str) -> bool = ty == "ANY" || ty == "NULL"
+
+// Can a value of type `got` stand where `want` is expected?
+fn fits(r: Reader, want: str, got: str) -> bool {
+    return want == got || is_open_type(want) || is_open_type(got) || (want == "REAL" && got == "INT") ||
+    (want == "TIME" && got == "TEXT") || (want == "TEXT" && got == "TIME") ||
+    (has(r, "NUMBERS") && (want == "BOOL" && got == "INT" || want == "INT" && got == "BOOL"))
+}
+
+// Gives a parameter without a type the type `ty`. Returns the type of the value.
+fn settle(r: Reader, value: str, ty: str) -> str {
+    if !value.starts_with("?") { return value }
+    let p = r.params[value[1..].to_int()]
+    if p.ty != "" { return p.ty }
+    if ty.starts_with("?") || is_open_type(ty) { return value }
+    p.ty = ty
+    return ty
+}
+
+fn known(r: Reader, value: str) -> str {
+    let ty = settle(r, value, "ANY")
+    return if ty.starts_with("?") { "ANY" } else { ty }
+}
+
+// Checks the value read since token `from`, which has type `got`, against the type of its place.
+fn expect(r: Reader, want: str, got: str, from: i64, place: str) {
+    let ty = settle(r, got, want)
+    if ty.starts_with("?") || fits(r, want, ty) { return }
+    fail(r, f"{place} {want}, and `{since(r, from)}` is {ty}")
+}
+
+fn expect_condition(r: Reader, got: str, from: i64, word: str) { expect(r, "BOOL", got, from, f"`{word}` needs a condition of type") }
+
+// --- Names of columns and tables ---
+
+fn find_table(r: Reader, name: str) -> i64 {
+    mut i = r.tables.len() - 1
+    while i >= 0 {
+        if r.tables[i].name.eq_ci(name) { return i }
+        i -= 1
+    }
+    return -1
+}
+
+fn table(r: Reader, name: str) -> Table {
+    let i = find_table(r, name)
+    if i >= 0 { return r.tables[i] }
+    if name != "" { fail(r, f"there is no table `{name}`: describe it with `schema {name} (id INT, ..);`, or create it in this block") }
+    return Table { name, cols: [], is_open: true }
+}
+
+fn find_column(t: Table, name: str) -> i64 {
+    for i in 0..t.cols.len() { if t.cols[i].name.eq_ci(name) { return i } }
+    return -1
+}
+
+fn column_names(t: Table) -> str {
+    let out: Vec<u8> = []
+    for c in t.cols { out.append(if out.len() > 0 { f", {c.name}" } else { c.name }) }
+    return out.to_str()
+}
+
+fn column_type(r: Reader, t: Table, name: str) -> str {
+    let i = find_column(t, name)
+    if i >= 0 { return t.cols[i].ty }
+    if !t.is_open { fail(r, f"`{t.name}` has no column `{name}`; it has {column_names(t)}") }
+    return "ANY"
+}
+
+// The type of a column without the name of its table
+fn lookup(r: Reader, name: str) -> str {
+    mut i = r.scopes.len() - 1
+    mut all = ""
+    while i >= 0 {
+        let scope: Vec<Table> = r.scopes[i]
+        mut found = ""
+        mut owner = ""
+        mut is_open = false
+        for t in scope {
+            let k = find_column(t, name)
+            if k >= 0 {
+                if found != "" { fail(r, f"`{owner}` and `{t.name}` both have a column `{name}`: write `{owner}.{name}` or `{t.name}.{name}`") }
+                found = t.cols[k].ty
+                owner = t.name
+            }
+            if t.is_open { is_open = true }
+            all = if all == "" { column_names(t) } else { f"{all}, {column_names(t)}" }
+        }
+        if found != "" { return found }
+        if is_open { return "ANY" }
+        i -= 1
+    }
+    fail(r, if all == "" { f"there is no column `{name}` here" } else { f"there is no column `{name}` here; there are {all}" })
+    return "ANY"
+}
+
+fn source(r: Reader, name: str) -> Table {
+    mut i = r.scopes.len() - 1
+    while i >= 0 {
+        let scope: Vec<Table> = r.scopes[i]
+        for t in scope { if t.name.eq_ci(name) { return t } }
+        i -= 1
+    }
+    fail(r, f"`{name}` is not in `FROM`")
+    return Table { name, cols: [], is_open: true }
+}
+
+// --- Expressions. Each function returns the type of what it read. ---
+
+fn expression(r: Reader) -> str {
+    let from = r.pos
+    mut ty = all_of(r)
+    while at_word(r, "OR") {
+        expect_condition(r, ty, from, "OR")
+        step(r)
+        let right = r.pos
+        expect_condition(r, all_of(r), right, "OR")
+        ty = "BOOL"
+    }
+    return ty
+}
+
+fn all_of(r: Reader) -> str {
+    let from = r.pos
+    mut ty = negation(r)
+    while at_word(r, "AND") {
+        expect_condition(r, ty, from, "AND")
+        step(r)
+        let right = r.pos
+        expect_condition(r, negation(r), right, "AND")
+        ty = "BOOL"
+    }
+    return ty
+}
+
+fn negation(r: Reader) -> str {
+    if !take_word(r, "NOT") { return comparison(r) }
+    let from = r.pos
+    expect_condition(r, negation(r), from, "NOT")
+    return "BOOL"
+}
+
+// Checks that two values can be compared.
+fn compare(r: Reader, a: str, a_from: i64, a_to: i64, b: str, b_from: i64) {
+    let x = settle(r, a, known(r, b))
+    let y = settle(r, b, known(r, a))
+    if x.starts_with("?") || y.starts_with("?") || fits(r, x, y) || fits(r, y, x) { return }
+    let left = r.src[r.toks[a_from].from..r.toks[a_to - 1].to]
+    fail(r, f"`{left}` is {x}, and `{since(r, b_from)}` is {y}: they cannot be compared")
+}
+
+fn comparison(r: Reader) -> str {
+    let from = r.pos
+    let a = sum(r)
+    let to = r.pos
+    let t = token(r, 0)
+    if t.kind == SIGN && has_word("= <> != < <= > >=", t.text) {
+        step(r)
+        if at_word(r, "ANY") || at_word(r, "ALL") || at_word(r, "SOME") {
+            step(r)
+            if is_sign(token(r, 0), "(") && token(r, 1).kind == PARAM && is_sign(token(r, 2), ")") { // `= ANY($ids)`, a list
+                need_feature(r, "ARRAYS", "lists such as `ANY($ids)`")
+                step(r)
+                simple_value(r)
+                step(r)
+                let p = r.params[r.params.len() - 1]
+                let of = if p.ty != "" { p.ty } else { known(r, a) }
+                p.ty = if of == "ANY" { "" } else { f"{of}[]" }
+                return "BOOL"
+            }
+        }
+        let right = r.pos
+        compare(r, a, from, to, sum(r), right)
+        return "BOOL"
+    }
+    if take_sign(r, "@>") {
+        need_feature(r, "JSON", "`@>`")
+        settle(r, a, "TEXT")
+        settle(r, sum(r), "TEXT")
+        return "BOOL"
+    }
+    if t.kind == SIGN && t.text == "==" { fail(r, "SQL compares with one `=`"); return "BOOL" }
+    if take_word(r, "IS") {
+        take_word(r, "NOT")
+        if take_word(r, "DISTINCT") {
+            need_word(r, "FROM")
+            let right = r.pos
+            compare(r, a, from, to, sum(r), right)
+        } else if !take_word(r, "NULL") && !take_word(r, "TRUE") && !take_word(r, "FALSE") && !take_word(r, "UNKNOWN") {
+            fail(r, f"`IS` needs `NULL`, `TRUE`, or `FALSE` {near(r)}")
+        }
+        return "BOOL"
+    }
+    let is_not = at_word(r, "NOT") && (word_at(r, 1, "IN") || word_at(r, 1, "LIKE") || word_at(r, 1, "ILIKE") || word_at(r, 1, "BETWEEN"))
+    if is_not { step(r) }
+    if at_word(r, "LIKE") || at_word(r, "ILIKE") {
+        if at_word(r, "ILIKE") { need_feature(r, "ILIKE", "`ILIKE`") }
+        expect(r, "TEXT", a, from, "`LIKE` needs")
+        step(r)
+        let right = r.pos
+        expect(r, "TEXT", sum(r), right, "`LIKE` needs")
+        if take_word(r, "ESCAPE") { step(r) }
+        return "BOOL"
+    }
+    if take_word(r, "BETWEEN") {
+        let low = r.pos
+        compare(r, a, from, to, sum(r), low)
+        need_word(r, "AND")
+        let high = r.pos
+        compare(r, a, from, to, sum(r), high)
+        return "BOOL"
+    }
+    if take_word(r, "IN") {
+        need_sign(r, "(")
+        let first = r.pos
+        if at_query(r) {
+            let q = query(r)
+            if q.cols.len() != 1 && !q.is_open { fail(r, f"the query after `IN` needs one column, and it has {q.cols.len()}") }
+            else if !q.is_open { compare(r, a, from, to, q.cols[0].ty, first) }
+        } else {
+            loop {
+                let item = r.pos
+                compare(r, a, from, to, sum(r), item)
+                if !take_sign(r, ",") { break }
+            }
+        }
+        need_sign(r, ")")
+        return "BOOL"
+    }
+    return a
+}
+
+fn number(r: Reader, ty: str, from: i64, sign: str) -> str {
+    let got = settle(r, ty, "ANY")
+    if got == "TIME" { return "ANY" }
+    if !got.starts_with("?") && !fits(r, "REAL", got) { fail(r, f"`{sign}` needs numbers, and `{since(r, from)}` is {got}") }
+    return got
+}
+
+fn sum(r: Reader) -> str {
+    let from = r.pos
+    mut a = product(r)
+    while at_sign(r, "+") || at_sign(r, "-") || at_sign(r, "||") {
+        let sign = token(r, 0).text
+        if sign == "||" {
+            need_feature(r, "PIPES", "`||` for joining texts")
+            settle(r, a, "TEXT")
+            step(r)
+            settle(r, product(r), "TEXT")
+            a = "TEXT"
+            continue
+        }
+        a = arithmetic(r, a, from, sign, false)
+    }
+    return a
+}
+
+fn product(r: Reader) -> str {
+    let from = r.pos
+    mut a = value(r)
+    while at_sign(r, "*") || at_sign(r, "/") || at_sign(r, "%") { a = arithmetic(r, a, from, token(r, 0).text, true) }
+    return a
+}
+
+// `a + b`, when `a` and the sign are next
+fn arithmetic(r: Reader, a: str, from: i64, sign: str, is_product: bool) -> str {
+    mut left = number(r, a, from, sign)
+    step(r)
+    let right_from = r.pos
+    mut right = number(r, if is_product { value(r) } else { product(r) }, right_from, sign)
+    left = settle(r, left, right)
+    right = settle(r, right, left)
+    if left == "ANY" || right == "ANY" { return "ANY" }
+    return if left == "REAL" || right == "REAL" { "REAL" } else { left }
+}
+
+fn value(r: Reader) -> str {
+    if take_sign(r, "-") || take_sign(r, "+") {
+        let from = r.pos
+        return number(r, value(r), from, "-")
+    }
+    mut ty = simple_value(r)
+    while at_sign(r, "::") || at_sign(r, "->") || at_sign(r, "->>") {
+        if !at_sign(r, "::") { // a part of JSON: by name or by index, as JSON or as text
+            let sign = token(r, 0).text
+            need_feature(r, "JSON", f"`{sign}`")
+            settle(r, ty, "TEXT")
+            step(r)
+            settle(r, simple_value(r), "TEXT")
+            ty = if sign == "->>" { "TEXT" } else { "ANY" }
+            continue
+        }
+        need_feature(r, "CASTS", "`::`; write `CAST(x AS type)`")
+        step(r)
+        let to = type_name(r)
+        settle(r, ty, to)
+        ty = to
+    }
+    return ty
+}
+
+fn simple_value(r: Reader) -> str {
+    let t = token(r, 0)
+    if t.kind == NUMBER { step(r); return if t.text.is_uint() { "INT" } else { "REAL" } }
+    if t.kind == TEXT { step(r); return "TEXT" }
+    if t.kind == PARAM {
+        step(r)
+        r.params.push(Param { code: t.text, ty: t.ty, token: r.pos - 1 })
+        change(r, r.pos - 1, f"\x01P{r.params.len()};")
+        return if t.ty != "" { t.ty } else { f"?{r.params.len() - 1}" }
+    }
+    if take_sign(r, "(") {
+        if at_query(r) {
+            let q = query(r)
+            need_sign(r, ")")
+            return if q.cols.len() > 0 { q.cols[0].ty } else { "ANY" }
+        }
+        mut ty = expression(r)
+        while take_sign(r, ",") { expression(r); ty = "ANY" }
+        need_sign(r, ")")
+        return ty
+    }
+    if t.kind == WORD {
+        if take_word(r, "NULL") { return "NULL" }
+        if take_word(r, "TRUE") || take_word(r, "FALSE") { return "BOOL" }
+        if take_word(r, "CASE") { return choice(r) }
+        if at_word(r, "ARRAY") && is_sign(token(r, 1), "[") {
+            need_feature(r, "ARRAYS", "`ARRAY`")
+            step(r)
+            step(r)
+            if !at_sign(r, "]") { expression(r); while take_sign(r, ",") { expression(r) } }
+            need_sign(r, "]")
+            return "ANY"
+        }
+        if take_word(r, "EXISTS") {
+            need_sign(r, "(")
+            query(r)
+            need_sign(r, ")")
+            return "BOOL"
+        }
+        if take_word(r, "CURRENT_TIMESTAMP") || take_word(r, "CURRENT_DATE") || take_word(r, "CURRENT_TIME") { return "TIME" }
+        if has_word("DATE TIME TIMESTAMP INTERVAL", t.text) && token(r, 1).kind == TEXT { step(r); step(r); return "TIME" }
+        if at_word(r, "CAST") && is_sign(token(r, 1), "(") {
+            step(r)
+            step(r)
+            let inner = expression(r)
+            need_word(r, "AS")
+            let to = type_name(r)
+            settle(r, inner, to)
+            need_sign(r, ")")
+            return to
+        }
+        if is_sign(token(r, 1), "(") && !has_word(RESERVED, t.text) || ((t.text.eq_ci("LEFT") || t.text.eq_ci("RIGHT")) && is_sign(token(r, 1), "(")) { return call(r) }
+    }
+    if !is_name(t) { fail(r, f"a value is missing {near(r)}"); return "ANY" }
+    let first = name(r, "a column")
+    if !take_sign(r, ".") { return lookup(r, first) }
+    if at_sign(r, "*") { fail(r, f"`{first}.*` stands only in the list after `SELECT`"); return "ANY" }
+    return column_type(r, source(r, first), name(r, "a column"))
+}
+
+fn is_sign(t: Token, sign: str) -> bool = t.kind == SIGN && t.text == sign
+
+// `CASE WHEN a THEN b ELSE c END`, after `CASE`
+fn choice(r: Reader) -> str {
+    let subject = r.pos
+    let of = if at_word(r, "WHEN") { "" } else { expression(r) }
+    let subject_to = r.pos
+    mut ty = "NULL"
+    while take_word(r, "WHEN") {
+        let from = r.pos
+        let when = expression(r)
+        if of == "" { expect_condition(r, when, from, "WHEN") } else { compare(r, of, subject, subject_to, when, from) }
+        need_word(r, "THEN")
+        ty = branch(r, ty)
+    }
+    if take_word(r, "ELSE") { ty = branch(r, ty) }
+    need_word(r, "END")
+    return ty
+}
+
+fn branch(r: Reader, ty: str) -> str {
+    let from = r.pos
+    let got = settle(r, expression(r), ty)
+    if ty.starts_with("?") { return if settle(r, ty, got).starts_with("?") { ty } else { got } }
+    if ty == "NULL" { return got }
+    if ty == "INT" && got == "REAL" { return "REAL" }
+    expect(r, ty, got, from, "the other results of this `CASE` are")
+    return ty
+}
+
+// Functions that every database has, with the type of their result: `=` is the type of the first argument, and a `+`
+// before the type of a function means that it needs numbers.
+const FUNCTIONS = "COUNT:INT SUM:+= AVG:+REAL MIN:= MAX:= ABS:+= ROUND:+REAL CEILING:+REAL FLOOR:+REAL MOD:+= POWER:+REAL SQRT:+REAL COALESCE:= NULLIF:= LOWER:TEXT UPPER:TEXT TRIM:TEXT REPLACE:TEXT ROW_NUMBER:INT RANK:INT DENSE_RANK:INT NTILE:INT LAG:= LEAD:= FIRST_VALUE:= LAST_VALUE:="
+
+fn result_of(list: str, name: str) -> str {
+    for f in list.split(' ') {
+        let (known_name, ty) = f.split_once(':')
+        if known_name.eq_ci(name) { return ty }
+    }
+    return ""
+}
+
+// A value between the parentheses of a function. Number `i` of a function that wants small numbers is often one.
+fn argument(r: Reader, fn_name: str, i: i64) -> str {
+    let from = r.pos
+    let params = r.params.len()
+    let ty = expression(r)
+    if r.params.len() == params || !has_word(r.d.small_ints, fn_name) { return ty }
+    // A parameter is a whole number of 64 bits, and this function takes only 32
+    let is_count = i == 1 && !fn_name.eq_ci("SPLIT_PART") || i == 2 && fn_name.starts_with_ci("SUBSTR")
+    let got = settle(r, ty, if is_count { "INT" } else { "ANY" })
+    if got == "INT" { change(r, from, f"CAST({written(r, from)} AS INT)") }
+    return got
+}
+
+fn call(r: Reader) -> str {
+    let fn_name = token(r, 0).text
+    mut ty = result_of(r.d.functions, fn_name)
+    if ty == "" { ty = result_of(FUNCTIONS, fn_name) }
+    if ty == "" {
+        if !has(r, "ANY_FUNCTION") {
+            fail(r, if r.d.name == "SQL" { f"`{fn_name}` is not a function that every database has" } else { f"{r.d.name} has no function `{fn_name}`" })
+            return "ANY"
+        }
+        ty = "ANY"
+    }
+    step(r)
+    step(r)
+    mut first = "ANY"
+    mut i = 0
+    if fn_name.eq_ci("EXTRACT") { step(r); need_word(r, "FROM") } // `YEAR FROM day`
+    if at_sign(r, "*") && fn_name.eq_ci("COUNT") { step(r) } else if !at_sign(r, ")") {
+        take_word(r, "DISTINCT")
+        let from = r.pos
+        first = argument(r, fn_name, 0)
+        if ty.starts_with("+") { first = number(r, first, from, fn_name.to_upper()) }
+        while take_sign(r, ",") || take_word(r, "FROM") || take_word(r, "SEPARATOR") || take_word(r, "FOR") {
+            i += 1
+            let got = settle(r, argument(r, fn_name, i), if ty == "=" { first } else { "ANY" })
+            if ty == "=" { first = settle(r, first, got) }
+        }
+        if at_word(r, "ORDER") { order(r, Table { name: "", cols: [], is_open: false }) }
+    }
+    need_sign(r, ")")
+    if take_word(r, "FILTER") {
+        need_sign(r, "(")
+        where(r)
+        need_sign(r, ")")
+    }
+    if take_word(r, "OVER") { window(r) }
+    if ty.starts_with("+") { ty = ty[1..] }
+    return if ty == "=" { first } else { ty }
+}
+
+// `(PARTITION BY a ORDER BY b ROWS ..)`
+fn window(r: Reader) {
+    if is_name(token(r, 0)) { step(r); return }
+    need_sign(r, "(")
+    if take_word(r, "PARTITION") {
+        need_word(r, "BY")
+        expression(r)
+        while take_sign(r, ",") { expression(r) }
+    }
+    if at_word(r, "ORDER") { order(r, Table { name: "", cols: [], is_open: false }) }
+    while !at_sign(r, ")") && token(r, 0).kind != END { step(r) }
+    need_sign(r, ")")
+}
+
+// --- Queries ---
+
+fn at_query(r: Reader) -> bool = at_word(r, "SELECT") || at_word(r, "WITH") || at_word(r, "VALUES")
+
+// `[AS] name`
+fn alias(r: Reader, other: str) -> str {
+    if take_word(r, "AS") { return name(r, "a new name") }
+    return if is_name(token(r, 0)) { name(r, "a new name") } else { other }
+}
+
+fn from_item(r: Reader) -> Table {
+    take_word(r, "LATERAL")
+    if take_sign(r, "(") {
+        let q = query(r)
+        need_sign(r, ")")
+        let as_name = alias(r, "")
+        if as_name == "" { fail(r, "a query in `FROM` needs a name, as in `(SELECT ..) AS t`") }
+        if take_sign(r, "(") { // `AS t (id, name)`
+            for i in 0..q.cols.len() {
+                if i > 0 { need_sign(r, ",") }
+                q.cols[i].name = name(r, "a column")
+            }
+            need_sign(r, ")")
+        }
+        return Table { name: as_name, cols: q.cols, is_open: q.is_open }
+    }
+    let first = name(r, "a table")
+    if at_sign(r, "(") { // a function that returns a table
+        need_feature(r, "TABLE_FUNCTIONS", "functions in `FROM`")
+        step(r)
+        mut ty = "ANY" // `generate_series(1, 9)` returns what it gets
+        if !at_sign(r, ")") {
+            ty = settle(r, expression(r), "INT")
+            while take_sign(r, ",") { settle(r, expression(r), ty) }
+        }
+        need_sign(r, ")")
+        let t = Table { name: alias(r, first), cols: [], is_open: true }
+        if take_sign(r, "(") { // the names of its columns
+            loop {
+                t.cols.push(Column { name: name(r, "a column"), ty: if first.eq_ci("GENERATE_SERIES") { ty } else { "ANY" }, is_required: false })
+                if !take_sign(r, ",") { break }
+            }
+            need_sign(r, ")")
+            t.is_open = false
+        }
+        return t
+    }
+    let full = if take_sign(r, ".") { name(r, "a table") } else { first } // `main.hut`
+    let t = table(r, full)
+    return Table { name: alias(r, full), cols: t.cols, is_open: t.is_open }
+}
+
+fn from(r: Reader, scope: Vec<Table>) {
+    scope.push(from_item(r))
+    loop {
+        if take_sign(r, ",") { scope.push(from_item(r)); continue }
+        let has_match = !at_word(r, "CROSS") && !at_word(r, "NATURAL")
+        let start = r.pos
+        while at_word(r, "INNER") || at_word(r, "LEFT") || at_word(r, "RIGHT") || at_word(r, "FULL") || at_word(r, "OUTER") || at_word(r, "CROSS") || at_word(r, "NATURAL") { step(r) }
+        if !take_word(r, "JOIN") {
+            if r.pos != start { fail(r, f"`JOIN` is missing {near(r)}") }
+            return
+        }
+        scope.push(from_item(r))
+        if !has_match { continue }
+        if take_word(r, "USING") { using(r, scope); continue }
+        need_word(r, "ON")
+        let at = r.pos
+        expect_condition(r, expression(r), at, "ON")
+    }
+}
+
+// `USING (id)`: both sides have the column, and the result has it once.
+fn using(r: Reader, scope: Vec<Table>) {
+    need_sign(r, "(")
+    let last = scope[scope.len() - 1]
+    loop {
+        let col = name(r, "a column")
+        column_type(r, last, col)
+        let kept: Vec<Column> = []
+        for c in last.cols { if !c.name.eq_ci(col) { kept.push(c) } }
+        scope[scope.len() - 1] = Table { name: last.name, cols: kept, is_open: last.is_open }
+        lookup(r, col)
+        if !take_sign(r, ",") { break }
+    }
+    need_sign(r, ")")
+}
+
+// The index of the `FROM` that belongs to the `SELECT` here, or -1
+fn find_from(r: Reader) -> i64 {
+    mut depth = 0
+    for i in r.pos..r.toks.len() {
+        let t = r.toks[i]
+        if is_sign(t, "(") { depth += 1 } else if is_sign(t, ")") { depth -= 1 }
+        if depth < 0 || is_sign(t, ";") { return -1 }
+        if depth == 0 && t.kind == WORD {
+            if t.text.eq_ci("FROM") && !r.toks[i - 1].text.eq_ci("DISTINCT") { return i }
+            if has_word("UNION INTERSECT EXCEPT", t.text) { return -1 }
+        }
+    }
+    return -1
+}
+
+// The list after `SELECT` or `RETURNING`
+fn items(r: Reader, out: Table) {
+    let scope: Vec<Table> = r.scopes[r.scopes.len() - 1]
+    loop {
+        if take_sign(r, "*") {
+            if scope.len() == 0 { fail(r, "`*` needs a `FROM`") }
+            for t in scope { add_all(t, out) }
+        } else if is_name(token(r, 0)) && is_sign(token(r, 1), ".") && is_sign(token(r, 2), "*") {
+            let t = source(r, name(r, "a table"))
+            step(r)
+            step(r)
+            add_all(t, out)
+        } else {
+            let at = r.pos
+            let ty = known(r, expression(r))
+            let col = if r.pos - at == 1 { r.toks[at].text } else if r.pos - at == 3 && is_sign(r.toks[at + 1], ".") { r.toks[at + 2].text } else { "" }
+            out.cols.push(Column { name: alias(r, col), ty, is_required: false })
+        }
+        if !take_sign(r, ",") { return }
+    }
+}
+
+fn add_all(t: Table, out: Table) {
+    for c in t.cols { out.cols.push(c) }
+    if t.is_open { out.is_open = true }
+}
+
+fn where(r: Reader) {
+    need_word(r, "WHERE")
+    let at = r.pos
+    expect_condition(r, expression(r), at, "WHERE")
+}
+
+// `ORDER BY`, which also knows the new names of the result
+fn order(r: Reader, result: Table) {
+    need_word(r, "ORDER")
+    need_word(r, "BY")
+    loop {
+        let t = token(r, 0)
+        if is_name(t) && !is_sign(token(r, 1), "(") && !is_sign(token(r, 1), ".") && find_column(result, t.text) >= 0 { name(r, "a column") } else { expression(r) }
+        if !take_word(r, "ASC") { take_word(r, "DESC") }
+        if take_word(r, "NULLS") { step(r) }
+        if !take_sign(r, ",") { return }
+    }
+}
+
+// The number of rows after `LIMIT` or `OFFSET`, as it stands in a mark
+fn row_count(r: Reader) -> str {
+    let t = token(r, 0)
+    if t.kind == NUMBER { step(r); return t.text }
+    if t.kind != PARAM { fail(r, f"a whole number or a parameter is missing {near(r)}"); return "0" }
+    let at = r.pos
+    let changes = r.changes.len()
+    expect(r, "INT", simple_value(r), at, "the number of rows is")
+    while r.changes.len() > changes { r.changes.pop() }
+    return f"P{r.params.len()}"
+}
+
+// `LIMIT 5 OFFSET 9`, which every dialect accepts here and writes its own way, or `OFFSET 9 ROWS FETCH FIRST 5 ROWS ONLY`
+fn limit(r: Reader) {
+    let at = r.pos
+    if take_word(r, "LIMIT") {
+        let count = row_count(r)
+        let skip = if take_word(r, "OFFSET") { row_count(r) } else { "" }
+        change(r, at, f"\x01L{count},{skip};")
+        return
+    }
+    mut count = ""
+    mut skip = ""
+    if take_word(r, "OFFSET") {
+        skip = row_count(r)
+        if !take_word(r, "ROWS") { take_word(r, "ROW") }
+    }
+    if take_word(r, "FETCH") {
+        if !take_word(r, "FIRST") { need_word(r, "NEXT") }
+        count = row_count(r)
+        if !take_word(r, "ROWS") { need_word(r, "ROW") }
+        need_word(r, "ONLY")
+    }
+    if count != "" { change(r, at, f"\x01L{count},{skip};") }
+    else if skip != "" { fail(r, "`OFFSET` needs the number of rows, as in `LIMIT 5 OFFSET 9`") }
+}
+
+// `(area, name)` after `DISTINCT ON`
+fn on_these(r: Reader) {
+    need_sign(r, "(")
+    expression(r)
+    while take_sign(r, ",") { expression(r) }
+    need_sign(r, ")")
+}
+
+// `VALUES (1, 'a'), (2, 'b')`, a table written in place
+fn values(r: Reader) -> Table {
+    let out = Table { name: "", cols: [], is_open: false }
+    loop {
+        need_sign(r, "(")
+        mut i = 0
+        loop {
+            let ty = known(r, expression(r))
+            if i == out.cols.len() { out.cols.push(Column { name: f"column{i + 1}", ty, is_required: false }) }
+            i += 1
+            if !take_sign(r, ",") { break }
+        }
+        need_sign(r, ")")
+        if i != out.cols.len() && r.error == "" { fail(r, f"the rows after `VALUES` have {out.cols.len()} and {i} values") }
+        if !take_sign(r, ",") { return out }
+    }
+}
+
+fn select_part(r: Reader) -> Table {
+    if take_word(r, "VALUES") { r.scopes.push([]); return values(r) }
+    need_word(r, "SELECT")
+    let is_distinct = take_word(r, "DISTINCT")
+    if !is_distinct { take_word(r, "ALL") }
+    let distinct_on = is_distinct && take_word(r, "ON")
+    if distinct_on { need_feature(r, "DISTINCT_ON", "`DISTINCT ON`") }
+    let scope: Vec<Table> = []
+    r.scopes.push(scope)
+    let out = Table { name: "", cols: [], is_open: false }
+    // The list needs the tables after it
+    let list = r.pos
+    let at = find_from(r)
+    if at >= 0 {
+        r.pos = at + 1
+        from(r, scope)
+        if r.error != "" { return out }
+        let after = r.pos
+        r.pos = list
+        if distinct_on { on_these(r) }
+        items(r, out)
+        if r.error == "" && r.pos != at { fail(r, f"`,` or `FROM` is missing {near(r)}") }
+        if r.error != "" { return out }
+        r.pos = after
+    } else { if distinct_on { on_these(r) }; items(r, out) }
+    if at_word(r, "WHERE") { where(r) }
+    if take_word(r, "GROUP") {
+        need_word(r, "BY")
+        expression(r)
+        while take_sign(r, ",") { expression(r) }
+    }
+    if take_word(r, "HAVING") {
+        let having = r.pos
+        expect_condition(r, expression(r), having, "HAVING")
+    }
+    if take_word(r, "WINDOW") {
+        loop {
+            name(r, "a window")
+            need_word(r, "AS")
+            window(r)
+            if !take_sign(r, ",") { break }
+        }
+    }
+    return out
+}
+
+// A whole query, also with `WITH`, `UNION`, `ORDER BY`, and `LIMIT`. Returns its columns.
+fn query(r: Reader) -> Table {
+    let known_tables = r.tables.len()
+    if at_word(r, "WITH") { with_tables(r) }
+    let depth = r.scopes.len()
+    let out = select_part(r)
+    while at_word(r, "UNION") || at_word(r, "INTERSECT") || at_word(r, "EXCEPT") {
+        let word = token(r, 0).text.to_upper()
+        step(r)
+        take_word(r, "ALL")
+        let inner = r.scopes.len()
+        let more = select_part(r)
+        while r.scopes.len() > inner { r.scopes.pop() }
+        if !out.is_open && !more.is_open && out.cols.len() != more.cols.len() {
+            fail(r, f"the two sides of `{word}` have {out.cols.len()} and {more.cols.len()} columns")
+        }
+    }
+    if at_word(r, "ORDER") { order(r, out) }
+    limit(r)
+    if take_word(r, "FOR") { while token(r, 0).kind == WORD { step(r) } } // `FOR UPDATE`
+    while r.scopes.len() > depth { r.scopes.pop() }
+    while r.tables.len() > known_tables { r.tables.pop() }
+    return out
+}
+
+// `WITH t AS (DELETE .. RETURNING ..)`
+fn change_in_with(r: Reader) -> Table {
+    need_feature(r, "CHANGES_IN_WITH", "`INSERT`, `UPDATE`, and `DELETE` in `WITH`")
+    let depth = r.scopes.len()
+    if !statement(r) { r.returned = Table { name: "", cols: [], is_open: false } }
+    while r.scopes.len() > depth { r.scopes.pop() }
+    return r.returned
+}
+
+// `WITH t AS (SELECT ..), ..`: tables for the statement after it
+fn with_tables(r: Reader) {
+    need_word(r, "WITH")
+    let is_recursive = take_word(r, "RECURSIVE")
+    loop {
+        let t = Table { name: name(r, "a table"), cols: [], is_open: false }
+        if take_sign(r, "(") {
+            loop {
+                t.cols.push(Column { name: name(r, "a column"), ty: "ANY", is_required: false })
+                if !take_sign(r, ",") { break }
+            }
+            need_sign(r, ")")
+        }
+        need_word(r, "AS")
+        need_sign(r, "(")
+        let itself = Table { name: t.name, cols: t.cols, is_open: t.cols.len() == 0 }
+        if is_recursive { r.tables.push(itself) }
+        let q = if at_query(r) { query(r) } else { change_in_with(r) }
+        need_sign(r, ")")
+        if t.cols.len() > 0 && t.cols.len() != q.cols.len() && !q.is_open { fail(r, f"`{t.name}` names {t.cols.len()} columns, and its query has {q.cols.len()}") }
+        for i in 0..min(t.cols.len(), q.cols.len()) { t.cols[i].ty = q.cols[i].ty }
+        if t.cols.len() == 0 { t.cols = q.cols; t.is_open = q.is_open }
+        if is_recursive { r.tables.pop() }
+        r.tables.push(t)
+        if !take_sign(r, ",") { return }
+    }
+}
+
+// --- Statements ---
+
+fn declare(r: Reader, t: Table) {
+    let i = find_table(r, t.name)
+    if i >= 0 { r.tables[i] = t } else { r.tables.push(t) }
+}
+
+fn column_definition(r: Reader) -> Column {
+    let word = token(r, 0)
+    let col = name(r, "a column")
+    if at_sign(r, ",") || at_sign(r, ")") {
+        if !has(r, "ANY_TYPE") { fail(r, f"`{word.text}` needs a type") }
+        return Column { name: col, ty: "ANY", is_required: false }
+    }
+    let ty_word = token(r, 0).text
+    let ty = type_name(r)
+    mut is_required = false
+    mut fills_itself = ty_word.to_upper().contains("SERIAL")
+    mut depth = 0
+    while token(r, 0).kind != END && !at_sign(r, ";") {
+        if depth == 0 && (at_sign(r, ",") || at_sign(r, ")")) { break }
+        if at_sign(r, "(") { depth += 1 } else if at_sign(r, ")") { depth -= 1 }
+        else if at_word(r, "NOT") && word_at(r, 1, "NULL") { is_required = true }
+        else if has_word("DEFAULT AUTOINCREMENT AUTO_INCREMENT IDENTITY GENERATED PRIMARY", token(r, 0).text) { fills_itself = true }
+        step(r)
+    }
+    return Column { name: col, ty, is_required: is_required && !fills_itself }
+}
+
+// `name (id INT, title TEXT NOT NULL, PRIMARY KEY (id))`
+fn table_definition(r: Reader) {
+    let t = Table { name: name(r, "a table"), cols: [], is_open: false }
+    if at_word(r, "AS") { // `CREATE TABLE t AS SELECT ..`
+        step(r)
+        let q = query(r)
+        declare(r, Table { name: t.name, cols: q.cols, is_open: q.is_open })
+        return
+    }
+    need_sign(r, "(")
+    loop {
+        if has_word("PRIMARY FOREIGN UNIQUE CHECK CONSTRAINT KEY INDEX", token(r, 0).text) && token(r, 0).kind == WORD {
+            mut depth = 0
+            while token(r, 0).kind != END && !(depth == 0 && (at_sign(r, ",") || at_sign(r, ")"))) {
+                if at_sign(r, "(") { depth += 1 } else if at_sign(r, ")") { depth -= 1 }
+                step(r)
+            }
+        } else {
+            let c = column_definition(r)
+            if find_column(t, c.name) >= 0 { fail(r, f"`{t.name}` has two columns `{c.name}`") }
+            t.cols.push(c)
+        }
+        if !take_sign(r, ",") { break }
+    }
+    need_sign(r, ")")
+    if r.error == "" { declare(r, t) }
+}
+
+fn to_end(r: Reader) { while token(r, 0).kind != END && !at_sign(r, ";") { step(r) } }
+
+fn create(r: Reader) {
+    step(r)
+    while has_word("TEMP TEMPORARY UNIQUE OR REPLACE GLOBAL", token(r, 0).text) { step(r) }
+    let is_index = at_word(r, "INDEX")
+    if take_word(r, "TABLE") || take_word(r, "INDEX") {
+        if take_word(r, "IF") { need_word(r, "NOT"); need_word(r, "EXISTS") }
+        if !is_index { table_definition(r); to_end(r); return }
+        name(r, "an index")
+        need_word(r, "ON")
+        r.scopes.push([table(r, name(r, "a table"))])
+        need_sign(r, "(")
+        loop {
+            expression(r)
+            if !take_word(r, "ASC") { take_word(r, "DESC") }
+            if !take_sign(r, ",") { break }
+        }
+        need_sign(r, ")")
+        if at_word(r, "WHERE") { where(r) }
+        return
+    }
+    to_end(r)
+}
+
+fn alter(r: Reader) {
+    step(r)
+    if !take_word(r, "TABLE") { to_end(r); return }
+    let t = table(r, name(r, "a table"))
+    if take_word(r, "ADD") && !has_word("CONSTRAINT PRIMARY FOREIGN UNIQUE CHECK INDEX KEY", token(r, 0).text) {
+        take_word(r, "COLUMN")
+        t.cols.push(column_definition(r))
+    }
+    to_end(r)
+}
+
+// `a = 1, b = b + 1` after `SET`
+fn assignments(r: Reader, t: Table) {
+    loop {
+        mut col = name(r, "a column")
+        if take_sign(r, ".") { col = name(r, "a column") }
+        let ty = column_type(r, t, col)
+        need_sign(r, "=")
+        if !take_word(r, "DEFAULT") {
+            let at = r.pos
+            expect(r, ty, expression(r), at, f"`{col}` is")
+        }
+        if !take_sign(r, ",") { return }
+    }
+}
+
+fn insert(r: Reader) -> bool {
+    if take_word(r, "REPLACE") { need_feature(r, "REPLACE_INTO", "`REPLACE INTO`") } else {
+        need_word(r, "INSERT")
+        if at_word(r, "OR") || at_word(r, "IGNORE") { need_feature(r, "INSERT_OR", "`INSERT OR ..`"); while !at_word(r, "INTO") && token(r, 0).kind == WORD { step(r) } }
+    }
+    need_word(r, "INTO")
+    let t = table(r, name(r, "a table"))
+    let cols: Vec<Column> = []
+    if is_sign(token(r, 0), "(") {
+        step(r)
+        loop {
+            let col = name(r, "a column")
+            column_type(r, t, col)
+            let i = find_column(t, col)
+            cols.push(if i >= 0 { t.cols[i] } else { Column { name: col, ty: "ANY", is_required: false } })
+            if !take_sign(r, ",") { break }
+        }
+        need_sign(r, ")")
+        for c in t.cols {
+            mut given = !c.is_required
+            for g in cols { if g.name.eq_ci(c.name) { given = true } }
+            if !given { fail(r, f"`{c.name}` of `{t.name}` is `NOT NULL`, so it needs a value") }
+        }
+    } else { for c in t.cols { cols.push(c) } }
+    if at_query(r) && !at_word(r, "VALUES") {
+        let q = query(r)
+        if !q.is_open && !t.is_open && q.cols.len() != cols.len() { fail(r, f"`{t.name}` gets {cols.len()} values, and the query has {q.cols.len()}") }
+        for i in 0..min(q.cols.len(), cols.len()) {
+            if !fits(r, cols[i].ty, q.cols[i].ty) { fail(r, f"`{cols[i].name}` is {cols[i].ty}, and `{q.cols[i].name}` is {q.cols[i].ty}") }
+        }
+    } else {
+        if take_word(r, "DEFAULT") { need_word(r, "VALUES") } else {
+            need_word(r, "VALUES")
+            loop {
+                row(r, t, cols)
+                if !take_sign(r, ",") { break }
+            }
+        }
+    }
+    r.scopes.push([t, Table { name: "excluded", cols: [], is_open: false }])
+    if take_word(r, "ON") {
+        if at_word(r, "CONFLICT") { on_conflict(r, t) } else {
+            need_feature(r, "ON_DUPLICATE_KEY", "`ON DUPLICATE KEY UPDATE`")
+            need_word(r, "DUPLICATE")
+            need_word(r, "KEY")
+            need_word(r, "UPDATE")
+            assignments(r, t)
+        }
+    }
+    return returning(r)
+}
+
+// `(1, 'a', $x)`
+fn row(r: Reader, t: Table, cols: Vec<Column>) {
+    need_sign(r, "(")
+    mut i = 0
+    loop {
+        let at = r.pos
+        if !take_word(r, "DEFAULT") {
+            let ty = expression(r)
+            if i < cols.len() { expect(r, cols[i].ty, ty, at, f"`{cols[i].name}` is") }
+        }
+        i += 1
+        if !take_sign(r, ",") { break }
+    }
+    if i != cols.len() && r.error == "" && !(t.is_open && cols.len() == 0) { fail(r, f"`{t.name}` gets {cols.len()} values here ({names_of(cols)}), and this row has {i}") }
+    need_sign(r, ")")
+}
+
+fn names_of(cols: Vec<Column>) -> str = column_names(Table { name: "", cols, is_open: false })
+
+fn on_conflict(r: Reader, t: Table) {
+    need_feature(r, "ON_CONFLICT", "`ON CONFLICT`")
+    step(r)
+    if take_sign(r, "(") {
+        loop {
+            column_type(r, t, name(r, "a column"))
+            if !take_sign(r, ",") { break }
+        }
+        need_sign(r, ")")
+    } else if take_word(r, "ON") { need_word(r, "CONSTRAINT"); name(r, "a constraint") }
+    need_word(r, "DO")
+    if take_word(r, "NOTHING") { return }
+    need_word(r, "UPDATE")
+    need_word(r, "SET")
+    // `excluded` is the row that could not be added. Its columns need the prefix, so they do not clash.
+    let scope: Vec<Table> = r.scopes[r.scopes.len() - 1]
+    scope.pop()
+    r.scopes.pop()
+    r.scopes.push([Table { name: "excluded", cols: t.cols, is_open: t.is_open }])
+    r.scopes.push([t])
+    assignments(r, t)
+    if at_word(r, "WHERE") { where(r) }
+}
+
+// Returns whether the statement has a result.
+fn returning(r: Reader) -> bool {
+    if !at_word(r, "RETURNING") { return false }
+    need_feature(r, "RETURNING", "`RETURNING`")
+    step(r)
+    let scope: Vec<Table> = r.scopes[r.scopes.len() - 1]
+    if scope.len() > 1 && scope[scope.len() - 1].name == "excluded" { scope.pop() }
+    r.returned = Table { name: "", cols: [], is_open: false }
+    items(r, r.returned)
+    return true
+}
+
+fn update(r: Reader) -> bool {
+    need_word(r, "UPDATE")
+    let t = from_item(r)
+    let scope = [t]
+    r.scopes.push(scope)
+    need_word(r, "SET")
+    // `FROM` comes after the values that use it
+    let list = r.pos
+    let at = find_from(r)
+    if at >= 0 {
+        r.pos = at + 1
+        from(r, scope)
+        let after = r.pos
+        if r.error != "" { return false }
+        r.pos = list
+        assignments(r, t)
+        if r.error != "" { return false }
+        if r.pos != at { fail(r, f"`,` or `FROM` is missing {near(r)}"); return false }
+        r.pos = after
+    } else { assignments(r, t) }
+    if at_word(r, "WHERE") { where(r) }
+    return returning(r)
+}
+
+fn delete(r: Reader) -> bool {
+    need_word(r, "DELETE")
+    need_word(r, "FROM")
+    r.scopes.push([from_item(r)])
+    if at_word(r, "WHERE") { where(r) }
+    return returning(r)
+}
+
+// Reads one statement. Returns whether it has rows as its result.
+fn statement(r: Reader) -> bool {
+    let t = token(r, 0)
+    let w = if t.kind == WORD { t.text.to_upper() } else { "" }
+    if w == "SELECT" || w == "VALUES" { query(r); return true }
+    if w == "WITH" {
+        with_tables(r)
+        return statement(r)
+    }
+    if w == "INSERT" || w == "REPLACE" { return insert(r) }
+    if w == "UPDATE" { return update(r) }
+    if w == "DELETE" { return delete(r) }
+    if w == "CREATE" { create(r); return false }
+    if w == "ALTER" { alter(r); return false }
+    if w == "DROP" || has_word(r.d.statements, w) { to_end(r); return false }
+    if has_word("BEGIN START COMMIT ROLLBACK SAVEPOINT RELEASE", w) {
+        fail(r, f"`{w}` is not for `sql!`: write `with db.begin() as tx {{ .. tx.commit() }}`")
+        return false
+    }
+    fail(r, if w == "" { f"a statement is missing {near(r)}" } else { f"`{t.text}` does not start a statement that `sql!` knows for {r.d.name}" })
+    return false
+}
+
+// --- Writing ---
+
+// The tokens from `from` up to the current one, with one space where there was any, and with all changes
+fn written(r: Reader, from: i64) -> str {
+    let out: Vec<u8> = []
+    mut i = from
+    while i < r.pos {
+        let t = r.toks[i]
+        if i > from && t.from > r.toks[i - 1].to { out.append(" ") }
+        mut text = r.src[t.from..t.to]
+        mut next = i + 1
+        for c in r.changes { if c.from == i && c.to >= next { text = c.text; next = c.to } }
+        out.append(text)
+        i = next
+    }
+    return out.to_str()
+}
+
+fn write_params(r: Reader, order: Vec<i64>) -> str {
+    let out: Vec<u8> = []
+    out.append("__ext.SqlParams { }")
+    for k in order {
+        let p = r.params[k]
+        if p.ty == "" { fail(r, f"the type of `${p.code}` is not clear here: write `${p.code}:INT`, or another type"); return "" }
+        let method = if p.ty.ends_with("[]") { "list" } else if p.ty == "INT" { "int" } else if p.ty == "REAL" { "real" } else if p.ty == "BOOL" { "bool" } else { "text" }
+        out.append(f".{method}({p.code})")
+    }
+    return out.to_str()
+}
+
+fn write_statement(r: Reader, from: i64) -> str {
+    let text = written(r, from)
+    if r.error != "" { return "" }
+    if r.d.name != "SQL" {
+        let (own, order) = sql_write_marks(text, r.d)
+        return f".add(\"{str_escape_rama(own)}\", {write_params(r, order)})"
+    }
+    let order: Vec<i64> = []
+    for i in 0..r.params.len() { order.push(i) }
+    return f".add(\"{str_escape_rama(text)}\", {write_params(r, order)})"
+}
+
+// The `schema` and the statements of a block. Returns the code of the query and whether it has rows.
+fn block(r: Reader) -> (str, bool) {
+    let code: Vec<u8> = []
+    let dialect = if r.d.name == "SQL" { "" } else { r.d.name }
+    code.append(f"__ext.SqlQuery {{ dialect: \"{dialect}\" }}")
+    mut has_rows = false
+    while token(r, 0).kind != END {
+        if take_sign(r, ";") { continue }
+        if at_word(r, "SCHEMA") {
+            step(r)
+            table_definition(r)
+        } else {
+            if has_rows { fail(r, "a statement with a result, such as `SELECT`, must be the last one of its block") }
+            r.params = []
+            r.changes = []
+            r.scopes = []
+            let from = r.pos
+            let tables = r.tables.len()
+            let first = token(r, 0).text
+            has_rows = statement(r)
+            if first.eq_ci("WITH") { while r.tables.len() > tables { r.tables.pop() } }
+            if r.error == "" && token(r, 0).kind != END && !at_sign(r, ";") { fail(r, f"this is not expected here: {near(r)[3..]}") }
+            if r.error == "" { code.append(write_statement(r, from)) }
+        }
+    }
+    return (code.to_str(), has_rows)
+}
+
+/// Checks a block for the database with dialect `d` and returns the Rama code for it. `run` starts the names of the two
+/// functions that run a query of this dialect, as in `sqlite` for `sqlite_exec`; without it, any database can run it.
+pub comptime fn sql_compile(d: SqlDialect, run: str, body: str) -> str {
+    mut script = body.trim()
+    mut db = ""
+    if script.starts_with("(") { // `sql!(db) { .. }` comes as `(db) | ..`
+        let end = bracket_end(script, 0)
+        let bar = if end > 0 { str_skip_ws(script, end) } else { -1 }
+        if bar < 0 || bar >= script.len() || script[bar] != '|' { return "ERR:sql!: write `sql!(db) { .. }`\n" }
+        db = script[1..end - 1].trim()
+        if db == "" { return "ERR:sql!: the parentheses of `sql!()` need a database, as in `sql!(db) { .. }`\n" }
+        if str_read_ident(db, 0) != db { db = f"({db})" }
+        script = script[bar + 1..]
+    }
+    let r = Reader { d, src: script, toks: [], pos: 0, tables: [], scopes: [], params: [], changes: [], returned: Table { name: "", cols: [], is_open: true }, error: "" }
+    read_tokens(r)
+    if r.error != "" { return f"ERR:sql!: {r.error}\n" }
+    let (code, has_rows) = block(r)
+    if r.error != "" { return f"ERR:sql!: {r.error}\n" }
+    if db == "" { return code }
+    let verb = if has_rows { "query" } else { "exec" }
+    return if run == "" { f"{db}.{verb}({code})" } else { f"__ext.{run}_{verb}({db}, {code})" }
+}

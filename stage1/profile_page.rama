@@ -1,0 +1,188 @@
+//! The page of `rama profile -o report.html`. It is one file and loads nothing, so it can be kept and sent around.
+
+use stage1/profile
+use stage1/profile_data
+
+const MARK = "@DATA@"
+const PAGE = r##"<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width">
+<title>Rama profile</title>
+<style>
+:root { color-scheme: light dark; --bg: #fff; --fg: #1c1e21; --soft: #6a7078; --line: #e3e5e8; --bar: #e8590c; --panel: #f7f8f9 }
+@media (prefers-color-scheme: dark) { :root { --bg: #141517; --fg: #e6e7e9; --soft: #969ca5; --line: #2b2d31; --bar: #ff8c42; --panel: #1b1c1f } }
+* { box-sizing: border-box }
+body { margin: 0; background: var(--bg); color: var(--fg); font: 14px/1.5 system-ui, sans-serif }
+main { max-width: 1400px; margin: 0 auto; padding: 24px }
+h1 { font-size: 20px; margin: 0 0 16px }
+h2 { font-size: 15px; margin: 36px 0 10px }
+.facts { display: grid; grid-template-columns: repeat(auto-fit, minmax(150px, 1fr)); gap: 16px }
+.facts b { display: block; font-size: 20px; font-weight: 600; font-variant-numeric: tabular-nums }
+.facts span, .hint { color: var(--soft); font-size: 13px }
+canvas { display: block; width: 100% }
+nav { display: flex; gap: 4px; flex-wrap: wrap; margin-bottom: 8px }
+nav button { font: inherit; color: var(--soft); background: none; border: 0; padding: 4px 10px; border-radius: 6px; cursor: pointer }
+nav button[aria-pressed=true] { color: var(--fg); background: var(--panel) }
+button:focus-visible, tr:focus-visible { outline: 2px solid var(--bar) }
+table { border-collapse: collapse; width: 100%; font-variant-numeric: tabular-nums }
+th { text-align: right; font-weight: 500; color: var(--soft); font-size: 13px; cursor: pointer; padding: 4px 8px; border-bottom: 1px solid var(--line); white-space: nowrap }
+td { text-align: right; padding: 3px 8px; white-space: nowrap }
+th.l, td.l { text-align: left }
+td.l { overflow: hidden; text-overflow: ellipsis; max-width: 420px }
+tbody tr:hover { background: var(--panel) }
+tbody tr[tabindex] { cursor: pointer }
+.scroll { overflow-x: auto; max-height: 560px; overflow-y: auto }
+.place { color: var(--soft) }
+.share { background: linear-gradient(var(--bar), var(--bar)) no-repeat left bottom / var(--w) 2px }
+pre { margin: 0; font: 13px/1.55 ui-monospace, monospace; overflow: auto; max-height: 560px }
+pre div { display: flex; white-space: pre }
+pre i { font-style: normal; color: var(--soft); width: 60px; text-align: right; padding-right: 12px; flex: none }
+pre i.n { width: 52px }
+#tip { position: fixed; pointer-events: none; background: var(--fg); color: var(--bg); padding: 6px 10px; border-radius: 6px; font-size: 13px; max-width: 520px; white-space: pre-line; display: none; z-index: 2 }
+</style>
+<main>
+<h1 id="title"></h1>
+<div class="facts" id="facts"></div>
+<section id="time"><h2>Over time</h2><canvas id="lanes"></canvas><div id="zoombox"><p class="hint">Single pieces of work on the GPU from the middle of the run. Scroll to zoom, drag to move.</p><canvas id="pieces"></canvas></div></section>
+<h2>Calls</h2><nav id="kinds"></nav><canvas id="flame"></canvas>
+<section id="gpu"><h2>Work on the GPU</h2><div class="scroll"><table id="work"></table></div></section>
+<h2>Functions</h2><div class="scroll"><table id="functions"></table></div>
+<section id="code"><h2 id="code-title"></h2><pre id="source"></pre></section>
+</main>
+<div id="tip"></div>
+<script type="application/json" id="data">@DATA@</script>
+<script>
+const d = JSON.parse(document.getElementById('data').textContent)
+const $ = id => document.getElementById(id)
+const el = (tag, text, cls) => { const e = document.createElement(tag); if (text !== undefined) e.textContent = text; if (cls) e.className = cls; return e }
+const time = ns => ns >= 1e9 ? (ns / 1e9).toFixed(2) + ' s' : ns >= 1e6 ? (ns / 1e6).toFixed(1) + ' ms' : (ns / 1e3).toFixed(1) + ' us'
+const bytes = n => n >= 2 ** 30 ? (n / 2 ** 30).toFixed(1) + ' GiB' : n >= 2 ** 20 ? (n / 2 ** 20).toFixed(1) + ' MiB' : (n / 1024).toFixed(1) + ' KiB'
+const part = (x, all) => all ? (100 * x / all).toFixed(1) + '%' : ''
+const ratio = (a, b) => b ? (a / b).toFixed(1) : ''
+const css = name => getComputedStyle(document.documentElement).getPropertyValue(name)
+const color = name => { let h = 7; for (const c of name) h = (h * 31 + c.charCodeAt(0)) >>> 0; return `hsl(${h % 360} 55% ${matchMedia('(prefers-color-scheme: dark)').matches ? 42 : 74}%)` }
+const tip = $('tip')
+const say = (e, text) => { tip.style.display = text ? 'block' : 'none'; tip.textContent = text || ''; if (text) { tip.style.left = Math.min(e.clientX + 14, innerWidth - tip.offsetWidth - 8) + 'px'; tip.style.top = Math.min(e.clientY + 14, innerHeight - tip.offsetHeight - 8) + 'px' } }
+const canvas = (id, height) => { const c = $(id), w = c.clientWidth, r = devicePixelRatio; c.style.height = height + 'px'; c.width = w * r; c.height = height * r; const g = c.getContext('2d'); g.scale(r, r); g.font = '12px system-ui, sans-serif'; g.textBaseline = 'middle'; return [g, w] }
+
+$('title').textContent = d.title
+const fact = (value, label) => { const f = el('div'); f.append(el('b', value), el('span', label)); $('facts').append(f) }
+fact(time(d.wall_ns), 'from start to end')
+fact(ratio(d.user_ns + d.system_ns, d.wall_ns), 'processors busy on average')
+fact(bytes(d.peak_bytes), 'memory at most')
+if (d.events.instructions) fact(ratio(d.events.instructions, d.events.cpu), 'instructions per cycle')
+const pushed = d.threads.reduce((s, t) => s + t.no_processor_ns, 0)
+if (pushed * 200 > d.wall_ns) fact(time(pushed), 'threads could run, but had no processor')
+if (d.gpu) { fact(part(d.gpu.busy_ns, d.wall_ns), 'of the time the GPU is busy'); const s = d.gpu.sensors; if (s.length) { fact(bytes(d.totals[4]), 'GPU memory at most'); fact(Math.round(s.reduce((a, x) => a + x[1], 0) / s.length) + ' W', 'GPU on average, ' + Math.max(...s.map(x => x[2])) + ' degrees at most') } }
+
+// Over time: one row for each queue of the GPU and each thread
+const rows = [...(d.queues || []).map((v, i) => ['GPU queue ' + (i + 1), v, '#2f9e44']), ...d.running.map((v, i) => ['thread ' + d.threads[i].id, v, '#1c7ed6'])].filter(r => r[1].some(x => x > 0))
+function lanes() {
+  const h = 18, [g, w] = canvas('lanes', rows.length * h + 20), left = 110, step = (w - left) / d.running[0].length
+  rows.forEach(([name, values, c], y) => {
+    g.fillStyle = css('--soft'); g.fillText(name, 0, y * h + h / 2); g.fillStyle = c
+    values.forEach((v, x) => { if (v) { g.globalAlpha = .15 + .85 * v / 100; g.fillRect(left + x * step, y * h + 1, Math.max(step, .5), h - 2) } }); g.globalAlpha = 1
+  })
+  g.fillStyle = css('--soft')
+  for (let i = 0; i < 5; i++) g.fillText(time(d.wall_ns * i / 5), left + (w - left) * i / 5, rows.length * h + 12)
+}
+$('lanes').onmousemove = e => { const y = Math.floor(e.offsetY / 18), x = Math.floor((e.offsetX - 110) / (($('lanes').clientWidth - 110) / d.running[0].length)); const r = rows[y]; say(e, r && x >= 0 ? `${r[0]} at ${time(x * d.slice_ns)}: ${r[1][x]}% busy` : '') }
+
+// Single pieces of work
+let from = 0, span = 1
+const P = d.pieces || [], queues = (d.queues || []).length
+if (P.length) { const last = P.length - 4; span = Math.max(1000, Math.min(2e7, P[last + 2] + P[last + 3] - P[2])); from = P[Math.floor(P.length / 8) * 4 + 2] - span / 2 } else $('zoombox').hidden = true
+const spots = []
+function pieces() {
+  if (!P.length) return
+  const h = 24, [g, w] = canvas('pieces', queues * h + 20); spots.length = 0
+  for (let i = 0; i < P.length; i += 4) {
+    const x = (P[i + 2] - from) / span * w, n = P[i + 3] / span * w
+    if (x + n < 0 || x > w) continue
+    const name = d.piece_names[P[i + 1]], y = P[i] * h
+    g.fillStyle = color(name); g.fillRect(x, y + 1, Math.max(n - .5, .5), h - 2)
+    spots.push([x, y, Math.max(n, 2), h, `${name}\n${time(P[i + 3])}, begins at ${time(P[i + 2])}`])
+    if (n > 30) { g.save(); g.beginPath(); g.rect(x, y, n - 2, h); g.clip(); g.fillStyle = css('--fg'); g.fillText(name, x + 4, y + h / 2); g.restore() }
+  }
+  g.fillStyle = css('--soft')
+  for (let i = 0; i < 5; i++) g.fillText('+' + time(span * i / 5), w * i / 5, queues * h + 12)
+}
+const under = (list, e) => list.find(s => e.offsetX >= s[0] && e.offsetX < s[0] + s[2] && e.offsetY >= s[1] && e.offsetY < s[1] + s[3])
+$('pieces').onmousemove = e => { if (e.buttons) { from -= e.movementX / $('pieces').clientWidth * span; say(e, ''); pieces(); return } const s = under(spots, e); say(e, s && s[4]) }
+$('pieces').addEventListener('wheel', e => { e.preventDefault(); const at = e.offsetX / $('pieces').clientWidth, k = Math.exp(e.deltaY / 400), n = Math.max(1000, span * k); from += at * (span - n); span = n; pieces() }, { passive: false })
+
+// Calls as a flame graph
+const kinds = ['Processor', 'Waiting', 'Memory', 'Memory, also used again', 'GPU memory', 'Host memory for the GPU']
+const shown = [x => part(x, d.totals[0]), time, bytes, bytes, bytes, bytes]
+let kind = 0, root = -1
+const inside = new Map(); d.calls.forEach((c, i) => { if (!inside.has(c.up)) inside.set(c.up, []); inside.get(c.up).push(i) })
+const flames = []
+kinds.forEach((name, k) => { if (!d.totals[k] || k === 3 && d.totals[3] === d.totals[2]) return; const b = el('button', name); b.onclick = () => { kind = k; root = -1; flame() }; b.dataset.k = k; $('kinds').append(b) })
+function flame() {
+  for (const b of $('kinds').children) b.setAttribute('aria-pressed', b.dataset.k == kind)
+  const list = [], h = 20, w = $('flame').clientWidth
+  let deep = 0
+  const walk = (i, x, n, y) => {
+    if (n < .6) return
+    deep = Math.max(deep, y); list.push([i, x, n, y])
+    let at = x
+    for (const c of (inside.get(i) || []).slice().sort((a, b) => d.calls[b].all[kind] - d.calls[a].all[kind])) { const m = n * d.calls[c].all[kind] / (i < 0 ? d.totals[kind] : d.calls[i].all[kind]); walk(c, at, m, y + 1); at += m }
+  }
+  walk(root, 0, w, 0)
+  const [g] = canvas('flame', (deep + 1) * h); flames.length = 0
+  for (const [i, x, n, y] of list) {
+    const c = d.calls[i], name = i < 0 ? 'everything' : c.name
+    g.fillStyle = i < 0 ? css('--line') : color(name); g.fillRect(x, y * h, Math.max(n - 1, .5), h - 1)
+    if (n > 36) { g.save(); g.beginPath(); g.rect(x, y * h, n - 4, h); g.clip(); g.fillStyle = css('--fg'); g.fillText(name, x + 5, y * h + h / 2); g.restore() }
+    const all = i < 0 ? d.totals[kind] : c.all[kind]
+    flames.push([x, y * h, n, h, `${name}\n${shown[kind](all)}${kind ? ', ' + part(all, d.totals[kind]) : ''}${i < 0 ? '' : ', of it ' + shown[kind](c.own[kind]) + ' by itself'}${c && c.file ? '\n' + c.file + ':' + c.line : ''}`, i])
+  }
+}
+$('flame').onmousemove = e => { const s = under(flames, e); say(e, s && s[4]) }
+$('flame').onclick = e => { const s = under(flames, e); if (!s) return; root = s[5] === root && root >= 0 ? d.calls[root].up : s[5]; flame(); if (s[5] >= 0) show(d.calls[s[5]]) }
+for (const id of ['lanes', 'pieces', 'flame']) $(id).onmouseleave = () => say()
+
+// Tables: [title, value for the order, text, left aligned]
+function table(id, items, columns, pick) {
+  const t = $(id), body = el('tbody'), head = el('tr')
+  let by = 0
+  const fill = () => { body.replaceChildren(...items.slice().sort((a, b) => { const x = columns[by][1](a), y = columns[by][1](b); return typeof x === 'string' ? x.localeCompare(y) : y - x }).map(it => {
+    const r = el('tr'); columns.forEach(([, value, text, left], i) => { const c = el('td', text ? text(it) : value(it), left ? 'l' + (i > columns.length - 2 ? ' place' : '') : ''); if (!i) { c.classList.add('share'); c.style.setProperty('--w', value(it) / columns[0][4] * 100 + '%') } r.append(c) })
+    if (pick) { r.tabIndex = 0; r.onclick = () => pick(it, true); r.onkeydown = e => { if (e.key === 'Enter') pick(it, true) } }
+    return r })) }
+  columns.forEach(([title, , , left], i) => { const h = el('th', title, left ? 'l' : ''); h.onclick = () => { by = i; fill() }; head.append(h) })
+  const top = el('thead'); top.append(head); t.append(top, body); fill()
+}
+const place = f => f.file ? f.file + ':' + f.line : ''
+const cpu = d.events.cpu
+const hard = d.events.instructions ? [['ins/cycle', f => f.instructions / (f.own || 1), f => ratio(f.instructions, f.own)], ['cache misses / 1,000', f => f.cache_misses / (f.instructions || 1), f => ratio(f.cache_misses * 1000, f.instructions)], ['wrong branches / 1,000', f => f.wrong_branches / (f.instructions || 1), f => ratio(f.wrong_branches * 1000, f.instructions)]] : []
+table('functions', d.functions, [['by itself', f => f.own, f => part(f.own, cpu), false, cpu], ['with calls', f => f.with_calls, f => part(f.with_calls, cpu)], ...hard, ['function', f => f.name, null, true], ['place', place, null, true]], show)
+if (d.gpu && d.gpu.work.length) {
+  const all = d.gpu.work.reduce((s, x) => s + x.ns, 0)
+  table('work', d.gpu.work, [['share', x => x.ns, x => part(x.ns, all), false, all], ['time', x => x.ns, x => time(x.ns)], ['runs', x => x.runs, x => x.runs.toLocaleString('en')], ['average', x => x.ns / x.runs, x => time(x.ns / x.runs)], ['groups', x => (x.groups || 0) / x.runs, x => x.groups ? Math.round(x.groups / x.runs).toLocaleString('en') : ''], ['threads', x => (x.threads || 0) / x.runs, x => x.threads ? Math.round(x.threads / x.runs) : ''], ['speed', x => (x.bytes || 0) / x.ns, x => x.bytes ? (x.bytes / x.ns).toFixed(1) + ' GB/s' : ''], ['work', x => x.name, null, true], ['place', place, null, true]])
+} else $('gpu').hidden = true
+
+// The source with the cost of each line
+function show(f, move) {
+  const text = d.sources[f.file]; $('code').hidden = !text
+  if (!text) return
+  const cost = new Map(d.lines.filter(l => l.file === f.file).map(l => [l.line, l.own])), most = Math.max(...cost.values())
+  $('code-title').textContent = f.file
+  let target
+  $('source').replaceChildren(...text.split('\n').map((line, i) => { const own = cost.get(i + 1), r = el('div'); r.append(el('i', own ? part(own, cpu) : ''), el('i', i + 1, 'n'), line); if (own) r.style.background = `color-mix(in srgb, var(--bar) ${Math.round(6 + 34 * own / most)}%, transparent)`; if (i + 1 === f.line) target = r; return r }))
+  if (target) $('source').scrollTop = target.offsetTop - $('source').offsetTop - 60
+  if (move) $('code').scrollIntoView({ behavior: 'smooth' })
+}
+const draw = () => { lanes(); pieces(); flame() }
+draw(); show(d.functions.find(f => d.sources[f.file]) || {})
+addEventListener('resize', draw); matchMedia('(prefers-color-scheme: dark)').addEventListener('change', draw)
+</script>
+</html>
+"##
+
+pub fn profile_page(p: Profile, title: str) -> str {
+    let at = str_find(PAGE, 0, MARK)
+    let end = at + str_len(MARK)
+    return str_concat3(str_slice(PAGE, 0, at), profile_data(p, title, true), str_slice(PAGE, end, str_len(PAGE) - end))
+}

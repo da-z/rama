@@ -1,0 +1,87 @@
+//! # ext/haml@0.1.0 — HTML as an outline, in the style of Ruby's Haml
+//!
+//! Templates compile to the same code as `html!`:
+//!
+//! - Values are escaped. URLs in `href`, `src`, `action`, and `formaction` are checked, so `javascript:` links cannot get in.
+//! - Values are errors where escaping does not make them safe: inside of `script` and `style`, and in attributes such as `onclick`.
+//! - Tags cannot stay open, because the indentation is the structure. Void elements such as `br` cannot have content, and no attribute can be given twice. Mistakes are compile errors with the number of the line.
+//! - HTML tags inside of text are errors. Trusted HTML is printed with `!=`.
+//! - Components are plain functions that return `str`, and code is plain Rama. There is no second language for loops, includes, or macros.
+//!
+//! The block returns a `str`. `haml_into!(out) { .. }` appends to a `Vec<u8>` instead.
+//!
+//! ## Grammar summary
+//!
+//! | Construct | Syntax |
+//! | --- | --- |
+//! | Tag, class, id | `%p`, `%a.big.red#top`, and `.card` or `#menu` for a `div` |
+//! | Attributes | `%a(href=url title="Home" hidden)` or `%a{href: url, data: {id: key}}`; lists may span lines |
+//! | Attribute only under a condition | `class={?active => "on"}` |
+//! | Text | `%p Hello #{name}`, or on the lines below |
+//! | Escaped value, trusted HTML | `= title`, `%h1= title`, `!= body` |
+//! | Code | `- let n = 3`, `- for x in xs`, `- if a`, `- else`, `- match s` with `- Some(x) =>` |
+//! | Component with content | `!= card("Title")` with lines below it, which become the last argument |
+//! | No newlines inside or around a tag | `%p<`, `%b>` |
+//! | Doctype, comment in the output, silent comment | `!!!`, `/ text`, `-# text` |
+//! | Plain blocks | `:javascript`, `:css`, `:plain`; `!{json}` prints a value there |
+//! | Start text with a special character | `\%` |
+//!
+//! ## Examples
+//!
+//! ### Example 1: A list with a condition
+//!
+//! ```rama
+//! use ext/haml@0.1.0
+//!
+//! fn menu(items: Vec<str>, current: str) -> str {
+//!     return haml! {
+//!         %nav.menu
+//!           %ul
+//!             - for it in items
+//!               %li(class={?it == current => "active"})
+//!                 %a(href="/#{it}")= it
+//!           - if items.len() == 0
+//!             %p Nothing here yet.
+//!     }
+//! }
+//! ```
+//!
+//! ### Example 2: Components are functions
+//!
+//! The lines below `!= card(..)` are passed to it as the last argument.
+//!
+//! ```rama
+//! use ext/haml@0.1.0
+//!
+//! fn card(title: str, content: str) -> str {
+//!     return haml! {
+//!         .card
+//!           %h2= title
+//!           != content
+//!     }
+//! }
+//!
+//! fn page(user: str) -> str {
+//!     return haml! {
+//!         !!!
+//!         %html{lang: "en"}
+//!           %body
+//!             != card("Welcome")
+//!               %p Hello #{user}!
+//!     }
+//! }
+//! ```
+
+use ext/html/0.1.0/outline
+
+/// Returns `"0.1.0"`, which `use ext/haml@0.1.0` verifies.
+pub comptime fn ext_version() -> str { return "0.1.0" }
+
+/// Names the blocks `haml! { .. }` and `haml_into!(buffer) { .. }`.
+pub comptime fn ext_dsl_name() -> str { return "haml,haml_into" }
+
+/// Colors a template in editors and on the website.
+pub comptime fn ext_highlight(body: str) -> str { return outline_highlight(body, false) }
+
+/// Compiles a template to Rama code.
+pub comptime fn ext_dsl(name: str, body: str) -> str { return outline_dsl(name, body, false) }

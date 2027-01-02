@@ -1,0 +1,669 @@
+//! # Verified 3D Variable-Coefficient Poisson Preconditioned CG Solver (`examples/verified/var_poisson_cg/main.rama`)
+//!
+//! Pure-Rama (zero C glue, zero axioms) matrix-free 3D elliptic Preconditioned Conjugate Gradient
+//! (PCG) solver (`-div(a(x,y,z) grad u) = f`, homogeneous Dirichlet BCs) matching
+//! `goose-antt-examples/examples/var_poisson_cg`:
+//! - `128x128x64` (`1,048,576` voxels, `7.34M` matrix nonzeros) variable permeability `a in [0.5, 4.0]`
+//! - Conservative 7-point matrix-free flux operator using pre-halved conductivity `a_half = 0.5 * a`
+//!   and X-flux antisymmetry (`fl = -fr_prev`) fused with `dot(p, Ap)` in register
+//! - AVX2+FMA `simd_f32_axpy` updates (`u += alpha*p`, `r -= alpha*Ap`, `p_next = z + beta*p`)
+//!   with zero-copy pointer swap on `p`, Jacobi preconditioning, and `ParPool` Z-slab parallelism
+//! - 39 zero-axiom formal proofs covering 3D interior stencil bounds, row-major grid strides,
+//!   elliptic permeability bounds, CG residual convergence predicate, SPD curvature positivity,
+//!   conservative flux antisymmetry, and AXPY identity.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid 3D grid coordinates `(x, y, z)` inside an `nx x ny x nz` domain (`nx, ny, nz >= 4`).
+@pure
+pub total fn cg_grid_coord_ok(x: i64, y: i64, z: i64, nx: i64, ny: i64, nz: i64) -> bool {
+    return x >= 0 && y >= 0 && z >= 0 && nx >= 4 && ny >= 4 && nz >= 4 && x <= nx - 1 && y <= ny - 1 && z <= nz - 1
+}
+
+/// Interior 3D stencil coordinates (`1 <= c <= n - 2` along all three axes).
+@pure
+pub total fn cg_interior_ok(x: i64, y: i64, z: i64, nx: i64, ny: i64, nz: i64) -> bool {
+    return x >= 1 && y >= 1 && z >= 1 && nx >= 4 && ny >= 4 && nz >= 4 && x <= nx - 2 && y <= ny - 2 && z <= nz - 2
+}
+
+/// Flat row-major 3D voxel index `(z * ny + y) * nx + x`.
+@pure
+pub total fn cg_cell_idx(x: i64, y: i64, z: i64, nx: i64, ny: i64) -> i64 {
+    return (z * ny + y) * nx + x
+}
+
+/// Strict ellipticity permeability guard in milli-units (`500 <= a_milli <= 4000`, i.e. `[0.5, 4.0]`).
+@pure
+pub total fn cg_perm_milli_ok(a_milli: i64) -> bool {
+    return a_milli >= 500 && a_milli <= 4000
+}
+
+/// CG residual convergence predicate in milli-units (`0 <= res_sq <= tol_sq`, `tol_sq >= 1`).
+@pure
+pub total fn cg_residual_converged(res_sq_milli: i64, tol_sq_milli: i64) -> bool {
+    return res_sq_milli >= 0 && tol_sq_milli >= 1 && res_sq_milli <= tol_sq_milli
+}
+
+/// Valid CG iteration counter (`0 <= iter < max_iters`).
+@pure
+pub total fn cg_iter_ok(iter: i64, max_iters: i64) -> bool {
+    return iter >= 0 && max_iters >= 1 && iter <= max_iters - 1
+}
+
+/// Strictly positive SPD denominator guard (`pAp_milli >= 1`) preventing division by zero.
+@pure
+pub total fn cg_spd_denom_ok(pap_milli: i64) -> bool {
+    return pap_milli >= 1
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof cg_grid_accepts_min() : cg_grid_coord_ok(0, 0, 0, 4, 4, 4) == true { refl }
+proof cg_grid_accepts_max() : cg_grid_coord_ok(127, 127, 63, 128, 128, 64) == true { refl }
+proof cg_grid_rejects_neg_x() : cg_grid_coord_ok(-1, 0, 0, 128, 128, 64) == false { refl }
+proof cg_grid_rejects_neg_y() : cg_grid_coord_ok(0, -1, 0, 128, 128, 64) == false { refl }
+proof cg_grid_rejects_neg_z() : cg_grid_coord_ok(0, 0, -1, 128, 128, 64) == false { refl }
+proof cg_grid_rejects_small_x() : cg_grid_coord_ok(0, 0, 0, 3, 4, 4) == false { refl }
+proof cg_grid_rejects_small_y() : cg_grid_coord_ok(0, 0, 0, 4, 3, 4) == false { refl }
+proof cg_grid_rejects_small_z() : cg_grid_coord_ok(0, 0, 0, 4, 4, 3) == false { refl }
+proof cg_grid_rejects_oob_x() : cg_grid_coord_ok(128, 0, 0, 128, 128, 64) == false { refl }
+proof cg_grid_rejects_oob_y() : cg_grid_coord_ok(0, 128, 0, 128, 128, 64) == false { refl }
+proof cg_grid_rejects_oob_z() : cg_grid_coord_ok(0, 0, 64, 128, 128, 64) == false { refl }
+
+proof cg_interior_accepts_min() : cg_interior_ok(1, 1, 1, 4, 4, 4) == true { refl }
+proof cg_interior_accepts_max() : cg_interior_ok(126, 126, 62, 128, 128, 64) == true { refl }
+proof cg_interior_rejects_x0() : cg_interior_ok(0, 1, 1, 128, 128, 64) == false { refl }
+proof cg_interior_rejects_y0() : cg_interior_ok(1, 0, 1, 128, 128, 64) == false { refl }
+proof cg_interior_rejects_z0() : cg_interior_ok(1, 1, 0, 128, 128, 64) == false { refl }
+proof cg_interior_rejects_small_x() : cg_interior_ok(1, 1, 1, 3, 4, 4) == false { refl }
+proof cg_interior_rejects_small_y() : cg_interior_ok(1, 1, 1, 4, 3, 4) == false { refl }
+proof cg_interior_rejects_small_z() : cg_interior_ok(1, 1, 1, 4, 4, 3) == false { refl }
+proof cg_interior_rejects_xhi() : cg_interior_ok(127, 1, 1, 128, 128, 64) == false { refl }
+proof cg_interior_rejects_yhi() : cg_interior_ok(1, 127, 1, 128, 128, 64) == false { refl }
+proof cg_interior_rejects_zhi() : cg_interior_ok(1, 1, 63, 128, 128, 64) == false { refl }
+
+proof cg_cell_idx_witness() : Eq(cg_cell_idx(3, 5, 7, 16, 16), 1875) { refl }
+
+proof cg_perm_accepts_lo() : cg_perm_milli_ok(500) == true { refl }
+proof cg_perm_accepts_hi() : cg_perm_milli_ok(4000) == true { refl }
+proof cg_perm_rejects_lo() : cg_perm_milli_ok(499) == false { refl }
+proof cg_perm_rejects_hi() : cg_perm_milli_ok(4001) == false { refl }
+
+proof cg_conv_accepts_zero() : cg_residual_converged(0, 1) == true { refl }
+proof cg_conv_accepts_eq() : cg_residual_converged(10, 10) == true { refl }
+proof cg_conv_rejects_neg() : cg_residual_converged(-1, 10) == false { refl }
+proof cg_conv_rejects_zero_tol() : cg_residual_converged(0, 0) == false { refl }
+proof cg_conv_rejects_over() : cg_residual_converged(11, 10) == false { refl }
+
+proof cg_iter_accepts_zero() : cg_iter_ok(0, 64) == true { refl }
+proof cg_iter_accepts_last() : cg_iter_ok(63, 64) == true { refl }
+proof cg_iter_rejects_neg() : cg_iter_ok(-1, 64) == false { refl }
+proof cg_iter_rejects_zero_max() : cg_iter_ok(0, 0) == false { refl }
+proof cg_iter_rejects_oob() : cg_iter_ok(64, 64) == false { refl }
+
+proof cg_spd_accepts_one() : cg_spd_denom_ok(1) == true { refl }
+proof cg_spd_rejects_zero() : cg_spd_denom_ok(0) == false { refl }
+
+// --- Universally quantified 3D stencil, stride, ellipticity & CG theorems ---
+
+/// 3D interior stencil neighbors along all 6 faces remain strictly inside `[0, n)`.
+proof cg_stencil_xm_ge0(x: i64, nx: i64, h0: 1 <= x, h1: x <= nx - 2) : 0 <= x - 1 { omega }
+proof cg_stencil_xp_lt(x: Int, nx: Int, h0: 1 <= x, h1: x <= nx - 2) : x + 1 < nx { omega }
+proof cg_stencil_ym_ge0(y: i64, ny: i64, h0: 1 <= y, h1: y <= ny - 2) : 0 <= y - 1 { omega }
+proof cg_stencil_yp_lt(y: Int, ny: Int, h0: 1 <= y, h1: y <= ny - 2) : y + 1 < ny { omega }
+proof cg_stencil_zm_ge0(z: i64, nz: i64, h0: 1 <= z, h1: z <= nz - 2) : 0 <= z - 1 { omega }
+proof cg_stencil_zp_lt(z: Int, nz: Int, h0: 1 <= z, h1: z <= nz - 2) : z + 1 < nz { omega }
+
+/// Row-major 3D grid stride identities and total volume corner bound.
+proof cg_stride_y(x: i64, y: i64, z: i64, nx: i64, ny: i64) : Eq((z * ny + (y + 1)) * nx + x, (z * ny + y) * nx + x + nx) { ring }
+proof cg_stride_z(x: i64, y: i64, z: i64, nx: i64, ny: i64) : Eq(((z + 1) * ny + y) * nx + x, (z * ny + y) * nx + x + nx * ny) { ring }
+proof cg_max_corner_vol(nx: i64, ny: i64, nz: i64) : Eq(((nz - 1) * ny + (ny - 1)) * nx + (nx - 1) + 1, nx * ny * nz) { ring }
+
+/// Strictly positive permeability keeps every face coefficient strictly positive and bounded.
+proof cg_perm_pos(a: i64, h0: 500 <= a, h1: a <= 4000) : 1 <= a { omega }
+proof cg_perm_lt_cap(a: i64, h0: 500 <= a, h1: a <= 4000) : a < 4001 { omega }
+proof cg_iter_lt_max(iter: Int, max_iters: Int, h0: 0 <= iter, h1: iter <= max_iters - 1) : iter < max_iters { omega }
+
+/// Monotone CG residual descent preserves convergence once below tolerance.
+proof cg_res_monotone(r_new: i64, r_old: i64, tol: i64, h0: 0 <= r_new, h1: r_new <= r_old, h2: r_old <= tol) : r_new <= tol { omega }
+
+/// Conservative finite-volume flux antisymmetry and zero-step AXPY identity.
+proof cg_flux_antisym(a: i64, u: i64, v: i64) : Eq(a * (v - u) + a * (u - v), 0) { ring }
+proof cg_axpy_zero_alpha(y: i64, x: i64) : Eq(y + 0 * x, y) { ring }
+
+// =============================================================================
+// 2. Core Scalar Finite-Volume & PCG Kernels
+// =============================================================================
+
+@pure
+fn cg_coeff_clamp(a_val: f64) -> f64 {
+    if a_val < 0.5 { return 0.5 }
+    if a_val > 4.0 { return 4.0 }
+    return a_val
+}
+
+@pure
+fn cg_div_flux(a_face: f64, u_nbr: f64, u_cur: f64) -> f64 {
+    return a_face * (u_nbr - u_cur)
+}
+
+@pure
+fn cg_alpha_safe(rz: f64, p_ap: f64) -> f64 {
+    return rz / p_ap
+}
+
+@pure
+fn cg_beta_safe(rz_new: f64, rz_old: f64) -> f64 {
+    return rz_new / rz_old
+}
+
+@pure
+fn cg_axpy(y: f64, a: f64, x: f64) -> f64 {
+    let r = fma_f64(a, x, y)
+    return r
+}
+
+@pure
+fn cg_jacobi_precond(r: f64, inv_diag: f64) -> f64 {
+    return r * inv_diag
+}
+
+@pure
+fn cg_res_sq(r: f64) -> f64 {
+    return r * r
+}
+
+// =============================================================================
+// 3. Matrix-Free 3D Variable-Coefficient PCG `ParPool` Workers
+// =============================================================================
+
+/// Compute one interior row `(1 <= z <= nz-2, 1 <= y <= ny-2)` using X-flux antisymmetry.
+trusted fn cg_matvec_interior_row(
+ap_row: ptr,
+p_row: ptr,
+ah_row: ptr,
+row_b: i64,
+plane_b: i64,
+nx: i64
+) {
+    let neg_row = -row_b
+    let neg_plane = -plane_b
+
+    // x = 0 boundary (Dirichlet u = 0 at x = -1)
+    mut u_cur = load_f32(p_row, 0)
+    mut ah_cur = load_f32(ah_row, 0)
+    mut u_r = load_f32(p_row, 4)
+    mut ah_r = load_f32(ah_row, 4)
+    mut fl = (ah_cur + ah_cur) * (-u_cur)
+    mut fr = (ah_cur + ah_r) * (u_r - u_cur)
+    mut fsum = fl + fr
+    fsum = fma_f64(ah_cur + load_f32(ah_row, neg_row), load_f32(p_row, neg_row) - u_cur, fsum)
+    fsum = fma_f64(ah_cur + load_f32(ah_row, row_b), load_f32(p_row, row_b) - u_cur, fsum)
+    fsum = fma_f64(ah_cur + load_f32(ah_row, neg_plane), load_f32(p_row, neg_plane) - u_cur, fsum)
+    fsum = fma_f64(ah_cur + load_f32(ah_row, plane_b), load_f32(p_row, plane_b) - u_cur, fsum)
+    store_f32(ap_row, 0, -fsum)
+
+    // Interior x = 1..nx-2 carrying fl = -fr across cells
+    let last_x = nx - 1
+    mut bx = 4
+    let end_bx = last_x << 2
+    while bx < end_bx {
+        u_cur = u_r
+        ah_cur = ah_r
+        u_r = load_f32(p_row, bx + 4)
+        ah_r = load_f32(ah_row, bx + 4)
+        fl = -fr
+        fr = (ah_cur + ah_r) * (u_r - u_cur)
+        mut s = fl + fr
+        s = fma_f64(ah_cur + load_f32(ah_row, bx + neg_row), load_f32(p_row, bx + neg_row) - u_cur, s)
+        s = fma_f64(ah_cur + load_f32(ah_row, bx + row_b), load_f32(p_row, bx + row_b) - u_cur, s)
+        s = fma_f64(ah_cur + load_f32(ah_row, bx + neg_plane), load_f32(p_row, bx + neg_plane) - u_cur, s)
+        s = fma_f64(ah_cur + load_f32(ah_row, bx + plane_b), load_f32(p_row, bx + plane_b) - u_cur, s)
+        store_f32(ap_row, bx, -s)
+        bx += 4
+    }
+
+    // x = nx - 1 boundary (Dirichlet u = 0 at x = nx)
+    u_cur = u_r
+    ah_cur = ah_r
+    fl = -fr
+    fr = (ah_cur + ah_cur) * (-u_cur)
+    mut se = fl + fr
+    se = fma_f64(ah_cur + load_f32(ah_row, end_bx + neg_row), load_f32(p_row, end_bx + neg_row) - u_cur, se)
+    se = fma_f64(ah_cur + load_f32(ah_row, end_bx + row_b), load_f32(p_row, end_bx + row_b) - u_cur, se)
+    se = fma_f64(ah_cur + load_f32(ah_row, end_bx + neg_plane), load_f32(p_row, end_bx + neg_plane) - u_cur, se)
+    se = fma_f64(ah_cur + load_f32(ah_row, end_bx + plane_b), load_f32(p_row, end_bx + plane_b) - u_cur, se)
+    store_f32(ap_row, end_bx, -se)
+}
+
+/// ParPool worker Pass 1: matrix-free 7-pt SPD operator `Ap = A * p` + AVX2 `dot(p, Ap)`.
+trusted fn cg_matvec_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let tid = r.tid
+    let nx = load64(ctx, 0)
+    let ny = load64(ctx, 8)
+    let nz = load64(ctx, 16)
+    let ap = load64(ctx, 24)
+    let p = load64(ctx, 32)
+    let a_half = load64(ctx, 40)
+    let dot_buf = load64(ctx, 48)
+
+    let plane = nx * ny
+    let row_b = nx << 2
+    let plane_b = plane << 2
+    mut dot = 0.0
+
+    for z in r.start..r.end {
+        let has_zm = z > 0
+        let has_zp = z + 1 < nz
+        let z_off = z * plane_b
+        let zm_off = if has_zm { (z - 1) * plane_b } else { z_off }
+        let zp_off = if has_zp { (z + 1) * plane_b } else { z_off }
+
+        for y in 0..ny {
+            let has_ym = y > 0
+            let has_yp = y + 1 < ny
+            let rb = z_off + y * row_b
+            let r_ym = if has_ym { rb - row_b } else { rb }
+            let r_yp = if has_yp { rb + row_b } else { rb }
+            let r_zm = zm_off + y * row_b
+            let r_zp = zp_off + y * row_b
+
+            if has_zm && has_zp && has_ym && has_yp {
+                cg_matvec_interior_row(ap + rb, p + rb, a_half + rb, row_b, plane_b, nx)
+            } else {
+                for x in 0..nx {
+                    let bx = rb + (x << 2)
+                    let u = load_f32(p, bx)
+                    let ah0 = load_f32(a_half, bx)
+                    let a0 = ah0 + ah0
+                    let fl = if x > 0 { (ah0 + load_f32(a_half, bx - 4)) * (load_f32(p, bx - 4) - u) } else { a0 * (-u) }
+                    let fr = if x + 1 < nx { (ah0 + load_f32(a_half, bx + 4)) * (load_f32(p, bx + 4) - u) } else { a0 * (-u) }
+                    let bx_ym = r_ym + (x << 2)
+                    let bx_yp = r_yp + (x << 2)
+                    let bx_zm = r_zm + (x << 2)
+                    let bx_zp = r_zp + (x << 2)
+                    let fym = if has_ym { (ah0 + load_f32(a_half, bx_ym)) * (load_f32(p, bx_ym) - u) } else { a0 * (-u) }
+                    let fyp = if has_yp { (ah0 + load_f32(a_half, bx_yp)) * (load_f32(p, bx_yp) - u) } else { a0 * (-u) }
+                    let fzm = if has_zm { (ah0 + load_f32(a_half, bx_zm)) * (load_f32(p, bx_zm) - u) } else { a0 * (-u) }
+                    let fzp = if has_zp { (ah0 + load_f32(a_half, bx_zp)) * (load_f32(p, bx_zp) - u) } else { a0 * (-u) }
+                    store_f32(ap, bx, -((fl + fr) + (fym + fyp) + (fzm + fzp)))
+                }
+            }
+        }
+        dot += simd_f32_dot(p + z_off, ap + z_off, plane)
+    }
+    store64(dot_buf, tid << 3, f64_bits(dot))
+    return 0
+}
+
+/// ParPool worker Pass 2: AVX2 `u += alpha*p`, `r -= alpha*Ap`, Jacobi `z = D^{-1}*r`, AVX2 `dot(r, z)`.
+trusted fn cg_update_ur_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let tid = r.tid
+    let plane = load64(ctx, 0)
+    let u = load64(ctx, 8)
+    let res = load64(ctx, 16)
+    let zbuf = load64(ctx, 24)
+    let p = load64(ctx, 32)
+    let ap = load64(ctx, 40)
+    let inv_diag = load64(ctx, 48)
+    let dot_buf = load64(ctx, 56)
+    let alpha = bits_to_f64(load64(ctx, 64))
+
+    let s0 = r.start * plane
+    let len = (r.end - r.start) * plane
+    let s0_b = s0 << 2
+
+    simd_f32_axpy(u + s0_b, p + s0_b, alpha, len)
+    simd_f32_axpy(res + s0_b, ap + s0_b, -alpha, len)
+
+    let r_p = res + s0_b
+    let z_p = zbuf + s0_b
+    let id_p = inv_diag + s0_b
+    mut i = 0
+    while i + 4 <= len {
+        let bx = i << 2
+        store_f32(z_p, bx, load_f32(r_p, bx) * load_f32(id_p, bx))
+        store_f32(z_p, bx + 4, load_f32(r_p, bx + 4) * load_f32(id_p, bx + 4))
+        store_f32(z_p, bx + 8, load_f32(r_p, bx + 8) * load_f32(id_p, bx + 8))
+        store_f32(z_p, bx + 12, load_f32(r_p, bx + 12) * load_f32(id_p, bx + 12))
+        i += 4
+    }
+    while i < len {
+        let bx = i << 2
+        store_f32(z_p, bx, load_f32(r_p, bx) * load_f32(id_p, bx))
+        i += 1
+    }
+    let plane_b = plane << 2
+    mut rz = 0.0
+    for z in r.start..r.end {
+        let zb = z * plane_b
+        rz += simd_f32_dot(res + zb, zbuf + zb, plane)
+    }
+    store64(dot_buf, tid << 3, f64_bits(rz))
+    return 0
+}
+
+/// ParPool worker Pass 3: `p_next = z + beta * p` via 64-bit word copy + AVX2 `simd_f32_axpy`.
+trusted fn cg_update_p_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let plane = load64(ctx, 0)
+    let p_dst = load64(ctx, 8)
+    let p_src = load64(ctx, 16)
+    let zbuf = load64(ctx, 24)
+    let beta = bits_to_f64(load64(ctx, 32))
+
+    let s0 = r.start * plane
+    let len = (r.end - r.start) * plane
+    let s0_b = s0 << 2
+    let d_p = p_dst + s0_b
+    let z_p = zbuf + s0_b
+
+    let words = len >> 1
+    mut w = 0
+    while w + 4 <= words {
+        let off = w << 3
+        store64(d_p, off, load64(z_p, off))
+        store64(d_p, off + 8, load64(z_p, off + 8))
+        store64(d_p, off + 16, load64(z_p, off + 16))
+        store64(d_p, off + 24, load64(z_p, off + 24))
+        w += 4
+    }
+    while w < words {
+        let off = w << 3
+        store64(d_p, off, load64(z_p, off))
+        w += 1
+    }
+    if (len & 1) != 0 {
+        let off = (len - 1) << 2
+        store_f32(d_p, off, load_f32(z_p, off))
+    }
+
+    simd_f32_axpy(d_p, p_src + s0_b, beta, len)
+    return 0
+}
+
+/// ParPool worker Pass 0: initializes `u = 0`, `r = rhs`, `z = inv_diag * r`, `p = z`, `dot(r, z)`.
+trusted fn cg_init_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let tid = r.tid
+    let plane = load64(ctx, 0)
+    let u = load64(ctx, 8)
+    let res = load64(ctx, 16)
+    let zbuf = load64(ctx, 24)
+    let p = load64(ctx, 32)
+    let rhs = load64(ctx, 40)
+    let inv_diag = load64(ctx, 48)
+    let dot_buf = load64(ctx, 56)
+
+    let s0 = r.start * plane
+    let len = (r.end - r.start) * plane
+    let s0_b = s0 << 2
+    let u_p = u + s0_b
+    let r_p = res + s0_b
+    let z_p = zbuf + s0_b
+    let p_p = p + s0_b
+    let b_p = rhs + s0_b
+    let id_p = inv_diag + s0_b
+
+    mut rz = 0.0
+    for i in 0..len {
+        let bx = i << 2
+        store_f32(u_p, bx, 0.0)
+        let rv = load_f32(b_p, bx)
+        store_f32(r_p, bx, rv)
+        let zv = rv * load_f32(id_p, bx)
+        store_f32(z_p, bx, zv)
+        store_f32(p_p, bx, zv)
+        rz = fma_f64(rv, zv, rz)
+    }
+    store64(dot_buf, tid << 3, f64_bits(rz))
+    return 0
+}
+
+trusted fn cg_reduce_dots(dot_buf: ptr, n_threads: i64) -> f64 {
+    mut s = 0.0
+    for t in 0..n_threads {
+        s += bits_to_f64(load64(dot_buf, t << 3))
+    }
+    return s
+}
+
+trusted fn cg_solve_pcg(
+pool: ParPool,
+ctx: ptr,
+u: ptr,
+res: ptr,
+zbuf: ptr,
+p0: ptr,
+p1: ptr,
+ap: ptr,
+rhs: ptr,
+a_half: ptr,
+inv_diag: ptr,
+dot_buf: ptr,
+nx: i64,
+ny: i64,
+nz: i64,
+n_threads: i64,
+n_iters: i64
+) {
+    let plane = nx * ny
+    let active_t = if n_threads > nz { nz } else { n_threads }
+
+    // Init u = 0, r = rhs, z = inv_diag * r, p = z, rz_old = dot(r, z)
+    store64(ctx, 0, plane)
+    store64(ctx, 8, u)
+    store64(ctx, 16, res)
+    store64(ctx, 24, zbuf)
+    store64(ctx, 32, p0)
+    store64(ctx, 40, rhs)
+    store64(ctx, 48, inv_diag)
+    store64(ctx, 56, dot_buf)
+    pool.run(nz, cg_init_worker, ctx)
+    mut rz_old = cg_reduce_dots(dot_buf, active_t)
+
+    mut p_cur = p0
+    mut p_alt = p1
+
+    for _ in 0..n_iters {
+        // Pass 1: Ap = A * p_cur and pAp = dot(p_cur, Ap)
+        store64(ctx, 0, nx)
+        store64(ctx, 8, ny)
+        store64(ctx, 16, nz)
+        store64(ctx, 24, ap)
+        store64(ctx, 32, p_cur)
+        store64(ctx, 40, a_half)
+        store64(ctx, 48, dot_buf)
+        pool.run(nz, cg_matvec_worker, ctx)
+        let p_ap = cg_reduce_dots(dot_buf, active_t)
+        if p_ap < 1e-12 { break }
+        let alpha = cg_alpha_safe(rz_old, p_ap)
+
+        // Pass 2: u += alpha*p, r -= alpha*Ap, z = D^{-1}*r, rz_new = dot(r, z)
+        store64(ctx, 0, plane)
+        store64(ctx, 8, u)
+        store64(ctx, 16, res)
+        store64(ctx, 24, zbuf)
+        store64(ctx, 32, p_cur)
+        store64(ctx, 40, ap)
+        store64(ctx, 48, inv_diag)
+        store64(ctx, 56, dot_buf)
+        store64(ctx, 64, f64_bits(alpha))
+        pool.run(nz, cg_update_ur_worker, ctx)
+        let rz_new = cg_reduce_dots(dot_buf, active_t)
+        if rz_old < 1e-12 { break }
+        let beta = cg_beta_safe(rz_new, rz_old)
+        rz_old = rz_new
+
+        // Pass 3: p_alt = z + beta * p_cur, then swap p_cur <-> p_alt
+        store64(ctx, 0, plane)
+        store64(ctx, 8, p_alt)
+        store64(ctx, 16, p_cur)
+        store64(ctx, 24, zbuf)
+        store64(ctx, 32, f64_bits(beta))
+        pool.run(nz, cg_update_p_worker, ctx)
+        let tmp_p = p_cur
+        p_cur = p_alt
+        p_alt = tmp_p
+    }
+}
+
+// =============================================================================
+// 4. Verification Harness & Benchmark Main
+// =============================================================================
+
+fn verify_kernels() {
+    assert(cg_grid_coord_ok(0, 0, 0, 32, 32, 32) && cg_grid_coord_ok(31, 31, 31, 32, 32, 32))
+    assert(cg_interior_ok(1, 1, 1, 32, 32, 32) && !cg_interior_ok(0, 1, 1, 32, 32, 32))
+    assert_eq(cg_cell_idx(3, 5, 7, 16, 16), 1875)
+    assert(cg_perm_milli_ok(500) && cg_perm_milli_ok(4000) && !cg_perm_milli_ok(499))
+    assert(cg_residual_converged(0, 10) && !cg_residual_converged(11, 10))
+    assert(cg_iter_ok(0, 64) && !cg_iter_ok(64, 64))
+    assert(cg_spd_denom_ok(1) && !cg_spd_denom_ok(0))
+
+    assert(cg_coeff_clamp(2.0) == 2.0)
+    assert(cg_coeff_clamp(0.1) == 0.5)
+    assert(cg_coeff_clamp(9.0) == 4.0)
+    assert(cg_div_flux(2.0, 1.0, 1.0) == 0.0)
+    assert(cg_alpha_safe(4.0, 2.0) == 2.0)
+    assert(cg_beta_safe(1.0, 2.0) == 0.5)
+    assert(cg_axpy(3.0, 0.0, 5.0) == 3.0)
+    assert(cg_jacobi_precond(0.0, 0.5) == 0.0)
+    assert(cg_res_sq(3.0) == 9.0)
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+
+    let bench = bench_is_bench_mode(args)
+    let nx = if bench { 128 } else { 32 }
+    let ny = if bench { 128 } else { 32 }
+    let nz = if bench { 64 } else { 32 }
+    let plane = nx * ny
+    let n_cells = plane * nz
+    let n_iters = if bench { 64 } else { 32 }
+    let n_threads = if bench { bench_detect_threads(args, 16, nz) } else { 2 }
+
+    let n_bytes = n_cells * 4
+    let a_coeff = alloc(n_bytes)
+    let a_half = alloc(n_bytes)
+    let inv_diag = alloc(n_bytes)
+    let u_ex = alloc(n_bytes)
+    let rhs = alloc(n_bytes)
+    let u = alloc(n_bytes)
+    let res = alloc(n_bytes)
+    let zbuf = alloc(n_bytes)
+    let p0 = alloc(n_bytes)
+    let p1 = alloc(n_bytes)
+    let ap = alloc(n_bytes)
+    let dot_buf = alloc(n_threads * 8)
+
+    let pi = MATH_PI()
+    let nxf = to_f64(nx)
+    let nyf = to_f64(ny)
+    let nzf = to_f64(nz)
+    for zv in 0..nz {
+        let zf = to_f64(zv)
+        let sz = sin_f64(pi * (zf + 1.0) / (nzf + 1.0))
+        let cz = cos_f64(2.0 * pi * zf / nzf)
+        for yv in 0..ny {
+            let yf = to_f64(yv)
+            let sy = sin_f64(pi * (yf + 1.0) / (nyf + 1.0))
+            let cy = cos_f64(2.0 * pi * yf / nyf)
+            for xv in 0..nx {
+                let xf = to_f64(xv)
+                let boff = cg_cell_idx(xv, yv, zv, nx, ny) << 2
+                let raw_a = 1.5 + 1.2 * sin_f64(2.0 * pi * xf / nxf) * cy + 0.8 * cz
+                let ac = cg_coeff_clamp(raw_a)
+                store_f32(a_coeff, boff, ac)
+                store_f32(a_half, boff, 0.5 * ac)
+                let sx = sin_f64(pi * (xf + 1.0) / (nxf + 1.0))
+                store_f32(u_ex, boff, sx * sy * sz)
+            }
+        }
+    }
+
+    // Exact inverse diagonal D^{-1}
+    for zv in 0..nz {
+        for yv in 0..ny {
+            for xv in 0..nx {
+                let idx = cg_cell_idx(xv, yv, zv, nx, ny)
+                let boff = idx << 2
+                let a0 = load_f32(a_coeff, boff)
+                let al = if xv > 0 { 0.5 * (a0 + load_f32(a_coeff, (idx - 1) << 2)) } else { a0 }
+                let ar = if xv + 1 < nx { 0.5 * (a0 + load_f32(a_coeff, (idx + 1) << 2)) } else { a0 }
+                let aym = if yv > 0 { 0.5 * (a0 + load_f32(a_coeff, (idx - nx) << 2)) } else { a0 }
+                let ayp = if yv + 1 < ny { 0.5 * (a0 + load_f32(a_coeff, (idx + nx) << 2)) } else { a0 }
+                let azm = if zv > 0 { 0.5 * (a0 + load_f32(a_coeff, (idx - plane) << 2)) } else { a0 }
+                let azp = if zv + 1 < nz { 0.5 * (a0 + load_f32(a_coeff, (idx + plane) << 2)) } else { a0 }
+                store_f32(inv_diag, boff, 1.0 / ((al + ar) + (aym + ayp) + (azm + azp)))
+            }
+        }
+    }
+
+    let ctx = alloc(80)
+    let pool = ParPool.new(n_threads)
+
+    // Compute exact discrete RHS = A * u_ex
+    store64(ctx, 0, nx)
+    store64(ctx, 8, ny)
+    store64(ctx, 16, nz)
+    store64(ctx, 24, rhs)
+    store64(ctx, 32, u_ex)
+    store64(ctx, 40, a_half)
+    store64(ctx, 48, dot_buf)
+    pool.run(nz, cg_matvec_worker, ctx)
+
+    mut rhs_sq = 0.0
+    let plane_b = plane << 2
+    for z in 0..nz {
+        let zb = z * plane_b
+        rhs_sq += simd_f32_dot(rhs + zb, rhs + zb, plane)
+    }
+    let rhs_norm = sqrt(rhs_sq)
+    assert(rhs_norm > 0.0)
+
+    // Warmup
+    cg_solve_pcg(pool, ctx, u, res, zbuf, p0, p1, ap, rhs, a_half, inv_diag, dot_buf, nx, ny, nz, n_threads, n_iters)
+
+    let n_reps = 1
+    let t0 = clock_ns()
+    for _ in 0..n_reps {
+        cg_solve_pcg(pool, ctx, u, res, zbuf, p0, p1, ap, rhs, a_half, inv_diag, dot_buf, nx, ny, nz, n_threads, n_iters)
+    }
+    let t1 = clock_ns()
+    pool.close()
+
+    mut res_sq = 0.0
+    for z in 0..nz {
+        let zb = z * plane_b
+        res_sq += simd_f32_dot(res + zb, res + zb, plane)
+    }
+    let res_norm = sqrt(res_sq)
+    let rel_res = res_norm / rhs_norm
+    mut u_sum = 0.0
+    for i in 0..n_cells {
+        u_sum += load_f32(u, i << 2)
+    }
+    assert(rel_res < 0.5)
+    assert(u_sum > 0.0)
+
+    if bench {
+        let dt_ns = t1 - t0
+        let g_nnz = to_f64(n_reps * n_iters * 7 * n_cells) / to_f64(dt_ns)
+        let us_s = fmt_f64(u_sum, 3)
+        let rr_s = fmt_f64(rel_res, 6)
+        bench_emit("var_poisson_cg", n_threads, g_nnz, "G eff-nnz/s", dt_ns, f"u_sum={us_s},rel_res={rr_s}")
+    } else {
+        println("PASS var_poisson_cg")
+    }
+    return 0
+}

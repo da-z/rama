@@ -1,0 +1,451 @@
+//! # `ext/prover@0.1.0` — De Morgan Interval Lattice, Indexed Path Family & Zero-Trust `cubical!` Elaborator
+//!
+//! Rama's file-scoped prover extension (`use ext/prover@0.1.0`). Files that do not import it
+//! pay nothing.
+//!
+//! ## Features & Grammar Summary
+//!
+//! | Feature | Syntax / Symbol | Verification Layer |
+//! | --- | --- | --- |
+//! | De Morgan interval lattice | `CubeI { I0, I1 }`, `cube_neg`, `cube_and`, `cube_or` | 13 zero-axiom lattice & De Morgan duality proofs |
+//! | Indexed path family | `PathEq(a: Int, b: Int) : Prop`, `PathRefl`, `path_sym`, `path_trans`, `path_ap` | 5 zero-axiom equivalence & congruence proofs |
+//! | Linear path normalizer | `cubical! { path <lhs> == <rhs> }` | Compile-time algebraic normalizer returning `1` iff provably equal |
+//! | Zero-trust theorem DSL | `cubical! { theorem <name>(<params>) : <goal> by <tactic> }` | Elaborates into a real `proof` checked by Rama's kernel & `rama_core` |
+//!
+//! ## Examples
+//!
+//! ### Example 1 — Zero-Trust `cubical! { theorem ... }` Checked by Rama's Kernel
+//!
+//! ```rama
+//! use ext/prover@0.1.0
+//!
+//! cubical! {
+//!     theorem add_swap(x: Int, y: Int) : Eq(x + y, y + x) by ring
+//! }
+//!
+//! cubical! {
+//!     theorem strict_inc(n: Int) : n < n + 1 by omega
+//! }
+//! ```
+//!
+//! ### Example 2 — Algebraic Path Normalization, and a Theorem Used in Another Proof
+//!
+//! ```rama
+//! use ext/prover@0.1.0
+//!
+//! fn check_linear_path() -> i64 {
+//!     // Checked at compile time by the recursive-descent linear path normalizer!
+//!     return cubical! { path 2 * (a + b) - a == a + 2 * b }
+//! }
+//!
+//! cubical! {
+//!     theorem double_sum(a: Int, b: Int) : Eq(2 * (a + b), 2 * a + 2 * b) by ring
+//! }
+//!
+//! proof sum_of_doubles(a: Int, b: Int) : Eq(2 * a + 2 * b, 2 * (a + b)) {
+//!     sym(double_sum(a, b))
+//! }
+//! ```
+//!
+//! ## Section 1 — De Morgan Interval Lattice & Bidirectional Mode Proofs (14 Theorems, 0 Axioms)
+//!
+//! Defines the two-endpoint Boolean interval `CubeI { I0, I1 }` with reversal (`cube_neg`),
+//! meet (`cube_and`), and join (`cube_or`), proving involution, commutativity, associativity,
+//! De Morgan laws, and absorption directly inside Rama's proof kernel.
+
+inductive CubeI {
+    I0,
+    I1
+}
+
+/// De Morgan interval reversal (`1 - i`).
+total fn cube_neg(i: CubeI) -> CubeI {
+    match i {
+        I0 => I1,
+        I1 => I0
+    }
+}
+
+/// Interval meet (`min(a, b)`).
+total fn cube_and(a: CubeI, b: CubeI) -> CubeI {
+    match a {
+        I0 => I0,
+        I1 => b
+    }
+}
+
+/// Interval join (`max(a, b)`).
+total fn cube_or(a: CubeI, b: CubeI) -> CubeI {
+    match a {
+        I0 => b,
+        I1 => I1
+    }
+}
+
+proof cubical_neg_involutive(i: CubeI) : Eq(cube_neg(cube_neg(i)), i) {
+    match i { I0 => refl, I1 => refl }
+}
+proof cubical_and_zero_l(b: CubeI) : Eq(cube_and(I0, b), I0) { refl }
+proof cubical_and_one_l(b: CubeI) : Eq(cube_and(I1, b), b) { refl }
+proof cubical_and_comm(a: CubeI, b: CubeI) : Eq(cube_and(a, b), cube_and(b, a)) {
+    match a {
+        I0 => match b { I0 => refl, I1 => refl },
+        I1 => match b { I0 => refl, I1 => refl }
+    }
+}
+proof cubical_and_assoc(a: CubeI, b: CubeI, c: CubeI) : Eq(cube_and(cube_and(a, b), c), cube_and(a, cube_and(b, c))) {
+    match a {
+        I0 => refl,
+        I1 => refl
+    }
+}
+proof cubical_or_zero_l(b: CubeI) : Eq(cube_or(I0, b), b) { refl }
+proof cubical_or_one_l(b: CubeI) : Eq(cube_or(I1, b), I1) { refl }
+proof cubical_or_comm(a: CubeI, b: CubeI) : Eq(cube_or(a, b), cube_or(b, a)) {
+    match a {
+        I0 => match b { I0 => refl, I1 => refl },
+        I1 => match b { I0 => refl, I1 => refl }
+    }
+}
+proof cubical_or_assoc(a: CubeI, b: CubeI, c: CubeI) : Eq(cube_or(cube_or(a, b), c), cube_or(a, cube_or(b, c))) {
+    match a {
+        I0 => refl,
+        I1 => refl
+    }
+}
+proof cubical_demorgan(a: CubeI, b: CubeI) : Eq(cube_neg(cube_and(a, b)), cube_or(cube_neg(a), cube_neg(b))) {
+    match a {
+        I0 => match b { I0 => refl, I1 => refl },
+        I1 => match b { I0 => refl, I1 => refl }
+    }
+}
+proof cubical_demorgan_or(a: CubeI, b: CubeI) : Eq(cube_neg(cube_or(a, b)), cube_and(cube_neg(a), cube_neg(b))) {
+    match a {
+        I0 => match b { I0 => refl, I1 => refl },
+        I1 => match b { I0 => refl, I1 => refl }
+    }
+}
+proof cubical_absorb_and(a: CubeI, b: CubeI) : Eq(cube_and(a, cube_or(a, b)), a) {
+    match a {
+        I0 => refl,
+        I1 => refl
+    }
+}
+proof cubical_absorb_or(a: CubeI, b: CubeI) : Eq(cube_or(a, cube_and(a, b)), a) {
+    match a {
+        I0 => refl,
+        I1 => refl
+    }
+}
+
+/// Bidirectional checking mode: `Synth` (infer) vs `Check` (against expected type).
+inductive BiDir {
+    BdSynth,
+    BdCheck
+}
+
+total fn bidir_flip(m: BiDir) -> BiDir {
+    match m {
+        BdSynth => BdCheck,
+        BdCheck => BdSynth
+    }
+}
+
+proof cubical_bidir_involutive(m: BiDir) : Eq(bidir_flip(bidir_flip(m)), m) {
+    match m { BdSynth => refl, BdCheck => refl }
+}
+
+//! ## Section 2 — Indexed Path Type Family & Higher-Order Combinators (5 Theorems, 0 Axioms)
+//!
+//! `PathEq(a, b) : Prop` models propositional paths with a single constructor `PathRefl(x)`,
+//! demonstrating indexed family elimination (`path_sym`, `path_trans`, `path_ap`) and
+//! bidirectional transport between `PathEq` and kernel `Eq`.
+
+/// Indexed propositional path family witnessed by reflexivity `PathRefl(x)`.
+inductive PathEq(a: Int, b: Int) : Prop {
+    PathRefl(x: Int) : PathEq(x, x)
+}
+
+/// Symmetry of propositional paths by dependent inversion on `PathEq(a, b)`.
+proof path_sym(a: Int, b: Int, p: PathEq(a, b)) : PathEq(b, a) {
+    match p {
+        PathRefl(x) => PathRefl(a)
+    }
+}
+
+/// Transitivity of propositional paths (`p : PathEq(a, b)` composed with `q : PathEq(b, c)`).
+proof path_trans(a: Int, b: Int, c: Int, p: PathEq(a, b), q: PathEq(b, c)) : PathEq(a, c) {
+    match p {
+        PathRefl(x) => q
+    }
+}
+
+/// Higher-order congruence (`ap`): any total function `f : Fn<Int, Int>` preserves `PathEq`.
+proof path_ap(f: Fn<Int, Int>, a: Int, b: Int, p: PathEq(a, b)) : PathEq(app(f, a), app(f, b)) {
+    match p {
+        PathRefl(x) => PathRefl(app(f, a))
+    }
+}
+
+/// Convert `PathEq(a, b)` into core kernel equality `Eq(a, b)`.
+proof path_to_eq(a: Int, b: Int, p: PathEq(a, b)) : Eq(a, b) {
+    match p {
+        PathRefl(x) => refl
+    }
+}
+
+/// Convert core kernel equality `Eq(a, b)` into `PathEq(a, b)`.
+proof eq_to_path(a: Int, b: Int, e: Eq(a, b)) : PathEq(a, b) {
+    rw(e, PathRefl(b))
+}
+
+//! ## Section 3 — Algebraic Path Normalizer & Zero-Trust `cubical!` Elaborator (`comptime`)
+//!
+//! Parses `cubical! { path ... == ... }` into canonical linear forms `c + Σ a_i * x_i` and
+//! compiles `cubical! { theorem ... by ... }` into ordinary `proof` declarations checked by
+//! the proof kernel of Rama.
+
+/// Extension semantic version (`0.1.0`).
+pub comptime fn ext_version() -> str { return "0.1.0" }
+
+/// Registered DSL macro name (`cubical!`).
+pub comptime fn ext_dsl_name() -> str { return "cubical" }
+
+struct CubLin {
+    vars: ptr,
+    coeffs: ptr,
+    cval: i64,
+    ok: i64
+}
+
+fn cub_lin_new() -> CubLin {
+    return CubLin { vars: vec_new(), coeffs: vec_new(), cval: 0, ok: 1 }
+}
+
+fn cub_add_ov(a: i64, b: i64) -> bool {
+    if b > 0 && a > 9223372036854775807 - b { return true }
+    if b < 0 && a < (-9223372036854775807 - 1) - b { return true }
+    return false
+}
+
+fn cub_mul_ov(a: i64, b: i64) -> bool {
+    if a == 0 || b == 0 { return false }
+    if (a == -1 && b == -9223372036854775807 - 1) || (b == -1 && a == -9223372036854775807 - 1) { return true }
+    let p = a * b
+    return p / b != a
+}
+
+fn cub_lin_add_var(acc: CubLin, name: str, delta: i64) {
+    if delta == 0 || acc.ok == 0 { return }
+    let n = vec_len(acc.vars)
+    mut i = 0
+    while i < n {
+        let vn: str = vec_get(acc.vars, i)
+        if vn == name {
+            let cur = vec_get(acc.coeffs, i)
+            if cub_add_ov(cur, delta) { acc.ok = 0; return }
+            vec_set(acc.coeffs, i, cur + delta)
+            return
+        }
+        i += 1
+    }
+    vec_push(acc.vars, name)
+    vec_push(acc.coeffs, delta)
+}
+
+fn cub_lin_add_scaled(dst: CubLin, src: CubLin, scale: i64) {
+    if dst.ok == 0 || src.ok == 0 { dst.ok = 0; return }
+    if cub_mul_ov(src.cval, scale) { dst.ok = 0; return }
+    let sc = src.cval * scale
+    if cub_add_ov(dst.cval, sc) { dst.ok = 0; return }
+    dst.cval += sc
+    let n = vec_len(src.vars)
+    mut i = 0
+    while i < n {
+        let c = vec_get(src.coeffs, i)
+        if cub_mul_ov(c, scale) { dst.ok = 0; return }
+        cub_lin_add_var(dst, vec_get(src.vars, i), c * scale)
+        if dst.ok == 0 { return }
+        i += 1
+    }
+}
+
+fn cub_is_ident_start(ch: i64) -> bool {
+    return (ch >= 'a' && ch <= 'z') || (ch >= 'A' && ch <= 'Z') || ch == '_'
+}
+
+fn cub_is_ident_cont(ch: i64) -> bool {
+    return cub_is_ident_start(ch) || (ch >= '0' && ch <= '9')
+}
+
+fn cub_parse_atom(src: str, pos_box: Vec<i64>) -> CubLin {
+    let n = str_len(src)
+    mut i = str_skip_ws(src, pos_box[0])
+    let res = cub_lin_new()
+    if i >= n { res.ok = 0; pos_box[0] = i; return res }
+    let ch = str_byte(src, i)
+    if ch == '-' {
+        pos_box[0] = i + 1
+        let sub = cub_parse_atom(src, pos_box)
+        cub_lin_add_scaled(res, sub, -1)
+        return res
+    }
+    if ch == '+' {
+        pos_box[0] = i + 1
+        return cub_parse_atom(src, pos_box)
+    }
+    if ch == '(' {
+        pos_box[0] = i + 1
+        let sub = cub_parse_add(src, pos_box)
+        i = str_skip_ws(src, pos_box[0])
+        if i >= n || str_byte(src, i) != ')' {
+            sub.ok = 0
+            return sub
+        }
+        pos_box[0] = i + 1
+        return sub
+    }
+    if ch >= '0' && ch <= '9' {
+        mut v = 0
+        while i < n && str_byte(src, i) >= '0' && str_byte(src, i) <= '9' {
+            let d = str_byte(src, i) - '0'
+            if v > (9223372036854775807 - d) / 10 { res.ok = 0 }
+            else { v = v * 10 + d }
+            i += 1
+        }
+        pos_box[0] = i
+        res.cval = v
+        return res
+    }
+    if cub_is_ident_start(ch) {
+        let st = i
+        while i < n && cub_is_ident_cont(str_byte(src, i)) { i += 1 }
+        pos_box[0] = i
+        cub_lin_add_var(res, str_slice(src, st, i - st), 1)
+        return res
+    }
+    res.ok = 0
+    return res
+}
+
+fn cub_lin_is_const(a: CubLin) -> bool {
+    mut i = 0
+    while i < vec_len(a.vars) {
+        if vec_get(a.coeffs, i) != 0 { return false }
+        i += 1
+    }
+    return true
+}
+
+fn cub_parse_mul(src: str, pos_box: Vec<i64>) -> CubLin {
+    mut acc = cub_parse_atom(src, pos_box)
+    let n = str_len(src)
+    while acc.ok != 0 {
+        let i = str_skip_ws(src, pos_box[0])
+        if i >= n || str_byte(src, i) != '*' { break }
+        pos_box[0] = i + 1
+        let rhs = cub_parse_atom(src, pos_box)
+        if rhs.ok == 0 { acc.ok = 0; break }
+        let out = cub_lin_new()
+        if cub_lin_is_const(acc) {
+            cub_lin_add_scaled(out, rhs, acc.cval)
+        } else if cub_lin_is_const(rhs) {
+            cub_lin_add_scaled(out, acc, rhs.cval)
+        } else {
+            out.ok = 0
+        }
+        acc = out
+    }
+    return acc
+}
+
+fn cub_parse_add(src: str, pos_box: Vec<i64>) -> CubLin {
+    let acc = cub_parse_mul(src, pos_box)
+    let n = str_len(src)
+    while acc.ok != 0 {
+        let i = str_skip_ws(src, pos_box[0])
+        if i >= n { break }
+        let ch = str_byte(src, i)
+        if ch != '+' && ch != '-' { break }
+        pos_box[0] = i + 1
+        let rhs = cub_parse_mul(src, pos_box)
+        cub_lin_add_scaled(acc, rhs, if ch == '+' { 1 } else { -1 })
+    }
+    return acc
+}
+
+fn cub_lin_is_zero(a: CubLin) -> bool {
+    if a.ok == 0 || a.cval != 0 { return false }
+    mut i = 0
+    while i < vec_len(a.vars) {
+        if vec_get(a.coeffs, i) != 0 { return false }
+        i += 1
+    }
+    return true
+}
+
+pub comptime fn ext_dsl(_name: str, body: str) -> str {
+    let n = str_len(body)
+    mut i = str_skip_ws(body, 0)
+    // Item-level zero-trust theorem elaborator:
+    //   cubical! { theorem <name>(<params>) : <goal> by <tactic> }
+    // Elaborates directly into a Core-Rama `proof` checked by the kernel.
+    if str_match_word_at(body, i, "theorem") {
+        let rest = str_trim(str_slice(body, i + 7, n - (i + 7)))
+        let by_pos = str_find(rest, 0, " by ")
+        if by_pos < 0 {
+            return "ERR:cubical! theorem expects 'theorem <name>(<params>) : <goal> by <tactic>'\n"
+        }
+        let sig = str_trim(str_slice(rest, 0, by_pos))
+        let tac = str_trim(str_slice(rest, by_pos + 4, str_len(rest) - (by_pos + 4)))
+        if str_len(sig) == 0 || str_len(tac) == 0 {
+            return "ERR:cubical! theorem has empty signature or tactic\n"
+        }
+        return f"proof {sig} {{\n    {tac}\n}}\n"
+    }
+    // Expression-level algebraic path unifier:
+    //   cubical! { path <lhs> == <rhs> }
+    if !str_match_word_at(body, i, "path") {
+        return "ERR:cubical! expects 'path <lhs> == <rhs>' or 'theorem <sig> by <tactic>'\n"
+    }
+    i = str_skip_ws(body, i + 4)
+    let eq_pos = str_find(body, i, "==")
+    if eq_pos < 0 {
+        return "ERR:cubical! path missing '=='\n"
+    }
+    let lhs = str_trim(str_slice(body, i, eq_pos - i))
+    let rhs = str_trim(str_slice(body, eq_pos + 2, n - (eq_pos + 2)))
+    if str_len(lhs) == 0 || str_len(rhs) == 0 {
+        return "ERR:cubical! empty path endpoint\n"
+    }
+    let pb1 = [0]
+    pb1[0] = 0
+    let l1 = cub_parse_add(lhs, pb1)
+    let e1 = str_skip_ws(lhs, pb1[0])
+    let pb2 = [0]
+    pb2[0] = 0
+    let l2 = cub_parse_add(rhs, pb2)
+    let e2 = str_skip_ws(rhs, pb2[0])
+    if l1.ok != 0 && l2.ok != 0 && e1 == str_len(lhs) && e2 == str_len(rhs) {
+        let diff = cub_lin_new()
+        cub_lin_add_scaled(diff, l1, 1)
+        cub_lin_add_scaled(diff, l2, -1)
+        if cub_lin_is_zero(diff) {
+            return "1"
+        }
+    }
+    return f"ERR:cubical! path endpoints do not unify algebraically: '{lhs}' != '{rhs}'\n"
+}
+
+fn str_trim(s: str) -> str {
+    let n = str_len(s)
+    mut lo = 0
+    while lo < n && (str_byte(s, lo) == ' ' || str_byte(s, lo) == '\t' || str_byte(s, lo) == '\n' || str_byte(s, lo) == '\r') {
+        lo += 1
+    }
+    mut hi = n
+    while hi > lo && (str_byte(s, hi - 1) == ' ' || str_byte(s, hi - 1) == '\t' || str_byte(s, hi - 1) == '\n' || str_byte(s, hi - 1) == '\r') {
+        hi -= 1
+    }
+    return str_slice(s, lo, hi - lo)
+}

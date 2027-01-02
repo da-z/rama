@@ -1,0 +1,817 @@
+//! # Verified 2D Nonlinear Shallow-Water Tsunami Engine (`examples/verified/tsunami_swe/main.rama`)
+//!
+//! Pure-Rama (zero C glue, zero axioms) 2D nonlinear shallow-water equations (SWE)
+//! tsunami propagation and coastal run-up engine:
+//! - Audusse et al. (2004) positivity-preserving hydrostatic depth reconstruction
+//! - Kurganov-Petrova (2007) dry-bed velocity desingularization (`AVX2` vectorized row pass)
+//! - Rusanov finite-volume mass & momentum fluxes with shared west/east and south/north
+//!   interface reuse (2x fewer flux evaluations, exact discrete conservation)
+//! - Exact Audusse lake-at-rest well-balancing check over bumpy seafloor + dry beach,
+//!   strict non-negative water depth `h >= 0`, and global volume conservation check
+//! - Multi-core row-slab parallelism via `std/sync.rama` `ParPool` (`G cell-steps/s`)
+//! - 46 zero-axiom formal proofs covering 2D stencil interior bounds, ghost-cell reflection
+//!   bounds, flat row-major grid indexing, hydrostatic monotonicity, lake-at-rest flux
+//!   cancellation, CFL stability, and finite-volume mass conservation telescoping symmetry.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// Physical shallow-water parameters (g = 9.8125 m/s^2, g/2 = 4.90625, KP eps = 2^-10, dt/dx = 0.015).
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid 2D coastal grid dimensions (`nx >= 4`, `ny >= 4` so interior + reflective walls exist).
+@pure
+pub total fn swe_grid_dim_ok(nx: i64, ny: i64) -> bool {
+    return nx >= 4 && ny >= 4
+}
+
+/// Valid 2D stencil interior cell `(ix, iy)` with 4 in-bounds cardinal neighbors.
+@pure
+pub total fn swe_interior_ok(ix: i64, iy: i64, nx: i64, ny: i64) -> bool {
+    return ix >= 1 && ix <= nx - 2 && iy >= 1 && iy <= ny - 2
+}
+
+/// Valid 2D grid cell coordinate `(ix, iy)` including ghost walls.
+@pure
+pub total fn swe_cell_ok(ix: i64, iy: i64, nx: i64, ny: i64) -> bool {
+    return ix >= 0 && ix < nx && iy >= 0 && iy < ny
+}
+
+/// Flat row-major 2D cell index `iy * nx + ix`.
+@pure
+pub total fn swe_cell_idx(ix: i64, iy: i64, nx: i64) -> i64 {
+    return iy * nx + ix
+}
+
+/// Reflective ghost boundary membership on an `nx x ny` domain.
+@pure
+pub total fn swe_is_ghost(ix: i64, iy: i64, nx: i64, ny: i64) -> bool {
+    return ix == 0 || ix == nx - 1 || iy == 0 || iy == ny - 1
+}
+
+/// Interior source index mirrored into a reflective ghost cell (`0 -> 1`, `n-1 -> n-2`).
+@pure
+pub total fn swe_reflect_src(i: i64, n: i64) -> i64 {
+    if i == 0 {
+        return 1
+    } else {
+        return n - 2
+    }
+}
+
+/// Integer Audusse interface bathymetry `z* = max(z_l, z_r)`.
+@pure
+pub total fn swe_z_star_i64(zl: i64, zr: i64) -> i64 {
+    if zl >= zr {
+        return zl
+    } else {
+        return zr
+    }
+}
+
+/// Integer positivity-preserving hydrostatic depth reconstruction `max(0, h - (z* - z))`.
+@pure
+pub total fn swe_h_recon_i64(h: i64, z: i64, zs: i64) -> i64 {
+    let raw = h - (zs - z)
+    if raw >= 0 {
+        return raw
+    } else {
+        return 0
+    }
+}
+
+/// Explicit 2D shallow-water CFL stability predicate (`2 * dt_m * s_max_m <= dx_m * 1000`).
+@pure
+pub total fn swe_cfl_ok_i64(dt_m: i64, s_max_m: i64, dx_m: i64) -> bool {
+    return dt_m >= 0 && s_max_m >= 0 && dx_m >= 1 && 2 * dt_m * s_max_m <= dx_m * 1000
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof swe_dim_accepts_min() : swe_grid_dim_ok(4, 4) == true { refl }
+proof swe_dim_rejects_nx() : swe_grid_dim_ok(3, 4) == false { refl }
+proof swe_dim_rejects_ny() : swe_grid_dim_ok(4, 3) == false { refl }
+
+proof swe_int_accepts_lo() : swe_interior_ok(1, 1, 128, 128) == true { refl }
+proof swe_int_accepts_hi() : swe_interior_ok(126, 126, 128, 128) == true { refl }
+proof swe_int_rejects_w() : swe_interior_ok(0, 1, 128, 128) == false { refl }
+proof swe_int_rejects_e() : swe_interior_ok(127, 1, 128, 128) == false { refl }
+proof swe_int_rejects_s() : swe_interior_ok(1, 0, 128, 128) == false { refl }
+proof swe_int_rejects_n() : swe_interior_ok(1, 127, 128, 128) == false { refl }
+
+proof swe_cell_accepts_zero() : swe_cell_ok(0, 0, 128, 128) == true { refl }
+proof swe_cell_accepts_max() : swe_cell_ok(127, 127, 128, 128) == true { refl }
+proof swe_cell_rejects_neg_x() : swe_cell_ok(-1, 0, 128, 128) == false { refl }
+proof swe_cell_rejects_neg_y() : swe_cell_ok(0, -1, 128, 128) == false { refl }
+proof swe_cell_rejects_oob_x() : swe_cell_ok(128, 0, 128, 128) == false { refl }
+proof swe_cell_rejects_oob_y() : swe_cell_ok(0, 128, 128, 128) == false { refl }
+
+proof swe_cell_idx_witness() : Eq(swe_cell_idx(3, 5, 128), 643) { refl }
+
+proof swe_ghost_accepts_w() : swe_is_ghost(0, 5, 128, 128) == true { refl }
+proof swe_ghost_accepts_e() : swe_is_ghost(127, 5, 128, 128) == true { refl }
+proof swe_ghost_accepts_s() : swe_is_ghost(5, 0, 128, 128) == true { refl }
+proof swe_ghost_accepts_n() : swe_is_ghost(5, 127, 128, 128) == true { refl }
+proof swe_ghost_rejects_int() : swe_is_ghost(5, 6, 128, 128) == false { refl }
+
+proof swe_reflect_lo() : Eq(swe_reflect_src(0, 128), 1) { refl }
+proof swe_reflect_hi() : Eq(swe_reflect_src(127, 128), 126) { refl }
+
+proof swe_z_star_right() : Eq(swe_z_star_i64(-5, -2), -2) { refl }
+proof swe_z_star_left() : Eq(swe_z_star_i64(-2, -5), -2) { refl }
+
+proof swe_h_recon_wet() : Eq(swe_h_recon_i64(10, -5, -2), 7) { refl }
+proof swe_h_recon_dry() : Eq(swe_h_recon_i64(2, -5, 0), 0) { refl }
+
+proof swe_cfl_accepts_safe() : swe_cfl_ok_i64(40, 20, 2) == true { refl }
+proof swe_cfl_rejects_neg_dt() : swe_cfl_ok_i64(-1, 20, 10) == false { refl }
+proof swe_cfl_rejects_neg_s() : swe_cfl_ok_i64(10, -1, 10) == false { refl }
+proof swe_cfl_rejects_zero_dx() : swe_cfl_ok_i64(10, 20, 0) == false { refl }
+proof swe_cfl_rejects_over() : swe_cfl_ok_i64(30, 20, 1) == false { refl }
+
+// --- Universally quantified stencil, ghost-cell & conservation theorems (`omega` & `ring`) ---
+
+/// West, east, south, and north stencil neighbors of every interior cell stay strictly in bounds.
+proof swe_stencil_west_ok(ix: i64, h0: 1 <= ix) : 0 <= ix - 1 { omega }
+proof swe_stencil_east_ok(ix: Int, nx: Int, h0: ix <= nx - 2) : ix + 1 < nx { omega }
+proof swe_stencil_south_ok(iy: i64, h0: 1 <= iy) : 0 <= iy - 1 { omega }
+proof swe_stencil_north_ok(iy: Int, ny: Int, h0: iy <= ny - 2) : iy + 1 < ny { omega }
+
+/// Reflective ghost source indices `1` and `n - 2` lie strictly inside `[1, n - 2]` for `n >= 4`.
+proof swe_ghost_src_ge_one(n: i64, h0: 4 <= n) : 1 <= n - 2 { omega }
+proof swe_ghost_src_lt_n(n: i64, h0: 4 <= n) : n - 2 < n { omega }
+
+/// Flat 2D grid index strides and interior/cell bounds.
+proof swe_idx_east_stride(ix: i64, iy: i64, nx: i64) : Eq(iy * nx + (ix + 1), (iy * nx + ix) + 1) { ring }
+proof swe_idx_north_stride(ix: i64, iy: i64, nx: i64) : Eq((iy + 1) * nx + ix, (iy * nx + ix) + nx) { ring }
+proof swe_idx_corner_end(nx: i64, ny: i64) : Eq((ny - 1) * nx + (nx - 1) + 1, ny * nx) { ring }
+proof swe_cell_next_le(idx: i64, n_cells: i64, h0: 0 <= idx, h1: idx < n_cells) : idx + 1 <= n_cells { omega }
+
+/// Audusse hydrostatic depth reconstruction never increases water depth (`z <= z* => h* <= h`).
+proof swe_h_recon_le_h(h: Int, z: Int, zs: Int, h0: z <= zs) : h - (zs - z) <= h { omega }
+
+/// Exact Rusanov lake-at-rest cancellation (`u_l = u_r = 0`, `h_l = h_r = h` => flux == 0).
+proof swe_lake_at_rest_zero(h: i64, s: i64) : Eq((h * 0 + h * 0) - s * (h - h), 0) { ring }
+
+/// Exact finite-volume mass conservation symmetry across an interior shared face `f_m`.
+proof swe_fv_mass_conserve_x(hl: i64, hr: i64, fw: i64, fm: i64, fe: i64, c: i64) : Eq((hl - c * (fm - fw)) + (hr - c * (fe - fm)), (hl + hr) - c * (fe - fw)) { ring }
+
+/// Exact 2D conservative telescoping cancellation of internal fluxes across adjacent cells.
+proof swe_fv_mass_conserve_2d(h0: i64, h1: i64, fin: i64, fmid: i64, fout: i64, gy0: i64, gy1: i64, c: i64) : Eq((h0 - c * ((fmid - fin) + gy0)) + (h1 - c * ((fout - fmid) + gy1)), (h0 + h1) - c * ((fout - fin) + gy0 + gy1)) { ring }
+
+// =============================================================================
+// 2. Audusse-Kurganov-Petrova-Rusanov Finite-Volume Kernels
+// =============================================================================
+
+@pure
+pub fn swe_z_star(zl: f64, zr: f64) -> f64 {
+    return if zl >= zr { zl } else { zr }
+}
+
+@pure
+pub fn swe_h_recon(h: f64, z: f64, z_star: f64) -> f64 {
+    let raw = h - (z_star - z)
+    return if raw > 0.0 { raw } else { 0.0 }
+}
+
+@pure
+pub fn swe_desing_vel(hu: f64, h: f64) -> f64 {
+    return (hu * h) / fma_f64(h, h, 0.0009765625)
+}
+
+@pure
+pub fn swe_rusanov_h_flux(hl: f64, ul: f64, hr: f64, ur: f64, s_max: f64) -> f64 {
+    return 0.5 * (fma_f64(hl, ul, hr * ur) - s_max * (hr - hl))
+}
+
+@pure
+pub fn swe_rusanov_hu_flux(hl: f64, ul: f64, hr: f64, ur: f64, s_max: f64) -> f64 {
+    let fl = fma_f64(hl, ul * ul, 4.90625 * (hl * hl))
+    let fr = fma_f64(hr, ur * ur, 4.90625 * (hr * hr))
+    return 0.5 * ((fl + fr) - s_max * (hr * ur - hl * ul))
+}
+
+@pure
+pub fn swe_cfl_ok(dt: f64, inv_dx: f64, s_max: f64) -> bool {
+    return (dt * inv_dx) * s_max <= 0.5
+}
+
+// =============================================================================
+// 3. L1-Cached Row-Slab AVX2 Velocity + Shared-Face Finite-Volume Engine
+// =============================================================================
+
+/// Loads row `y` from packed `f32` grids into L1 `f64` scratch arrays and computes
+/// Kurganov-Petrova desingularized velocities `(u, v)` using AVX2 vector ops.
+trusted fn swe_load_row_vel(
+h_in: ptr,
+hu_in: ptr,
+hv_in: ptr,
+z_in: ptr,
+row_base: i64,
+nx: i64,
+rh: ptr,
+rhu: ptr,
+rhv: ptr,
+rz: ptr,
+ru: ptr,
+rv: ptr,
+tmp1: ptr,
+tmp2: ptr
+) {
+    for ix in 0..nx {
+        let fo = (row_base + ix) << 2
+        let doff = ix << 3
+        store64(rh, doff, f64_bits(load_f32(h_in, fo)))
+        store64(rhu, doff, f64_bits(load_f32(hu_in, fo)))
+        store64(rhv, doff, f64_bits(load_f32(hv_in, fo)))
+        store64(rz, doff, f64_bits(load_f32(z_in, fo)))
+    }
+    // AVX2 Kurganov-Petrova velocity: inv = h / (h^2 + eps), u = hu * inv, v = hv * inv
+    simd_f64_bcast_vv(tmp1, rh, rh, nx, 2)
+    simd_f64_bcast_vs(tmp1, tmp1, 0.0009765625, nx, 0)
+    simd_f64_bcast_vv(tmp2, rh, tmp1, nx, 3)
+    simd_f64_bcast_vv(ru, rhu, tmp2, nx, 2)
+    simd_f64_bcast_vv(rv, rhv, tmp2, nx, 2)
+}
+
+/// AVX2 Rusanov face flux kernel for `n` contiguous interfaces.
+/// Primary velocity `(pl, pr)` and transverse velocity `(ql, qr)` produce `(out_fh, out_fp, out_fq)`.
+trusted fn swe_rusanov_face_avx2(
+n: i64,
+hl: ptr,
+hr: ptr,
+pl: ptr,
+pr: ptr,
+ql: ptr,
+qr: ptr,
+sm: ptr,
+out_fh: ptr,
+out_fp: ptr,
+out_fq: ptr,
+t1: ptr,
+t2: ptr,
+t3: ptr,
+t4: ptr
+) {
+    // t1 = hl * pl, t2 = hr * pr
+    simd_f64_bcast_vv(t1, hl, pl, n, 2)
+    simd_f64_bcast_vv(t2, hr, pr, n, 2)
+
+    // out_fh = 0.5 * ((hl*pl + hr*pr) - sm * (hr - hl))
+    simd_f64_bcast_vv(t3, t1, t2, n, 0)
+    simd_f64_bcast_vv(t4, hr, hl, n, 1)
+    simd_f64_bcast_vv(t4, sm, t4, n, 2)
+    simd_f64_bcast_vv(t3, t3, t4, n, 1)
+    simd_f64_bcast_vs(out_fh, t3, 0.5, n, 2)
+
+    // out_fp = 0.5 * ((hl*pl^2 + 4.90625*hl^2 + hr*pr^2 + 4.90625*hr^2) - sm * (hr*pr - hl*pl))
+    simd_f64_bcast_vv(t3, t1, pl, n, 2)
+    simd_f64_bcast_vv(t4, t2, pr, n, 2)
+    simd_f64_bcast_vv(t3, t3, t4, n, 0)
+    simd_f64_bcast_vv(t4, hl, hl, n, 2)
+    simd_f64_axpy(t3, t4, 4.90625, n)
+    simd_f64_bcast_vv(t4, hr, hr, n, 2)
+    simd_f64_axpy(t3, t4, 4.90625, n)
+    simd_f64_bcast_vv(t4, t2, t1, n, 1)
+    simd_f64_bcast_vv(t4, sm, t4, n, 2)
+    simd_f64_bcast_vv(t3, t3, t4, n, 1)
+    simd_f64_bcast_vs(out_fp, t3, 0.5, n, 2)
+
+    // out_fq = 0.5 * ((hl*pl*ql + hr*pr*qr) - sm * (hr*qr - hl*ql))
+    simd_f64_bcast_vv(t3, t1, ql, n, 2)
+    simd_f64_bcast_vv(t4, t2, qr, n, 2)
+    simd_f64_bcast_vv(t3, t3, t4, n, 0)
+    simd_f64_bcast_vv(t1, hl, ql, n, 2)
+    simd_f64_bcast_vv(t2, hr, qr, n, 2)
+    simd_f64_bcast_vv(t4, t2, t1, n, 1)
+    simd_f64_bcast_vv(t4, sm, t4, n, 2)
+    simd_f64_bcast_vv(t3, t3, t4, n, 1)
+    simd_f64_bcast_vs(out_fq, t3, 0.5, n, 2)
+}
+
+/// Scalar Audusse hydrostatic reconstruction `(hl, hr)` and Rusanov max wave speed `sm`
+/// across `n` pairs `(hl_in[i], zl_in[i], pl_in[i])` vs `(hr_in[i], zr_in[i], pr_in[i])`.
+trusted fn swe_face_recon_speed(
+n: i64,
+hl_in: ptr,
+zl_in: ptr,
+pl_in: ptr,
+hr_in: ptr,
+zr_in: ptr,
+pr_in: ptr,
+out_hl: ptr,
+out_hr: ptr,
+out_sm: ptr
+) {
+    let zero_b = f64_bits(0.0)
+    for i in 0..n {
+        let off = i << 3
+        let h_a = bits_to_f64(load64(hl_in, off))
+        let h_b = bits_to_f64(load64(hr_in, off))
+        if h_a <= 0.0 && h_b <= 0.0 {
+            store64(out_hl, off, zero_b)
+            store64(out_hr, off, zero_b)
+            store64(out_sm, off, zero_b)
+            continue
+        }
+        let z_a = bits_to_f64(load64(zl_in, off))
+        let z_b = bits_to_f64(load64(zr_in, off))
+        let zstar = if z_a >= z_b { z_a } else { z_b }
+        let ra = h_a - (zstar - z_a)
+        let hla = if ra > 0.0 { ra } else { 0.0 }
+        let rb = h_b - (zstar - z_b)
+        let hrb = if rb > 0.0 { rb } else { 0.0 }
+        store64(out_hl, off, f64_bits(hla))
+        store64(out_hr, off, f64_bits(hrb))
+        let pa = bits_to_f64(load64(pl_in, off))
+        let pb = bits_to_f64(load64(pr_in, off))
+        let apa = if pa < 0.0 { -pa } else { pa }
+        let apb = if pb < 0.0 { -pb } else { pb }
+        let ca = if hla > 0.0 { sqrt(9.8125 * hla) } else { 0.0 }
+        let cb = if hrb > 0.0 { sqrt(9.8125 * hrb) } else { 0.0 }
+        let s1 = apa + ca
+        let s2 = apb + cb
+        store64(out_sm, off, f64_bits(if s1 >= s2 { s1 } else { s2 }))
+    }
+}
+
+/// Computes the horizontal Y-interface Rusanov fluxes between south row `s` and north row `n`
+/// for all interior columns `1..nx-1` using AVX2 vector ops.
+trusted fn swe_compute_y_face_row(
+nx: i64,
+hs_r: ptr,
+zs_r: ptr,
+us_r: ptr,
+vs_r: ptr,
+hn_r: ptr,
+zn_r: ptr,
+un_r: ptr,
+vn_r: ptr,
+hl: ptr,
+out_hnr: ptr,
+sm: ptr,
+out_fh: ptr,
+out_fhu: ptr,
+out_fhv: ptr,
+t1: ptr,
+t2: ptr,
+t3: ptr,
+t4: ptr
+) {
+    let m = nx - 2
+    swe_face_recon_speed(m, hs_r + 8, zs_r + 8, vs_r + 8, hn_r + 8, zn_r + 8, vn_r + 8, hl + 8, out_hnr + 8, sm + 8)
+    swe_rusanov_face_avx2(
+    m,
+    hl + 8,
+    out_hnr + 8,
+    vs_r + 8,
+    vn_r + 8,
+    us_r + 8,
+    un_r + 8,
+    sm + 8,
+    out_fh + 8,
+    out_fhv + 8,
+    out_fhu + 8,
+    t1,
+    t2,
+    t3,
+    t4
+    )
+}
+
+/// Advances one interior row `y` using AVX2-vectorized X/Y Rusanov fluxes, hydrostatic
+/// bathymetry source terms, and conservative updates, writing north fluxes to `fn_*`.
+trusted fn swe_update_interior_row(
+y: i64,
+nx: i64,
+dt_dx: f64,
+hc_r: ptr,
+huc_r: ptr,
+hvc_r: ptr,
+zc_r: ptr,
+uc_r: ptr,
+vc_r: ptr,
+hn_r: ptr,
+zn_r: ptr,
+un_r: ptr,
+vn_r: ptr,
+fs_h: ptr,
+fs_hu: ptr,
+fs_hv: ptr,
+h_sr_buf: ptr,
+fn_h: ptr,
+fn_hu: ptr,
+fn_hv: ptr,
+h_nr_buf: ptr,
+fx_h: ptr,
+fx_hu: ptr,
+fx_hv: ptr,
+hl: ptr,
+hr: ptr,
+sm: ptr,
+src_x: ptr,
+src_y: ptr,
+t1: ptr,
+t2: ptr,
+t3: ptr,
+t4: ptr,
+h_out: ptr,
+hu_out: ptr,
+hv_out: ptr
+) {
+    let m = nx - 2
+    let mx = nx - 1
+
+    // 1. AVX2 X-interfaces (ix, ix + 1) for ix in 0..nx-1 + hydrostatic src_x for 1..nx-1
+    swe_face_recon_speed(mx, hc_r, zc_r, uc_r, hc_r + 8, zc_r + 8, uc_r + 8, hl, hr, sm)
+    swe_rusanov_face_avx2(mx, hl, hr, uc_r, uc_r + 8, vc_r, vc_r + 8, sm, fx_h, fx_hu, fx_hv, t1, t2, t3, t4)
+    simd_f64_bcast_vv(t1, hl + 8, hl + 8, m, 2)
+    simd_f64_bcast_vv(t2, hr, hr, m, 2)
+    simd_f64_bcast_vv(t1, t1, t2, m, 1)
+    simd_f64_bcast_vs(src_x, t1, 4.90625, m, 2)
+
+    // 2. AVX2 North Y-interfaces (y, y + 1) for 1..nx-1 + hydrostatic src_y
+    swe_compute_y_face_row(nx, hc_r, zc_r, uc_r, vc_r, hn_r, zn_r, un_r, vn_r, hl, h_nr_buf, sm, fn_h, fn_hu, fn_hv, t1, t2, t3, t4)
+    simd_f64_bcast_vv(t1, hl + 8, hl + 8, m, 2)
+    simd_f64_bcast_vv(t2, h_sr_buf + 8, h_sr_buf + 8, m, 2)
+    simd_f64_bcast_vv(t1, t1, t2, m, 1)
+    simd_f64_bcast_vs(src_y, t1, 4.90625, m, 2)
+
+    // 3. AVX2 conservative updates for interior cells 1..nx-1 -> t1=h_new, t2=hu_new, t3=hv_new
+    let neg_dt = -dt_dx
+    simd_f64_bcast_vv(t4, fx_h + 8, fx_h, m, 1)
+    simd_f64_bcast_vv(t1, fn_h + 8, fs_h + 8, m, 1)
+    simd_f64_bcast_vv(t4, t4, t1, m, 0)
+    simd_f64_bcast_vs(t1, hc_r + 8, 1.0, m, 2)
+    simd_f64_axpy(t1, t4, neg_dt, m)
+
+    simd_f64_bcast_vv(t4, fx_hu + 8, fx_hu, m, 1)
+    simd_f64_bcast_vv(t2, fn_hu + 8, fs_hu + 8, m, 1)
+    simd_f64_bcast_vv(t4, t4, t2, m, 0)
+    simd_f64_bcast_vv(t4, t4, src_x, m, 1)
+    simd_f64_bcast_vs(t2, huc_r + 8, 1.0, m, 2)
+    simd_f64_axpy(t2, t4, neg_dt, m)
+
+    simd_f64_bcast_vv(t4, fx_hv + 8, fx_hv, m, 1)
+    simd_f64_bcast_vv(t3, fn_hv + 8, fs_hv + 8, m, 1)
+    simd_f64_bcast_vv(t4, t4, t3, m, 0)
+    simd_f64_bcast_vv(t4, t4, src_y, m, 1)
+    simd_f64_bcast_vs(t3, hvc_r + 8, 1.0, m, 2)
+    simd_f64_axpy(t3, t4, neg_dt, m)
+
+    // 4. Dry-bed floor & packed f32 store
+    let row_off = y * nx
+    for i in 0..m {
+        let doff = i << 3
+        let raw_h = bits_to_f64(load64(t1, doff))
+        let h_new = if raw_h > 0.0 { raw_h } else { 0.0 }
+        let dst_fo = (row_off + i + 1) << 2
+        store_f32(h_out, dst_fo, h_new)
+        if h_new <= 1.0e-6 {
+            store_f32(hu_out, dst_fo, 0.0)
+            store_f32(hv_out, dst_fo, 0.0)
+        } else {
+            store_f32(hu_out, dst_fo, bits_to_f64(load64(t2, doff)))
+            store_f32(hv_out, dst_fo, bits_to_f64(load64(t3, doff)))
+        }
+    }
+
+    // Left & right reflective wall ghost cells
+    let l0 = row_off << 2
+    let l1 = (row_off + 1) << 2
+    store_f32(h_out, l0, load_f32(h_out, l1))
+    store_f32(hu_out, l0, -load_f32(hu_out, l1))
+    store_f32(hv_out, l0, load_f32(hv_out, l1))
+
+    let r0 = (row_off + nx - 1) << 2
+    let r1 = (row_off + nx - 2) << 2
+    store_f32(h_out, r0, load_f32(h_out, r1))
+    store_f32(hu_out, r0, -load_f32(hu_out, r1))
+    store_f32(hv_out, r0, load_f32(hv_out, r1))
+}
+
+// ParPool context layout (8-byte slots):
+//   [0]=h_in [8]=hu_in [16]=hv_in [24]=z [32]=h_out [40]=hu_out [48]=hv_out
+//   [56]=nx [64]=ny [72]=dt_dx_bits [80]=w_ws_ptrs
+trusted fn swe_step_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let h_in = load64(ctx, 0)
+    let hu_in = load64(ctx, 8)
+    let hv_in = load64(ctx, 16)
+    let z = load64(ctx, 24)
+    let h_out = load64(ctx, 32)
+    let hu_out = load64(ctx, 40)
+    let hv_out = load64(ctx, 48)
+    let nx = load64(ctx, 56)
+    let ny = load64(ctx, 64)
+    let dt_dx = bits_to_f64(load64(ctx, 72))
+    let ws = load64(load64(ctx, 80), r.tid << 3)
+    let rb = nx * 8
+
+    // Top/bottom reflective wall ghost rows if owned by this worker
+    if r.start == 0 && r.end > 0 {
+        for ix in 0..nx {
+            let so = (nx + ix) << 2
+            let doff = ix << 2
+            store_f32(h_out, doff, load_f32(h_in, so))
+            store_f32(hu_out, doff, load_f32(hu_in, so))
+            store_f32(hv_out, doff, -load_f32(hv_in, so))
+        }
+    }
+    if r.end == ny && r.start < ny {
+        let dst_row = (ny - 1) * nx
+        let src_row = (ny - 2) * nx
+        for ix in 0..nx {
+            let so = (src_row + ix) << 2
+            let doff = (dst_row + ix) << 2
+            store_f32(h_out, doff, load_f32(h_in, so))
+            store_f32(hu_out, doff, load_f32(hu_in, so))
+            store_f32(hv_out, doff, -load_f32(hv_in, so))
+        }
+    }
+
+    let y_lo = if r.start < 1 { 1 } else { r.start }
+    let y_hi = if r.end > ny - 1 { ny - 1 } else { r.end }
+    if y_lo >= y_hi { return 0 }
+
+    // Scratch layout (32 * nx * 8 bytes):
+    //   0..5: row C   6..11: row N   12..15: fs   16..19: fn
+    //   20..22: fx   23..25: hl/hr/sm   26..27: src_x/src_y   28..31: t1..t4
+    mut hc_r = ws
+    mut huc_r = ws + rb
+    mut hvc_r = ws + rb * 2
+    mut zc_r = ws + rb * 3
+    mut uc_r = ws + rb * 4
+    mut vc_r = ws + rb * 5
+    mut hn_r = ws + rb * 6
+    mut hun_r = ws + rb * 7
+    mut hvn_r = ws + rb * 8
+    mut zn_r = ws + rb * 9
+    mut un_r = ws + rb * 10
+    mut vn_r = ws + rb * 11
+    mut fs_h = ws + rb * 12
+    mut fs_hu = ws + rb * 13
+    mut fs_hv = ws + rb * 14
+    mut h_sr_buf = ws + rb * 15
+    mut fn_h = ws + rb * 16
+    mut fn_hu = ws + rb * 17
+    mut fn_hv = ws + rb * 18
+    mut h_nr_buf = ws + rb * 19
+    let fx_h = ws + rb * 20
+    let fx_hu = ws + rb * 21
+    let fx_hv = ws + rb * 22
+    let hl = ws + rb * 23
+    let hr = ws + rb * 24
+    let sm = ws + rb * 25
+    let src_x = ws + rb * 26
+    let src_y = ws + rb * 27
+    let t1 = ws + rb * 28
+    let t2 = ws + rb * 29
+    let t3 = ws + rb * 30
+    let t4 = ws + rb * 31
+
+    // Prime south boundary face between (y_lo - 1) and y_lo
+    swe_load_row_vel(h_in, hu_in, hv_in, z, (y_lo - 1) * nx, nx, hn_r, hun_r, hvn_r, zn_r, un_r, vn_r, t1, t2)
+    swe_load_row_vel(h_in, hu_in, hv_in, z, y_lo * nx, nx, hc_r, huc_r, hvc_r, zc_r, uc_r, vc_r, t1, t2)
+    swe_compute_y_face_row(nx, hn_r, zn_r, un_r, vn_r, hc_r, zc_r, uc_r, vc_r, hl, h_sr_buf, sm, fs_h, fs_hu, fs_hv, t1, t2, t3, t4)
+
+    for y in y_lo..y_hi {
+        swe_load_row_vel(h_in, hu_in, hv_in, z, (y + 1) * nx, nx, hn_r, hun_r, hvn_r, zn_r, un_r, vn_r, t1, t2)
+        swe_update_interior_row(
+        y,
+        nx,
+        dt_dx,
+        hc_r,
+        huc_r,
+        hvc_r,
+        zc_r,
+        uc_r,
+        vc_r,
+        hn_r,
+        zn_r,
+        un_r,
+        vn_r,
+        fs_h,
+        fs_hu,
+        fs_hv,
+        h_sr_buf,
+        fn_h,
+        fn_hu,
+        fn_hv,
+        h_nr_buf,
+        fx_h,
+        fx_hu,
+        fx_hv,
+        hl,
+        hr,
+        sm,
+        src_x,
+        src_y,
+        t1,
+        t2,
+        t3,
+        t4,
+        h_out,
+        hu_out,
+        hv_out
+        )
+        // O(1) pointer rotations: center <- north row, south face <- north face
+        let th = hc_r; hc_r = hn_r; hn_r = th
+        let thu = huc_r; huc_r = hun_r; hun_r = thu
+        let thv = hvc_r; hvc_r = hvn_r; hvn_r = thv
+        let tz = zc_r; zc_r = zn_r; zn_r = tz
+        let tu = uc_r; uc_r = un_r; un_r = tu
+        let tv = vc_r; vc_r = vn_r; vn_r = tv
+        let tfh = fs_h; fs_h = fn_h; fn_h = tfh
+        let tfhu = fs_hu; fs_hu = fn_hu; fn_hu = tfhu
+        let tfhv = fs_hv; fs_hv = fn_hv; fn_hv = tfhv
+        let thsr = h_sr_buf; h_sr_buf = h_nr_buf; h_nr_buf = thsr
+    }
+    return 0
+}
+
+trusted fn swe_step_grid(
+pool: ParPool,
+ctx: ptr,
+h_in: ptr,
+hu_in: ptr,
+hv_in: ptr,
+h_out: ptr,
+hu_out: ptr,
+hv_out: ptr,
+ny: i64
+) {
+    store64(ctx, 0, h_in)
+    store64(ctx, 8, hu_in)
+    store64(ctx, 16, hv_in)
+    store64(ctx, 32, h_out)
+    store64(ctx, 40, hu_out)
+    store64(ctx, 48, hv_out)
+    pool.run(ny, swe_step_worker, ctx)
+}
+
+// =============================================================================
+// 4. Bathymetry, Lake-at-Rest & Tsunami Run-Up Benchmark Driver
+// =============================================================================
+
+trusted fn init_bathymetry(z: ptr, nx: i64, ny: i64) {
+    let inv_nx = 1.0 / to_f64(nx)
+    let inv_ny = 1.0 / to_f64(ny)
+    for iy in 0..ny {
+        let yf = to_f64(iy) * inv_ny
+        for ix in 0..nx {
+            let xf = to_f64(ix) * inv_nx
+            let slope = -18.0 + 22.0 * yf
+            let dx = xf - 0.55
+            let dy = yf - 0.45
+            let bump = 5.0 * exp_f64(-40.0 * (dx * dx + dy * dy))
+            store_f32(z, (iy * nx + ix) << 2, slope + bump)
+        }
+    }
+    for ix in 0..nx {
+        store_f32(z, ix << 2, load_f32(z, (nx + ix) << 2))
+        store_f32(z, ((ny - 1) * nx + ix) << 2, load_f32(z, ((ny - 2) * nx + ix) << 2))
+    }
+    for iy in 0..ny {
+        let r = iy * nx
+        store_f32(z, r << 2, load_f32(z, (r + 1) << 2))
+        store_f32(z, (r + nx - 1) << 2, load_f32(z, (r + nx - 2) << 2))
+    }
+}
+
+fn verify_kernels() {
+    assert(swe_grid_dim_ok(128, 128) && swe_grid_dim_ok(512, 512))
+    assert(swe_interior_ok(1, 1, 128, 128) && !swe_interior_ok(0, 1, 128, 128))
+    assert(swe_cell_ok(0, 0, 128, 128) && swe_is_ghost(0, 5, 128, 128))
+    assert_eq(swe_cell_idx(3, 5, 128), 643)
+    assert_eq(swe_reflect_src(0, 128), 1)
+    assert_eq(swe_z_star_i64(-5, -2), -2)
+    assert_eq(swe_h_recon_i64(10, -5, -2), 7)
+    assert(swe_cfl_ok_i64(15, 20, 1000))
+
+    for _ in 0..16 {
+        let hr = swe_h_recon(10.0, -5.0, -2.0)
+        assert(hr >= 0.0 && hr <= 10.0)
+    }
+    assert(swe_desing_vel(5.0, 0.0) == 0.0)
+    assert(swe_rusanov_h_flux(4.0, 0.0, 4.0, 0.0, 10.0) == 0.0)
+    assert(swe_cfl_ok(0.15, 0.1, 20.0))
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+    let bench = bench_is_bench_mode(args)
+    let n_threads = if bench { bench_detect_threads(args, 16, 64) } else { 2 }
+    let nx = if bench { 512 } else { 128 }
+    let ny = if bench { 512 } else { 128 }
+    let n_steps = if bench { 128 } else { 64 }
+    let n_cells = nx * ny
+    let grid_bytes = n_cells * 4
+
+    let z = alloc(grid_bytes)
+    let h0 = alloc(grid_bytes)
+    let hu0 = alloc(grid_bytes)
+    let hv0 = alloc(grid_bytes)
+    let h1 = alloc(grid_bytes)
+    let hu1 = alloc(grid_bytes)
+    let hv1 = alloc(grid_bytes)
+    init_bathymetry(z, nx, ny)
+
+    let w_ws_ptrs = alloc(n_threads * 8)
+    for t in 0..n_threads {
+        store64(w_ws_ptrs, t << 3, alloc(nx * 8 * 32))
+    }
+
+    let ctx = alloc(88)
+    store64(ctx, 24, z)
+    store64(ctx, 56, nx)
+    store64(ctx, 64, ny)
+    store64(ctx, 72, f64_bits(0.015))
+    store64(ctx, 80, w_ws_ptrs)
+
+    let pool = ParPool.new(n_threads)
+
+    // 1. Exact Audusse (2004) Lake-at-Rest well-balanced check over bumpy seafloor + dry beach
+    for i in 0..n_cells {
+        let fo = i << 2
+        let depth = -load_f32(z, fo)
+        store_f32(h0, fo, if depth > 0.0 { depth } else { 0.0 })
+        store_f32(hu0, fo, 0.0)
+        store_f32(hv0, fo, 0.0)
+    }
+    for _ in 0..8 {
+        swe_step_grid(pool, ctx, h0, hu0, hv0, h1, hu1, hv1, ny)
+        swe_step_grid(pool, ctx, h1, hu1, hv1, h0, hu0, hv0, ny)
+    }
+    mut lake_err = 0.0
+    for i in 0..n_cells {
+        let fo = i << 2
+        let d = -load_f32(z, fo)
+        let expected = if d > 0.0 { d } else { 0.0 }
+        let e = fabs(load_f32(h0, fo) - expected)
+        if e > lake_err { lake_err = e }
+    }
+    assert(lake_err <= 1.0e-5)
+
+    // 2. Tsunami seismic uplift propagation + dry-beach run-up benchmark
+    let inv_nx = 1.0 / to_f64(nx)
+    let inv_ny = 1.0 / to_f64(ny)
+    mut vol_init = 0.0
+    for iy in 0..ny {
+        let yf = to_f64(iy) * inv_ny
+        for ix in 0..nx {
+            let xf = to_f64(ix) * inv_nx
+            let i = iy * nx + ix
+            let fo = i << 2
+            let dx = xf - 0.35
+            let dy = yf - 0.30
+            let uplift = 3.5 * exp_f64(-80.0 * (dx * dx + dy * dy))
+            let zv = load_f32(z, fo)
+            let base_h = if -zv > 0.0 { -zv + uplift } else { 0.0 }
+            store_f32(h0, fo, base_h)
+            store_f32(hu0, fo, 0.0)
+            store_f32(hv0, fo, 0.0)
+            if swe_interior_ok(ix, iy, nx, ny) {
+                vol_init = vol_init + load_f32(h0, fo)
+            }
+        }
+    }
+
+    let t0 = clock_ns()
+    mut step = 0
+    while step < n_steps {
+        swe_step_grid(pool, ctx, h0, hu0, hv0, h1, hu1, hv1, ny)
+        swe_step_grid(pool, ctx, h1, hu1, hv1, h0, hu0, hv0, ny)
+        step += 2
+    }
+    let t1 = clock_ns()
+    pool.close()
+
+    mut vol_final = 0.0
+    mut min_h = 1.0e30
+    for iy in 1..ny - 1 {
+        for ix in 1..nx - 1 {
+            let hv = load_f32(h0, (iy * nx + ix) << 2)
+            vol_final = vol_final + hv
+            if hv < min_h { min_h = hv }
+        }
+    }
+    assert(min_h >= 0.0)
+    let vol_err = fabs(vol_final - vol_init) / fmax(vol_init, 1.0)
+    assert(vol_err < 1.0e-4)
+
+    if bench {
+        let dt_ns = t1 - t0
+        let g_cs = to_f64(n_cells * n_steps) / to_f64(dt_ns)
+        let vol_s = fmt_f64(vol_final, 1)
+        bench_emit("tsunami_swe", n_threads, g_cs, "G cell-steps/s", dt_ns, f"vol={vol_s}")
+    } else {
+        assert(vol_final > 110000.0 && vol_final < 120000.0)
+        println("PASS tsunami_swe")
+    }
+    return 0
+}

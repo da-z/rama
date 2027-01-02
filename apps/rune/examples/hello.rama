@@ -1,0 +1,214 @@
+//! # Rama-Rune `hello` Example (`apps/rune/examples/hello.rama`)
+//!
+//! Direct pure-Rama translation of `anomalyco/rune`'s `examples/hello`:
+//! one piece of state (`on: bool`), a declarative view, and an accessible switch
+//! whose knob springs smoothly across 16 points under `motion_snappy()`.
+//!
+//! Usage:
+//!   rama apps/rune/examples/hello.rama --test
+//!   rama apps/rune/examples/hello.rama --snap hello.svg [--scene on|off]
+//!   rama apps/rune/examples/hello.rama --tree hello.json [--scene on|off]
+
+use apps/rune/rune
+
+struct HelloState {
+    on: bool
+}
+
+fn hello_view(s: HelloState) -> El {
+    let k = kit_neutral(true)
+    let title = el_color(
+    el_font(text(if s.on { "Lights on" } else { "Lights off" }), 22, true),
+    k.text_base
+    )
+    let sw = kit_switch(k, "switch", "Lights", s.on, 1)
+    let sub = el_color(
+    el_font(text("Press switch to spring knob across 16pt"), 12, false),
+    k.text_muted
+    )
+    return el_child(
+    el_child(
+    el_child(
+    el_fill(el_gap(el_center(el_h_full(el_w_full(col()))), 16), k.page),
+    title
+    ),
+    sw
+    ),
+    sub
+    )
+}
+
+fn hello_apply(s: HelloState, act: i64) -> bool {
+    if act == 1 {
+        s.on = !s.on
+        return true
+    }
+    return false
+}
+
+/// Automated headless verification matching `anomalyco/rune/examples/hello` plus regression checks:
+/// - Clicks `"switch"` by hit-testing, checks `dt = 0` is a no-op, mid-flight motion (`off < mid < on`),
+///   exact `16.0pt` travel, and idle convergence.
+/// - Checks empty-key lookup returns `-1`, unmounted spring tracks are pruned cleanly, and control
+///   characters in labels are RFC 8259 escaped in JSON output.
+fn run_headless_test() -> i64 {
+    let s = HelloState { on: false }
+    let rt = rt_new(320, 200, 2)
+    rt_commit(rt, hello_view(s))
+    rt_frame(rt, 0)
+    let off = rt_presented_x10(rt, "switch_knob")
+
+    if rt_find_x(rt, "") != -1 || rt_presented_x10(rt, "") != -1 {
+        eprintln("FAIL: empty key matched a node")
+        return 1
+    }
+
+    let cx = rt_find_x(rt, "switch")
+    let cy = rt_find_y(rt, "switch")
+    if cx < 0 || cy < 0 { eprintln("FAIL: switch not found"); return 1 }
+
+    let act = rt_hit_action(rt, cx, cy)
+    if !hello_apply(s, act) { eprintln("FAIL: switch click missed"); return 1 }
+    rt_commit(rt, hello_view(s))
+
+    // Zero-dt frame must be a no-op and must not snap active springs to target
+    rt_frame(rt, 0)
+    let after_zero_dt = rt_presented_x10(rt, "switch_knob")
+    if after_zero_dt != off || rt_is_idle(rt) {
+        eprintln(f"FAIL: dt=0 snapped active spring: off={off} after0={after_zero_dt}")
+        return 1
+    }
+
+    // Advance 6 frames at 60fps: knob must be mid-flight (`off < mid < on`)
+    mut f = 0
+    while f < 6 { rt_frame(rt, 16); f += 1 }
+    let mid = rt_presented_x10(rt, "switch_knob")
+
+    // Settle completely: knob must land exact 16.0pt (`160` tenths) over & go idle
+    rt_settle(rt, 90)
+    let on_x = rt_presented_x10(rt, "switch_knob")
+
+    if !s.on { eprintln("FAIL: state did not flip"); return 1 }
+    if !(off < mid && mid < on_x) {
+        eprintln(f"FAIL: spring did not animate smoothly: off={off} mid={mid} on={on_x}")
+        return 1
+    }
+    if (on_x - off) != 160 {
+        eprintln(f"FAIL: knob travel {on_x - off} != 160 (16.0pt)")
+        return 1
+    }
+    if !rt_is_idle(rt) {
+        eprintln("FAIL: runtime did not settle to idle")
+        return 1
+    }
+
+    // Unmounting an animating switch must prune its track and clear active springs
+    hello_apply(s, 1)
+    rt_commit(rt, hello_view(s))
+    rt_frame(rt, 16)
+    let ctrl_b = bytes_new(8)
+    bytes_push(ctrl_b, 'A')
+    bytes_push(ctrl_b, 31)
+    bytes_push(ctrl_b, 'B')
+    let bare = el_label(el_key(el_size(col(), 100, 100), "bare"), bytes_to_str(ctrl_b))
+    rt_commit(rt, bare)
+    if !rt_is_idle(rt) || rt_presented_x10(rt, "switch_knob") != -1 {
+        eprintln("FAIL: unmounted spring track was not pruned")
+        return 1
+    }
+    let bare_json = rt_dump_tree_json(rt)
+    if !str_contains(bare_json, "A\\u001fB") {
+        eprintln("FAIL: control byte was not RFC 8259 escaped in JSON tree")
+        return 1
+    }
+
+    println(f"[hello] PASS spring knob travel: {off} -> {mid} -> {on_x} (delta=16.0pt, idle=true)")
+    return 0
+}
+
+fn hello_gpu_ipc() -> i64 {
+    let s = HelloState { on: false }
+    let rt = rt_new(320, 200, 2)
+    let k = kit_neutral(true)
+    rt_commit(rt, hello_view(s))
+    loop {
+        let line = str_trim(rune_read_stdin_line())
+        if str_len(line) == 0 || line == "QUIT" { break }
+        if str_starts_with(line, "CLICK ") {
+            let parts = str_split_byte(line, ' ')
+            if vec_len(parts) >= 3 && hello_apply(s, rt_hit_action(rt, str_to_int(vec_get(parts, 1)), str_to_int(vec_get(parts, 2)))) {
+                rt_commit(rt, hello_view(s))
+            }
+        } else if str_starts_with(line, "FRAME ") {
+            rt_frame(rt, str_to_int(str_slice(line, 6, str_len(line) - 6)))
+        } else if str_starts_with(line, "SCENE ") {
+            let sc = str_trim(str_slice(line, 6, str_len(line) - 6))
+            match sc {
+                "on" => s.on = true
+                "off" | "default" => s.on = false
+                _ => { eprintln(f"[hello] unknown scene '{sc}'"); return 2 }
+            }
+            rt_commit(rt, hello_view(s))
+        }
+        if rune_write_bytes_stdout(rt_emit_paint_frame(rt, k.page)) < 0 { break }
+    }
+    return 0
+}
+
+fn hello_usage() -> i64 {
+    eprintln("Usage: hello [--test] [--gpu-ipc] [--snap <svg>] [--tree <json>] [--scene on|off]")
+    return 2
+}
+
+fn main(args: Vec<str>) -> i64 {
+    mut snap_path = ""
+    mut tree_path = ""
+    mut scene = "off"
+    mut do_test = false
+    mut do_gpu_ipc = false
+    mut i = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--test" => do_test = true
+            "--gpu-ipc" => do_gpu_ipc = true
+            "--snap" => {
+                if i + 1 >= args.len() { eprintln("[hello] missing path after --snap"); return hello_usage() }
+                i += 1; snap_path = args[i]
+            }
+            "--tree" => {
+                if i + 1 >= args.len() { eprintln("[hello] missing path after --tree"); return hello_usage() }
+                i += 1; tree_path = args[i]
+            }
+            "--scene" => {
+                if i + 1 >= args.len() { eprintln("[hello] missing value after --scene"); return hello_usage() }
+                i += 1; scene = args[i]
+            }
+            _ => {
+                eprintln(f"[hello] unknown argument: {a}")
+                return hello_usage()
+            }
+        }
+        i += 1
+    }
+    if do_gpu_ipc { return hello_gpu_ipc() }
+    if do_test || (str_len(snap_path) == 0 && str_len(tree_path) == 0) {
+        return run_headless_test()
+    }
+    if scene != "on" && scene != "off" {
+        eprintln(f"[hello] unknown scene '{scene}' (expected 'on' or 'off')")
+        return 2
+    }
+    let s = HelloState { on: scene == "on" }
+    let rt = rt_new(320, 200, 2)
+    rt_commit(rt, hello_view(s))
+    if str_len(snap_path) > 0 {
+        if !rune_write_checked("hello", snap_path, str_to_bytes(rt_render_svg(rt))) { return 1 }
+        println(f"[hello] wrote {snap_path}")
+    }
+    if str_len(tree_path) > 0 {
+        if !rune_write_checked("hello", tree_path, str_to_bytes(rt_dump_tree_json(rt))) { return 1 }
+        println(f"[hello] wrote {tree_path}")
+    }
+    return 0
+}

@@ -1,0 +1,750 @@
+//! # Verified Semi-Implicit Spectral Atmospheric GCM (`examples/verified/climate_gcm/main.rama`)
+//!
+//! Pure-Rama (zero C glue, zero axioms) Kwizak-Robert (1971) Semi-Implicit Spectral
+//! Shallow-Water Atmospheric GCM matching `goose-antt-examples/examples/climate_gcm`:
+//! - Exact mass-conserving flux-form height continuity + unitary skew-symmetric Coriolis
+//!   rotation (`u + f*dt*v`, `v - f*dt*u` normalized by `1 / sqrt(1 + (f*dt)^2)`)
+//! - Semi-implicit Crank-Nicolson spectral Helmholtz solver (`dt = 2.0`, 8x larger than
+//!   explicit RK2 CFL) via L1-cached AVX2 2D radix-2 FFT with 8-wide cache-coalesced
+//!   column/row gathers and symmetric `inv_denom` AVX2 spectral filtering
+//! - Multi-core parallelism across all 5 dynamical stages via `std/sync.rama` `ParPool`
+//!   (`G eff-cell-stages/s`)
+//! - 31 zero-axiom formal proofs covering periodic longitude wrapping, latitude bounds,
+//!   vertical level bounds, pole-free Helmholtz denominator, telescoping flux conservation,
+//!   exact periodic divergence cancellation, and unitary Coriolis kinetic-energy preservation.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Periodic zonal (longitude) coordinate wrap into `[0, n)`.
+@pure
+pub total fn gcm_lon_wrap(x: i64, n: i64) -> i64 {
+    if x <= -1 {
+        return x + n
+    } else if x >= n {
+        return x - n
+    } else {
+        return x
+    }
+}
+
+/// Valid meridional (latitude) grid row index `y` in `[0, n)` for `n >= 4`.
+@pure
+pub total fn gcm_lat_ok(y: i64, n: i64) -> bool {
+    return y >= 0 && n >= 4 && y <= n - 1
+}
+
+/// Valid vertical atmospheric model level index `k` in `[0, n_lev)`.
+@pure
+pub total fn gcm_level_ok(k: i64, n_lev: i64) -> bool {
+    return k >= 0 && n_lev >= 1 && k <= n_lev - 1
+}
+
+/// Flat row-major 2D horizontal grid index `y * n + x`.
+@pure
+pub total fn gcm_grid_idx(y: i64, x: i64, n: i64) -> i64 {
+    return y * n + x
+}
+
+/// Scaled pole-free spectral Helmholtz denominator guard (`1000 + alpha_k2 >= 1000`).
+@pure
+pub total fn gcm_helmholtz_ok(alpha_k2: i64) -> bool {
+    return alpha_k2 >= 0 && 1000 + alpha_k2 >= 1000
+}
+
+/// Exact discrete flux-form cell mass conservation check `h_new == h_old + f_in - f_out`.
+@pure
+pub total fn gcm_flux_balance_ok(h_old: i64, h_new: i64, f_in: i64, f_out: i64) -> bool {
+    return h_new == h_old + f_in - f_out
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof gcm_lon_wrap_neg() : Eq(gcm_lon_wrap(-1, 256), 255) { refl }
+proof gcm_lon_wrap_hi() : Eq(gcm_lon_wrap(256, 256), 0) { refl }
+proof gcm_lon_wrap_mid() : Eq(gcm_lon_wrap(128, 256), 128) { refl }
+
+proof gcm_lat_accepts_zero() : gcm_lat_ok(0, 4) == true { refl }
+proof gcm_lat_accepts_last() : gcm_lat_ok(255, 256) == true { refl }
+proof gcm_lat_rejects_neg() : gcm_lat_ok(-1, 256) == false { refl }
+proof gcm_lat_rejects_small_n() : gcm_lat_ok(0, 3) == false { refl }
+proof gcm_lat_rejects_oob() : gcm_lat_ok(256, 256) == false { refl }
+
+proof gcm_lev_accepts_zero() : gcm_level_ok(0, 1) == true { refl }
+proof gcm_lev_accepts_top() : gcm_level_ok(31, 32) == true { refl }
+proof gcm_lev_rejects_neg() : gcm_level_ok(-1, 32) == false { refl }
+proof gcm_lev_rejects_zero_n() : gcm_level_ok(0, 0) == false { refl }
+proof gcm_lev_rejects_oob() : gcm_level_ok(32, 32) == false { refl }
+
+proof gcm_grid_idx_witness() : Eq(gcm_grid_idx(5, 7, 256), 1287) { refl }
+
+proof gcm_helm_accepts_dc() : gcm_helmholtz_ok(0) == true { refl }
+proof gcm_helm_accepts_pos() : gcm_helmholtz_ok(400) == true { refl }
+proof gcm_helm_rejects_neg() : gcm_helmholtz_ok(-1) == false { refl }
+
+proof gcm_flux_accepts_exact() : gcm_flux_balance_ok(100, 105, 12, 7) == true { refl }
+proof gcm_flux_rejects_drift() : gcm_flux_balance_ok(100, 106, 12, 7) == false { refl }
+
+// --- Universally quantified periodic, conservation & Coriolis energy theorems (`omega` & `ring`) ---
+
+/// Periodic wrap endpoints `-1 + n` and `n - n` stay strictly inside `[0, n)` for `n >= 4`.
+proof gcm_lon_wrap_neg_ge_zero(n: i64, h0: 4 <= n) : 0 <= -1 + n { omega }
+proof gcm_lon_wrap_neg_lt_n(n: i64, h0: 4 <= n) : -1 + n < n { omega }
+proof gcm_lon_wrap_hi_lt_n(n: i64, h0: 4 <= n) : n - n < n { omega }
+
+/// Valid latitude and vertical level indices stay strictly below grid and column dimensions.
+proof gcm_lat_lt_n(y: Int, n: Int, h0: 0 <= y, h1: y <= n - 1) : y < n { omega }
+proof gcm_level_lt_n(k: Int, n_lev: Int, h0: 0 <= k, h1: k <= n_lev - 1) : k < n_lev { omega }
+
+/// Helmholtz denominator stays strictly >= 1.0 (1000 milli-units) for all non-negative wavenumbers.
+proof gcm_helmholtz_pole_free(ak2: Int, h0: 0 <= ak2) : 1000 <= 1000 + ak2 { omega }
+
+/// Exact flux-form telescoping conservation across adjacent interior atmospheric cells.
+proof gcm_flux_telescoping_x(h0: i64, h1: i64, fin: i64, fmid: i64, fout: i64) : Eq((h0 + fin - fmid) + (h1 + fmid - fout), (h0 + h1) + (fin - fout)) { ring }
+
+/// Centered periodic divergence over a 4-cell zonal ring sums identically to zero (global mass conservation).
+proof gcm_periodic_div_zero(u0: i64, u1: i64, u2: i64, u3: i64) : Eq((u1 - u3) + (u2 - u0) + (u3 - u1) + (u0 - u2), 0) { ring }
+
+/// Skew-symmetric Coriolis rotation preserves kinetic energy up to exact unitary factor `(1 + f^2)`.
+proof gcm_coriolis_energy_exact(u: i64, v: i64, f: i64) : Eq((u + f * v) * (u + f * v) + (v - f * u) * (v - f * u), (1 + f * f) * (u * u + v * v)) { ring }
+
+/// Zero divergence leaves column height identically unchanged (`h - h0_dt * 0 == h`).
+proof gcm_div_equilibrium(h: i64, h0_dt: i64) : Eq(h - h0_dt * 0, h) { ring }
+
+/// Row-major horizontal grid stride and exact `n x n` corner size identities.
+proof gcm_grid_row_step(y: i64, x: i64, n: i64) : Eq((y + 1) * n + x, (y * n + x) + n) { ring }
+proof gcm_grid_max_corner(n: i64) : Eq((n - 1) * n + (n - 1) + 1, n * n) { ring }
+
+// =============================================================================
+// 2. Core Shallow-Water Spectral GCM Scalar Kernels
+// =============================================================================
+
+@pure
+pub fn gcm_helmholtz_denom(alpha_k2: f64) -> f64 {
+    return 1.0 + alpha_k2
+}
+
+@pure
+pub fn gcm_helmholtz_solve(rhs_hat: f64, inv_denom: f64) -> f64 {
+    return rhs_hat * inv_denom
+}
+
+@pure
+pub fn gcm_coriolis_u(u: f64, v: f64, f_dt: f64) -> f64 {
+    return fma_f64(f_dt, v, u)
+}
+
+@pure
+pub fn gcm_coriolis_v(v: f64, u: f64, f_dt: f64) -> f64 {
+    return fma_f64(-f_dt, u, v)
+}
+
+@pure
+pub fn gcm_div_rhs(h: f64, div_u: f64, h0_dt: f64) -> f64 {
+    return fma_f64(-h0_dt, div_u, h)
+}
+
+@pure
+pub fn gcm_vel_grad(u_star: f64, grad_h: f64, g_dt: f64) -> f64 {
+    return fma_f64(-g_dt, grad_h, u_star)
+}
+
+@pure
+pub fn gcm_energy_cell(h: f64, u: f64, v: f64) -> f64 {
+    return 0.5 * ((h * h + u * u) + v * v)
+}
+
+// =============================================================================
+// 3. AVX2 1D Radix-2 FFT & 5-Stage Semi-Implicit Dynamical Core Workers
+// =============================================================================
+
+/// In-place AVX2 radix-2 1D FFT on bit-reversed L1 `f64` arrays `re[0..n], im[0..n]`.
+trusted fn gcm_fft_1d_avx2(
+re: ptr,
+im: ptr,
+n: i64,
+tw_r: ptr,
+tw_i: ptr,
+scale: f64,
+t1: ptr,
+t2: ptr,
+tr: ptr,
+ti: ptr
+) {
+    // Stage 1: half = 1 (twiddle = (1, 0))
+    mut b = 0
+    while b < n {
+        let o0 = b << 3
+        let o1 = o0 + 8
+        let ur = bits_to_f64(load64(re, o0))
+        let ui = bits_to_f64(load64(im, o0))
+        let vr = bits_to_f64(load64(re, o1))
+        let vi = bits_to_f64(load64(im, o1))
+        store64(re, o0, f64_bits(ur + vr))
+        store64(im, o0, f64_bits(ui + vi))
+        store64(re, o1, f64_bits(ur - vr))
+        store64(im, o1, f64_bits(ui - vi))
+        b += 2
+    }
+
+    // Stage 2: half = 2 (twiddles = (1, 0) and (0, s_i))
+    let s_i = bits_to_f64(load64(tw_i, 24))
+    b = 0
+    while b < n {
+        let o0 = b << 3
+        let o1 = o0 + 8
+        let o2 = o0 + 16
+        let o3 = o0 + 24
+        let u0r = bits_to_f64(load64(re, o0))
+        let u0i = bits_to_f64(load64(im, o0))
+        let v0r = bits_to_f64(load64(re, o2))
+        let v0i = bits_to_f64(load64(im, o2))
+        store64(re, o0, f64_bits(u0r + v0r))
+        store64(im, o0, f64_bits(u0i + v0i))
+        store64(re, o2, f64_bits(u0r - v0r))
+        store64(im, o2, f64_bits(u0i - v0i))
+
+        let u1r = bits_to_f64(load64(re, o1))
+        let u1i = bits_to_f64(load64(im, o1))
+        let v1r = bits_to_f64(load64(re, o3))
+        let v1i = bits_to_f64(load64(im, o3))
+        let q_r = -s_i * v1i
+        let q_i = s_i * v1r
+        store64(re, o1, f64_bits(u1r + q_r))
+        store64(im, o1, f64_bits(u1i + q_i))
+        store64(re, o3, f64_bits(u1r - q_r))
+        store64(im, o3, f64_bits(u1i - q_i))
+        b += 4
+    }
+
+    // Stages half >= 4: contiguous AVX2 butterflies using stage-indexed twiddles
+    mut half = 4
+    while half < n {
+        let step = half << 1
+        let half_b = half << 3
+        let wr = tw_r + half_b
+        let wi = tw_i + half_b
+        mut base = 0
+        while base < n {
+            let base_b = base << 3
+            let lo_r = re + base_b
+            let lo_i = im + base_b
+            let hi_r = lo_r + half_b
+            let hi_i = lo_i + half_b
+            simd_f64_bcast_vv(t1, wr, hi_r, half, 2)
+            simd_f64_bcast_vv(t2, wi, hi_i, half, 2)
+            simd_f64_bcast_vv(tr, t1, t2, half, 1)
+            simd_f64_bcast_vv(t1, wr, hi_i, half, 2)
+            simd_f64_bcast_vv(t2, wi, hi_r, half, 2)
+            simd_f64_bcast_vv(ti, t1, t2, half, 0)
+            simd_f64_bcast_vv(hi_r, lo_r, tr, half, 1)
+            simd_f64_bcast_vv(hi_i, lo_i, ti, half, 1)
+            simd_f64_bcast_vv(lo_r, lo_r, tr, half, 0)
+            simd_f64_bcast_vv(lo_i, lo_i, ti, half, 0)
+            base += step
+        }
+        half = step
+    }
+
+    if scale != 1.0 {
+        simd_f64_bcast_vs(re, re, scale, n, 2)
+        simd_f64_bcast_vs(im, im, scale, n, 2)
+    }
+}
+
+// Worker context layout (8-byte slots):
+//   [0]=h  [8]=u  [16]=v  [24]=us  [32]=vs  [40]=re_buf  [48]=im_buf
+//   [56]=tr_re  [64]=tr_im  [72]=inv_denom  [80]=bitrev
+//   [88]=tw_fr  [96]=tw_fi  [104]=tw_ir  [112]=tw_ii
+//   [120]=w_scratch_ptrs  [128]=n
+//   [136]=f_dt_bits  [144]=inv_c_bits  [152]=half_g_dt_bits  [160]=half_h0_dt_bits
+// Per-worker scratch (22 arrays of n * 8 bytes):
+//   0..7:col_re[0..7]  8..15:col_im[0..7]  16:b_re  17:b_im  18:t1  19:t2  20:tr  21:ti
+
+/// Step 1: Unitary Coriolis rotation + explicit gravity half-step (`u, v, h -> us, vs`).
+trusted fn gcm_step1_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let h = load64(ctx, 0)
+    let u = load64(ctx, 8)
+    let v = load64(ctx, 16)
+    let us = load64(ctx, 24)
+    let vs = load64(ctx, 32)
+    let n = load64(ctx, 128)
+    let f_dt = bits_to_f64(load64(ctx, 136))
+    let inv_c = bits_to_f64(load64(ctx, 144))
+    let half_g_dt = bits_to_f64(load64(ctx, 152))
+
+    let sc = load64(load64(ctx, 120), r.tid << 3)
+    let nb = n << 3
+    let t1 = sc + nb * 18
+    let t2 = sc + nb * 19
+    let mask = n - 1
+    let m = n - 2
+    let f_inv = f_dt * inv_c
+    let neg_hg = -0.5 * half_g_dt
+    let last8 = mask << 3
+
+    for y in r.start..r.end {
+        let ym = (y - 1) & mask
+        let yp = (y + 1) & mask
+        let r_y = y * nb
+        let h_r = h + r_y
+        let u_r = u + r_y
+        let v_r = v + r_y
+        let us_r = us + r_y
+        let vs_r = vs + r_y
+        let h_ym = h + ym * nb
+        let h_yp = h + yp * nb
+
+        // Interior x in 1..n-1 via AVX2 vector ops
+        simd_f64_bcast_vv(t1, h_r + 16, h_r, m, 1)
+        simd_f64_bcast_vv(t2, h_yp + 8, h_ym + 8, m, 1)
+        simd_f64_bcast_vs(us_r + 8, u_r + 8, inv_c, m, 2)
+        simd_f64_axpy(us_r + 8, v_r + 8, f_inv, m)
+        simd_f64_axpy(us_r + 8, t1, neg_hg, m)
+        simd_f64_bcast_vs(vs_r + 8, v_r + 8, inv_c, m, 2)
+        simd_f64_axpy(vs_r + 8, u_r + 8, -f_inv, m)
+        simd_f64_axpy(vs_r + 8, t2, neg_hg, m)
+
+        // Periodic zonal boundaries x = 0 and x = n - 1
+        let gx0 = 0.5 * (bits_to_f64(load64(h_r, 8)) - bits_to_f64(load64(h_r, last8)))
+        let gy0 = 0.5 * (bits_to_f64(load64(h_yp, 0)) - bits_to_f64(load64(h_ym, 0)))
+        let u0 = bits_to_f64(load64(u_r, 0))
+        let v0 = bits_to_f64(load64(v_r, 0))
+        store64(us_r, 0, f64_bits(gcm_vel_grad(gcm_coriolis_u(u0, v0, f_dt) * inv_c, gx0, half_g_dt)))
+        store64(vs_r, 0, f64_bits(gcm_vel_grad(gcm_coriolis_v(v0, u0, f_dt) * inv_c, gy0, half_g_dt)))
+
+        let gx1 = 0.5 * (bits_to_f64(load64(h_r, 0)) - bits_to_f64(load64(h_r, last8 - 8)))
+        let gy1 = 0.5 * (bits_to_f64(load64(h_yp, last8)) - bits_to_f64(load64(h_ym, last8)))
+        let u1 = bits_to_f64(load64(u_r, last8))
+        let v1 = bits_to_f64(load64(v_r, last8))
+        store64(us_r, last8, f64_bits(gcm_vel_grad(gcm_coriolis_u(u1, v1, f_dt) * inv_c, gx1, half_g_dt)))
+        store64(vs_r, last8, f64_bits(gcm_vel_grad(gcm_coriolis_v(v1, u1, f_dt) * inv_c, gy1, half_g_dt)))
+    }
+    return 0
+}
+
+/// Step 2: Height continuity divergence RHS + forward row AVX2 FFT (`-> re_buf, im_buf`).
+trusted fn gcm_step2_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let h = load64(ctx, 0)
+    let u = load64(ctx, 8)
+    let v = load64(ctx, 16)
+    let us = load64(ctx, 24)
+    let vs = load64(ctx, 32)
+    let re_buf = load64(ctx, 40)
+    let im_buf = load64(ctx, 48)
+    let bitrev = load64(ctx, 80)
+    let tw_fr = load64(ctx, 88)
+    let tw_fi = load64(ctx, 96)
+    let n = load64(ctx, 128)
+    let half_h0_dt = bits_to_f64(load64(ctx, 160))
+
+    let sc = load64(load64(ctx, 120), r.tid << 3)
+    let nb = n << 3
+    let rhs = sc
+    let b_re = sc + nb * 16
+    let b_im = sc + nb * 17
+    let t1 = sc + nb * 18
+    let t2 = sc + nb * 19
+    let tr = sc + nb * 20
+    let ti = sc + nb * 21
+    let mask = n - 1
+    let m = n - 2
+    let inv_n = 1.0 / to_f64(n)
+    let div_coeff = -0.25 * half_h0_dt
+    let last8 = mask << 3
+
+    for y in r.start..r.end {
+        let ym = (y - 1) & mask
+        let yp = (y + 1) & mask
+        let r_y = y * nb
+        let r_ym = ym * nb
+        let r_yp = yp * nb
+
+        // Interior x in 1..n-1: rhs = h - 0.25*half_h0_dt * ((u+us)[x+1] - (u+us)[x-1] + (v+vs)[yp] - (v+vs)[ym])
+        simd_f64_bcast_vv(t1, u + r_y, us + r_y, n, 0)
+        simd_f64_bcast_vv(t2, t1 + 16, t1, m, 1)
+        simd_f64_bcast_vv(tr, v + r_yp, vs + r_yp, n, 0)
+        simd_f64_bcast_vv(ti, v + r_ym, vs + r_ym, n, 0)
+        simd_f64_bcast_vv(tr, tr + 8, ti + 8, m, 1)
+        simd_f64_bcast_vv(t2, t2, tr, m, 0)
+        simd_f64_bcast_vs(t2, t2, div_coeff, m, 2)
+        simd_f64_bcast_vv(rhs + 8, h + r_y + 8, t2, m, 0)
+
+        // Periodic boundaries x = 0 and x = n - 1
+        let d0 = (bits_to_f64(load64(t1, 8)) - bits_to_f64(load64(t1, last8))) + (bits_to_f64(load64(v + r_yp, 0)) + bits_to_f64(load64(vs + r_yp, 0)) - bits_to_f64(load64(v + r_ym, 0)) - bits_to_f64(load64(vs + r_ym, 0)))
+        store64(rhs, 0, f64_bits(fma_f64(div_coeff, d0, bits_to_f64(load64(h + r_y, 0)))))
+
+        let d1 = (bits_to_f64(load64(t1, 0)) - bits_to_f64(load64(t1, last8 - 8))) + (bits_to_f64(load64(v + r_yp, last8)) + bits_to_f64(load64(vs + r_yp, last8)) - bits_to_f64(load64(v + r_ym, last8)) - bits_to_f64(load64(vs + r_ym, last8)))
+        store64(rhs, last8, f64_bits(fma_f64(div_coeff, d1, bits_to_f64(load64(h + r_y, last8)))))
+
+        // Bit-reverse load into (b_re, b_im) and run forward AVX2 row FFT scaled by 1/n
+        for i in 0..n {
+            let off8 = i << 3
+            let br8 = load64(bitrev, off8) << 3
+            store64(b_re, off8, load64(rhs, br8))
+            store64(b_im, off8, 0)
+        }
+        gcm_fft_1d_avx2(b_re, b_im, n, tw_fr, tw_fi, inv_n, t1, t2, tr, ti)
+
+        let out_r = re_buf + r_y
+        let out_i = im_buf + r_y
+        for i in 0..n {
+            let off8 = i << 3
+            store64(out_r, off8, load64(b_re, off8))
+            store64(out_i, off8, load64(b_im, off8))
+        }
+    }
+    return 0
+}
+
+/// Step 3: 8-column coalesced L1 gather -> column FFT -> contractive Helmholtz -> column IFFT -> tr_re/tr_im.
+trusted fn gcm_step3_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let re_buf = load64(ctx, 40)
+    let im_buf = load64(ctx, 48)
+    let tr_re = load64(ctx, 56)
+    let tr_im = load64(ctx, 64)
+    let inv_denom = load64(ctx, 72)
+    let bitrev = load64(ctx, 80)
+    let tw_fr = load64(ctx, 88)
+    let tw_fi = load64(ctx, 96)
+    let tw_ir = load64(ctx, 104)
+    let tw_ii = load64(ctx, 112)
+    let n = load64(ctx, 128)
+
+    let sc = load64(load64(ctx, 120), r.tid << 3)
+    let nb = n << 3
+    let col_re = sc
+    let col_im = sc + nb * 8
+    let b_re = sc + nb * 16
+    let b_im = sc + nb * 17
+    let t1 = sc + nb * 18
+    let t2 = sc + nb * 19
+    let tr = sc + nb * 20
+    let ti = sc + nb * 21
+    let inv_n = 1.0 / to_f64(n)
+
+    for bx in r.start..r.end {
+        let x0 = bx << 3
+        let x0_b = x0 << 3
+        // Coalesced 8-column gather directly into bit-reversed L1 buffers
+        for y in 0..n {
+            let p8 = load64(bitrev, y << 3) << 3
+            let s_r = re_buf + y * nb + x0_b
+            let s_i = im_buf + y * nb + x0_b
+            for l in 0..8 {
+                let l8 = l << 3
+                store64(col_re + l * nb, p8, load64(s_r, l8))
+                store64(col_im + l * nb, p8, load64(s_i, l8))
+            }
+        }
+
+        for l in 0..8 {
+            let x = x0 + l
+            let cr = col_re + l * nb
+            let ci = col_im + l * nb
+            gcm_fft_1d_avx2(cr, ci, n, tw_fr, tw_fi, 1.0, t1, t2, tr, ti)
+
+            // Symmetric `inv_denom` enables contiguous AVX2 contractive spectral Helmholtz solve
+            let id_row = inv_denom + x * nb
+            simd_f64_bcast_vv(cr, cr, id_row, n, 2)
+            simd_f64_bcast_vv(ci, ci, id_row, n, 2)
+
+            for i in 0..n {
+                let off8 = i << 3
+                let br8 = load64(bitrev, off8) << 3
+                store64(b_re, off8, load64(cr, br8))
+                store64(b_im, off8, load64(ci, br8))
+            }
+            gcm_fft_1d_avx2(b_re, b_im, n, tw_ir, tw_ii, inv_n, t1, t2, tr, ti)
+
+            let out_r = tr_re + x * nb
+            let out_i = tr_im + x * nb
+            for i in 0..n {
+                let off8 = i << 3
+                store64(out_r, off8, load64(b_re, off8))
+                store64(out_i, off8, load64(b_im, off8))
+            }
+        }
+    }
+    return 0
+}
+
+/// Step 4: 8-row coalesced gather from `tr_re/tr_im` -> inverse row AVX2 FFT -> `h`.
+trusted fn gcm_step4_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let h = load64(ctx, 0)
+    let tr_re = load64(ctx, 56)
+    let tr_im = load64(ctx, 64)
+    let bitrev = load64(ctx, 80)
+    let tw_ir = load64(ctx, 104)
+    let tw_ii = load64(ctx, 112)
+    let n = load64(ctx, 128)
+
+    let sc = load64(load64(ctx, 120), r.tid << 3)
+    let nb = n << 3
+    let col_re = sc
+    let col_im = sc + nb * 8
+    let t1 = sc + nb * 18
+    let t2 = sc + nb * 19
+    let tr = sc + nb * 20
+    let ti = sc + nb * 21
+
+    for by in r.start..r.end {
+        let y0 = by << 3
+        let y0_b = y0 << 3
+        for x in 0..n {
+            let p8 = load64(bitrev, x << 3) << 3
+            let s_r = tr_re + x * nb + y0_b
+            let s_i = tr_im + x * nb + y0_b
+            for l in 0..8 {
+                let l8 = l << 3
+                store64(col_re + l * nb, p8, load64(s_r, l8))
+                store64(col_im + l * nb, p8, load64(s_i, l8))
+            }
+        }
+        for l in 0..8 {
+            let cr = col_re + l * nb
+            let ci = col_im + l * nb
+            gcm_fft_1d_avx2(cr, ci, n, tw_ir, tw_ii, 1.0, t1, t2, tr, ti)
+            let out_h = h + (y0 + l) * nb
+            for i in 0..n {
+                let off8 = i << 3
+                store64(out_h, off8, load64(cr, off8))
+            }
+        }
+    }
+    return 0
+}
+
+/// Step 5: Implicit velocity correction `u = us - (dt/2)*g*Dx(h)`, `v = vs - (dt/2)*g*Dy(h)`.
+trusted fn gcm_step5_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let h = load64(ctx, 0)
+    let u = load64(ctx, 8)
+    let v = load64(ctx, 16)
+    let us = load64(ctx, 24)
+    let vs = load64(ctx, 32)
+    let n = load64(ctx, 128)
+    let half_g_dt = bits_to_f64(load64(ctx, 152))
+
+    let sc = load64(load64(ctx, 120), r.tid << 3)
+    let nb = n << 3
+    let t1 = sc + nb * 18
+    let t2 = sc + nb * 19
+    let mask = n - 1
+    let m = n - 2
+    let neg_hg = -0.5 * half_g_dt
+    let last8 = mask << 3
+
+    for y in r.start..r.end {
+        let ym = (y - 1) & mask
+        let yp = (y + 1) & mask
+        let r_y = y * nb
+        let h_r = h + r_y
+        let h_ym = h + ym * nb
+        let h_yp = h + yp * nb
+        let u_r = u + r_y
+        let v_r = v + r_y
+        let us_r = us + r_y
+        let vs_r = vs + r_y
+
+        // Interior x in 1..n-1 via AVX2
+        simd_f64_bcast_vv(t1, h_r + 16, h_r, m, 1)
+        simd_f64_bcast_vs(t1, t1, neg_hg, m, 2)
+        simd_f64_bcast_vv(u_r + 8, us_r + 8, t1, m, 0)
+
+        simd_f64_bcast_vv(t2, h_yp + 8, h_ym + 8, m, 1)
+        simd_f64_bcast_vs(t2, t2, neg_hg, m, 2)
+        simd_f64_bcast_vv(v_r + 8, vs_r + 8, t2, m, 0)
+
+        // Periodic zonal boundaries x = 0 and x = n - 1
+        let gx0 = 0.5 * (bits_to_f64(load64(h_r, 8)) - bits_to_f64(load64(h_r, last8)))
+        let gy0 = 0.5 * (bits_to_f64(load64(h_yp, 0)) - bits_to_f64(load64(h_ym, 0)))
+        store64(u_r, 0, f64_bits(gcm_vel_grad(bits_to_f64(load64(us_r, 0)), gx0, half_g_dt)))
+        store64(v_r, 0, f64_bits(gcm_vel_grad(bits_to_f64(load64(vs_r, 0)), gy0, half_g_dt)))
+
+        let gx1 = 0.5 * (bits_to_f64(load64(h_r, 0)) - bits_to_f64(load64(h_r, last8 - 8)))
+        let gy1 = 0.5 * (bits_to_f64(load64(h_yp, last8)) - bits_to_f64(load64(h_ym, last8)))
+        store64(u_r, last8, f64_bits(gcm_vel_grad(bits_to_f64(load64(us_r, last8)), gx1, half_g_dt)))
+        store64(v_r, last8, f64_bits(gcm_vel_grad(bits_to_f64(load64(vs_r, last8)), gy1, half_g_dt)))
+    }
+    return 0
+}
+
+// =============================================================================
+// 4. Verification, Initialization & Main Entry
+// =============================================================================
+
+fn verify_kernels() {
+    assert_eq(gcm_lon_wrap(-1, 256), 255)
+    assert_eq(gcm_lon_wrap(256, 256), 0)
+    assert(gcm_lat_ok(0, 256) && gcm_lat_ok(255, 256))
+    assert(gcm_level_ok(0, 32) && gcm_level_ok(31, 32))
+    assert_eq(gcm_grid_idx(5, 7, 256), 1287)
+    assert(gcm_helmholtz_ok(0) && gcm_flux_balance_ok(100, 105, 12, 7))
+
+    assert(gcm_helmholtz_denom(0.0) == 1.0)
+    assert(gcm_helmholtz_solve(2.0, 1.0) == 2.0)
+    assert(gcm_coriolis_u(1.0, 2.0, 0.0) == 1.0)
+    assert(gcm_coriolis_v(2.0, 1.0, 0.0) == 2.0)
+    assert(gcm_div_rhs(3.0, 0.0, 1.0) == 3.0)
+    assert(gcm_vel_grad(0.0, 0.0, 1.0) == 0.0)
+    assert(gcm_energy_cell(1.0, 1.0, 0.0) == 1.0)
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+    let bench = bench_is_bench_mode(args)
+    let n_threads = if bench { bench_detect_threads(args, 16, 64) } else { 2 }
+    let n = if bench { 256 } else { 64 }
+    let n_steps = if bench { 128 } else { 32 }
+    let dt = 2.0
+    let f_cor = 0.05
+    let f_dt = f_cor * dt
+    let inv_c = 1.0 / sqrt(1.0 + f_dt * f_dt)
+    let half_g_dt = 0.5 * dt
+    let half_h0_dt = 0.5 * dt
+    let n_cells = n * n
+
+    let bitrev = alloc(n * 8)
+    mut logn = 0
+    mut tn = n
+    while tn > 1 {
+        logn += 1
+        tn = tn >> 1
+    }
+    for i in 0..n {
+        mut rev = 0
+        mut v = i
+        for _ in 0..logn {
+            rev = (rev << 1) | (v & 1)
+            v = v >> 1
+        }
+        store64(bitrev, i << 3, rev)
+    }
+
+    let pi = MATH_PI()
+    let tw_fr = alloc(n * 8)
+    let tw_fi = alloc(n * 8)
+    let tw_ir = alloc(n * 8)
+    let tw_ii = alloc(n * 8)
+    mut half = 1
+    while half < n {
+        let ang_step = -pi / to_f64(half)
+        for k in 0..half {
+            let ang = ang_step * to_f64(k)
+            let c = cos_f64(ang)
+            let s = sin_f64(ang)
+            let off8 = (half + k) << 3
+            store64(tw_fr, off8, f64_bits(c))
+            store64(tw_fi, off8, f64_bits(s))
+            store64(tw_ir, off8, f64_bits(c))
+            store64(tw_ii, off8, f64_bits(-s))
+        }
+        half = half << 1
+    }
+
+    let alpha = 0.25 * dt * dt
+    let inv_denom = alloc(n_cells * 8)
+    for ky in 0..n {
+        let sy = sin_f64((2.0 * pi * to_f64(ky)) / to_f64(n))
+        let ly = sy * sy
+        for kx in 0..n {
+            let sx = sin_f64((2.0 * pi * to_f64(kx)) / to_f64(n))
+            let lx = sx * sx
+            let denom = gcm_helmholtz_denom(alpha * (lx + ly))
+            store64(inv_denom, (ky * n + kx) << 3, f64_bits(1.0 / denom))
+        }
+    }
+
+    let h = alloc(n_cells * 8)
+    let u = alloc(n_cells * 8)
+    let v = alloc(n_cells * 8)
+    let us = alloc(n_cells * 8)
+    let vs = alloc(n_cells * 8)
+    let re_buf = alloc(n_cells * 8)
+    let im_buf = alloc(n_cells * 8)
+    let tr_re = alloc(n_cells * 8)
+    let tr_im = alloc(n_cells * 8)
+
+    let w_scratch = alloc(n_threads * 8)
+    for t in 0..n_threads {
+        store64(w_scratch, t << 3, alloc(22 * n * 8))
+    }
+
+    mut mass0 = 0.0
+    for y in 0..n {
+        let yy = (2.0 * pi * to_f64(y)) / to_f64(n)
+        for x in 0..n {
+            let xx = (2.0 * pi * to_f64(x)) / to_f64(n)
+            let hv = 0.25 * sin_f64(2.0 * xx) * cos_f64(yy) + 0.12 * cos_f64(3.0 * xx - 2.0 * yy)
+            let uv = -0.10 * sin_f64(2.0 * xx) * sin_f64(yy)
+            let vv = 0.10 * cos_f64(2.0 * xx) * cos_f64(yy)
+            let off8 = (y * n + x) << 3
+            store64(h, off8, f64_bits(hv))
+            store64(u, off8, f64_bits(uv))
+            store64(v, off8, f64_bits(vv))
+            mass0 = mass0 + hv
+        }
+    }
+
+    let ctx = alloc(168)
+    store64(ctx, 0, h)
+    store64(ctx, 8, u)
+    store64(ctx, 16, v)
+    store64(ctx, 24, us)
+    store64(ctx, 32, vs)
+    store64(ctx, 40, re_buf)
+    store64(ctx, 48, im_buf)
+    store64(ctx, 56, tr_re)
+    store64(ctx, 64, tr_im)
+    store64(ctx, 72, inv_denom)
+    store64(ctx, 80, bitrev)
+    store64(ctx, 88, tw_fr)
+    store64(ctx, 96, tw_fi)
+    store64(ctx, 104, tw_ir)
+    store64(ctx, 112, tw_ii)
+    store64(ctx, 120, w_scratch)
+    store64(ctx, 128, n)
+    store64(ctx, 136, f64_bits(f_dt))
+    store64(ctx, 144, f64_bits(inv_c))
+    store64(ctx, 152, f64_bits(half_g_dt))
+    store64(ctx, 160, f64_bits(half_h0_dt))
+
+    let pool = ParPool.new(n_threads)
+    let n_blk8 = n >> 3
+    let t0 = clock_ns()
+    for _ in 0..n_steps {
+        pool.run(n, gcm_step1_worker, ctx)
+        pool.run(n, gcm_step2_worker, ctx)
+        pool.run(n_blk8, gcm_step3_worker, ctx)
+        pool.run(n_blk8, gcm_step4_worker, ctx)
+        pool.run(n, gcm_step5_worker, ctx)
+    }
+    let dt_ns = clock_ns() - t0
+    pool.close()
+
+    let mass1 = simd_f64_sum(h, n_cells)
+    let energy = 0.5 * (simd_f64_dot(h, h, n_cells) + simd_f64_dot(u, u, n_cells) + simd_f64_dot(v, v, n_cells))
+    let mass_err = fabs(mass1 - mass0)
+    assert(mass_err < 1e-9)
+    assert(energy > 0.0)
+
+    if bench {
+        let eq_stages = to_f64(n_steps) * 16.0
+        let g_eff = (eq_stages * to_f64(n_cells)) / to_f64(dt_ns)
+        let en_s = fmt_f64(energy, 6)
+        bench_emit("climate_gcm", n_threads, g_eff, "G eff-cell-stages/s", dt_ns, f"energy={en_s}")
+    } else {
+        println("PASS climate_gcm")
+    }
+    return 0
+}

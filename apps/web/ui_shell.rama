@@ -1,0 +1,459 @@
+//! # Rama OpenCode `oc-2` Web UI Shell & Design System (`apps/web/ui_shell.rama`)
+//!
+//! Shared zero-dependency web application shell modeled on the OpenCode `oc-2`
+//! neutral design language used in `llama.goose`:
+//! - Dual dark (`#0D0D0D` / `#161616`) and light (`#F7F7F7` / `#FFFFFF`) themes
+//!   with instant `localStorage` + `prefers-color-scheme` bootstrap (zero flash)
+//! - Physical `0.5px` micro-elevation shadows (`--el-raised`, `--el-btn`, `--el-input`)
+//! - Recessed, collapsible, pointer-resizable left rail (`184..420 px`) with
+//!   OpenCode `.resize-handle` geometry and `Ctrl/Cmd+B` keyboard shortcut
+//! - Minimal `44px` header breadcrumb bar, tabular monospace counters, quiet
+//!   rail telemetry meters, and theme-adaptive `RAMA` vector wordmark
+//! - Zero-axiom formal bounds proofs for rail geometry (`rama prove apps/web/ui_shell.rama`)
+
+use art/wordmark_lib
+use ext/html@0.1.0
+
+// =============================================================================
+// 1. Formal Layout Invariants (`rama prove apps/web/ui_shell.rama`)
+// =============================================================================
+
+/// Valid resizable left-rail width in CSS pixels (`184 <= w <= 420`).
+@pure
+pub total fn ui_rail_width_ok(w: i64) -> bool {
+    return w >= 184 && w <= 420
+}
+
+proof ui_rail_accepts_min() : ui_rail_width_ok(184) == true { refl }
+proof ui_rail_accepts_default() : ui_rail_width_ok(240) == true { refl }
+proof ui_rail_accepts_max() : ui_rail_width_ok(420) == true { refl }
+proof ui_rail_rejects_below_min() : ui_rail_width_ok(183) == false { refl }
+proof ui_rail_rejects_above_max() : ui_rail_width_ok(421) == false { refl }
+proof ui_rail_rejects_zero() : ui_rail_width_ok(0) == false { refl }
+
+// =============================================================================
+// 2. Theme-Adaptive Vector Wordmark & Icons
+// =============================================================================
+
+/// Renders the pure-Rama vector `RAMA` wordmark inheriting `currentColor` and `var(--accent)`.
+pub fn ui_oc_wordmark() -> str {
+    return render_wordmark_embed(0, 0, 92, 22, "currentColor", "var(--accent)")
+}
+
+/// Minimal inline SVG icons (14–16px stroke-based, matching OpenCode iconography).
+pub fn ui_ico_sidebar() -> str {
+    return html! { <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2" y="2.5" width="12" height="11" rx="1.8"/><path d="M6 2.5v11"/></svg> }
+}
+
+pub fn ui_ico_theme() -> str {
+    return html! { <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="3.2"/><path d="M8 1.6v1.4M8 13v1.4M1.6 8H3M13 8h1.4M3.5 3.5l1 1M11.5 11.5l1 1M12.5 3.5l-1 1M4.5 11.5l-1 1"/></svg> }
+}
+
+pub fn ui_ico_grid() -> str {
+    return html! { <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><rect x="2.2" y="2.2" width="4.8" height="4.8" rx="1.1"/><rect x="9" y="2.2" width="4.8" height="4.8" rx="1.1"/><rect x="2.2" y="9" width="4.8" height="4.8" rx="1.1"/><rect x="9" y="9" width="4.8" height="4.8" rx="1.1"/></svg> }
+}
+
+pub fn ui_ico_ticket() -> str {
+    return html! { <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><circle cx="8" cy="8" r="5.6"/><circle cx="8" cy="8" r="1.4" fill="currentColor"/></svg> }
+}
+
+pub fn ui_ico_book() -> str {
+    return html! { <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M3 2.8h8.2a1.8 1.8 0 0 1 1.8 1.8v8.6H4.8A1.8 1.8 0 0 1 3 11.4V2.8z"/><path d="M3 10.6h10"/></svg> }
+}
+
+pub fn ui_ico_box() -> str {
+    return html! { <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M8 2.1L13.4 5v6L8 13.9 2.6 11V5L8 2.1z"/><path d="M2.6 5L8 7.9 13.4 5M8 7.9v6"/></svg> }
+}
+
+pub fn ui_ico_code() -> str {
+    return html! { <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M5.6 4.4L2.2 8l3.4 3.6M10.4 4.4L13.8 8l-3.4 3.6M9 3.2L7 12.8"/></svg> }
+}
+
+pub fn ui_ico_chart() -> str {
+    return html! { <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M2.4 13.2h11.2M4.4 11V7.6M8 11V4.2M11.6 11V6.2"/></svg> }
+}
+
+pub fn ui_ico_play() -> str {
+    return html! { <svg viewBox="0 0 16 16" fill="currentColor" aria-hidden="true"><path d="M4.6 3.2l8 4.8-8 4.8V3.2z"/></svg> }
+}
+
+pub fn ui_ico_pulse() -> str {
+    return html! { <svg viewBox="0 0 16 16" fill="none" stroke="currentColor" stroke-width="1.35" stroke-linecap="round" stroke-linejoin="round" aria-hidden="true"><path d="M1.8 8.4h2.8l1.7-4.4 2.8 7.8 1.9-3.4h3.2"/></svg> }
+}
+
+// =============================================================================
+// 3. OpenCode `oc-2` Design System CSS & Interactive Shell Runtime
+// =============================================================================
+
+/// Complete OpenCode `oc-2`-inspired stylesheet (dark + light tokens, shell, controls).
+pub fn ui_oc_css() -> str {
+    let out = bytes_new(12288)
+    bytes_push_str(out, r#"/* OpenCode oc-2 inspired neutral scale & physical 0.5px micro-elevation */
+:root, [data-theme="dark"] {
+  --bg-deep: #0D0D0D;
+  --bg-base: #161616;
+  --layer-1: #1E1E1E;
+  --layer-2: #262626;
+  --layer-3: #303030;
+  --border-muted: rgba(255, 255, 255, 0.07);
+  --border-base: rgba(255, 255, 255, 0.11);
+  --border-strong: rgba(255, 255, 255, 0.18);
+  --hover: rgba(255, 255, 255, 0.05);
+  --pressed: rgba(255, 255, 255, 0.09);
+  --fg: #F5F5F5;
+  --fg-muted: #A3A3A3;
+  --fg-faint: #737373;
+  --btn-contrast-bg: #F2F2F2;
+  --btn-contrast-fg: #141414;
+  --btn-contrast-hover: #FFFFFF;
+  --accent: #7698FD;
+  --accent-soft: rgba(118, 152, 253, 0.12);
+  --ok: #49C970;
+  --ok-bg: #14361D;
+  --warn: #F2CF76;
+  --warn-bg: #3D3219;
+  --err: #F17471;
+  --err-bg: #3F1517;
+  --chart-1: #FAB283;
+  --chart-2: #7698FD;
+  --el-raised: 0 0 0 1px rgba(255, 255, 255, 0.07);
+  --el-floating: 0 -0.5px 0 0 rgba(255, 255, 255, 0.08), 0 0 0 0.5px rgba(255, 255, 255, 0.15), 0 4px 10px 0 rgba(0, 0, 0, 0.34), 0 10px 22px 0 rgba(0, 0, 0, 0.28);
+  --el-input: 0 -0.5px 0 0 rgba(255, 255, 255, 0.07), 0 0 0 0.5px rgba(255, 255, 255, 0.14), 0 2px 6px 0 rgba(0, 0, 0, 0.24);
+  --el-btn: 0 -0.5px 0 0 rgba(255, 255, 255, 0.08), 0 0 0 0.5px rgba(255, 255, 255, 0.16), 0 1px 2px 0 rgba(0, 0, 0, 0.32);
+  --sans: "Geist", -apple-system, BlinkMacSystemFont, "Segoe UI", system-ui, sans-serif;
+  --mono: "Geist Mono", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+}
+[data-theme="light"] {
+  --bg-deep: #F7F7F7;
+  --bg-base: #FFFFFF;
+  --layer-1: #FAFAFA;
+  --layer-2: #F2F2F2;
+  --layer-3: #E9E9E9;
+  --border-muted: rgba(0, 0, 0, 0.07);
+  --border-base: rgba(0, 0, 0, 0.10);
+  --border-strong: rgba(0, 0, 0, 0.18);
+  --hover: rgba(0, 0, 0, 0.04);
+  --pressed: rgba(0, 0, 0, 0.08);
+  --fg: #161616;
+  --fg-muted: #5C5C5C;
+  --fg-faint: #767676;
+  --btn-contrast-bg: #242424;
+  --btn-contrast-fg: #FFFFFF;
+  --btn-contrast-hover: #141414;
+  --accent: #3250DF;
+  --accent-soft: rgba(50, 80, 223, 0.08);
+  --ok: #198B43;
+  --ok-bg: #E7F9EA;
+  --warn: #A37A1E;
+  --warn-bg: #FEFAEC;
+  --err: #B82D35;
+  --err-bg: #FCECEB;
+  --chart-1: #D16427;
+  --chart-2: #3250DF;
+  --el-raised: 0 0 0 1px rgba(0, 0, 0, 0.09);
+  --el-floating: 0 0 0 0.5px rgba(0, 0, 0, 0.12), 0 4px 8px 0 rgba(0, 0, 0, 0.07), 0 10px 20px 0 rgba(0, 0, 0, 0.05);
+  --el-input: 0 0 0 0.5px rgba(0, 0, 0, 0.13), 0 1px 2px 0 rgba(0, 0, 0, 0.07);
+  --el-btn: 0 0 0 0.5px rgba(0, 0, 0, 0.13), 0 1px 1.5px 0 rgba(0, 0, 0, 0.08);
+}
+*, *::before, *::after { box-sizing: border-box; }
+html, body {
+  margin: 0; padding: 0; height: 100%;
+  background: var(--bg-deep); color: var(--fg);
+  font-family: var(--sans); font-size: 13.5px; line-height: 1.55;
+  -webkit-font-smoothing: antialiased; -moz-osx-font-smoothing: grayscale;
+  overflow: hidden;
+}
+::-webkit-scrollbar { width: 6px; height: 6px; }
+::-webkit-scrollbar-track { background: transparent; }
+::-webkit-scrollbar-thumb { background: transparent; border-radius: 3px; }
+*:hover::-webkit-scrollbar-thumb { background: var(--border-base); }
+a { color: inherit; text-decoration: none; }
+button, input, textarea, select { font: inherit; color: inherit; }
+:focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+code { font-family: var(--mono); font-size: 12px; background: var(--layer-2); padding: 1px 6px; border-radius: 4px; }
+"#)
+    bytes_push_str(out, r#"/* App Shell & Recessed Resizable Left Rail */
+.app-shell {
+  --rail-width: 240px;
+  display: grid; grid-template-columns: var(--rail-width) 1fr;
+  height: 100dvh; background: var(--bg-deep);
+}
+.app-shell.rail-collapsed { grid-template-columns: 1fr; }
+.app-shell.rail-collapsed .rail { display: none; }
+body.resizing-rail, body.resizing-rail * { cursor: col-resize !important; user-select: none !important; }
+.rail {
+  position: relative; display: flex; flex-direction: column;
+  padding: 12px 10px 10px; gap: 14px;
+  border-right: 1px solid var(--border-muted); background: var(--bg-deep);
+  min-width: 0; min-height: 0; user-select: none;
+}
+.resize-handle {
+  position: absolute; inset-block: 0; inset-inline-end: 0; width: 8px;
+  transform: translateX(50%); cursor: col-resize; z-index: 25;
+}
+.resize-handle::after {
+  content: ""; position: absolute; inset-block: 0; left: 50%; width: 1px;
+  transform: translateX(-50%); background: transparent;
+  transition: background 120ms ease, width 120ms ease;
+}
+.resize-handle:hover::after { background: var(--border-strong); width: 2px; }
+.resize-handle[data-dragging="true"]::after { background: var(--accent); width: 2px; }
+.rail-top { display: flex; align-items: center; justify-content: space-between; padding: 3px 6px; gap: 8px; }
+.brand { display: inline-flex; align-items: center; gap: 9px; min-width: 0; color: var(--fg); }
+.brand svg { display: block; flex-shrink: 0; }
+.brand-sub { font-family: var(--mono); font-size: 11px; color: var(--fg-faint); padding: 1px 5px; border-radius: 4px; background: var(--layer-2); }
+.rail-sec-lbl { padding: 4px 8px 2px; font-size: 11px; font-weight: 500; color: var(--fg-faint); letter-spacing: 0.01em; }
+.rail-nav { display: flex; flex-direction: column; gap: 2px; }
+.rail-link {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 6px 8px; border-radius: 6px; border: none; background: transparent; width: 100%; text-align: left;
+  font-size: 13px; font-weight: 400; color: var(--fg-muted); cursor: pointer;
+  transition: background 100ms ease, color 100ms ease;
+}
+.rail-link-l { display: flex; align-items: center; gap: 8px; min-width: 0; }
+.rail-link svg { width: 15px; height: 15px; color: var(--fg-faint); flex-shrink: 0; }
+.rail-link:hover { background: var(--hover); color: var(--fg); }
+.rail-link.active { background: var(--layer-2); color: var(--fg); font-weight: 500; }
+.rail-link.active svg { color: var(--fg); }
+.rail-count { font-family: var(--mono); font-size: 11px; color: var(--fg-faint); font-variant-numeric: tabular-nums; }
+.rail-hw {
+  margin-top: auto; padding: 10px 8px 0; border-top: 1px solid var(--border-muted);
+  display: flex; flex-direction: column; gap: 9px;
+}
+.hw-head { display: flex; align-items: baseline; justify-content: space-between; gap: 6px; }
+.hw-name { font-size: 12px; font-weight: 500; color: var(--fg); }
+.hw-tag { font-family: var(--mono); font-size: 10.5px; color: var(--fg-faint); }
+.meter { display: flex; flex-direction: column; gap: 4px; }
+.meter-row { display: flex; justify-content: space-between; font-family: var(--mono); font-size: 11px; color: var(--fg-muted); font-variant-numeric: tabular-nums; }
+.meter-row span:first-child { color: var(--fg-faint); }
+.meter-track { height: 3px; border-radius: 2px; background: var(--layer-3); overflow: hidden; }
+.meter-fill { height: 100%; border-radius: 2px; background: var(--fg-muted); transition: width 260ms ease; }
+.meter-fill.accent { background: var(--accent); }
+.meter-fill.ok { background: var(--ok); }
+.rail-foot {
+  display: flex; align-items: center; justify-content: space-between;
+  padding: 8px 4px 2px; border-top: 1px solid var(--border-muted); gap: 6px;
+}
+.theme-toggle {
+  display: inline-flex; align-items: center; gap: 6px; padding: 4px 7px; border-radius: 5px;
+  border: none; background: transparent; color: var(--fg-muted); font-size: 12px; cursor: pointer;
+}
+.theme-toggle:hover { background: var(--hover); color: var(--fg); }
+.theme-toggle svg { width: 13.5px; height: 13.5px; }
+"#)
+    bytes_push_str(out, r#"/* Main Workspace Surface & 44px Header */
+.workspace { display: flex; flex-direction: column; min-width: 0; min-height: 0; background: var(--bg-base); }
+.hdr {
+  height: 44px; flex-shrink: 0; display: flex; align-items: center; justify-content: space-between;
+  padding: 0 18px; border-bottom: 1px solid var(--border-muted); gap: 12px;
+}
+.hdr-left { display: flex; align-items: center; gap: 7px; min-width: 0; }
+.hdr-crumb { font-size: 13px; color: var(--fg-faint); }
+.hdr-sep { font-size: 13px; color: var(--fg-faint); opacity: 0.55; }
+.hdr-title { font-size: 13px; font-weight: 500; color: var(--fg); }
+.hdr-sub { font-family: var(--mono); font-size: 11.5px; color: var(--fg-faint); margin-left: 6px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.hdr-right { display: flex; align-items: center; gap: 8px; }
+.live-pill { display: inline-flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 11px; color: var(--fg-muted); padding: 0 6px; }
+.live-pip { width: 6px; height: 6px; border-radius: 50%; background: var(--ok); flex-shrink: 0; }
+.live-pip.busy { background: var(--warn); }
+.btn {
+  display: inline-flex; align-items: center; justify-content: center; gap: 6px;
+  height: 28px; padding: 0 10px; border-radius: 6px; font-size: 12px; font-weight: 500;
+  border: none; background: var(--layer-1); color: var(--fg); box-shadow: var(--el-btn);
+  cursor: pointer; transition: background 100ms ease, opacity 100ms ease; white-space: nowrap;
+}
+.btn:hover:not(:disabled) { background: var(--layer-2); }
+.btn:disabled { opacity: 0.36; cursor: not-allowed; }
+.btn.contrast { background: var(--btn-contrast-bg); color: var(--btn-contrast-fg); box-shadow: var(--el-btn); }
+.btn.contrast:hover:not(:disabled) { background: var(--btn-contrast-hover); }
+.btn.ghost { background: transparent; box-shadow: none; color: var(--fg-muted); }
+.btn.ghost:hover:not(:disabled) { background: var(--hover); color: var(--fg); }
+.btn.sm { height: 24px; padding: 0 8px; font-size: 11.5px; }
+.btn.icon { width: 28px; padding: 0; }
+.btn svg { width: 14px; height: 14px; }
+.chip {
+  display: inline-flex; align-items: center; font-family: var(--mono); font-size: 11px;
+  padding: 1px 6px; border-radius: 4px; background: var(--layer-2); color: var(--fg-muted); white-space: nowrap;
+}
+.chip.ok { background: var(--ok-bg); color: var(--ok); }
+.chip.warn { background: var(--warn-bg); color: var(--warn); }
+.chip.err { background: var(--err-bg); color: var(--err); }
+.chip.accent { background: var(--accent-soft); color: var(--accent); }
+.kbd { font-family: var(--mono); font-size: 10.5px; opacity: 0.72; }
+/* Scrollable Content Rhythm & Panels */
+.scroll { flex: 1; min-height: 0; overflow-y: auto; padding: 18px 24px 32px; }
+.container { max-width: 960px; margin: 0 auto; display: flex; flex-direction: column; gap: 14px; }
+.kpi-grid { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 12px; }
+.kpi {
+  background: var(--layer-1); border-radius: 9px; padding: 12px 15px;
+  box-shadow: var(--el-raised); display: flex; flex-direction: column; gap: 3px;
+}
+.kpi-lbl { font-size: 11.5px; color: var(--fg-faint); }
+.kpi-val { font-family: var(--mono); font-size: 21px; font-weight: 600; letter-spacing: -0.02em; color: var(--fg); font-variant-numeric: tabular-nums; }
+.kpi-sub { font-family: var(--mono); font-size: 11px; color: var(--fg-muted); }
+.panel { background: var(--layer-1); border-radius: 10px; box-shadow: var(--el-raised); overflow: hidden; }
+.panel-hdr {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 10px 16px; border-bottom: 1px solid var(--border-muted);
+}
+.panel-title { font-size: 13px; font-weight: 500; color: var(--fg); display: inline-flex; align-items: center; gap: 8px; }
+.panel-title svg { width: 14px; height: 14px; color: var(--fg-faint); }
+.panel-body { padding: 14px 16px; }
+.row-list { display: flex; flex-direction: column; }
+.row-item {
+  display: flex; align-items: center; justify-content: space-between; gap: 12px;
+  padding: 10px 16px; border-bottom: 1px solid var(--border-muted); transition: background 100ms ease;
+}
+.row-item:last-child { border-bottom: none; }
+.row-item:hover { background: var(--hover); }
+.row-main { display: flex; align-items: center; gap: 10px; min-width: 0; }
+.row-id { font-family: var(--mono); font-size: 11.5px; color: var(--fg-faint); width: 28px; flex-shrink: 0; }
+.row-title { font-size: 13px; color: var(--fg); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+.row-link { color: var(--accent); font-size: 13px; font-weight: 500; }
+.row-link:hover { text-decoration: underline; }
+.input-field, .code-editor {
+  width: 100%; background: var(--bg-deep); color: var(--fg); border: none;
+  border-radius: 8px; box-shadow: var(--el-input); padding: 10px 12px;
+  font-family: var(--mono); font-size: 12.5px; line-height: 1.55; outline: none;
+}
+.input-field { height: 32px; padding: 0 11px; font-family: var(--sans); font-size: 13px; }
+.code-editor { min-height: 112px; resize: vertical; }
+.input-field:focus, .code-editor:focus { box-shadow: 0 0 0 1px var(--accent), var(--el-input); }
+.out-box {
+  margin: 12px 0 0; padding: 12px 14px; border-radius: 8px; background: var(--bg-deep);
+  border: 1px solid var(--border-muted); font-family: var(--mono); font-size: 12px;
+  line-height: 1.55; color: var(--fg); overflow-x: auto; white-space: pre-wrap;
+}
+.chart-wrap { background: var(--bg-deep); border: 1px solid var(--border-muted); border-radius: 8px; padding: 10px 10px 8px; overflow: hidden; }
+.chart-wrap svg { width: 100%; height: auto; display: block; }
+.chart-wrap svg > rect:first-child { fill: var(--bg-deep); }
+.chart-wrap svg text { fill: var(--fg); font-family: var(--sans); }
+.chart-wrap svg rect:not(:first-child) { fill: var(--accent); }
+.chart-legend {
+  display: grid; grid-template-columns: repeat(5, minmax(0, 1fr)); gap: 4px;
+  padding: 6px 14px 2px; text-align: center; font-family: var(--mono); font-size: 11px; color: var(--fg-muted);
+  font-variant-numeric: tabular-nums;
+}
+.chart-legend strong { display: block; color: var(--fg); font-weight: 500; font-family: var(--sans); font-size: 11.5px; }
+.split-2 { display: grid; grid-template-columns: minmax(0, 1fr) minmax(0, 1.35fr); gap: 14px; }
+.muted { color: var(--fg-muted); font-size: 12.5px; }
+.empty-msg { padding: 20px 16px; text-align: center; color: var(--fg-faint); font-size: 12.5px; }
+.view-sec[hidden] { display: none; }
+@media (max-width: 780px) {
+  .app-shell { grid-template-columns: 1fr; }
+  .rail { display: none; }
+  .kpi-grid, .split-2 { grid-template-columns: 1fr; }
+}
+@media (prefers-reduced-motion: reduce) {
+  *, *::before, *::after { transition: none !important; animation: none !important; }
+}
+"#)
+    return bytes_to_str(out)
+}
+
+fn ui_safe_prefix(prefix: str) -> str {
+    let out = Vec<u8>.with_cap(prefix.len() + 4)
+    for i in 0..prefix.len() {
+        let c = prefix[i]
+        if is_alnum(c) || c == '-' || c == '_' { out.push(c) }
+    }
+    let s = out.to_str()
+    return if s.len() > 0 { s } else { "rama" }
+}
+
+/// Instant pre-paint theme bootstrap script (zero light/dark flash).
+pub fn ui_oc_theme_boot_js(prefix: str) -> str {
+    let p = ui_safe_prefix(prefix)
+    return rf#"(function(){{try{{var p=document.documentElement.dataset.uiPrefix||'{p}';var t=localStorage.getItem(p+'-theme');if(t!=='light'&&t!=='dark'){{t=window.matchMedia&&window.matchMedia('(prefers-color-scheme: light)').matches?'light':'dark';}}document.documentElement.dataset.theme=t;}}catch(e){{}}}})();"#
+}
+
+/// Interactive shell runtime (theme toggle, Ctrl/Cmd+B rail collapse, pointer rail resize).
+pub fn ui_oc_shell_js(prefix: str) -> str {
+    let p = ui_safe_prefix(prefix)
+    return rf#"(function(){{
+  var pfx=document.documentElement.dataset.uiPrefix||'{p}';
+  var shell=document.getElementById('app-shell');
+  var handle=document.getElementById('rail-resize');
+  var themeBtn=document.getElementById('theme-toggle');
+  var themeLbl=document.getElementById('theme-lbl');
+  var railBtn=document.getElementById('rail-toggle');
+  var MIN_W=184,MAX_W=420;
+  function syncThemeLbl(){{
+    var cur=document.documentElement.dataset.theme==='light'?'light':'dark';
+    if(themeLbl)themeLbl.textContent=cur==='dark'?'Dark':'Light';
+  }}
+  syncThemeLbl();
+  if(themeBtn){{
+    themeBtn.addEventListener('click',function(){{
+      var next=document.documentElement.dataset.theme==='light'?'dark':'light';
+      document.documentElement.dataset.theme=next;
+      try{{localStorage.setItem(pfx+'-theme',next);}}catch(e){{}}
+      syncThemeLbl();
+    }});
+  }}
+  try{{
+    var sw=Number(localStorage.getItem(pfx+'-rail-w'));
+    if(shell&&isFinite(sw)&&sw>=MIN_W&&sw<=MAX_W)shell.style.setProperty('--rail-width',Math.round(sw)+'px');
+    if(shell&&localStorage.getItem(pfx+'-rail-collapsed')==='1')shell.classList.add('rail-collapsed');
+  }}catch(e){{}}
+  function toggleRail(){{
+    if(!shell)return;
+    var c=shell.classList.toggle('rail-collapsed');
+    try{{localStorage.setItem(pfx+'-rail-collapsed',c?'1':'0');}}catch(e){{}}
+  }}
+  if(railBtn)railBtn.addEventListener('click',toggleRail);
+  document.addEventListener('keydown',function(ev){{
+    if((ev.metaKey||ev.ctrlKey)&&ev.key.toLowerCase()==='b'){{ev.preventDefault();toggleRail();}}
+  }});
+  if(handle&&shell){{
+    handle.addEventListener('pointerdown',function(ev){{
+      ev.preventDefault();
+      handle.dataset.dragging='true';
+      document.body.classList.add('resizing-rail');
+      function onMove(m){{
+        var w=Math.max(MIN_W,Math.min(MAX_W,Math.round(m.clientX)));
+        shell.style.setProperty('--rail-width',w+'px');
+      }}
+      function onUp(){{
+        handle.dataset.dragging='false';
+        document.body.classList.remove('resizing-rail');
+        window.removeEventListener('pointermove',onMove);
+        window.removeEventListener('pointerup',onUp);
+        window.removeEventListener('pointercancel',onUp);
+        var w=parseInt(getComputedStyle(shell).getPropertyValue('--rail-width'),10);
+        try{{if(isFinite(w))localStorage.setItem(pfx+'-rail-w',String(w));}}catch(e){{}}
+      }}
+      window.addEventListener('pointermove',onMove);
+      window.addEventListener('pointerup',onUp);
+      window.addEventListener('pointercancel',onUp);
+    }});
+  }}
+}})();"#
+}
+
+/// Renders a complete, compile-time-validated HTML5 document with OpenCode `oc-2` tokens,
+/// instant theme bootstrap, stylesheet, body HTML, and shell + page scripts.
+pub fn ui_oc_page(title: str, prefix: str, body_html: str, extra_js: str) -> str {
+    let safe_p = ui_safe_prefix(prefix)
+    let boot_js = ui_oc_theme_boot_js(safe_p)
+    let css = ui_oc_css()
+    let shell_js = str_concat(ui_oc_shell_js(safe_p), extra_js)
+    return html! {
+        <!doctype html>
+        <html lang="en" data-theme="dark" data-ui-prefix={safe_p}>
+        <head>
+            <meta charset="utf-8">
+            <meta name="viewport" content="width=device-width, initial-scale=1">
+            <meta name="color-scheme" content="dark light">
+            <title>{title}</title>
+            <script>{!boot_js}</script>
+            <style>{!css}</style>
+        </head>
+        <body>
+            {!body_html}
+            <script>{!shell_js}</script>
+        </body>
+        </html>
+    }
+}

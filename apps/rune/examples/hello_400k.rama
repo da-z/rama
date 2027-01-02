@@ -1,0 +1,168 @@
+//! # Rama-Rune `hello-400k` Example (`apps/rune/examples/hello_400k.rama`)
+//!
+//! Direct pure-Rama port of `anomalyco/rune/examples/hello-400k`:
+//! minimal GPU-rendered app (`360x220`) with a `motion_snappy` switch (`40x22`,
+//! 18pt knob travel) and clickable `Clicks: N` badge.
+
+use apps/rune/rune
+
+struct Hello400kState {
+    on: bool,
+    clicks: i64
+}
+
+fn h400_view(s: Hello400kState) -> El {
+    let k = kit_neutral(true)
+    let title = el_color(
+    el_font(text(if s.on { "Hello, Rune" } else { "Hello, world" }), 22, true),
+    k.text_base
+    )
+    let knob = el_motion(
+    el_absolute(
+    el_fill(el_radius(el_size(el_key(el(), "knob"), 18, 18), 9), k.knob),
+    if s.on { 20 } else { 2 }, 2
+    ),
+    motion_snappy()
+    )
+    let sw = el_child(
+    el_on_press(
+    el_motion(
+    el_fill(
+    el_radius(
+    el_size(
+    el_focusable(
+    el_checked(el_label(el_role(el_key(el(), "switch"), "switch"), "Greeting"), s.on),
+    true
+    ),
+    40, 22
+    ),
+    11
+    ),
+    if s.on { k.accent } else { k.control_off }
+    ),
+    motion_snappy()
+    ),
+    1
+    ),
+    knob
+    )
+    let badge = el_child(
+    el_on_press(
+    el_stroke(
+    el_fill(
+    el_radius(
+    el_pad_xy(el_focusable(el_role(el_key(row(), "badge"), "button"), true), 12, 6),
+    8
+    ),
+    k.layer_01
+    ),
+    k.border_base
+    ),
+    2
+    ),
+    el_color(el_font(text(f"Clicks: {s.clicks}"), 12, false), k.text_muted)
+    )
+    let ctrl_row = el_child(el_child(el_align_center(el_gap(row(), 12)), sw), badge)
+    return el_child(
+    el_child(el_fill(el_gap(el_center(el_h_full(el_w_full(col()))), 16), k.page), title),
+    ctrl_row
+    )
+}
+
+fn h400_apply(s: Hello400kState, act: i64) -> bool {
+    if act == 1 { s.on = !s.on; s.clicks += 1; return true }
+    if act == 2 { s.clicks += 1; return true }
+    return false
+}
+
+fn run_test() -> i64 {
+    let s = Hello400kState { on: false, clicks: 0 }
+    let rt = rt_new(360, 220, 2)
+    rt_commit(rt, h400_view(s))
+    let off = rt_presented_x10(rt, "knob")
+    let sx = rt_find_x(rt, "switch"); let sy = rt_find_y(rt, "switch")
+    if sx < 0 || !h400_apply(s, rt_hit_action(rt, sx, sy)) { eprintln("FAIL: switch hit"); return 1 }
+    rt_commit(rt, h400_view(s))
+    mut f = 0
+    while f < 6 { rt_frame(rt, 16); f += 1 }
+    let mid = rt_presented_x10(rt, "knob")
+    rt_settle(rt, 90)
+    let on_x = rt_presented_x10(rt, "knob")
+    let bx = rt_find_x(rt, "badge"); let by = rt_find_y(rt, "badge")
+    if bx < 0 || !h400_apply(s, rt_hit_action(rt, bx, by)) { eprintln("FAIL: badge hit"); return 1 }
+    rt_commit(rt, h400_view(s))
+    if !s.on || s.clicks != 2 || !(off < mid && mid < on_x) || (on_x - off) != 180 || !rt_is_idle(rt) {
+        eprintln(f"FAIL: hello_400k off={off} mid={mid} on={on_x} clicks={s.clicks}")
+        return 1
+    }
+    println(f"[hello_400k] PASS knob travel={on_x - off} (18.0pt), clicks={s.clicks}, idle=true")
+    return 0
+}
+
+fn run_gpu_ipc() -> i64 {
+    let s = Hello400kState { on: false, clicks: 0 }
+    let rt = rt_new(360, 220, 2)
+    let k = kit_neutral(true)
+    rt_commit(rt, h400_view(s))
+    loop {
+        let line = str_trim(rune_read_stdin_line())
+        if str_len(line) == 0 || line == "QUIT" { break }
+        if str_starts_with(line, "CLICK ") {
+            let p = str_split_byte(line, ' ')
+            if vec_len(p) >= 3 && h400_apply(s, rt_hit_action(rt, str_to_int(vec_get(p, 1)), str_to_int(vec_get(p, 2)))) {
+                rt_commit(rt, h400_view(s))
+            }
+        } else if str_starts_with(line, "FRAME ") {
+            rt_frame(rt, str_to_int(str_slice(line, 6, str_len(line) - 6)))
+        } else if str_starts_with(line, "SCENE ") {
+            let sc = str_trim(str_slice(line, 6, str_len(line) - 6))
+            match sc {
+                "on" => { s.on = true; s.clicks = 3 }
+                "default" | "off" => { s.on = false; s.clicks = 0 }
+                _ => { eprintln(f"[hello_400k] unknown scene '{sc}'"); return 2 }
+            }
+            rt_commit(rt, h400_view(s))
+        }
+        if rune_write_bytes_stdout(rt_emit_paint_frame(rt, k.page)) < 0 { break }
+    }
+    return 0
+}
+
+fn main(args: Vec<str>) -> i64 {
+    mut snap = ""; mut tree = ""; mut scene = "off"
+    mut do_test = false; mut do_gpu = false
+    mut i = 0
+    while i < args.len() {
+        let a = args[i]
+        match a {
+            "--test" => do_test = true
+            "--gpu-ipc" => do_gpu = true
+            "--snap" => {
+                if i + 1 >= args.len() { eprintln("[hello_400k] missing path after --snap"); return 2 }
+                i += 1; snap = args[i]
+            }
+            "--tree" => {
+                if i + 1 >= args.len() { eprintln("[hello_400k] missing path after --tree"); return 2 }
+                i += 1; tree = args[i]
+            }
+            "--scene" => {
+                if i + 1 >= args.len() { eprintln("[hello_400k] missing value after --scene"); return 2 }
+                i += 1; scene = args[i]
+            }
+            _ => { eprintln(f"[hello_400k] unknown arg: {a}"); return 2 }
+        }
+        i += 1
+    }
+    if do_gpu { return run_gpu_ipc() }
+    if do_test || (str_len(snap) == 0 && str_len(tree) == 0) { return run_test() }
+    if scene != "on" && scene != "off" && scene != "default" {
+        eprintln(f"[hello_400k] unknown scene '{scene}' (expected 'off', 'default', or 'on')")
+        return 2
+    }
+    let s = Hello400kState { on: scene == "on", clicks: if scene == "on" { 3 } else { 0 } }
+    let rt = rt_new(360, 220, 2)
+    rt_commit(rt, h400_view(s))
+    if str_len(snap) > 0 && !rune_write_checked("hello_400k", snap, str_to_bytes(rt_render_svg(rt))) { return 1 }
+    if str_len(tree) > 0 && !rune_write_checked("hello_400k", tree, str_to_bytes(rt_dump_tree_json(rt))) { return 1 }
+    return 0
+}

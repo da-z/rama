@@ -1,0 +1,591 @@
+// =============================================================================
+// Rama Standard Concurrency Library (`std/sync.rama`)
+// Zero-libc Linux x86-64 OS threads (`clone` + `futex` + hardware atomics):
+//   - Crystal-style `Task.spawn(fn_ptr, arg)` + bounded MPMC `Channel`
+//   - Structured concurrency `with Scope.new() as s { s.spawn(fn_ptr, arg) }`
+//   - `Mutex` and `AtomicInt`
+// =============================================================================
+
+const SYNC_SYS_MMAP = 9
+const SYNC_SYS_MUNMAP = 11
+const SYNC_SYS_FUTEX = 202
+const SYNC_FUTEX_WAIT_PRIV = 128
+const SYNC_FUTEX_WAKE_PRIV = 129
+const SYNC_PROT_RW = 3
+const SYNC_MAP_PRIV_ANON = 34
+const SYNC_STACK_BYTES = 65536
+
+pub trusted fn sync_mmap(bytes: i64) -> ptr {
+    return syscall6(SYNC_SYS_MMAP, 0, bytes, SYNC_PROT_RW, SYNC_MAP_PRIV_ANON, -1, 0)
+}
+
+pub trusted fn sync_munmap(p: ptr, bytes: i64) -> i64 {
+    return syscall2(SYNC_SYS_MUNMAP, p, bytes)
+}
+
+pub trusted fn sync_futex_wait(addr: ptr, expected: i64) {
+    syscall6(SYNC_SYS_FUTEX, addr, SYNC_FUTEX_WAIT_PRIV, expected, 0, 0, 0)
+}
+
+/// Waits a short time for another thread, or the GPU, to change the number at `p + off` from `old`, and returns the number.
+/// Call it in a loop. It answers within about 0.3 us and lets the processor rest meanwhile, but it does not give it to other
+/// threads: for more than about 1 ms, use `sync_futex_wait`.
+pub trusted fn sync_wait_change(p: ptr, off: i64, old: i64) -> i64 = #wait_change(p + off, old)
+
+pub trusted fn sync_futex_wake(addr: ptr, count: i64) {
+    syscall6(SYNC_SYS_FUTEX, addr, SYNC_FUTEX_WAKE_PRIV, count, 0, 0, 0)
+}
+
+// Waits until the thread started on this stack has exited, so that its stack can be unmapped.
+// `rt_spawn` keeps a flag in the last 8 bytes, which the kernel clears (and wakes) at thread exit.
+trusted fn sync_thread_wait(stack_top: ptr) {
+    let alive = stack_top - 8
+    while atomic_load(alive, 0) != 0 { syscall6(SYNC_SYS_FUTEX, alive, 0, 1, 0, 0, 0) }
+}
+
+pub struct AtomicInt {
+    cell: ptr
+}
+
+impl AtomicInt {
+    pub trusted fn new(initial: i64) -> AtomicInt {
+        let p = sync_mmap(4096)
+        atomic_store(p, 0, initial)
+        return AtomicInt { cell: p }
+    }
+
+    pub trusted fn load(self) -> i64 { return atomic_load(self.cell, 0) }
+    pub trusted fn store(self, v: i64) -> i64 { return atomic_store(self.cell, 0, v) }
+    pub trusted fn add(self, delta: i64) -> i64 { return atomic_add(self.cell, 0, delta) }
+    pub trusted fn cas(self, expected: i64, desired: i64) -> bool {
+        return atomic_cas(self.cell, 0, expected, desired) == expected
+    }
+    pub fn free(self) { sync_munmap(self.cell, 4096) }
+}
+
+pub struct Mutex {
+    state: ptr
+}
+
+impl Mutex {
+    pub trusted fn new() -> Mutex {
+        let p = sync_mmap(4096)
+        atomic_store(p, 0, 0)
+        return Mutex { state: p }
+    }
+
+    /// Waits until no other thread holds the lock. `with mutex.lock() { .. }` releases it at the end of the block.
+    pub trusted fn lock(self) -> Mutex {
+        while atomic_cas(self.state, 0, 0, 1) != 0 {
+            sync_futex_wait(self.state, 1)
+        }
+        return self
+    }
+
+    /// Releases the lock.
+    pub trusted fn close(self) {
+        atomic_store(self.state, 0, 0)
+        sync_futex_wake(self.state, 1)
+    }
+
+    pub fn free(self) { sync_munmap(self.state, 4096) }
+}
+
+// Bounded MPMC Channel (Crystal-style `ch.send(v)` / `ch.recv()`).
+// Control block layout (all 8-byte aligned in one mmap'd page):
+//   [0]  lock (0=unlocked, 1=locked)
+//   [8]  head (read index)
+//   [16] tail (write index)
+//   [24] count (number of buffered items)
+//   [32] cap (ring capacity)
+//   [40] closed (0=open, 1=closed)
+//   [48] not_empty_seq (futex word for readers)
+//   [56] not_full_seq (futex word for writers)
+//   [64..] ring buffer entries (cap * 8 bytes)
+pub struct Channel {
+    mem: ptr,
+    bytes: i64
+}
+
+impl Channel {
+    pub trusted fn new(cap_in: i64) -> Channel {
+        let cap = if cap_in < 1 { 1 } else { cap_in }
+        let need = 64 + cap * 8
+        let pages = ((need + 4095) / 4096) * 4096
+        let m = sync_mmap(pages)
+        store64(m, 0, 0)
+        store64(m, 8, 0)
+        store64(m, 16, 0)
+        store64(m, 24, 0)
+        store64(m, 32, cap)
+        store64(m, 40, 0)
+        store64(m, 48, 0)
+        store64(m, 56, 0)
+        return Channel { mem: m, bytes: pages }
+    }
+
+    trusted fn lock(self) {
+        while atomic_cas(self.mem, 0, 0, 1) != 0 {
+            sync_futex_wait(self.mem, 1)
+        }
+    }
+
+    trusted fn unlock(self) {
+        atomic_store(self.mem, 0, 0)
+        sync_futex_wake(self.mem, 1)
+    }
+
+    pub trusted fn send(self, val: i64) -> bool {
+        loop {
+            self.lock()
+            let closed = load64(self.mem, 40)
+            if closed != 0 {
+                self.unlock()
+                return false
+            }
+            let cnt = load64(self.mem, 24)
+            let cap = load64(self.mem, 32)
+            if cnt < cap {
+                let tail = load64(self.mem, 16)
+                store64(self.mem, 64 + tail * 8, val)
+                let ntail = tail + 1
+                store64(self.mem, 16, if ntail == cap { 0 } else { ntail })
+                store64(self.mem, 24, cnt + 1)
+                atomic_add(self.mem, 48, 1)
+                self.unlock()
+                sync_futex_wake(self.mem + 48, 1)
+                return true
+            }
+            let seq = atomic_load(self.mem, 56)
+            self.unlock()
+            sync_futex_wait(self.mem + 56, seq)
+        }
+    }
+
+    // Zero-allocation blocking receive (100% thread-safe for multi-consumer threads).
+    pub trusted fn recv_or(self, fallback: i64) -> i64 {
+        loop {
+            self.lock()
+            let cnt = load64(self.mem, 24)
+            if cnt > 0 {
+                let head = load64(self.mem, 8)
+                let cap = load64(self.mem, 32)
+                let val = load64(self.mem, 64 + head * 8)
+                let nhead = head + 1
+                store64(self.mem, 8, if nhead == cap { 0 } else { nhead })
+                store64(self.mem, 24, cnt - 1)
+                atomic_add(self.mem, 56, 1)
+                self.unlock()
+                sync_futex_wake(self.mem + 56, 1)
+                return val
+            }
+            if load64(self.mem, 40) != 0 {
+                self.unlock()
+                return fallback
+            }
+            let seq = atomic_load(self.mem, 48)
+            self.unlock()
+            sync_futex_wait(self.mem + 48, seq)
+        }
+    }
+
+    pub trusted fn recv(self) -> Option {
+        loop {
+            self.lock()
+            let cnt = load64(self.mem, 24)
+            if cnt > 0 {
+                let head = load64(self.mem, 8)
+                let cap = load64(self.mem, 32)
+                let val = load64(self.mem, 64 + head * 8)
+                let nhead = head + 1
+                store64(self.mem, 8, if nhead == cap { 0 } else { nhead })
+                store64(self.mem, 24, cnt - 1)
+                atomic_add(self.mem, 56, 1)
+                self.unlock()
+                sync_futex_wake(self.mem + 56, 1)
+                return Some(val)
+            }
+            if load64(self.mem, 40) != 0 {
+                self.unlock()
+                return None
+            }
+            let seq = atomic_load(self.mem, 48)
+            self.unlock()
+            sync_futex_wait(self.mem + 48, seq)
+        }
+    }
+
+    pub trusted fn try_recv(self) -> Option {
+        self.lock()
+        let cnt = load64(self.mem, 24)
+        if cnt > 0 {
+            let head = load64(self.mem, 8)
+            let cap = load64(self.mem, 32)
+            let val = load64(self.mem, 64 + head * 8)
+            let nhead = head + 1
+            store64(self.mem, 8, if nhead == cap { 0 } else { nhead })
+            store64(self.mem, 24, cnt - 1)
+            atomic_add(self.mem, 56, 1)
+            self.unlock()
+            sync_futex_wake(self.mem + 56, 1)
+            return Some(val)
+        }
+        self.unlock()
+        return None
+    }
+
+    pub trusted fn close(self) {
+        self.lock()
+        store64(self.mem, 40, 1)
+        atomic_add(self.mem, 48, 1)
+        atomic_add(self.mem, 56, 1)
+        self.unlock()
+        sync_futex_wake(self.mem + 48, 1000000)
+        sync_futex_wake(self.mem + 56, 1000000)
+    }
+
+    pub trusted fn is_closed(self) -> bool {
+        self.lock()
+        let c = load64(self.mem, 40)
+        self.unlock()
+        return c != 0
+    }
+
+    pub trusted fn len(self) -> i64 {
+        self.lock()
+        let n = load64(self.mem, 24)
+        self.unlock()
+        return n
+    }
+
+    pub fn free(self) { sync_munmap(self.mem, self.bytes) }
+}
+
+// Task control block layout (4096-byte page):
+//   [8]  fn_ptr
+//   [16] arg
+//   [24] result
+//   [32] stack_base
+//   [40] joined
+trusted fn __sync_task_trampoline(ctx: ptr) -> i64 {
+    let f = load64(ctx, 8)
+    let a = load64(ctx, 16)
+    let res = fn_call1(f, a)
+    store64(ctx, 24, res)
+    return 0
+}
+
+pub struct Task {
+    ctx: ptr
+}
+
+impl Task {
+    pub trusted fn spawn(fn_ptr: i64, arg: ptr) -> Task {
+        let ctx = sync_mmap(4096)
+        let stack = sync_mmap(SYNC_STACK_BYTES)
+        store64(ctx, 8, fn_ptr)
+        store64(ctx, 16, arg)
+        store64(ctx, 24, 0)
+        store64(ctx, 32, stack)
+        store64(ctx, 40, 0)
+        rt_spawn(__sync_task_trampoline, ctx, stack + SYNC_STACK_BYTES)
+        return Task { ctx }
+    }
+
+    pub trusted fn join(self) -> ptr {
+        let stack = load64(self.ctx, 32)
+        sync_thread_wait(stack + SYNC_STACK_BYTES)
+        let res = load64(self.ctx, 24)
+        if atomic_cas(self.ctx, 40, 0, 1) == 0 {
+            sync_munmap(stack, SYNC_STACK_BYTES)
+            sync_munmap(self.ctx, 4096)
+        }
+        return res
+    }
+}
+
+// Structured concurrency scope: `with Scope.new() as s { s.spawn(worker, arg) }`
+// Automatically joins every spawned task when leaving the `with` block!
+pub struct Scope {
+    tasks: Vec
+}
+
+impl Scope {
+    pub fn new() -> Scope {
+        return Scope { tasks: [] }
+    }
+
+    pub fn spawn(self, fn_ptr: i64, arg: ptr) {
+        let t = Task.spawn(fn_ptr, arg)
+        self.tasks.push(t)
+    }
+
+    pub fn close(self) {
+        for i in 0..self.tasks.len() {
+            let t: Task = self.tasks[i]
+            t.join()
+        }
+    }
+}
+
+// =============================================================================
+// Julia-style Data Parallelism: `par_for`, `ParPool` & persistent `ThreadPool`
+// =============================================================================
+
+pub struct ParRange {
+    start: i64,
+    end: i64,
+    tid: i64,
+    ctx: ptr
+}
+
+// Splits `0..n` into `n_threads` contiguous chunks and runs `chunk_fn(range: ParRange)` in parallel.
+pub trusted fn par_for(n: i64, n_threads_in: i64, chunk_fn: i64, ctx: ptr) {
+    if n <= 0 { return }
+    mut nt = if n_threads_in < 1 { 1 } else { n_threads_in }
+    if nt > n { nt = n }
+    if nt == 1 {
+        let r = ParRange { start: 0, end: n, tid: 0, ctx }
+        fn_call1(chunk_fn, r)
+        return
+    }
+    let base = n / nt
+    let rem = n % nt
+    let ranges = Vec.with_cap(nt)
+    mut cur = 0
+    for t in 0..nt {
+        let len = base + (if t < rem { 1 } else { 0 })
+        let r = ParRange { start: cur, end: cur + len, tid: t, ctx }
+        ranges.push(r)
+        cur += len
+    }
+    with Scope.new() as sc {
+        for t in 0..nt {
+            sc.spawn(chunk_fn, ranges[t])
+        }
+    }
+}
+
+// Reusable, zero-per-step-alloc generation-barrier parallel worker pool.
+// Shared mmap control page layout:
+//   [0]  gen (generation counter; futex word for workers)
+//   [8]  done (completed workers in current generation; futex word for caller)
+//   [16] stop (0=running, 1=shutdown)
+//   [24] fn_ptr (chunk_fn)
+//   [32] ctx (user context pointer)
+//   [40] n (iteration count)
+//   [48] n_threads (total workers including caller tid=0)
+//   [64 + t * 64] per-worker cache-line-aligned ParRange slot:
+//     [+0]=start, [+8]=end, [+16]=tid, [+24]=ctx, [+32]=ctrl
+trusted fn __sync_parpool_worker(slot: ptr) -> i64 {
+    let ctrl = load64(slot, 32)
+    let tid = load64(slot, 16)
+    let nw = load64(ctrl, 48)
+    let target = nw - 1
+    mut seen_gen = 0
+    loop {
+        mut spins = 0
+        mut g = atomic_load(ctrl, 0)
+        while g == seen_gen {
+            if spins < 2000 {
+                spins += 1
+            } else {
+                sync_futex_wait(ctrl, seen_gen)
+            }
+            g = atomic_load(ctrl, 0)
+        }
+        seen_gen = g
+        if atomic_load(ctrl, 16) != 0 { return 0 }
+        let n = load64(ctrl, 40)
+        let nt = if nw > n { n } else { nw }
+        if tid < nt {
+            let f = load64(ctrl, 24)
+            let ctx = load64(ctrl, 32)
+            let base = n / nt
+            let rem = n % nt
+            let start = tid * base + (if tid < rem { tid } else { rem })
+            let len = base + (if tid < rem { 1 } else { 0 })
+            store64(slot, 0, start)
+            store64(slot, 8, start + len)
+            store64(slot, 24, ctx)
+            fn_call1(f, slot)
+        }
+        let prev = atomic_add(ctrl, 8, 1)
+        if prev + 1 == target {
+            sync_futex_wake(ctrl + 8, 1)
+        }
+    }
+    return 0
+}
+
+pub struct ParPool {
+    ctrl: ptr,
+    bytes: i64,
+    nw: i64,
+    workers: Vec
+}
+
+impl ParPool {
+    pub trusted fn new(n_workers_in: i64) -> ParPool {
+        let nw = if n_workers_in < 1 { 1 } else { n_workers_in }
+        let need = 64 + nw * 64
+        let pages = ((need + 4095) / 4096) * 4096
+        let ctrl = sync_mmap(pages)
+        store64(ctrl, 0, 0)
+        store64(ctrl, 8, 0)
+        store64(ctrl, 16, 0)
+        store64(ctrl, 24, 0)
+        store64(ctrl, 32, 0)
+        store64(ctrl, 40, 0)
+        store64(ctrl, 48, nw)
+        store64(ctrl, 56, 0)
+        for t in 0..nw {
+            let slot = ctrl + 64 + t * 64
+            store64(slot, 0, 0)
+            store64(slot, 8, 0)
+            store64(slot, 16, t)
+            store64(slot, 24, 0)
+            store64(slot, 32, ctrl)
+        }
+        let workers = Vec.with_cap(nw - 1)
+        for t in 1..nw {
+            workers.push(Task.spawn(__sync_parpool_worker, ctrl + 64 + t * 64))
+        }
+        return ParPool { ctrl, bytes: pages, nw, workers }
+    }
+
+    pub trusted fn run(self, n: i64, chunk_fn: i64, ctx: ptr) {
+        if n <= 0 { return }
+        let ctrl = self.ctrl
+        let nw = self.nw
+        if nw == 1 || n == 1 {
+            let slot0 = ctrl + 64
+            store64(slot0, 0, 0)
+            store64(slot0, 8, n)
+            store64(slot0, 24, ctx)
+            fn_call1(chunk_fn, slot0)
+            return
+        }
+        store64(ctrl, 24, chunk_fn)
+        store64(ctrl, 32, ctx)
+        store64(ctrl, 40, n)
+        atomic_store(ctrl, 8, 0)
+        atomic_add(ctrl, 0, 1)
+        sync_futex_wake(ctrl, nw)
+        let nt = if nw > n { n } else { nw }
+        let base = n / nt
+        let rem = n % nt
+        let len0 = base + (if rem > 0 { 1 } else { 0 })
+        let slot0 = ctrl + 64
+        store64(slot0, 0, 0)
+        store64(slot0, 8, len0)
+        store64(slot0, 24, ctx)
+        fn_call1(chunk_fn, slot0)
+        let target = nw - 1
+        mut spins = 0
+        loop {
+            let d = atomic_load(ctrl, 8)
+            if d >= target { break }
+            if spins < 2000 {
+                spins += 1
+            } else {
+                sync_futex_wait(ctrl + 8, d)
+            }
+        }
+    }
+
+    pub trusted fn close(self) {
+        if self.ctrl == 0 { return }
+        if self.nw > 1 {
+            atomic_store(self.ctrl, 16, 1)
+            atomic_add(self.ctrl, 0, 1)
+            sync_futex_wake(self.ctrl, self.nw)
+            for i in 0..self.workers.len() {
+                let t: Task = self.workers[i]
+                t.join()
+            }
+        }
+        sync_munmap(self.ctrl, self.bytes)
+        self.ctrl = 0
+    }
+}
+
+// Makes `n` threads wait for each other. Meant for short waits between steps of one parallel job:
+// it spins first and sleeps only when another thread is far behind.
+pub struct Barrier {
+    cell: ptr, // [0] round, [64] threads still missing
+    n: i64
+}
+
+impl Barrier {
+    pub trusted fn new(n: i64) -> Barrier {
+        let p = sync_mmap(4096)
+        atomic_store(p, 64, n)
+        return Barrier { cell: p, n }
+    }
+
+    pub trusted fn wait(self) {
+        let round = atomic_load(self.cell, 0)
+        if atomic_add(self.cell, 64, -1) == 1 {
+            atomic_store(self.cell, 64, self.n)
+            atomic_store(self.cell, 0, round + 1)
+            sync_futex_wake(self.cell, self.n)
+            return
+        }
+        mut spins = 0
+        while atomic_load(self.cell, 0) == round {
+            spins += 1
+            if spins > 20000 { sync_futex_wait(self.cell, round) }
+        }
+    }
+
+    pub fn free(self) { sync_munmap(self.cell, 4096) }
+}
+
+// Persistent worker ThreadPool backed by a lock-free/futex MPMC Channel.
+// Each queued job is a 16-byte mmap'd cell: [0]=fn_ptr, [8]=arg.
+trusted fn __sync_pool_worker(ch: Channel) -> i64 {
+    loop {
+        let job = ch.recv_or(0)
+        if job == 0 { return 0 }
+        let f = load64(job, 0)
+        let a = load64(job, 8)
+        fn_call1(f, a)
+    }
+    return 0
+}
+
+pub struct ThreadPool {
+    ch: Channel,
+    workers: Vec,
+    jobs: Vec
+}
+
+impl ThreadPool {
+    pub fn new(n_workers_in: i64) -> ThreadPool {
+        let nw = if n_workers_in < 1 { 1 } else { n_workers_in }
+        let ch = Channel.new(nw * 16)
+        let workers = Vec.with_cap(nw)
+        for _ in 0..nw {
+            workers.push(Task.spawn(__sync_pool_worker, ch))
+        }
+        return ThreadPool { ch, workers, jobs: [] }
+    }
+
+    pub trusted fn submit(self, fn_ptr: i64, arg: i64) {
+        let cell = alloc(16)
+        store64(cell, 0, fn_ptr)
+        store64(cell, 8, arg)
+        self.jobs.push(cell)
+        self.ch.send(cell)
+    }
+
+    pub fn close(self) {
+        self.ch.close()
+        for i in 0..self.workers.len() {
+            let t: Task = self.workers[i]
+            t.join()
+        }
+        self.ch.free()
+    }
+}

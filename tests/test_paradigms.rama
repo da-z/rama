@@ -1,0 +1,147 @@
+// Comprehensive test: Functional + Imperative + Declarative + Extensions + Proofs!
+use ext/noheap
+use ext/blood_traits
+
+// 1. Functional: Algebraic data types, pattern matching, pipes, pure recursion
+enum Expr {
+    Lit(v: i64),
+    Add(a: Expr, b: Expr),
+    Mul(a: Expr, b: Expr)
+}
+
+fn eval_expr(e: Expr) -> i64 {
+    match e {
+        Lit(v) => v,
+        Add(a, b) => eval_expr(a) + eval_expr(b),
+        Mul(a, b) => eval_expr(a) * eval_expr(b)
+    }
+}
+
+fn double(x: i64) -> i64 { return x * 2 }
+fn add_k(x: i64, k: i64) -> i64 { return x + k }
+
+// 2. Declarative: Datalog facts & recursive reachability rules
+fact edge(1, 2)
+fact edge(2, 3)
+fact edge(3, 4)
+fact edge(2, 5)
+rule reach(x, y) :- edge(x, y)
+rule reach(x, z) :- reach(x, y), edge(y, z)
+
+// 3. Blood-style Protos & Static Capabilities (verified by ext/blood_traits!)
+proto Area {
+    fn area(self) -> i64
+}
+
+struct Log { digits: i64 }
+struct Step { log: Log, digit: i64 }
+impl Log { fn step(self, digit: i64) -> Step = Step { log: self, digit } }
+impl Step { fn close(self) { self.log.digits = self.log.digits * 10 + self.digit } }
+
+struct Rect { w: i64, h: i64 }
+
+impl Area for Rect {
+    fn area(self) -> i64 {
+        return self.w * self.h
+    }
+}
+
+proto Clock {
+    fn now() -> i64
+}
+
+struct FixedClock { t: i64 }
+impl Clock for FixedClock {
+    fn now() -> i64 { return 12345 }
+}
+
+fn read_time() -> i64 needs { Clock } {
+    return Clock.now()
+}
+
+// 4. Data Stacks & checkfree BCE (verified by ext/noheap!)
+checkfree fn sum_stack(xs: ptr) -> i64 {
+    mut acc = 0
+    for i in 0..stack_vec_len(xs) {
+        acc += xs[i]
+    }
+    return acc
+}
+
+// 5. Built-in Dependent Proofs (0-erased at runtime!)
+inductive Nat {
+    Zero,
+    Suc(n: Nat)
+}
+
+total fn nat_add(a: Nat, b: Nat) -> Nat {
+    match a {
+        Zero => b,
+        Suc(n) => Suc(nat_add(n, b))
+    }
+}
+
+proof add_zero_r(a: Nat) : Eq(nat_add(a, Zero), a) {
+    match a {
+        Zero => refl,
+        Suc(n) => cong(Suc, add_zero_r(n))
+    }
+}
+
+proof add_assoc(a: Nat, b: Nat, c: Nat) : Eq(nat_add(nat_add(a, b), c), nat_add(a, nat_add(b, c))) {
+    match a {
+        Zero => refl,
+        Suc(n) => cong(Suc, add_assoc(n, b, c))
+    }
+}
+
+proof bce_arith(i: i64, n: i64, h1: i < n, h2: 0 <= i) : i + 1 <= n {
+    omega
+}
+
+trusted fn main() -> i64 {
+    // Test 1: Functional ADTs + pipes
+    let e = Add(Mul(Lit(6), Lit(7)), Lit(8))
+    let r1 = eval_expr(e) |> double |> add_k(1) // (42 + 8) * 2 + 1 = 101
+    if r1 != 101 { println("FAIL functional"); return 1 }
+
+    // Test 2: Declarative Datalog fixed-point
+    let r14 = query reach(1, 4)
+    let r41 = query reach(4, 1)
+    let r1cnt = query reach(1, ?x) // 2, 3, 4, 5 => 4 reachable nodes
+    if r14 != 1 || r41 != 0 || r1cnt != 4 { println("FAIL datalog"); return 2 }
+
+    // Test 3: Blood protos + static provide
+    let rect = Rect { w: 7, h: 6 }
+    let a = rect.area()
+    mut t = 0
+    provide { Clock = FixedClock } {
+        t = read_time()
+    }
+    if a != 42 || t != 12345 { println("FAIL blood_traits"); return 3 }
+
+    // Test 4: Goose data stack region with O(1) watermark reset + checkfree BCE
+    let m0 = ds_mark()
+    mut ssum = 0
+    region scratch {
+        let sv = stack_vec_new(16)
+        stack_vec_push(sv, 10)
+        stack_vec_push(sv, 20)
+        stack_vec_push(sv, 30)
+        ssum = sum_stack(sv)
+    }
+    let m1 = ds_mark()
+    if ssum != 60 || m0 != m1 { println("FAIL noheap"); return 4 }
+
+    // Test 5: `with` closes in reverse order, and move ownership
+    let log = Log { digits: 0 }
+    with log.step(2), log.step(1) {
+        let own tok = 99
+        let moved_tok = move tok
+        if moved_tok != 99 { return 5 }
+    }
+    if log.digits != 12 { println("FAIL with"); return 6 }
+
+    println("ALL CORE PARADIGM TESTS PASSED")
+    return 0
+}

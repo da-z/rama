@@ -1,0 +1,848 @@
+// =============================================================================
+// Rama Stage-1 Self-Hosted Compiler — Bit-Exact 64-Bit Bitvector Solver
+// Written in PURE RAMA. Exact 1:1 port of stage0/proof_bv.h:
+//   - Tseitin bit-blasting (identical variable IDs and clause order)
+//   - CDCL SAT solver (2-watched literals, 1-UIP, phase saving, Luby restarts)
+//   - Independent RUP certificate verifier (zero trust in the CDCL solver)
+// =============================================================================
+
+const S1_BV_MAX_VARS = 16384
+const S1_BV_MAX_CLAUSES = 65536
+const S1_BV_MAX_LITS = 262144
+const S1_BV_MAX_RUP = 8192
+const S1_BV_MAX_CONFL = 40000
+const S1_BV_ACT_LIMIT = 1125899906842624 // 1 << 50
+
+struct S1SatCnf {
+    cl_off: ptr,
+    cl_len: ptr,
+    lits: ptr,
+    rup_off: ptr,
+    rup_len: ptr,
+    rup_lits: ptr,
+    model: ptr,
+    n_vars: i64,
+    n_clauses: i64,
+    n_orig_clauses: i64,
+    n_lits: i64,
+    n_rup: i64,
+    n_rup_lits: i64,
+    oom: i64
+}
+
+pub fn s1_sat_init() -> S1SatCnf {
+    let s = S1SatCnf {
+        cl_off: vec_new(),
+        cl_len: vec_new(),
+        lits: vec_new(),
+        rup_off: vec_new(),
+        rup_len: vec_new(),
+        rup_lits: vec_new(),
+        model: vec_new(),
+        n_vars: 1,
+        n_clauses: 1,
+        n_orig_clauses: 0,
+        n_lits: 1,
+        n_rup: 0,
+        n_rup_lits: 0,
+        oom: 0
+    }
+    // var 1 = TRUE, unit clause [+1]
+    vec_push(s.cl_off, 0)
+    vec_push(s.cl_len, 1)
+    vec_push(s.lits, 1)
+    return s
+}
+
+pub fn s1_sat_new_var(s: S1SatCnf) -> i64 {
+    if s.n_vars + 1 >= S1_BV_MAX_VARS {
+        s.oom = 1
+        return 1
+    }
+    s.n_vars = s.n_vars + 1
+    return s.n_vars
+}
+
+fn s1_sat_clause_begin(s: S1SatCnf, len: i64) -> i64 {
+    if s.oom != 0 { return 0 }
+    if s.n_clauses >= S1_BV_MAX_CLAUSES || s.n_lits + len >= S1_BV_MAX_LITS {
+        s.oom = 1
+        return 0
+    }
+    vec_push(s.cl_off, s.n_lits)
+    vec_push(s.cl_len, len)
+    s.n_clauses = s.n_clauses + 1
+    return 1
+}
+
+trusted fn s1_sat_add_clause_arr(s: S1SatCnf, ls: ptr, len: i64) {
+    if s1_sat_clause_begin(s, len) == 0 { return }
+    mut i = 0
+    while i < len {
+        vec_push(s.lits, load64(ls, i * 8))
+        s.n_lits = s.n_lits + 1
+        i += 1
+    }
+}
+
+pub fn s1_sat_add1(s: S1SatCnf, a: i64) {
+    if s1_sat_clause_begin(s, 1) == 0 { return }
+    vec_push(s.lits, a)
+    s.n_lits = s.n_lits + 1
+}
+
+fn s1_sat_add2(s: S1SatCnf, a: i64, b: i64) {
+    if s1_sat_clause_begin(s, 2) == 0 { return }
+    vec_push(s.lits, a)
+    vec_push(s.lits, b)
+    s.n_lits = s.n_lits + 2
+}
+
+fn s1_sat_add3(s: S1SatCnf, a: i64, b: i64, d: i64) {
+    if s1_sat_clause_begin(s, 3) == 0 { return }
+    vec_push(s.lits, a)
+    vec_push(s.lits, b)
+    vec_push(s.lits, d)
+    s.n_lits = s.n_lits + 3
+}
+
+fn s1_sat_add4(s: S1SatCnf, a: i64, b: i64, d: i64, e: i64) {
+    if s1_sat_clause_begin(s, 4) == 0 { return }
+    vec_push(s.lits, a)
+    vec_push(s.lits, b)
+    vec_push(s.lits, d)
+    vec_push(s.lits, e)
+    s.n_lits = s.n_lits + 4
+}
+
+trusted fn s1_sat_record_rup(s: S1SatCnf, ls: ptr, len: i64) {
+    if s.oom != 0 || s.n_rup >= S1_BV_MAX_RUP {
+        s.oom = 1
+        return
+    }
+    vec_push(s.rup_off, s.n_rup_lits)
+    vec_push(s.rup_len, len)
+    s.n_rup = s.n_rup + 1
+    mut i = 0
+    while i < len {
+        vec_push(s.rup_lits, load64(ls, i * 8))
+        s.n_rup_lits = s.n_rup_lits + 1
+        i += 1
+    }
+}
+
+// --- Tseitin gate builders (lit 1 = TRUE, lit -1 = FALSE) ---
+
+pub fn s1_sat_and(s: S1SatCnf, a: i64, b: i64) -> i64 {
+    if a == -1 || b == -1 { return -1 }
+    if a == 1 { return b }
+    if b == 1 { return a }
+    if a == b { return a }
+    if a == -b { return -1 }
+    let z = s1_sat_new_var(s)
+    s1_sat_add2(s, -z, a)
+    s1_sat_add2(s, -z, b)
+    s1_sat_add3(s, z, -a, -b)
+    return z
+}
+
+pub fn s1_sat_or(s: S1SatCnf, a: i64, b: i64) -> i64 {
+    return -s1_sat_and(s, -a, -b)
+}
+
+pub fn s1_sat_xor(s: S1SatCnf, a: i64, b: i64) -> i64 {
+    if a == -1 { return b }
+    if b == -1 { return a }
+    if a == 1 { return -b }
+    if b == 1 { return -a }
+    if a == b { return -1 }
+    if a == -b { return 1 }
+    let z = s1_sat_new_var(s)
+    s1_sat_add3(s, -z, a, b)
+    s1_sat_add3(s, -z, -a, -b)
+    s1_sat_add3(s, z, -a, b)
+    s1_sat_add3(s, z, a, -b)
+    return z
+}
+
+fn s1_sat_eq(s: S1SatCnf, a: i64, b: i64) -> i64 {
+    return -s1_sat_xor(s, a, b)
+}
+
+fn s1_sat_ite(s: S1SatCnf, c: i64, t: i64, e: i64) -> i64 {
+    if c == 1 { return t }
+    if c == -1 { return e }
+    if t == e { return t }
+    if t == 1 && e == -1 { return c }
+    if t == -1 && e == 1 { return -c }
+    let z = s1_sat_new_var(s)
+    s1_sat_add3(s, -z, -c, t)
+    s1_sat_add3(s, -z, c, e)
+    s1_sat_add3(s, z, -c, -t)
+    s1_sat_add3(s, z, c, -e)
+    return z
+}
+
+// --- 64-bit bitvector encoders (64 i64 literals = 512 bytes) ---
+
+pub trusted fn s1_bv_const64(v: i64, out: ptr) {
+    mut i = 0
+    while i < 64 {
+        let b = (v >> i) & 1
+        store64(out, i * 8, if b != 0 { 1 } else { -1 })
+        i += 1
+    }
+}
+
+pub trusted fn s1_bv_add64(s: S1SatCnf, a: ptr, b: ptr, cin: i64, out: ptr) {
+    mut c = cin
+    mut i = 0
+    while i < 64 {
+        let ai = load64(a, i * 8)
+        let bi = load64(b, i * 8)
+        let x = s1_sat_xor(s, ai, bi)
+        store64(out, i * 8, s1_sat_xor(s, x, c))
+        if i < 63 {
+            let ab = s1_sat_and(s, ai, bi)
+            let xc = s1_sat_and(s, x, c)
+            c = s1_sat_or(s, ab, xc)
+        }
+        i += 1
+    }
+}
+
+pub trusted fn s1_bv_sub64(s: S1SatCnf, a: ptr, b: ptr, out: ptr) {
+    let nb = alloc(512)
+    mut i = 0
+    while i < 64 {
+        store64(nb, i * 8, -load64(b, i * 8))
+        i += 1
+    }
+    s1_bv_add64(s, a, nb, 1, out)
+}
+
+pub trusted fn s1_bv_shl_const64(a: ptr, sh_in: i64, out: ptr) {
+    let sh = sh_in & 63
+    mut i = 0
+    while i < 64 {
+        if i < sh {
+            store64(out, i * 8, -1)
+        } else {
+            store64(out, i * 8, load64(a, (i - sh) * 8))
+        }
+        i += 1
+    }
+}
+
+pub trusted fn s1_bv_shr_const64(a: ptr, sh_in: i64, out: ptr) {
+    let sh = sh_in & 63
+    mut i = 0
+    while i < 64 {
+        if i + sh < 64 {
+            store64(out, i * 8, load64(a, (i + sh) * 8))
+        } else {
+            store64(out, i * 8, -1)
+        }
+        i += 1
+    }
+}
+
+pub trusted fn s1_bv_mul_const64(s: S1SatCnf, a: ptr, k: i64, out: ptr) {
+    let acc = alloc(512)
+    let shifted = alloc(512)
+    let next = alloc(512)
+    s1_bv_const64(0, acc)
+    mut i = 0
+    while i < 64 {
+        if ((k >> i) & 1) != 0 {
+            s1_bv_shl_const64(a, i, shifted)
+            s1_bv_add64(s, acc, shifted, -1, next)
+            mut j = 0
+            while j < 64 {
+                store64(acc, j * 8, load64(next, j * 8))
+                j += 1
+            }
+        }
+        i += 1
+    }
+    mut j = 0
+    while j < 64 {
+        store64(out, j * 8, load64(acc, j * 8))
+        j += 1
+    }
+}
+
+pub trusted fn s1_bv_eq64(s: S1SatCnf, a: ptr, b: ptr) -> i64 {
+    mut cur = 1
+    mut i = 0
+    while i < 64 {
+        let e = s1_sat_eq(s, load64(a, i * 8), load64(b, i * 8))
+        cur = s1_sat_and(s, cur, e)
+        i += 1
+    }
+    return cur
+}
+
+pub trusted fn s1_bv_slt64(s: S1SatCnf, a: ptr, b: ptr) -> i64 {
+    mut lt = -1
+    mut i = 0
+    while i < 64 {
+        let ai0 = load64(a, i * 8)
+        let bi0 = load64(b, i * 8)
+        let ai = if i == 63 { -ai0 } else { ai0 }
+        let bi = if i == 63 { -bi0 } else { bi0 }
+        let strict = s1_sat_and(s, -ai, bi)
+        let eqb = s1_sat_eq(s, ai, bi)
+        let eq_lt = s1_sat_and(s, eqb, lt)
+        lt = s1_sat_or(s, strict, eq_lt)
+        i += 1
+    }
+    return lt
+}
+
+pub fn s1_bv_sle64(s: S1SatCnf, a: ptr, b: ptr) -> i64 {
+    return -s1_bv_slt64(s, b, a)
+}
+
+// =============================================================================
+// Independent minimal RUP certificate verifier (zero solver trust)
+// =============================================================================
+
+trusted fn s1_bv_alloc_zero(n: i64) -> ptr {
+    let sz = if n > 0 { n } else { 1 }
+    let p = alloc(sz * 8)
+    mut i = 0
+    while i < n {
+        store64(p, i * 8, 0)
+        i += 1
+    }
+    return p
+}
+
+pub trusted fn s1_bv_verify_rup(s: S1SatCnf) -> bool {
+    if s.oom != 0 || s.n_rup <= 0 { return false }
+    let nv = s.n_vars
+    let max_c = s.n_orig_clauses + s.n_rup
+    let all_n = s.n_lits + s.n_rup_lits
+    let all_sz = if all_n > 0 { all_n } else { 1 }
+    let all_lits = alloc(all_sz * 8)
+    mut ai = 0
+    while ai < s.n_lits {
+        store64(all_lits, ai * 8, vec_get(s.lits, ai))
+        ai += 1
+    }
+    mut ri = 0
+    while ri < s.n_rup_lits {
+        store64(all_lits, (s.n_lits + ri) * 8, vec_get(s.rup_lits, ri))
+        ri += 1
+    }
+    let mc = if max_c > 0 { max_c } else { 1 }
+    let c_off = alloc(mc * 8)
+    let c_len = alloc(mc * 8)
+    mut nc = 0
+    mut i = 0
+    while i < s.n_orig_clauses {
+        store64(c_off, nc * 8, vec_get(s.cl_off, i))
+        store64(c_len, nc * 8, vec_get(s.cl_len, i))
+        nc += 1
+        i += 1
+    }
+    let val = s1_bv_alloc_zero(nv + 1)
+    let trail = alloc((nv + 1) * 8)
+    mut r = 0
+    while r < s.n_rup {
+        let rlen = vec_get(s.rup_len, r)
+        let roff = vec_get(s.rup_off, r)
+        mut tsz = 0
+        mut conflict = 0
+        mut k = 0
+        mut bad = 0
+        while k < rlen {
+            let lit = -vec_get(s.rup_lits, roff + k)
+            let v = if lit > 0 { lit } else { -lit }
+            let sgn = if lit > 0 { 1 } else { -1 }
+            if v <= 0 || v > nv {
+                bad = 1
+                conflict = 0
+                break
+            }
+            let vv = load64(val, v * 8)
+            if vv == 0 - sgn {
+                conflict = 1
+                break
+            }
+            if vv == 0 {
+                store64(val, v * 8, sgn)
+                store64(trail, tsz * 8, v)
+                tsz += 1
+            }
+            k += 1
+        }
+        if bad != 0 { return false }
+        mut changed = if conflict == 0 { 1 } else { 0 }
+        while changed != 0 && conflict == 0 {
+            changed = 0
+            mut ci = 0
+            while ci < nc {
+                let clen = load64(c_len, ci * 8)
+                let coff = load64(c_off, ci * 8)
+                mut u_lit = 0
+                mut u_cnt = 0
+                mut sat = 0
+                mut j = 0
+                while j < clen {
+                    let lit = load64(all_lits, (coff + j) * 8)
+                    let v = if lit > 0 { lit } else { -lit }
+                    let sgn = if lit > 0 { 1 } else { -1 }
+                    let vv = load64(val, v * 8)
+                    if vv == sgn {
+                        sat = 1
+                        break
+                    }
+                    if vv == 0 {
+                        u_lit = lit
+                        u_cnt += 1
+                    }
+                    j += 1
+                }
+                if sat == 0 {
+                    if u_cnt == 0 {
+                        conflict = 1
+                        break
+                    }
+                    if u_cnt == 1 {
+                        let v = if u_lit > 0 { u_lit } else { -u_lit }
+                        store64(val, v * 8, if u_lit > 0 { 1 } else { -1 })
+                        store64(trail, tsz * 8, v)
+                        tsz += 1
+                        changed = 1
+                    }
+                }
+                ci += 1
+            }
+        }
+        mut t = 0
+        while t < tsz {
+            store64(val, load64(trail, t * 8) * 8, 0)
+            t += 1
+        }
+        if conflict == 0 { return false }
+        if rlen == 0 { return true }
+        store64(c_off, nc * 8, s.n_lits + roff)
+        store64(c_len, nc * 8, rlen)
+        nc += 1
+        r += 1
+    }
+    return false
+}
+
+// =============================================================================
+// CDCL SAT solver (2-watched literals + 1-UIP + phase saving + Luby restarts)
+// Returns: 1 = UNSAT (RUP verified), 0 = SAT (model populated), -1 = limit/oom
+// =============================================================================
+
+struct S1BvCdcl {
+    nv: i64,
+    watches: ptr,
+    val: ptr,
+    phase: ptr,
+    level: ptr,
+    reason: ptr,
+    trail: ptr,
+    trail_lim: ptr,
+    activity: ptr,
+    seen: ptr,
+    learnt: ptr,
+    learnt_len: i64,
+    act_inc: i64,
+    trail_sz: i64,
+    qhead: i64,
+    dlevel: i64,
+    conflicts: i64,
+    restart_idx: i64,
+    next_restart: i64,
+    result: i64,
+    stop: i64
+}
+
+fn s1_bv_lit_idx(lit: i64) -> i64 {
+    return if lit > 0 { lit * 2 } else { (-lit) * 2 + 1 }
+}
+
+fn s1_bv_luby(i_in: i64) -> i64 {
+    mut i = i_in
+    mut size = 1
+    mut seq = 0
+    while size < i + 1 {
+        seq += 1
+        size = 2 * size + 1
+    }
+    while size - 1 != i {
+        size = (size - 1) >> 1
+        seq -= 1
+        if i >= size { i = i - size }
+    }
+    return 1 << seq
+}
+
+trusted fn s1_bv_cdcl_new(s: S1SatCnf) -> S1BvCdcl {
+    let nv = s.n_vars
+    let n_wl = (nv + 1) * 2
+    let watches = vec_new()
+    mut wi = 0
+    while wi < n_wl {
+        vec_push(watches, vec_new())
+        wi += 1
+    }
+    let reason = alloc((nv + 1) * 8)
+    mut ri = 0
+    while ri <= nv {
+        store64(reason, ri * 8, -1)
+        ri += 1
+    }
+    return S1BvCdcl {
+        nv,
+        watches,
+        val: s1_bv_alloc_zero(nv + 1),
+        phase: s1_bv_alloc_zero(nv + 1),
+        level: s1_bv_alloc_zero(nv + 1),
+        reason,
+        trail: alloc((nv + 1) * 8),
+        trail_lim: s1_bv_alloc_zero(nv + 2),
+        activity: s1_bv_alloc_zero(nv + 1),
+        seen: s1_bv_alloc_zero(nv + 1),
+        learnt: alloc((nv + 2) * 8),
+        learnt_len: 1,
+        act_inc: 1024,
+        trail_sz: 0,
+        qhead: 0,
+        dlevel: 0,
+        conflicts: 0,
+        restart_idx: 0,
+        next_restart: 32,
+        result: -1,
+        stop: 0
+    }
+}
+
+trusted fn s1_bv_init_clauses(st: S1BvCdcl, s: S1SatCnf) -> i64 {
+    mut ci = 0
+    while ci < s.n_clauses {
+        let clen = vec_get(s.cl_len, ci)
+        let off = vec_get(s.cl_off, ci)
+        if clen == 0 {
+            s1_sat_record_rup(s, 0, 0)
+            st.result = 1
+            return 1
+        }
+        if clen == 1 {
+            let lit = vec_get(s.lits, off)
+            let v = if lit > 0 { lit } else { -lit }
+            let sgn = if lit > 0 { 1 } else { -1 }
+            let cur = load64(st.val, v * 8)
+            if cur == 0 - sgn {
+                s1_sat_record_rup(s, 0, 0)
+                st.result = 1
+                return 1
+            }
+            if cur == 0 {
+                store64(st.val, v * 8, sgn)
+                store64(st.level, v * 8, 0)
+                store64(st.reason, v * 8, ci)
+                store64(st.trail, st.trail_sz * 8, lit)
+                st.trail_sz += 1
+            }
+        } else {
+            let l0 = vec_get(s.lits, off)
+            let l1 = vec_get(s.lits, off + 1)
+            let w0 = vec_get(st.watches, s1_bv_lit_idx(-l0))
+            vec_push(w0, ci)
+            let w1 = vec_get(st.watches, s1_bv_lit_idx(-l1))
+            vec_push(w1, ci)
+        }
+        ci += 1
+    }
+    return 0
+}
+
+trusted fn s1_bv_propagate(st: S1BvCdcl, s: S1SatCnf) -> i64 {
+    mut confl = -1
+    while st.qhead < st.trail_sz && confl < 0 {
+        let p = load64(st.trail, st.qhead * 8)
+        st.qhead += 1
+        let ws = vec_get(st.watches, s1_bv_lit_idx(p))
+        mut w = 0
+        mut i = 0
+        mut stop_ws = 0
+        while i < vec_len(ws) && stop_ws == 0 {
+            let ci = vec_get(ws, i)
+            let off = vec_get(s.cl_off, ci)
+            let clen = vec_get(s.cl_len, ci)
+            let false_lit = -p
+            let l0 = vec_get(s.lits, off)
+            mut first = l0
+            if l0 == false_lit {
+                let l1 = vec_get(s.lits, off + 1)
+                vec_set(s.lits, off, l1)
+                vec_set(s.lits, off + 1, false_lit)
+                first = l1
+            }
+            let fv = if first > 0 { first } else { -first }
+            let fsgn = if first > 0 { 1 } else { -1 }
+            if load64(st.val, fv * 8) == fsgn {
+                vec_set(ws, w, ci)
+                w += 1
+                i += 1
+                continue
+            }
+            mut found = 0
+            mut k = 2
+            while k < clen {
+                let lk = vec_get(s.lits, off + k)
+                let kv = if lk > 0 { lk } else { -lk }
+                let ksgn = if lk > 0 { 1 } else { -1 }
+                if load64(st.val, kv * 8) != 0 - ksgn {
+                    vec_set(s.lits, off + 1, lk)
+                    vec_set(s.lits, off + k, false_lit)
+                    let nw = vec_get(st.watches, s1_bv_lit_idx(-lk))
+                    vec_push(nw, ci)
+                    found = 1
+                    break
+                }
+                k += 1
+            }
+            if found != 0 {
+                i += 1
+                continue
+            }
+            vec_set(ws, w, ci)
+            w += 1
+            let vv = load64(st.val, fv * 8)
+            if vv == 0 - fsgn {
+                confl = ci
+                mut j = i + 1
+                while j < vec_len(ws) {
+                    vec_set(ws, w, vec_get(ws, j))
+                    w += 1
+                    j += 1
+                }
+                stop_ws = 1
+            } else {
+                store64(st.val, fv * 8, fsgn)
+                store64(st.level, fv * 8, st.dlevel)
+                store64(st.reason, fv * 8, ci)
+                store64(st.trail, st.trail_sz * 8, first)
+                st.trail_sz += 1
+                i += 1
+            }
+        }
+        while vec_len(ws) > w { vec_pop(ws) }
+    }
+    return confl
+}
+
+trusted fn s1_bv_rescale(activity: ptr, nv: i64, inc: i64) -> i64 {
+    mut v = 1
+    while v <= nv {
+        store64(activity, v * 8, load64(activity, v * 8) >> 30)
+        v += 1
+    }
+    let ni = inc >> 30
+    if ni < 1024 { return 1024 }
+    return ni
+}
+
+trusted fn s1_bv_analyze(st: S1BvCdcl, s: S1SatCnf, confl: i64) -> i64 {
+    mut l_len = 1
+    mut path_c = 0
+    mut p_lit = 0
+    mut idx = st.trail_sz - 1
+    mut cur_c = confl
+    mut done = 0
+    while done == 0 {
+        let off = vec_get(s.cl_off, cur_c)
+        let len = vec_get(s.cl_len, cur_c)
+        let start = if p_lit == 0 { 0 } else { 1 }
+        mut j = start
+        while j < len {
+            let q = vec_get(s.lits, off + j)
+            let qv = if q > 0 { q } else { -q }
+            if load64(st.seen, qv * 8) == 0 && load64(st.level, qv * 8) > 0 {
+                store64(st.seen, qv * 8, 1)
+                let av = load64(st.activity, qv * 8) + st.act_inc
+                store64(st.activity, qv * 8, av)
+                if av > S1_BV_ACT_LIMIT || st.act_inc > S1_BV_ACT_LIMIT {
+                    st.act_inc = s1_bv_rescale(st.activity, st.nv, st.act_inc)
+                }
+                if load64(st.level, qv * 8) == st.dlevel {
+                    path_c += 1
+                } else {
+                    store64(st.learnt, l_len * 8, q)
+                    l_len += 1
+                }
+            }
+            j += 1
+        }
+        while load64(st.seen, s1_bv_abs(load64(st.trail, idx * 8)) * 8) == 0 { idx -= 1 }
+        p_lit = load64(st.trail, idx * 8)
+        idx -= 1
+        let pv = if p_lit > 0 { p_lit } else { -p_lit }
+        store64(st.seen, pv * 8, 0)
+        path_c -= 1
+        cur_c = load64(st.reason, pv * 8)
+        if path_c <= 0 { done = 1 }
+    }
+    store64(st.learnt, 0, -p_lit)
+    mut j = 1
+    while j < l_len {
+        store64(st.seen, s1_bv_abs(load64(st.learnt, j * 8)) * 8, 0)
+        j += 1
+    }
+    st.learnt_len = l_len
+    mut bt_lvl = 0
+    if l_len > 1 {
+        mut max_i = 1
+        mut jj = 1
+        while jj < l_len {
+            let lv = load64(st.level, s1_bv_abs(load64(st.learnt, jj * 8)) * 8)
+            if lv > bt_lvl {
+                bt_lvl = lv
+                max_i = jj
+            }
+            jj += 1
+        }
+        let tmp = load64(st.learnt, 8)
+        store64(st.learnt, 8, load64(st.learnt, max_i * 8))
+        store64(st.learnt, max_i * 8, tmp)
+    }
+    return bt_lvl
+}
+
+fn s1_bv_abs(v: i64) -> i64 {
+    return if v > 0 { v } else { -v }
+}
+
+trusted fn s1_bv_backtrack(st: S1BvCdcl, lvl: i64) {
+    let target = load64(st.trail_lim, lvl * 8)
+    while st.trail_sz > target {
+        st.trail_sz -= 1
+        let tl = load64(st.trail, st.trail_sz * 8)
+        let tv = if tl > 0 { tl } else { -tl }
+        store64(st.phase, tv * 8, load64(st.val, tv * 8))
+        store64(st.val, tv * 8, 0)
+        store64(st.reason, tv * 8, -1)
+    }
+    st.dlevel = lvl
+    st.qhead = st.trail_sz
+}
+
+trusted fn s1_bv_pick(st: S1BvCdcl) -> i64 {
+    mut pick = -1
+    mut best_act = -1
+    mut v = 1
+    while v <= st.nv {
+        if load64(st.val, v * 8) == 0 {
+            let av = load64(st.activity, v * 8)
+            if pick < 0 || av > best_act {
+                pick = v
+                best_act = av
+            }
+        }
+        v += 1
+    }
+    return pick
+}
+
+trusted fn s1_bv_save_model(st: S1BvCdcl, s: S1SatCnf) {
+    let m = vec_new()
+    mut i = 0
+    while i <= st.nv {
+        vec_push(m, load64(st.val, i * 8))
+        i += 1
+    }
+    s.model = m
+}
+
+trusted fn s1_bv_learn_conflict(st: S1BvCdcl, s: S1SatCnf, confl: i64) {
+    let bt_lvl = s1_bv_analyze(st, s, confl)
+    s1_bv_backtrack(st, bt_lvl)
+    st.act_inc = (st.act_inc * 1053) / 1000
+    let l_len = st.learnt_len
+    s1_sat_record_rup(s, st.learnt, l_len)
+    if s.oom != 0 {
+        st.result = -1
+        st.stop = 1
+        return
+    }
+    let new_ci = s.n_clauses
+    s1_sat_add_clause_arr(s, st.learnt, l_len)
+    if s.oom != 0 {
+        st.result = -1
+        st.stop = 1
+        return
+    }
+    if l_len > 1 {
+        let off = vec_get(s.cl_off, new_ci)
+        let n0 = vec_get(s.lits, off)
+        let n1 = vec_get(s.lits, off + 1)
+        let w0 = vec_get(st.watches, s1_bv_lit_idx(-n0))
+        vec_push(w0, new_ci)
+        let w1 = vec_get(st.watches, s1_bv_lit_idx(-n1))
+        vec_push(w1, new_ci)
+    }
+    let u = load64(st.learnt, 0)
+    let uv = if u > 0 { u } else { -u }
+    store64(st.val, uv * 8, if u > 0 { 1 } else { -1 })
+    store64(st.level, uv * 8, st.dlevel)
+    store64(st.reason, uv * 8, new_ci)
+    store64(st.trail, st.trail_sz * 8, u)
+    st.trail_sz += 1
+}
+
+pub trusted fn s1_bv_cdcl_solve(s: S1SatCnf) -> i64 {
+    if s.oom != 0 { return -1 }
+    s.n_orig_clauses = s.n_clauses
+    let st = s1_bv_cdcl_new(s)
+    if s1_bv_init_clauses(st, s) == 0 {
+        while st.result < 0 && st.stop == 0 {
+            let confl = s1_bv_propagate(st, s)
+            if confl >= 0 {
+                st.conflicts += 1
+                if st.conflicts > S1_BV_MAX_CONFL {
+                    st.result = -1
+                    st.stop = 1
+                } else if st.dlevel == 0 {
+                    s1_sat_record_rup(s, 0, 0)
+                    st.result = 1
+                } else {
+                    s1_bv_learn_conflict(st, s, confl)
+                }
+            } else {
+                if st.dlevel > 0 && st.conflicts >= st.next_restart {
+                    s1_bv_backtrack(st, 0)
+                    st.restart_idx += 1
+                    st.next_restart = st.conflicts + 32 * s1_bv_luby(st.restart_idx)
+                }
+                let pick = s1_bv_pick(st)
+                if pick < 0 {
+                    s1_bv_save_model(st, s)
+                    st.result = 0
+                } else {
+                    store64(st.trail_lim, st.dlevel * 8, st.trail_sz)
+                    st.dlevel += 1
+                    let ph = load64(st.phase, pick * 8)
+                    let pol = if ph != 0 { ph } else { -1 }
+                    store64(st.val, pick * 8, pol)
+                    store64(st.level, pick * 8, st.dlevel)
+                    store64(st.reason, pick * 8, -1)
+                    store64(st.trail, st.trail_sz * 8, if pol > 0 { pick } else { -pick })
+                    st.trail_sz += 1
+                }
+            }
+        }
+    }
+    if st.result == 1 {
+        if !s1_bv_verify_rup(s) { return -1 }
+    }
+    return st.result
+}

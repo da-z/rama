@@ -1,0 +1,565 @@
+//! # rama-web First-Class Test Suite (`apps/web/test_web.rama`)
+//!
+//! Run on both compilers:
+//! - `./stage1/rama test apps/web/test_web.rama`
+//! - `./stage1/rama test apps/web/test_web.rama`
+
+use apps/web/web as web
+use std/sys
+use std/clock
+use std/sync
+use ext/json@0.1.0 as json
+
+fn bytes_to_hex(b: Vec<u8>) -> str {
+    let hex = "0123456789abcdef"
+    let out = Vec<u8>.with_cap(b.len() * 2 + 1)
+    for byte in b {
+        out.push(hex[(byte >> 4) & 15])
+        out.push(hex[byte & 15])
+    }
+    return out.to_str()
+}
+
+// =============================================================================
+// 1. Radix Trie Router
+// =============================================================================
+
+trusted fn symlink(target: str, path: str) -> i64 = syscall2(88, target, path)
+
+trusted fn remove_dir(path: str) -> i64 = syscall1(84, path)
+
+trusted fn fork() -> i64 = syscall0(57)
+
+test "radix trie static, lcp split, params, wildcards, methods" {
+    let rt = web.Router.new()
+    rt.add(web.M_GET, "/", 1)
+    rt.add(web.M_GET, "/users/list", 2)
+    rt.add(web.M_GET, "/users/login", 3)
+    rt.add(web.M_GET, "/users/:id", 4)
+    rt.add(web.M_POST, "/users", 5)
+    rt.add(web.M_GET, "/repos/:owner/:repo/issues/:number/comments", 6)
+    rt.add(web.M_GET, "/files/*filepath", 7)
+    rt.freeze()
+
+    let rm = web.RouteMatch.new()
+    assert_eq(rt.lookup(web.M_GET, "/", rm), 1)
+    assert_eq(rm.handler_id, 1)
+
+    assert_eq(rt.lookup(web.M_GET, "/users/list", rm), 2)
+    assert_eq(rm.handler_id, 2)
+    assert_eq(rt.lookup(web.M_GET, "/users/login", rm), 3)
+    assert_eq(rm.handler_id, 3)
+
+    assert_eq(rt.lookup(web.M_GET, "/users/99", rm), 4)
+    assert_eq(rm.handler_id, 4)
+    assert_eq(rm.param_val(rt.edges, "/users/99", "id"), "99")
+
+    assert_eq(rt.lookup(web.M_POST, "/users", rm), 5)
+    assert_eq(rm.handler_id, 5)
+    assert_eq(rt.lookup(web.M_DELETE, "/users", rm), -1)
+
+    let p = "/repos/rama-lang/web/issues/42/comments"
+    assert_eq(rt.lookup(web.M_GET, p, rm), 6)
+    assert_eq(rm.handler_id, 6)
+    assert_eq(rm.param_val(rt.edges, p, "owner"), "rama-lang")
+    assert_eq(rm.param_val(rt.edges, p, "repo"), "web")
+    assert_eq(rm.param_val(rt.edges, p, "number"), "42")
+
+    let wp = "/files/assets/css/app.css"
+    assert_eq(rt.lookup(web.M_GET, wp, rm), 7)
+    assert_eq(rm.handler_id, 7)
+    assert_eq(rm.param_val(rt.edges, wp, "filepath"), "assets/css/app.css")
+
+    assert_eq(rt.lookup(web.M_GET, "/nope/nothing", rm), -1)
+}
+
+// =============================================================================
+// 2. Static FS Traversal Guards, MIME & Symlink O_NOFOLLOW Rejection
+// =============================================================================
+
+test "static path allowlist" for (rel: str, ok: bool) in [
+("index.html", true),
+("assets/css/app.min.css", true),
+("img/logo_v2.svg", true),
+("", false),
+("/etc/passwd", false),
+("a/", false),
+(".", false),
+("..", false),
+("../secret.txt", false),
+("a/../b.txt", false),
+("a//b.txt", false),
+("a\\b.txt", false),
+("a%2e%2e/b", false)
+] {
+    assert_eq(web.validate_static_rel(rel), ok)
+}
+
+test "static mime detection and openat O_NOFOLLOW symlink block" {
+    assert_eq(web.mime_type("APP.HTML"), "text/html; charset=utf-8")
+    assert_eq(web.mime_type("bundle.js"), "application/javascript; charset=utf-8")
+    assert_eq(web.mime_type("icon.svg"), "image/svg+xml")
+    assert_eq(web.mime_type("mod.wasm"), "application/wasm")
+    assert_eq(web.mime_type("data.bin"), "application/octet-stream")
+
+    // Create a temp root in /tmp with a regular file + symlink escaping to /etc/hostname
+    let pid = getpid()
+    let root = rf#"/tmp/rama_web_fs_{pid}"#
+    let sub = rf#"{root}/sub"#
+    mkdir_one(root)
+    mkdir_one(sub)
+    let ok_path = rf#"{sub}/hello.txt"#
+    let fb = bytes_new(32)
+    bytes_push_str(fb, "safe-static-body")
+    assert_eq(write_file(ok_path, fb), 16)
+    let sym_path = rf#"{root}/escape.txt"#
+    remove_file(sym_path) // if left over
+    symlink("/etc/hostname", sym_path)
+
+    let got = web.read_static(root, "sub/hello.txt", 4096)
+    assert(got != 0)
+    assert_eq(bytes_to_str(got), "safe-static-body")
+
+    // Symlink MUST be rejected by O_NOFOLLOW
+    assert_eq(web.read_static(root, "escape.txt", 4096), 0)
+    // Traversal MUST be rejected by formal predicate
+    assert_eq(web.read_static(root, "../rama_web_fs", 4096), 0)
+
+    // Clean up temp files
+    remove_file(ok_path)
+    remove_file(sym_path)
+    remove_dir(sub)
+    remove_dir(root)
+}
+
+// =============================================================================
+// 3. Parameterized SQL Filter Compiler (SQLi-Proof)
+// =============================================================================
+
+test "filter compiler builds parameterized sql and blocks injection" {
+    let cols = vec_new()
+    vec_push(cols, "status"); vec_push(cols, "priority"); vec_push(cols, "active"); vec_push(cols, "name"); vec_push(cols, "id")
+    let r = web.filter_compile(r#"status = "open" && priority >= 2 || active = true"#, cols)
+    assert(r.ok)
+    assert_eq(r.sql, "(status = ? AND priority >= ? OR active = ?)")
+    assert_eq(r.param_count(), 3)
+    assert_eq(r.param_val(0), "open")
+    assert_eq(r.param_val(1), "2")
+    assert_eq(r.param_val(2), "true")
+    assert_eq(r.param_kind(0), web.FLT_STR)
+    assert_eq(r.param_kind(1), web.FLT_INT)
+    assert_eq(r.param_kind(2), web.FLT_BOOL)
+
+    let r2 = web.filter_compile(r#"name ~ "alice""#, cols)
+    assert(r2.ok)
+    assert_eq(r2.sql, "name LIKE ?")
+
+    // Injection, disallowed column & malformed inputs MUST fail closed
+    assert(!web.filter_compile("id = 1; DROP TABLE users", cols).ok)
+    assert(!web.filter_compile("secret_col = 1", cols).ok)
+    assert(!web.filter_compile("bad-col = 1", cols).ok)
+    assert(!web.filter_compile(r#"name = "unterminated"#, cols).ok)
+    assert(!web.filter_compile("id = 1 &&", cols).ok)
+}
+
+// =============================================================================
+// 4. Inertia.js v1/v2/v3 Protocol
+// =============================================================================
+
+test "inertia v3 page json, script tag xss escape, open-redirect guard, csv" {
+    assert_eq(web.Inertia.safe_url("//evil.com/phish"), "/evil.com/phish")
+    assert_eq(web.Inertia.safe_url("///triple"), "/triple")
+    assert_eq(web.Inertia.safe_url(""), "/")
+    assert_eq(web.Inertia.safe_url("/\\evil.com"), "/")
+    assert_eq(web.Inertia.safe_url("https://evil.com"), "/")
+    assert_eq(web.Inertia.safe_url("javascript:alert(1)"), "/")
+    assert_eq(web.Inertia.safe_url("/dashboard"), "/dashboard")
+
+    let opts = web.InertiaOpts.empty()
+    opts.flash_json = r#"{"ok":"saved"}"#
+    opts.clear_history = true
+    opts.deferred_props_json = r#"{"default":["stats"]}"#
+    let pg = web.Inertia.page_json_v3("Todos/Index", r#"{"html":"</script>&"}"#, "//evil.com/todos", "v3", opts)
+    assert(str_find(pg, 0, r#""component":"Todos/Index""#) >= 0)
+    assert(str_find(pg, 0, r#""url":"/evil.com/todos""#) >= 0)
+    assert(str_find(pg, 0, r#""clearHistory":true"#) >= 0)
+    assert(str_find(pg, 0, r#""flash":{"ok":"saved"}"#) >= 0)
+
+    let tag = web.Inertia.script_tag(pg, "app")
+    assert(str_find(tag, 0, r#"<script data-page="app" type="application/json">"#) == 0)
+    assert(str_find(tag, 0, r#"\u003c/script\u003e\u0026"#) >= 0)
+
+    assert(web.Inertia.csv_has("users, posts , comments", "posts"))
+    assert(!web.Inertia.csv_has("users, posts", "post"))
+}
+
+// =============================================================================
+// 5. Pure-Rama MiniJinja Template Engine
+// =============================================================================
+
+test "minijinja escaping, chained filters, control flow, inheritance, include" {
+    let env = web.MjEnv.new()
+    env.add_template("base.html", r#"<html><title>{% block title %}Base{% endblock %}</title><body>{% block body %}{% endblock %}</body></html>"#)
+    env.add_template("part.html", r#"<span>{{ note }}</span>"#)
+    env.add_template("page.html", r#"{% extends "base.html" %}{% block title %}{{ title | trim | upper }}{% endblock %}{% block body %}{# secret #}{% set tag = "ok" %}{% if xss %}{{ xss }}{% endif %}|{{ raw_html | safe }}|{{ missing | default("anon") }}|{% include "part.html" %}|{% for it in items %}{{ loop.index }}:{{ it }}{% if not loop.last %},{% endif %}{% endfor %}{% endblock %}"#)
+
+    let ctx = web.MjCtx.new()
+    .set("title", "  rama web  ")
+    .set("xss", "<script>alert(1)</script>")
+    .set("raw_html", "<b>hi</b>")
+    .set("note", "inc")
+    .set("items", "a,b,c")
+    let out = env.render("page.html", ctx)
+    assert(str_find(out, 0, "<title>RAMA WEB</title>") >= 0)
+    assert(str_find(out, 0, "&lt;script&gt;alert(1)&lt;/script&gt;") >= 0)
+    assert(str_find(out, 0, "|<b>hi</b>|") >= 0)
+    assert(str_find(out, 0, "|anon|") >= 0)
+    assert(str_find(out, 0, "<span>inc</span>") >= 0)
+    assert(str_find(out, 0, "1:a,2:b,3:c") >= 0)
+    assert(str_find(out, 0, "secret") < 0)
+
+    // For-else empty branch & elif
+    let c2 = web.MjCtx.new().set("role", "mod").set("empty", "")
+    let t2 = r#"{% if role == "admin" %}A{% elif role == "mod" %}M{% else %}U{% endif %}-{% for x in empty %}X{% else %}NONE{% endfor %}"#
+    assert_eq(env.render_str(t2, c2), "M-NONE")
+
+    // Include traversal rejected cleanly
+    assert_eq(env.render_str(r#"{% include "../etc/passwd" %}"#, web.MjCtx.new()), "")
+
+    // Regression: `| escape | default(...)` MUST still HTML-escape fallback XSS!
+    let xss_def = env.render_str(r#"{{ missing | escape | default("<img onerror=1>") }}"#, web.MjCtx.new())
+    assert_eq(xss_def, "&lt;img onerror=1&gt;")
+
+    // Regression: `{% if %}...{% else %}...{% endif %}` inside `{% for %}` must NOT hijack outer `for`'s `else`
+    let nest_t = r#"{% for x in items %}{% if x == "a" %}A{% else %}O{% endif %}{% else %}EMPTY{% endfor %}"#
+    assert_eq(env.render_str(nest_t, web.MjCtx.new().set("items", "a,b")), "AO")
+    assert_eq(env.render_str(nest_t, web.MjCtx.new().set("items", "")), "EMPTY")
+
+    // Regression: quote-aware `or` inside string literal in condition
+    let q_t = r#"{% if msg == "a or b" %}OK{% else %}NO{% endif %}"#
+    assert_eq(env.render_str(q_t, web.MjCtx.new().set("msg", "a or b")), "OK")
+}
+
+// =============================================================================
+// 6. NIST SHA-256 / SHA-384, RFC 4231 HMAC & Clock-Aware JWT
+// =============================================================================
+
+test "nist sha256, sha384, and rfc4231 hmac test vectors" {
+    assert_eq(bytes_to_hex(web.sha256(Vec<u8>.from_str("abc"))), "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad")
+    assert_eq(bytes_to_hex(web.sha256(Vec<u8>.from_str(""))), "e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855")
+    assert_eq(bytes_to_hex(web.sha384(Vec<u8>.from_str("abc"))), "cb00753f45a35e8bb5a03d699ac65007272c32ab0eded1631a8b605a43ff5bed8086072ba1e7cc2358baeca134c825a7")
+
+    // RFC 4231 Test Case 2: key = "Jefe", data = "what do ya want for nothing?"
+    let key = Vec<u8>.from_str("Jefe")
+    let msg = Vec<u8>.from_str("what do ya want for nothing?")
+    assert_eq(bytes_to_hex(web.hmac_sha256(key, msg)), "5bdcc146bf60754e6a042426089575c75a003f089d2739839dec58b964ec3843")
+    assert_eq(bytes_to_hex(web.hmac_sha384(key, msg)), "af45d2e376484031617f78d2b58a6b1b9c7ef464f5a01b47e42ec3736322445e8e2240ca5e69e2c78b3239ecfab21649")
+}
+
+test "jwt hs256 and hs384 with MockClock expiry and alg:none rejection" with Clock = MockClock {
+    MockClock.set(1_000 * 1_000_000_000) // t = 1000s
+    let secret = "top-secret-key-32bytes"
+    let payload = r#"{"sub":"alice","nbf":900,"exp":1600}"#
+
+    let tok256 = web.Jwt.sign_hs256(payload, secret)
+    assert_eq(web.Jwt.verify_hs256(tok256, secret), payload)
+    assert_eq(web.Jwt.verify_hs256(tok256, "wrong-secret"), "")
+
+    let tok384 = web.Jwt.sign_hs384(payload, secret)
+    assert_eq(web.Jwt.verify_hs384(tok384, secret), payload)
+    assert_eq(web.Jwt.verify_hs256(tok384, secret), "") // cross-alg downgrade rejected!
+
+    // Advance MockClock past exp=1600 -> rejected deterministically!
+    MockClock.advance(601 * 1_000_000_000)
+    assert_eq(web.Jwt.verify_hs256(tok256, secret), "")
+    assert_eq(web.Jwt.verify_hs384(tok384, secret), "")
+
+    // Rewind before nbf=900 -> rejected!
+    MockClock.set(500 * 1_000_000_000)
+    assert_eq(web.Jwt.verify_hs256(tok256, secret), "")
+
+    // alg:none forgery attempt -> rejected!
+    let none_hdr = web.b64u_encode_str(r#"{"alg":"none","typ":"JWT"}"#)
+    let none_pay = web.b64u_encode_str(payload)
+    let forged = str_concat3(none_hdr, ".", str_concat(none_pay, "."))
+    assert_eq(web.Jwt.verify_hs256(forged, secret), "")
+
+    // Regression: JWT exp claim spoofing via earlier string value or nested object MUST still reject expired token!
+    MockClock.set(2_000 * 1_000_000_000)
+    let spoof1 = web.Jwt.sign_hs256(r#"{"note":"exp","exp":1000}"#, secret)
+    assert_eq(web.Jwt.verify_hs256(spoof1, secret), "")
+    let spoof2 = web.Jwt.sign_hs256(r#"{"meta":{"exp":9999999},"exp":1000}"#, secret)
+    assert_eq(web.Jwt.verify_hs256(spoof2, secret), "")
+    // Non-integer or duplicate exp MUST fail closed!
+    let bad_exp = web.Jwt.sign_hs256(r#"{"sub":"a","exp":"9999999"}"#, secret)
+    assert_eq(web.Jwt.verify_hs256(bad_exp, secret), "")
+    let dup_exp = web.Jwt.sign_hs256(r#"{"exp":9999999,"exp":9999999}"#, secret)
+    assert_eq(web.Jwt.verify_hs256(dup_exp, secret), "")
+    // Pretty-printed JSON with newlines around `:` MUST work!
+    MockClock.set(1_000 * 1_000_000_000)
+    let pretty = web.Jwt.sign_hs256("{\n  \"sub\": \"a\",\n  \"exp\":\n    1600\n}", secret)
+    assert(!web.Jwt.verify_hs256(pretty, secret).is_empty())
+    // Non-canonical Base64URL trailing bits rejected (signature malleability guard)
+    assert_eq(web.b64u_decode("AB"), 0)
+}
+
+// =============================================================================
+// 7. HTTP/1.1 Smuggling Guards, CRLF Injection & Fluent Cx
+// =============================================================================
+
+test "http11 smuggling guards reject dual CL, TE+CL, bad CL, obs-fold" {
+    let ok_req = web.parse_http_req("POST /items?q=a+b%21 HTTP/1.1\r\nHost: localhost\r\nContent-Length: 5\r\nCookie: sid=xyz; theme=dark\r\n\r\nhello", 1024)
+    assert_eq(ok_req.status, web.PARSE_OK)
+    assert_eq(ok_req.method, "POST")
+    assert_eq(ok_req.path, "/items")
+    assert_eq(ok_req.body, "hello")
+    assert(ok_req.keep_alive)
+
+    let cx = web.Cx.new(ok_req)
+    assert_eq(cx.query_param("q"), "a b!")
+    assert_eq(cx.cookie("sid"), "xyz")
+    assert_eq(cx.cookie("theme"), "dark")
+
+    // CRLF injection & reserved framing headers in response must be silently dropped
+    cx.set_header("X-Safe", "good")
+    cx.set_header("X-Evil", "bad\r\nSet-Cookie: pwn=1")
+    cx.set_header("Content-Length", "999")
+    cx.set_header("Transfer-Encoding", "chunked")
+    cx.text("ok")
+    let wire = bytes_to_str(cx.to_http_bytes())
+    assert(wire.contains("X-Safe: good\r\n"))
+    assert(!wire.contains("X-Evil"))
+    assert(!wire.contains("pwn=1"))
+    assert(!wire.contains("Content-Length: 999"))
+    assert(!wire.contains("Transfer-Encoding"))
+
+    // 204 No Content must omit Content-Length (RFC 9110 §8.6); send_bytes rejects CRLF ctype
+    let cx204 = web.Cx.new(ok_req).no_content()
+    assert(!bytes_to_str(cx204.to_http_bytes()).contains("Content-Length"))
+    let cx_ct = web.Cx.new(ok_req).send_bytes("text/plain\r\nX-Inject: 1", bytes_new(1))
+    assert(!bytes_to_str(cx_ct.to_http_bytes()).contains("X-Inject"))
+
+    // Dual Content-Length (RFC 9112 §6.3 smuggling)
+    assert_eq(web.parse_http_req("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\nhello", 1024).status, web.PARSE_ERR)
+    // Transfer-Encoding + Content-Length smuggling
+    assert_eq(web.parse_http_req("POST / HTTP/1.1\r\nHost: a\r\nTransfer-Encoding: chunked\r\nContent-Length: 5\r\n\r\nhello", 1024).status, web.PARSE_ERR)
+    // Bare LF right after colon (must reject BEFORE OWS trim!)
+    assert_eq(web.parse_http_req("GET / HTTP/1.1\r\nHost: a\r\nX-Foo:\nContent-Length: 5\r\n\r\n", 1024).status, web.PARSE_ERR)
+    // Missing Host in HTTP/1.1 (RFC 9112 §3.2)
+    assert_eq(web.parse_http_req("GET / HTTP/1.1\r\nUser-Agent: x\r\n\r\n", 1024).status, web.PARSE_ERR)
+    // max_body = 0 with single-digit Content-Length: 9 MUST reject!
+    assert_eq(web.parse_http_req("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 9\r\n\r\n123456789", 0).status, web.PARSE_ERR)
+    // NUL byte in header rejected immediately; NUL byte in binary body preserved cleanly!
+    let nul_hdr = Vec<u8>.with_cap(64).append("GET / HTTP/1.1\r\nHost: a").push(0).append("b\r\n\r\n")
+    assert_eq(web.parse_http_bytes(nul_hdr, 1024).status, web.PARSE_ERR)
+    let bin_req = Vec<u8>.with_cap(64).append("POST /bin HTTP/1.1\r\nHost: a\r\nContent-Length: 4\r\n\r\n")
+    bin_req.push('A').push(0).push('B').push('C')
+    let br = web.parse_http_bytes(bin_req, 1024)
+    assert_eq(br.status, web.PARSE_OK)
+    assert_eq(br.body_bytes.len(), 4)
+    assert_eq(br.body_bytes[1], 0)
+    assert_eq(br.body_bytes[3], 'C')
+    // Duplicate Connection headers: `close` wins over `keep-alive`
+    let dc = web.parse_http_req("GET / HTTP/1.1\r\nHost: a\r\nConnection: close\r\nConnection: keep-alive\r\n\r\n", 1024)
+    assert_eq(dc.status, web.PARSE_OK)
+    assert(!dc.keep_alive)
+    // Invalid non-numeric Content-Length
+    assert_eq(web.parse_http_req("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 12abc\r\n\r\n", 1024).status, web.PARSE_ERR)
+    // Body exceeds max_body
+    assert_eq(web.parse_http_req("POST / HTTP/1.1\r\nHost: a\r\nContent-Length: 2048\r\n\r\n", 1024).status, web.PARSE_ERR)
+    // Obs-fold leading space
+    assert_eq(web.parse_http_req("GET / HTTP/1.1\r\nHost: a\r\n folded: b\r\n\r\n", 1024).status, web.PARSE_ERR)
+    // Header name with whitespace (RFC 9112 §5.1)
+    assert_eq(web.parse_http_req("GET / HTTP/1.1\r\nHost : a\r\n\r\n", 1024).status, web.PARSE_ERR)
+    // Incomplete request returns NEED_MORE
+    assert_eq(web.parse_http_req("GET / HTTP/1.1\r\nHost: a\r\n", 1024).status, web.PARSE_NEED_MORE)
+}
+
+// =============================================================================
+// 8. Shrinking Fuzz Properties
+// =============================================================================
+
+fuzz "http parser terminates cleanly on arbitrary input" (raw: str) {
+    let r = web.parse_http_req(raw, 4096)
+    assert(r.status == web.PARSE_OK || r.status == web.PARSE_NEED_MORE || r.status == web.PARSE_ERR)
+}
+
+fuzz "static path validator rejects traversal segments, backslash, and percent" (s: str) {
+    let ok = web.validate_static_rel(s)
+    if s.contains("\\") || s.contains("%") || s == ".." || s == "." || s.starts_with("../") || s.ends_with("/..") || s.contains("/../") {
+        assert(!ok)
+    }
+}
+
+fuzz "radix trie lookup is safe on arbitrary paths" (p: str) {
+    let rt = web.Router.new()
+    rt.add(web.M_GET, "/a/:id/b", 1)
+    rt.add(web.M_GET, "/static/*rest", 2)
+    rt.freeze()
+    let rm = web.RouteMatch.new()
+    let hit = rt.lookup(web.M_GET, p, rm)
+    assert(hit == -1 || hit == 1 || hit == 2)
+}
+
+// =============================================================================
+// 9. Live Loopback TCP epoll HTTP/1.1 Integration Test (Zero External Tools)
+// =============================================================================
+
+struct LiveTestApp { visits: Vec<str> }
+
+impl web.HttpHandler for LiveTestApp {
+    fn handle(self, cx: web.Cx) {
+        cx.security_headers()
+        if cx.get("/ping") {
+            cx.json(json! { "pong": true })
+            return
+        }
+        if cx.get("/users/:id") {
+            self.visits.push(cx.query_param("q"))
+            cx.json(json! { "id": cx.param_i64("id", 0), "q": cx.query_param("q"), "visits": self.visits })
+            return
+        }
+        if cx.get("/page") {
+            cx.inertia("Home", r#"{"n":1}"#, "v1", web.InertiaOpts.empty())
+            return
+        }
+        if cx.get("/auth") {
+            if !cx.require_jwt_hs256("live-secret") { return }
+            cx.json(cx.user)
+            return
+        }
+    }
+}
+
+/// Sends 3 events, 300,000 more bytes, and the number of the last event that arrived.
+fn count_up(cx: web.Cx) {
+    let out = cx.stream("text/event-stream")
+    for i in 1..4 { out.event(f"{i}\nof 3") }
+    for _ in 0..30 { out.send("0123456789" * 1000) }
+    out.send("end")
+    out.close()
+}
+
+fn refuse(cx: web.Cx) { cx.status(400).json(json! { "error": "too long" }).send() }
+
+struct Visit { app: StreamApp, cx: web.Cx }
+
+fn wait_for_client(v: Visit) {
+    while v.cx.waits() { sys_clock_monotonic_ns() }
+    v.app.left.push(1)
+}
+
+fn tell_who_left(v: Visit) {
+    while v.app.left.len() == 0 { sys_clock_monotonic_ns() }
+    v.cx.text("the client left").send()
+}
+
+struct StreamApp { left: Vec<i64> }
+
+impl web.HttpHandler for StreamApp {
+    fn handle(self, cx: web.Cx) {
+        if cx.get("/count") { Task.spawn(count_up, cx.later()) }
+        if cx.get("/forever") { Task.spawn(wait_for_client, Visit { app: self, cx: cx.later() }) }
+        if cx.get("/left") { Task.spawn(tell_who_left, Visit { app: self, cx: cx.later() }) }
+        if cx.get("/slow") { Task.spawn(refuse, cx.later()) }
+        if cx.get("/ping") { cx.text("pong") }
+    }
+}
+
+/// The body of a chunked response, or "broken"
+fn join_chunks(raw: str) -> str {
+    let out = Vec<u8>.with_cap(raw.len())
+    mut at = raw.find("\r\n\r\n") + 4
+    loop {
+        mut size = 0
+        while at < raw.len() && raw[at] != '\r' {
+            size = size * 16 + hex_val(raw[at])
+            at += 1
+        }
+        at += 2
+        if at > raw.len() { return "broken" }
+        if size == 0 { return out.to_str() }
+        for i in at..at + size { out.push(raw[i]) }
+        at += size + 2
+    }
+}
+
+test "a response in pieces from another task" {
+    let cfg = web.Config.loopback(0)
+    cfg.max_requests = 7
+    let server = web.listen(cfg) else { assert(false); return }
+    let port = server.port
+    if fork() == 0 {
+        with Clock = MockClock { web.serve(server, StreamApp { left: [] }) }
+        exit_proc(0)
+    }
+    let want = f"data: 1\ndata: of 3\n\ndata: 2\ndata: of 3\n\ndata: 3\ndata: of 3\n\n{"0123456789" * 30000}end"
+    let raw = web.http_client_exchange(port, "GET /count HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+    assert(raw.contains("\r\nTransfer-Encoding: chunked\r\n") && !raw.contains("Content-Length"))
+    assert(join_chunks(raw) == want)
+    // An old client reads until the connection closes.
+    let old = web.http_client_exchange(port, "GET /count HTTP/1.0\r\n\r\n")
+    assert(old.ends_with(f"\r\n\r\n{want}"))
+    // Two requests on one connection: the second is answered after the stream ends.
+    let both = web.http_client_exchange(port, "GET /count HTTP/1.1\r\nHost: a\r\n\r\nGET /ping HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+    assert(join_chunks(both) == want && both.ends_with("\r\n\r\npong"))
+    // The other task decides the status.
+    let refused = web.http_client_exchange(port, "GET /slow HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+    assert(refused.starts_with("HTTP/1.1 400 ") && refused.ends_with("\r\n\r\n{\"error\":\"too long\"}"))
+    // A task notices that its client is gone.
+    let fd = sys_tcp_connect(127, 0, 0, 1, port, 3)
+    sys_send_all_str(fd, "GET /forever HTTP/1.1\r\nHost: a\r\n\r\n")
+    sys_close(fd)
+    let left = web.http_client_exchange(port, "GET /left HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+    assert(left.ends_with("\r\n\r\nthe client left"))
+}
+
+test "live loopback epoll http11 server with jwt, 405, and smuggling 400" with Clock = MockClock {
+    MockClock.set(2_000 * 1_000_000_000)
+    let cfg = web.Config.loopback(0)
+    cfg.max_requests = 5
+    let server = web.listen(cfg) else { assert(false); return }
+    let port = server.port
+    assert(port > 0)
+
+    let pid = fork()
+    assert(pid >= 0)
+    if pid == 0 {
+        with Clock = MockClock { web.serve(server, LiveTestApp { visits: [] }) }
+        exit_proc(0)
+    }
+
+    // 1. GET /ping -> 200 + security headers
+    let r1 = web.http_client_exchange(port, "GET /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    assert(str_find(r1, 0, "HTTP/1.1 200 OK") == 0)
+    assert(str_find(r1, 0, "X-Content-Type-Options: nosniff") >= 0)
+    assert(str_find(r1, 0, r#"{"pong":true}"#) >= 0)
+
+    // 2. GET /users/42?q=hi+rama -> 200 with param + decoded query
+    let r2 = web.http_client_exchange(port, "GET /users/42?q=hi+rama HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    assert(str_find(r2, 0, "HTTP/1.1 200 OK") == 0)
+    assert(str_find(r2, 0, r#"{"id":42,"q":"hi rama","visits":["hi rama"]}"#) >= 0)
+
+    // 3. POST /ping -> 405 Method Not Allowed with Allow: GET, OPTIONS
+    let r3 = web.http_client_exchange(port, "POST /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n")
+    assert(str_find(r3, 0, "HTTP/1.1 405 Method Not Allowed") == 0)
+    assert(str_find(r3, 0, "Allow: GET, OPTIONS") >= 0)
+    assert(r3.ends_with(r#"{"error":"method not allowed"}"#))
+    let page = web.http_client_exchange(port, "GET /page HTTP/1.1\r\nHost: 127.0.0.1\r\nX-Inertia: true\r\nConnection: close\r\n\r\n")
+    assert(str_find(page, 0, "\r\n\r\n{\"component\":\"Home\",\"props\":{\"n\":1}") > 0)
+
+    // 4. Live RFC 9112 §6.3 smuggling request -> 400 Bad Request
+    let r_smug = web.http_client_exchange(port, "POST /ping HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: 0\r\nContent-Length: 5\r\n\r\nhello")
+    assert(str_find(r_smug, 0, "HTTP/1.1 400 Bad Request") == 0)
+
+    // 5. GET /auth with valid HS256 Bearer JWT verified against MockClock
+    let tok = web.Jwt.sign_hs256(r#"{"sub":"bob","exp":3000}"#, "live-secret")
+    let r4 = web.http_client_exchange(port, f"GET /auth HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer {tok}\r\nConnection: close\r\n\r\n")
+    assert(str_find(r4, 0, "HTTP/1.1 200 OK") == 0)
+    assert(str_find(r4, 0, r#"{"sub":"bob","exp":3000}"#) >= 0)
+
+    // Reap server child cleanly
+    let status = sys_waitpid_status(pid)
+    sys_close(server.socket)
+    assert_eq(status, 0)
+}

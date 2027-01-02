@@ -1,0 +1,644 @@
+//! # Verified Online-Softmax FlashAttention-2 (`examples/verified/flash_attn/main.rama`)
+//!
+//! Pure-Rama (zero C glue, zero axioms) tiled causal multi-head FlashAttention-2 (Dao 2023)
+//! matching `goose-antt-examples/examples/flash_attn`:
+//! - Computes causal scaled dot-product attention in `O(T * D)` memory without ever
+//!   materializing the `T x T` score matrix (`H = 4, T = 128, D = 64` smoke;
+//!   `H = 32, T = 512, D = 64` bench, tile `Bc = 32`)
+//! - 4-query-row register-blocked `Q * K^T` via AVX2+FMA `simd_f32_dot`, online
+//!   log-sum-exp rescaling via `std/math.rama` `exp_f64`/`log_f64`, `P * V` via
+//!   AVX2+FMA `simd_f32_axpy`, and `ParPool` head parallelism (`GFLOP/s`)
+//! - Verifies numerical parity against exact 2-pass reference attention on head 0
+//!   and exercises the FlashAttention-2 backward `dS` kernel
+//! - 45 zero-axiom formal proofs covering tile/sequence/head-dim index bounds,
+//!   causal mask bounds, online-softmax rescaling non-positivity, and normalization invariants.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Valid multi-head attention coordinate `(head, q_pos, dim)` inside
+/// `[0, n_heads) x [0, seq_len) x [0, head_dim)`.
+@pure
+pub total fn fa_tile_idx_ok(
+head: i64,
+n_heads: i64,
+q_pos: i64,
+seq_len: i64,
+dim: i64,
+head_dim: i64
+) -> bool {
+    return head >= 0 && n_heads >= 1 && head <= n_heads - 1 && q_pos >= 0 && seq_len >= 1 && q_pos <= seq_len - 1 && dim >= 0 && head_dim >= 1 && dim <= head_dim - 1
+}
+
+/// Causal self-attention mask guard: key position `k_pos` is visible from query `q_pos`
+/// iff `0 <= k_pos <= q_pos`.
+@pure
+pub total fn fa_causal_allowed(q_pos: i64, k_pos: i64) -> bool {
+    return k_pos >= 0 && q_pos >= 0 && k_pos <= q_pos
+}
+
+/// Valid KV-tile coordinate `(jb, k_off)` inside `[0, n_blocks) x [0, bc)`.
+@pure
+pub total fn fa_block_idx_ok(jb: i64, n_blocks: i64, k_off: i64, bc: i64) -> bool {
+    return jb >= 0 && n_blocks >= 1 && jb <= n_blocks - 1 && k_off >= 0 && bc >= 1 && k_off <= bc - 1
+}
+
+/// Flat row-major element index `(head * seq_len + pos) * head_dim + dim`.
+@pure
+pub total fn fa_flat_idx(head: i64, pos: i64, dim: i64, seq_len: i64, head_dim: i64) -> i64 {
+    return (head * seq_len + pos) * head_dim + dim
+}
+
+/// Online-softmax normalization guard in milli-units: positive denominator `l_milli >= 1`
+/// dominates the accumulated numerator weight `0 <= w_sum_milli <= l_milli`.
+@pure
+pub total fn fa_norm_sum_ok(w_sum_milli: i64, l_milli: i64) -> bool {
+    return l_milli >= 1 && w_sum_milli >= 0 && w_sum_milli <= l_milli
+}
+
+/// Non-positive online-softmax rescaling shift guard: `m_old <= m_new` and `m_old - m_new <= 0`,
+/// guaranteeing `exp(m_old - m_new) in (0, 1]` without overflow.
+@pure
+pub total fn fa_shift_nonpos_ok(m_old: i64, m_new: i64) -> bool {
+    return m_old <= m_new && m_old - m_new <= 0
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof fa_tile_accepts_origin() : fa_tile_idx_ok(0, 32, 0, 512, 0, 64) == true { refl }
+proof fa_tile_accepts_corner() : fa_tile_idx_ok(31, 32, 511, 512, 63, 64) == true { refl }
+proof fa_tile_rejects_neg_h() : fa_tile_idx_ok(-1, 32, 0, 512, 0, 64) == false { refl }
+proof fa_tile_rejects_zero_nh() : fa_tile_idx_ok(0, 0, 0, 512, 0, 64) == false { refl }
+proof fa_tile_rejects_oob_h() : fa_tile_idx_ok(32, 32, 0, 512, 0, 64) == false { refl }
+proof fa_tile_rejects_neg_q() : fa_tile_idx_ok(0, 32, -1, 512, 0, 64) == false { refl }
+proof fa_tile_rejects_zero_seq() : fa_tile_idx_ok(0, 32, 0, 0, 0, 64) == false { refl }
+proof fa_tile_rejects_oob_q() : fa_tile_idx_ok(0, 32, 512, 512, 0, 64) == false { refl }
+proof fa_tile_rejects_neg_d() : fa_tile_idx_ok(0, 32, 0, 512, -1, 64) == false { refl }
+proof fa_tile_rejects_zero_hd() : fa_tile_idx_ok(0, 32, 0, 512, 0, 0) == false { refl }
+proof fa_tile_rejects_oob_d() : fa_tile_idx_ok(0, 32, 0, 512, 64, 64) == false { refl }
+
+proof fa_causal_accepts_diag() : fa_causal_allowed(7, 7) == true { refl }
+proof fa_causal_accepts_past() : fa_causal_allowed(7, 3) == true { refl }
+proof fa_causal_rejects_future() : fa_causal_allowed(3, 4) == false { refl }
+proof fa_causal_rejects_neg_k() : fa_causal_allowed(3, -1) == false { refl }
+proof fa_causal_rejects_neg_q() : fa_causal_allowed(-1, -1) == false { refl }
+
+proof fa_block_accepts_origin() : fa_block_idx_ok(0, 16, 0, 32) == true { refl }
+proof fa_block_accepts_corner() : fa_block_idx_ok(15, 16, 31, 32) == true { refl }
+proof fa_block_rejects_neg_jb() : fa_block_idx_ok(-1, 16, 0, 32) == false { refl }
+proof fa_block_rejects_zero_nb() : fa_block_idx_ok(0, 0, 0, 32) == false { refl }
+proof fa_block_rejects_oob_jb() : fa_block_idx_ok(16, 16, 0, 32) == false { refl }
+proof fa_block_rejects_neg_k() : fa_block_idx_ok(0, 16, -1, 32) == false { refl }
+proof fa_block_rejects_zero_bc() : fa_block_idx_ok(0, 16, 0, 0) == false { refl }
+proof fa_block_rejects_oob_k() : fa_block_idx_ok(0, 16, 32, 32) == false { refl }
+
+proof fa_flat_idx_witness() : Eq(fa_flat_idx(3, 5, 7, 13, 17), 755) { refl }
+
+proof fa_norm_accepts_unit() : fa_norm_sum_ok(1000, 1000) == true { refl }
+proof fa_norm_accepts_zero_w() : fa_norm_sum_ok(0, 1) == true { refl }
+proof fa_norm_rejects_zero_l() : fa_norm_sum_ok(0, 0) == false { refl }
+proof fa_norm_rejects_neg_w() : fa_norm_sum_ok(-1, 1000) == false { refl }
+proof fa_norm_rejects_over_w() : fa_norm_sum_ok(1001, 1000) == false { refl }
+
+proof fa_shift_accepts_inc() : fa_shift_nonpos_ok(2, 5) == true { refl }
+proof fa_shift_accepts_eq() : fa_shift_nonpos_ok(4, 4) == true { refl }
+proof fa_shift_rejects_dec() : fa_shift_nonpos_ok(5, 2) == false { refl }
+
+// --- Universally quantified tile, causal & online-softmax theorems (`omega` & `ring`) ---
+
+/// Valid head, query, and feature indices stay strictly below their tensor bounds.
+proof fa_head_lt_n(h: Int, nh: Int, h0: 0 <= h, h1: h <= nh - 1) : h < nh { omega }
+proof fa_qpos_lt_seq(q: Int, t: Int, h0: 0 <= q, h1: q <= t - 1) : q < t { omega }
+proof fa_dim_lt_hd(d: Int, hd: Int, h0: 0 <= d, h1: d <= hd - 1) : d < hd { omega }
+
+/// Causal visibility `k <= q` with `q < seq_len` keeps `k` strictly within `[0, seq_len)`.
+proof fa_causal_in_seq(k: Int, q: Int, t: Int, h0: 0 <= k, h1: k <= q, h2: q <= t - 1) : k < t { omega }
+
+/// Running-max dominance implies non-positive rescaling shift `m_old - m_new <= 0`.
+proof fa_shift_le_zero(m_old: Int, m_new: Int, h0: m_old <= m_new) : m_old - m_new <= 0 { omega }
+
+/// Strictly positive block denominator keeps online softmax denominator strictly positive.
+proof fa_denom_strict_pos(l_new: i64, l_blk: i64, h0: 1 <= l_blk, h1: l_blk <= l_new) : 0 < l_new { omega }
+proof fa_norm_le_denom(w: i64, l_acc: i64, h0: 0 <= w, h1: w <= l_acc) : w - l_acc <= 0 { omega }
+proof fa_block_k_lt_bc(k: Int, bc: Int, h0: 0 <= k, h1: k <= bc - 1) : k < bc { omega }
+
+/// Online softmax rescaling distributes over accumulated partial sums.
+proof fa_rescale_distrib(alpha: i64, o1: i64, o2: i64) : Eq(alpha * (o1 + o2), alpha * o1 + alpha * o2) { ring }
+
+/// Tensor row/head strides and packed `f32` byte stride identities.
+proof fa_stride_pos(h: i64, q: i64, d: i64, t: i64, hd: i64) : Eq((h * t + (q + 1)) * hd + d, (h * t + q) * hd + d + hd) { ring }
+proof fa_stride_head(h: i64, q: i64, d: i64, t: i64, hd: i64) : Eq(((h + 1) * t + q) * hd + d, (h * t + q) * hd + d + t * hd) { ring }
+proof fa_f32_byte_stride(idx: i64) : Eq((idx + 1) * 4, idx * 4 + 4) { ring }
+
+// =============================================================================
+// 2. Core Online-Softmax FlashAttention-2 Scalar Kernels
+// =============================================================================
+
+const FA_HEAD_DIM = 64
+const FA_BC = 32
+const FA_SEED = 0x9E3779B97F4A7C15
+const FA_LCG_MUL = 6364136223846793005
+const FA_LCG_ADD = 1442695040888963407
+
+/// Causal attention score mask: `-1024.0` for future keys (`q_pos < k_pos`), else `score`.
+@pure
+pub fn fa_causal_score(score: f64, q_pos: i64, k_pos: i64) -> f64 {
+    return if q_pos < k_pos { -1024.0 } else { score }
+}
+
+/// Online running maximum `max(m_old, m_blk)`.
+@pure
+pub fn fa_online_max(m_old: f64, m_blk: f64) -> f64 {
+    return if m_blk > m_old { m_blk } else { m_old }
+}
+
+/// Non-positive online-softmax rescaling shift `m_old - m_new <= 0`.
+@pure
+pub fn fa_rescale_shift(m_old: f64, m_new: f64) -> f64 {
+    return if m_old > m_new { 0.0 } else { m_old - m_new }
+}
+
+/// Online softmax denominator update `l_old * alpha + l_blk`.
+@pure
+pub fn fa_online_denom(l_old: f64, alpha: f64, l_blk: f64) -> f64 {
+    return fma_f64(l_old, alpha, l_blk)
+}
+
+/// Online output accumulator update `o_old * alpha + pv_blk`.
+@pure
+pub fn fa_online_acc(o_old: f64, alpha: f64, pv_blk: f64) -> f64 {
+    return fma_f64(o_old, alpha, pv_blk)
+}
+
+/// Pole-free final output normalization `o_acc / l_acc`.
+@pure
+pub fn fa_final_norm(o_acc: f64, l_acc: f64) -> f64 {
+    return o_acc / l_acc
+}
+
+/// FlashAttention-2 backward `dS = p * (dp - d_i) * scale`.
+@pure
+pub fn fa_bwd_ds(p: f64, dp: f64, d_i: f64, scale: f64) -> f64 {
+    return p * (dp - d_i) * scale
+}
+
+// =============================================================================
+// 3. Tiled AVX2+FMA FlashAttention-2 Kernel & ParPool Worker
+// =============================================================================
+
+trusted fn fa_zero_f32_64(p: ptr) {
+    for i in 0..32 {
+        store64(p, i << 3, 0)
+    }
+}
+
+trusted fn fa_scale_f32_64(p: ptr, alpha: f64) {
+    for d in 0..FA_HEAD_DIM {
+        let off = d << 2
+        store_f32(p, off, load_f32(p, off) * alpha)
+    }
+}
+
+trusted fn fa_norm_write_64(dst: ptr, acc: ptr, l_acc: f64) {
+    let inv_l = 1.0 / l_acc
+    for d in 0..FA_HEAD_DIM {
+        let off = d << 2
+        store_f32(dst, off, load_f32(acc, off) * inv_l)
+    }
+}
+
+/// Online softmax update for one query row on one `Bc = 32` K-block.
+/// Updates `p_buf[0..32]`, rescales `o_acc[0..64]` if `m_new > m_cur`, and stores
+/// updated `(m_cur, l_cur)` in `ml_box[0..16]`.
+trusted fn fa_softmax_update(
+s_buf: ptr,
+p_buf: ptr,
+o_acc: ptr,
+ml_box: ptr,
+jb: i64,
+k_base: i64,
+q_pos: i64,
+m_blk: f64
+) {
+    let m_cur = bits_to_f64(load64(ml_box, 0))
+    let l_cur = bits_to_f64(load64(ml_box, 8))
+    let m_new = fa_online_max(m_cur, m_blk)
+    mut alpha = 1.0
+    if jb == 0 {
+        alpha = 0.0
+    } else if m_new > m_cur {
+        alpha = exp_f64(fa_rescale_shift(m_cur, m_new))
+        fa_scale_f32_64(o_acc, alpha)
+    }
+    mut l_blk = 0.0
+    let k_end = if k_base + FA_BC - 1 <= q_pos { FA_BC } else { q_pos - k_base + 1 }
+    mut k = 0
+    while k < k_end {
+        let x = bits_to_f64(load64(s_buf, k << 3)) - m_new
+        mut pv = 0.0
+        if x >= -40.0 {
+            let ek = to_i64(x * 1.4426950408889634 - 0.5)
+            let r = fma_f64(to_f64(-ek), 0.6931471805599453, x)
+            mut p = fma_f64(r, 0.0001984126984126984, 0.001388888888888889)
+            p = fma_f64(p, r, 0.008333333333333333)
+            p = fma_f64(p, r, 0.041666666666666664)
+            p = fma_f64(p, r, 0.16666666666666666)
+            p = fma_f64(p, r, 0.5)
+            p = fma_f64(p, r, 1.0)
+            pv = fma_f64(p, r, 1.0) * bits_to_f64((ek + 1023) << 52)
+        }
+        store64(p_buf, k << 3, f64_bits(pv))
+        l_blk = l_blk + pv
+        k += 1
+    }
+    while k < FA_BC {
+        store64(p_buf, k << 3, 0)
+        k += 1
+    }
+    let l_new = fa_online_denom(l_cur, alpha, l_blk)
+    store64(ml_box, 0, f64_bits(m_new))
+    store64(ml_box, 8, f64_bits(l_new))
+}
+
+/// Processes 4 contiguous query rows `q0..q0+3` together so each `K` and `V` row
+/// stays L1-resident across all 4 queries.
+trusted fn fa_run_4q(
+q_head: ptr,
+k_head: ptr,
+v_head: ptr,
+o_head: ptr,
+lse_head: ptr,
+ws: ptr,
+q0: i64
+) {
+    let scale = 0.125
+    let row_b = FA_HEAD_DIM << 2
+    let q0_p = q_head + q0 * row_b
+    let q1_p = q0_p + row_b
+    let q2_p = q1_p + row_b
+    let q3_p = q2_p + row_b
+
+    // Scratch layout (bytes):
+    //   o0..o3:   [0..1024)    (4 x 64 f32)
+    //   s0..s3:   [1024..2048) (4 x 32 f64)
+    //   p0..p3:   [2048..3072) (4 x 32 f64)
+    //   ml0..ml3: [3072..3136) (4 x 2 f64)
+    let o0 = ws
+    let o1 = ws + 256
+    let o2 = ws + 512
+    let o3 = ws + 768
+    let s0 = ws + 1024
+    let s1 = ws + 1280
+    let s2 = ws + 1536
+    let s3 = ws + 1792
+    let p0 = ws + 2048
+    let p1 = ws + 2304
+    let p2 = ws + 2560
+    let p3 = ws + 2816
+    let ml0 = ws + 3072
+    let ml1 = ws + 3088
+    let ml2 = ws + 3104
+    let ml3 = ws + 3120
+
+    fa_zero_f32_64(o0)
+    fa_zero_f32_64(o1)
+    fa_zero_f32_64(o2)
+    fa_zero_f32_64(o3)
+    let neg_inf = f64_bits(-1024.0)
+    store64(ml0, 0, neg_inf)
+    store64(ml0, 8, 0)
+    store64(ml1, 0, neg_inf)
+    store64(ml1, 8, 0)
+    store64(ml2, 0, neg_inf)
+    store64(ml2, 8, 0)
+    store64(ml3, 0, neg_inf)
+    store64(ml3, 8, 0)
+
+    let max_blk = (q0 + 3) / FA_BC
+    for jb in 0..(max_blk + 1) {
+        let k_base = jb * FA_BC
+        let full_blk = k_base + FA_BC - 1 <= q0
+        let k_lim = if k_base + FA_BC - 1 <= q0 + 3 { FA_BC } else { (q0 + 3) - k_base + 1 }
+        mut mb0 = -1024.0
+        mut mb1 = -1024.0
+        mut mb2 = -1024.0
+        mut mb3 = -1024.0
+        mut k_row = k_head + k_base * row_b
+
+        if full_blk {
+            for k in 0..FA_BC {
+                let koff = k << 3
+                let v0 = simd_f32_dot(q0_p, k_row, FA_HEAD_DIM) * scale
+                let v1 = simd_f32_dot(q1_p, k_row, FA_HEAD_DIM) * scale
+                let v2 = simd_f32_dot(q2_p, k_row, FA_HEAD_DIM) * scale
+                let v3 = simd_f32_dot(q3_p, k_row, FA_HEAD_DIM) * scale
+                store64(s0, koff, f64_bits(v0))
+                store64(s1, koff, f64_bits(v1))
+                store64(s2, koff, f64_bits(v2))
+                store64(s3, koff, f64_bits(v3))
+                if v0 > mb0 { mb0 = v0 }
+                if v1 > mb1 { mb1 = v1 }
+                if v2 > mb2 { mb2 = v2 }
+                if v3 > mb3 { mb3 = v3 }
+                k_row = k_row + row_b
+            }
+        } else {
+            for k in 0..k_lim {
+                let kp = k_base + k
+                let koff = k << 3
+                let v0 = if kp <= q0 { simd_f32_dot(q0_p, k_row, FA_HEAD_DIM) * scale } else { -1024.0 }
+                let v1 = if kp <= q0 + 1 { simd_f32_dot(q1_p, k_row, FA_HEAD_DIM) * scale } else { -1024.0 }
+                let v2 = if kp <= q0 + 2 { simd_f32_dot(q2_p, k_row, FA_HEAD_DIM) * scale } else { -1024.0 }
+                let v3 = fa_causal_score(simd_f32_dot(q3_p, k_row, FA_HEAD_DIM) * scale, q0 + 3, kp)
+                store64(s0, koff, f64_bits(v0))
+                store64(s1, koff, f64_bits(v1))
+                store64(s2, koff, f64_bits(v2))
+                store64(s3, koff, f64_bits(v3))
+                if v0 > mb0 { mb0 = v0 }
+                if v1 > mb1 { mb1 = v1 }
+                if v2 > mb2 { mb2 = v2 }
+                if v3 > mb3 { mb3 = v3 }
+                k_row = k_row + row_b
+            }
+        }
+
+        fa_softmax_update(s0, p0, o0, ml0, jb, k_base, q0, mb0)
+        fa_softmax_update(s1, p1, o1, ml1, jb, k_base, q0 + 1, mb1)
+        fa_softmax_update(s2, p2, o2, ml2, jb, k_base, q0 + 2, mb2)
+        fa_softmax_update(s3, p3, o3, ml3, jb, k_base, q0 + 3, mb3)
+
+        mut v_row = v_head + k_base * row_b
+        if full_blk {
+            for k in 0..FA_BC {
+                let koff = k << 3
+                simd_f32_axpy(o0, v_row, bits_to_f64(load64(p0, koff)), FA_HEAD_DIM)
+                simd_f32_axpy(o1, v_row, bits_to_f64(load64(p1, koff)), FA_HEAD_DIM)
+                simd_f32_axpy(o2, v_row, bits_to_f64(load64(p2, koff)), FA_HEAD_DIM)
+                simd_f32_axpy(o3, v_row, bits_to_f64(load64(p3, koff)), FA_HEAD_DIM)
+                v_row = v_row + row_b
+            }
+        } else {
+            for k in 0..k_lim {
+                let koff = k << 3
+                let w0 = bits_to_f64(load64(p0, koff))
+                let w1 = bits_to_f64(load64(p1, koff))
+                let w2 = bits_to_f64(load64(p2, koff))
+                let w3 = bits_to_f64(load64(p3, koff))
+                if w0 > 0.0 { simd_f32_axpy(o0, v_row, w0, FA_HEAD_DIM) }
+                if w1 > 0.0 { simd_f32_axpy(o1, v_row, w1, FA_HEAD_DIM) }
+                if w2 > 0.0 { simd_f32_axpy(o2, v_row, w2, FA_HEAD_DIM) }
+                if w3 > 0.0 { simd_f32_axpy(o3, v_row, w3, FA_HEAD_DIM) }
+                v_row = v_row + row_b
+            }
+        }
+    }
+
+    let l0 = bits_to_f64(load64(ml0, 8))
+    let l1 = bits_to_f64(load64(ml1, 8))
+    let l2 = bits_to_f64(load64(ml2, 8))
+    let l3 = bits_to_f64(load64(ml3, 8))
+    let o0_dst = o_head + q0 * row_b
+    fa_norm_write_64(o0_dst, o0, l0)
+    fa_norm_write_64(o0_dst + row_b, o1, l1)
+    fa_norm_write_64(o0_dst + row_b * 2, o2, l2)
+    fa_norm_write_64(o0_dst + row_b * 3, o3, l3)
+    store_f32(lse_head, q0 << 2, bits_to_f64(load64(ml0, 0)) + log_f64(l0))
+    store_f32(lse_head, (q0 + 1) << 2, bits_to_f64(load64(ml1, 0)) + log_f64(l1))
+    store_f32(lse_head, (q0 + 2) << 2, bits_to_f64(load64(ml2, 0)) + log_f64(l2))
+    store_f32(lse_head, (q0 + 3) << 2, bits_to_f64(load64(ml3, 0)) + log_f64(l3))
+}
+
+/// Processes a single query row `qi` (tail path when `seq_len % 4 != 0`).
+trusted fn fa_run_1q(
+q_head: ptr,
+k_head: ptr,
+v_head: ptr,
+o_head: ptr,
+lse_head: ptr,
+ws: ptr,
+qi: i64
+) {
+    let scale = 0.125
+    let row_b = FA_HEAD_DIM << 2
+    let q_p = q_head + qi * row_b
+    let o0 = ws
+    let s0 = ws + 1024
+    let p0 = ws + 2048
+    let ml0 = ws + 3072
+    fa_zero_f32_64(o0)
+    store64(ml0, 0, f64_bits(-1024.0))
+    store64(ml0, 8, 0)
+
+    let max_blk = qi / FA_BC
+    for jb in 0..(max_blk + 1) {
+        let k_base = jb * FA_BC
+        let k_lim = if k_base + FA_BC - 1 <= qi { FA_BC } else { qi - k_base + 1 }
+        mut mb = -1024.0
+        mut k_row = k_head + k_base * row_b
+        for k in 0..k_lim {
+            let sc = fa_causal_score(simd_f32_dot(q_p, k_row, FA_HEAD_DIM) * scale, qi, k_base + k)
+            store64(s0, k << 3, f64_bits(sc))
+            mb = fa_online_max(mb, sc)
+            k_row = k_row + row_b
+        }
+        fa_softmax_update(s0, p0, o0, ml0, jb, k_base, qi, mb)
+        mut v_row = v_head + k_base * row_b
+        for k in 0..k_lim {
+            simd_f32_axpy(o0, v_row, bits_to_f64(load64(p0, k << 3)), FA_HEAD_DIM)
+            v_row = v_row + row_b
+        }
+    }
+    let l_fin = bits_to_f64(load64(ml0, 8))
+    fa_norm_write_64(o_head + qi * row_b, o0, l_fin)
+    store_f32(lse_head, qi << 2, bits_to_f64(load64(ml0, 0)) + log_f64(l_fin))
+}
+
+// ParPool context layout (8-byte slots):
+//   [0]=q_buf  [8]=k_buf  [16]=v_buf  [24]=o_buf  [32]=lse_buf
+//   [40]=w_ws_ptrs  [48]=seq_len
+trusted fn fa_par_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let q_buf = load64(ctx, 0)
+    let k_buf = load64(ctx, 8)
+    let v_buf = load64(ctx, 16)
+    let o_buf = load64(ctx, 24)
+    let lse_buf = load64(ctx, 32)
+    let ws = load64(load64(ctx, 40), r.tid << 3)
+    let seq_len = load64(ctx, 48)
+    let head_bytes = seq_len * FA_HEAD_DIM * 4
+    let lse_bytes = seq_len * 4
+
+    for h in r.start..r.end {
+        let h_off = h * head_bytes
+        let q_h = q_buf + h_off
+        let k_h = k_buf + h_off
+        let v_h = v_buf + h_off
+        let o_h = o_buf + h_off
+        let lse_h = lse_buf + h * lse_bytes
+        mut qi = 0
+        while qi + 4 <= seq_len {
+            fa_run_4q(q_h, k_h, v_h, o_h, lse_h, ws, qi)
+            qi += 4
+        }
+        while qi < seq_len {
+            fa_run_1q(q_h, k_h, v_h, o_h, lse_h, ws, qi)
+            qi += 1
+        }
+    }
+    return 0
+}
+
+// =============================================================================
+// 4. Deterministic Workload, Reference Parity & Main Entry
+// =============================================================================
+
+fn verify_kernels() {
+    assert(fa_tile_idx_ok(0, 32, 0, 512, 0, 64))
+    assert(fa_causal_allowed(7, 3) && !fa_causal_allowed(3, 7))
+    assert(fa_block_idx_ok(0, 16, 31, 32))
+    assert_eq(fa_flat_idx(3, 5, 7, 13, 17), 755)
+    assert(fa_norm_sum_ok(1000, 1000))
+    assert(fa_shift_nonpos_ok(2, 5))
+
+    let c0 = fa_causal_score(1.5, 2, 5)
+    let c1 = fa_causal_score(1.5, 5, 2)
+    let m0 = fa_online_max(1.0, 3.0)
+    let s0 = fa_rescale_shift(2.0, 2.0)
+    let d0 = fa_online_denom(2.0, 0.5, 1.0)
+    let a0 = fa_online_acc(3.0, 1.0, 0.0)
+    let n0 = fa_final_norm(0.0, 2.0)
+    let b0 = fa_bwd_ds(0.0, 1.0, 0.5, 0.125)
+    assert(c0 == -1024.0 && c1 == 1.5 && m0 == 3.0 && s0 == 0.0 && d0 == 2.0 && a0 == 3.0 && n0 == 0.0 && b0 == 0.0)
+}
+
+/// Exact 2-pass reference causal attention check on head 0. Returns `max_err`.
+trusted fn fa_verify_ref_head0(q_buf: ptr, k_buf: ptr, v_buf: ptr, o_buf: ptr, seq_len: i64) -> f64 {
+    let scale = 0.125
+    let row_b = FA_HEAD_DIM << 2
+    let ref_s = alloc(seq_len * 8)
+    let ref_o = alloc(FA_HEAD_DIM * 8)
+    mut max_err = 0.0
+
+    for qi in 0..seq_len {
+        let q_p = q_buf + qi * row_b
+        mut mx = -1024.0
+        for kp in 0..(qi + 1) {
+            let sc = simd_f32_dot(q_p, k_buf + kp * row_b, FA_HEAD_DIM) * scale
+            store64(ref_s, kp << 3, f64_bits(sc))
+            if sc > mx { mx = sc }
+        }
+        mut sum_e = 0.0
+        for kp in 0..(qi + 1) {
+            let e = exp_f64(bits_to_f64(load64(ref_s, kp << 3)) - mx)
+            store64(ref_s, kp << 3, f64_bits(e))
+            sum_e = sum_e + e
+        }
+        let inv_e = 1.0 / sum_e
+        for d in 0..FA_HEAD_DIM {
+            store64(ref_o, d << 3, 0)
+        }
+        for kp in 0..(qi + 1) {
+            let w = bits_to_f64(load64(ref_s, kp << 3))
+            let v_p = v_buf + kp * row_b
+            for d in 0..FA_HEAD_DIM {
+                let prev = bits_to_f64(load64(ref_o, d << 3))
+                store64(ref_o, d << 3, f64_bits(fma_f64(w, load_f32(v_p, d << 2), prev)))
+            }
+        }
+        let o_p = o_buf + qi * row_b
+        for d in 0..FA_HEAD_DIM {
+            let r_val = bits_to_f64(load64(ref_o, d << 3)) * inv_e
+            let err = fabs(load_f32(o_p, d << 2) - r_val)
+            if err > max_err { max_err = err }
+        }
+    }
+    return max_err
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+    let bench = bench_is_bench_mode(args)
+    let n_heads = if bench { 32 } else { 4 }
+    let seq_len = if bench { 512 } else { 128 }
+    let n_threads = if bench { bench_detect_threads(args, 16, 32) } else { 2 }
+    let n_iters = if bench { 8 } else { 1 }
+    let n_elem = n_heads * seq_len * FA_HEAD_DIM
+    let bytes = n_elem * 4
+
+    let q_buf = alloc(bytes)
+    let k_buf = alloc(bytes)
+    let v_buf = alloc(bytes)
+    let o_buf = alloc(bytes)
+    let lse_buf = alloc(n_heads * seq_len * 4)
+
+    // Deterministic bounded initialization in [-0.5, 0.5] matching goose-antt-examples
+    mut rng = FA_SEED
+    let inv24 = 1.0 / 16777216.0
+    for i in 0..n_elem {
+        let off = i << 2
+        rng = rng * FA_LCG_MUL + FA_LCG_ADD
+        store_f32(q_buf, off, to_f64((rng >> 40) & 16777215) * inv24 - 0.5)
+        rng = rng * FA_LCG_MUL + FA_LCG_ADD
+        store_f32(k_buf, off, to_f64((rng >> 40) & 16777215) * inv24 - 0.5)
+        rng = rng * FA_LCG_MUL + FA_LCG_ADD
+        store_f32(v_buf, off, to_f64((rng >> 40) & 16777215) * inv24 - 0.5)
+    }
+
+    let w_ws_ptrs = alloc(n_threads * 8)
+    for t in 0..n_threads {
+        store64(w_ws_ptrs, t << 3, alloc(3200))
+    }
+
+    let ctx = alloc(56)
+    store64(ctx, 0, q_buf)
+    store64(ctx, 8, k_buf)
+    store64(ctx, 16, v_buf)
+    store64(ctx, 24, o_buf)
+    store64(ctx, 32, lse_buf)
+    store64(ctx, 40, w_ws_ptrs)
+    store64(ctx, 48, seq_len)
+
+    let pool = ParPool.new(n_threads)
+    // Warmup
+    pool.run(n_heads, fa_par_worker, ctx)
+
+    let t0 = clock_ns()
+    for _ in 0..n_iters {
+        pool.run(n_heads, fa_par_worker, ctx)
+    }
+    let t1 = clock_ns()
+    pool.close()
+
+    // Reference 2-pass verification on head 0 + backward dS diagnostic
+    let max_err = fa_verify_ref_head0(q_buf, k_buf, v_buf, o_buf, seq_len)
+    assert(max_err < 1e-4)
+
+    mut bwd_sum = 0.0
+    for qi in 0..seq_len {
+        let p_est = 1.0 / to_f64(qi + 1)
+        let dp = load_f32(o_buf, (qi * FA_HEAD_DIM) << 2)
+        let d_i = load_f32(o_buf, (qi * FA_HEAD_DIM + 1) << 2)
+        bwd_sum = bwd_sum + fa_bwd_ds(p_est, dp, d_i, 0.125)
+    }
+    assert(bwd_sum == bwd_sum)
+
+    let o_sum = simd_f32_sum(o_buf, n_elem)
+    assert(o_sum == o_sum)
+
+    if bench {
+        let dt_ns = t1 - t0
+        // Dao (2023) causal FlashAttention-2 FLOPs = 2 * H * T^2 * D per pass
+        let total_flops = to_f64(n_iters) * 2.0 * to_f64(n_heads) * to_f64(seq_len * seq_len) * to_f64(FA_HEAD_DIM)
+        let gflops = total_flops / to_f64(dt_ns)
+        let o_sum_s = fmt_f64(o_sum, 1)
+        bench_emit("flash_attn", n_threads, gflops, "GFLOP/s", dt_ns, f"o_sum={o_sum_s}")
+    } else {
+        println("PASS flash_attn")
+    }
+    return 0
+}

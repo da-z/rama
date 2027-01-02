@@ -1,0 +1,2307 @@
+//! # Core-Rama Self-Hosted Formal Metatheory (`spec-self/metatheory.rama`)
+//!
+//! Full self-hosted mechanization of Core-Rama's quantitative dependent + homoiconic
+//! metatheory, ported directly from `spec/src/{Syntax,Typing,Semantics,Soundness,Lowering,GpuEquiv}.antt`
+//! and verified inside Rama's own Tier-3 Dependent Proof Core with **0 axioms and 0 holes**,
+//! plus independent zero-tactic de Bruijn re-checking by `tools/rama_core.rama`.
+//!
+//! Covers all six metatheory modules:
+//! 1. **Syntax**: Quantitative multiplicity semiring `{M0, M1, MW}` (7 semiring laws),
+//!    Core-Rama types & expressions, `is_val`, proof erasure `erase`, and `erase_idempotent`.
+//! 2. **Typing**: Indexed inductive families `CtxZero`, `Discardable`, `MultSplit`, `CtxSplit`,
+//!    `Lookup`, and `HasType` (16 QTT typing rules), plus linearity exclusivity and split inversion.
+//! 3. **Semantics**: Capture-avoiding de Bruijn shifting/substitution, 23-rule small-step CBV `Step`,
+//!    and Goose-style DataStack region memory safety (`ds_push`, `ds_reset`, `ds_bce_sound`).
+//! 4. **Soundness**: All 5 Canonical Forms lemmas, full structural Progress (`progress_ctx` & `progress`),
+//!    general quantitative Weakening (`ctx_weaken`), Shift Weakening (`shift_weaken`),
+//!    General Quantitative Substitution (`subst_pres`), full 23-rule Open-Context Preservation
+//!    (`preservation`), Multi-Step Type Safety (`multistep_preservation` & `type_safety`),
+//!    `erase_preserves_val`, and `extension_soundness` (polymorphic in `Type0`).
+//! 5. **Lowering**: Constant-folding optimization soundness (`cfold_sound`) and stack-IR compiler
+//!    lowering soundness (`compile_sound`).
+//! 6. **GpuEquiv**: Higher-order `BufEnv = Fn<Nat, Fn<Nat, Nat>>` CPU/GPU SPIR-V equivalence
+//!    (`cpu_gpu_equiv`), N-thread dispatch parity (`dispatch_cpu_gpu_parity`), and kernel fusion soundness.
+
+// =============================================================================
+// 0. Foundational Inductives (Nat, BoolV, Lists, Options, Strict Ordering)
+// =============================================================================
+
+inductive BoolV {
+    BFalse,
+    BTrue
+}
+
+total fn bv_and(a: BoolV, b: BoolV) -> BoolV {
+    match a {
+        BFalse => BFalse,
+        BTrue => b
+    }
+}
+
+proof bv_and_left(a: BoolV, b: BoolV, h: Eq(bv_and(a, b), BTrue)) : Eq(a, BTrue) {
+    match a {
+        BFalse => absurd(h),
+        BTrue => refl
+    }
+}
+
+proof bv_and_right(a: BoolV, b: BoolV, h: Eq(bv_and(a, b), BTrue)) : Eq(b, BTrue) {
+    match a {
+        BFalse => absurd(h),
+        BTrue => h
+    }
+}
+
+inductive Nat {
+    Z,
+    S(n: Nat)
+}
+
+total fn nat_add(a: Nat, b: Nat) -> Nat {
+    match a {
+        Z => b,
+        S(p) => S(nat_add(p, b))
+    }
+}
+
+total fn nat_mul(a: Nat, b: Nat) -> Nat {
+    match a {
+        Z => Z,
+        S(p) => nat_add(b, nat_mul(p, b))
+    }
+}
+
+total fn nat_sub(a: Nat, b: Nat) -> Nat {
+    match a {
+        Z => Z,
+        S(pa) => match b {
+            Z => S(pa),
+            S(pb) => nat_sub(pa, pb)
+        }
+    }
+}
+
+total fn nat_ltb(a: Nat, b: Nat) -> BoolV {
+    match b {
+        Z => BFalse,
+        S(pb) => match a {
+            Z => BTrue,
+            S(pa) => nat_ltb(pa, pb)
+        }
+    }
+}
+
+inductive NatLt(a: Nat, b: Nat) : Prop {
+    LtZ(m: Nat) : NatLt(Z, S(m)),
+    LtS(a: Nat, b: Nat, h: NatLt(a, b)) : NatLt(S(a), S(b))
+}
+
+proof nat_lt_zero_absurd(a: Nat, h: NatLt(a, Z)) : False {
+    match h {}
+}
+
+proof nat_lt_pred(a: Nat, b: Nat, h: NatLt(S(a), S(b))) : NatLt(a, b) {
+    match h {
+        LtS(pa, pb, hp) => hp
+    }
+}
+
+inductive OptNat {
+    ONone,
+    OSome(v: Nat)
+}
+
+inductive NatList {
+    NNil,
+    NCons(h: Nat, t: NatList)
+}
+
+inductive OptNList {
+    OLNone,
+    OLSome(xs: NatList)
+}
+
+inductive OptNatList {
+    ONLNil,
+    ONLCons(h: OptNat, t: OptNatList)
+}
+
+total fn nlist_append(xs: NatList, ys: NatList) -> NatList {
+    match xs {
+        NNil => ys,
+        NCons(h, t) => NCons(h, nlist_append(t, ys))
+    }
+}
+
+total fn nlist_len(xs: NatList) -> Nat {
+    match xs {
+        NNil => Z,
+        NCons(h, t) => S(nlist_len(t))
+    }
+}
+
+total fn nlist_get(xs: NatList, i: Nat) -> OptNat {
+    match xs {
+        NNil => ONone,
+        NCons(h, t) => match i {
+            Z => OSome(h),
+            S(pi) => nlist_get(t, pi)
+        }
+    }
+}
+
+total fn nlist_take(k: Nat, xs: NatList) -> NatList {
+    match k {
+        Z => NNil,
+        S(pk) => match xs {
+            NNil => NNil,
+            NCons(h, t) => NCons(h, nlist_take(pk, t))
+        }
+    }
+}
+
+// =============================================================================
+// 1. Module `Syntax`: Multiplicity Semiring, Core-Rama Types, Expressions, Erasure
+// =============================================================================
+
+inductive Mult {
+    M0,
+    M1,
+    MW
+}
+
+total fn mult_add(a: Mult, b: Mult) -> Mult {
+    match a {
+        M0 => b,
+        M1 => match b {
+            M0 => M1,
+            M1 => MW,
+            MW => MW
+        },
+        MW => MW
+    }
+}
+
+total fn mult_mul(a: Mult, b: Mult) -> Mult {
+    match a {
+        M0 => M0,
+        M1 => b,
+        MW => match b {
+            M0 => M0,
+            M1 => MW,
+            MW => MW
+        }
+    }
+}
+
+total fn mult_le(a: Mult, b: Mult) -> BoolV {
+    match a {
+        M0 => match b {
+            M0 => BTrue,
+            M1 => BFalse,
+            MW => BTrue
+        },
+        M1 => match b {
+            M0 => BFalse,
+            M1 => BTrue,
+            MW => BTrue
+        },
+        MW => match b {
+            M0 => BFalse,
+            M1 => BFalse,
+            MW => BTrue
+        }
+    }
+}
+
+proof mult_le_refl(a: Mult) : Eq(mult_le(a, a), BTrue) {
+    match a { M0 => refl, M1 => refl, MW => refl }
+}
+
+proof mult_le_top(a: Mult) : Eq(mult_le(a, MW), BTrue) {
+    match a { M0 => refl, M1 => refl, MW => refl }
+}
+
+proof mult_add_comm(a: Mult, b: Mult) : Eq(mult_add(a, b), mult_add(b, a)) {
+    match a {
+        M0 => match b { M0 => refl, M1 => refl, MW => refl },
+        M1 => match b { M0 => refl, M1 => refl, MW => refl },
+        MW => match b { M0 => refl, M1 => refl, MW => refl }
+    }
+}
+
+proof mult_add_zero_r(a: Mult) : Eq(mult_add(a, M0), a) {
+    match a { M0 => refl, M1 => refl, MW => refl }
+}
+
+proof mult_add_assoc(a: Mult, b: Mult, c: Mult) : Eq(mult_add(mult_add(a, b), c), mult_add(a, mult_add(b, c))) {
+    match a {
+        M0 => refl,
+        M1 => match b {
+            M0 => refl,
+            M1 => match c { M0 => refl, M1 => refl, MW => refl },
+            MW => match c { M0 => refl, M1 => refl, MW => refl }
+        },
+        MW => match b {
+            M0 => refl,
+            M1 => match c { M0 => refl, M1 => refl, MW => refl },
+            MW => match c { M0 => refl, M1 => refl, MW => refl }
+        }
+    }
+}
+
+proof mult_mul_comm(a: Mult, b: Mult) : Eq(mult_mul(a, b), mult_mul(b, a)) {
+    match a {
+        M0 => match b { M0 => refl, M1 => refl, MW => refl },
+        M1 => match b { M0 => refl, M1 => refl, MW => refl },
+        MW => match b { M0 => refl, M1 => refl, MW => refl }
+    }
+}
+
+proof mult_mul_one_r(a: Mult) : Eq(mult_mul(a, M1), a) {
+    match a { M0 => refl, M1 => refl, MW => refl }
+}
+
+proof mult_mul_zero_r(a: Mult) : Eq(mult_mul(a, M0), M0) {
+    match a { M0 => refl, M1 => refl, MW => refl }
+}
+
+proof mult_distrib_l(a: Mult, b: Mult, c: Mult) : Eq(mult_mul(a, mult_add(b, c)), mult_add(mult_mul(a, b), mult_mul(a, c))) {
+    match a {
+        M0 => refl,
+        M1 => refl,
+        MW => match b {
+            M0 => refl,
+            M1 => match c { M0 => refl, M1 => refl, MW => refl },
+            MW => match c { M0 => refl, M1 => refl, MW => refl }
+        }
+    }
+}
+
+inductive Ty {
+    TInt,
+    TBool,
+    TUnit,
+    TProp,
+    TFun(m: Mult, a: Ty, b: Ty),
+    TPair(m1: Mult, m2: Mult, a: Ty, b: Ty),
+    TCode(a: Ty)
+}
+
+inductive Expr {
+    EVar(x: Nat),
+    EInt(n: Nat),
+    EBool(b: BoolV),
+    EUnit,
+    EProof,
+    EAdd(a: Expr, b: Expr),
+    EMul(a: Expr, b: Expr),
+    ELt(a: Expr, b: Expr),
+    EIf(c: Expr, t: Expr, e: Expr),
+    ELam(m: Mult, ty: Ty, body: Expr),
+    EApp(m: Mult, f: Expr, arg: Expr),
+    EPair(m1: Mult, m2: Mult, a: Expr, b: Expr),
+    EFst(p: Expr),
+    ESnd(p: Expr),
+    EQuote(e: Expr),
+    ESplice(e: Expr)
+}
+
+inductive OptExpr {
+    OENone,
+    OESome(e: Expr)
+}
+
+total fn is_val(e: Expr) -> BoolV {
+    match e {
+        EInt(n) => BTrue,
+        EBool(b) => BTrue,
+        EUnit => BTrue,
+        EProof => BTrue,
+        ELam(m, ty, body) => BTrue,
+        EPair(m1, m2, a, b) => bv_and(is_val(a), is_val(b)),
+        EQuote(inner) => BTrue,
+        EVar(x) => BFalse,
+        EAdd(a, b) => BFalse,
+        EMul(a, b) => BFalse,
+        ELt(a, b) => BFalse,
+        EIf(c, t, f) => BFalse,
+        EApp(m, f, a) => BFalse,
+        EFst(p) => BFalse,
+        ESnd(p) => BFalse,
+        ESplice(x) => BFalse
+    }
+}
+
+total fn erase(e: Expr) -> Expr {
+    match e {
+        EVar(x) => EVar(x),
+        EInt(n) => EInt(n),
+        EBool(b) => EBool(b),
+        EUnit => EUnit,
+        EProof => EUnit,
+        EAdd(a, b) => EAdd(erase(a), erase(b)),
+        EMul(a, b) => EMul(erase(a), erase(b)),
+        ELt(a, b) => ELt(erase(a), erase(b)),
+        EIf(c, t, f) => EIf(erase(c), erase(t), erase(f)),
+        ELam(m, ty, body) => ELam(m, ty, erase(body)),
+        EApp(m, f, a) => match m {
+            M0 => EApp(M0, erase(f), EUnit),
+            M1 => EApp(M1, erase(f), erase(a)),
+            MW => EApp(MW, erase(f), erase(a))
+        },
+        EPair(m1, m2, a, b) => match m1 {
+            M0 => match m2 {
+                M0 => EPair(M0, M0, EUnit, EUnit),
+                M1 => EPair(M0, M1, EUnit, erase(b)),
+                MW => EPair(M0, MW, EUnit, erase(b))
+            },
+            M1 => match m2 {
+                M0 => EPair(M1, M0, erase(a), EUnit),
+                M1 => EPair(M1, M1, erase(a), erase(b)),
+                MW => EPair(M1, MW, erase(a), erase(b))
+            },
+            MW => match m2 {
+                M0 => EPair(MW, M0, erase(a), EUnit),
+                M1 => EPair(MW, M1, erase(a), erase(b)),
+                MW => EPair(MW, MW, erase(a), erase(b))
+            }
+        },
+        EFst(p) => EFst(erase(p)),
+        ESnd(p) => ESnd(erase(p)),
+        EQuote(x) => EQuote(erase(x)),
+        ESplice(x) => ESplice(erase(x))
+    }
+}
+
+proof erase_idempotent(e: Expr) : Eq(erase(erase(e)), erase(e)) {
+    match e {
+        EVar(x) => refl,
+        EInt(n) => refl,
+        EBool(b) => refl,
+        EUnit => refl,
+        EProof => refl,
+        EAdd(a, b) => rw(erase_idempotent(a), rw(erase_idempotent(b), refl)),
+        EMul(a, b) => rw(erase_idempotent(a), rw(erase_idempotent(b), refl)),
+        ELt(a, b) => rw(erase_idempotent(a), rw(erase_idempotent(b), refl)),
+        EIf(c, t, f) => rw(erase_idempotent(c), rw(erase_idempotent(t), rw(erase_idempotent(f), refl))),
+        ELam(m, ty, body) => rw(erase_idempotent(body), refl),
+        EApp(m, f, a) => match m {
+            M0 => rw(erase_idempotent(f), refl),
+            M1 => rw(erase_idempotent(f), rw(erase_idempotent(a), refl)),
+            MW => rw(erase_idempotent(f), rw(erase_idempotent(a), refl))
+        },
+        EPair(m1, m2, a, b) => match m1 {
+            M0 => match m2 {
+                M0 => refl,
+                M1 => rw(erase_idempotent(b), refl),
+                MW => rw(erase_idempotent(b), refl)
+            },
+            M1 => match m2 {
+                M0 => rw(erase_idempotent(a), refl),
+                M1 => rw(erase_idempotent(a), rw(erase_idempotent(b), refl)),
+                MW => rw(erase_idempotent(a), rw(erase_idempotent(b), refl))
+            },
+            MW => match m2 {
+                M0 => rw(erase_idempotent(a), refl),
+                M1 => rw(erase_idempotent(a), rw(erase_idempotent(b), refl)),
+                MW => rw(erase_idempotent(a), rw(erase_idempotent(b), refl))
+            }
+        },
+        EFst(p) => rw(erase_idempotent(p), refl),
+        ESnd(p) => rw(erase_idempotent(p), refl),
+        EQuote(x) => rw(erase_idempotent(x), refl),
+        ESplice(x) => rw(erase_idempotent(x), refl)
+    }
+}
+
+// =============================================================================
+// 2. Module `Typing`: Quantitative Contexts, Splitting, Linearity Exclusivity, HasType
+// =============================================================================
+
+inductive Ctx {
+    CNil,
+    CCons(m: Mult, t: Ty, rest: Ctx)
+}
+
+total fn ctx_scale(k: Mult, g: Ctx) -> Ctx {
+    match g {
+        CNil => CNil,
+        CCons(m, t, rest) => CCons(mult_mul(k, m), t, ctx_scale(k, rest))
+    }
+}
+
+inductive CtxZero(g: Ctx) : Prop {
+    CzNil() : CtxZero(CNil),
+    CzM0(t: Ty, g: Ctx, h: CtxZero(g)) : CtxZero(CCons(M0, t, g)),
+    CzMW(t: Ty, g: Ctx, h: CtxZero(g)) : CtxZero(CCons(MW, t, g))
+}
+
+inductive Discardable(m: Mult) : Prop {
+    DiscM0() : Discardable(M0),
+    DiscMW() : Discardable(MW)
+}
+
+inductive Useable(m: Mult) : Prop {
+    UseM1() : Useable(M1),
+    UseMW() : Useable(MW)
+}
+
+inductive MultSplit(m: Mult, m1: Mult, m2: Mult) : Prop {
+    Ms00() : MultSplit(M0, M0, M0),
+    Ms1L() : MultSplit(M1, M1, M0),
+    Ms1R() : MultSplit(M1, M0, M1),
+    MsW(m1: Mult, m2: Mult) : MultSplit(MW, m1, m2)
+}
+
+inductive CtxSplit(g: Ctx, g1: Ctx, g2: Ctx) : Prop {
+    CsNil() : CtxSplit(CNil, CNil, CNil),
+    CsCons(m: Mult, m1: Mult, m2: Mult, t: Ty, g: Ctx, g1: Ctx, g2: Ctx, ms: MultSplit(m, m1, m2), cs: CtxSplit(g, g1, g2)) : CtxSplit(CCons(m, t, g), CCons(m1, t, g1), CCons(m2, t, g2))
+}
+
+inductive Lookup(g: Ctx, x: Nat, t: Ty) : Prop {
+    LkHere1(t: Ty, g: Ctx, cz: CtxZero(g)) : Lookup(CCons(M1, t, g), Z, t),
+    LkHereW(t: Ty, g: Ctx, cz: CtxZero(g)) : Lookup(CCons(MW, t, g), Z, t),
+    LkThere0(t: Ty, s: Ty, x: Nat, g: Ctx, lk: Lookup(g, x, t)) : Lookup(CCons(M0, s, g), S(x), t),
+    LkThereW(t: Ty, s: Ty, x: Nat, g: Ctx, lk: Lookup(g, x, t)) : Lookup(CCons(MW, s, g), S(x), t)
+}
+
+inductive HasType(g: Ctx, e: Expr, t: Ty) : Prop {
+    TVar(g: Ctx, x: Nat, t: Ty, lk: Lookup(g, x, t)) : HasType(g, EVar(x), t),
+    TIntC(g: Ctx, n: Nat, cz: CtxZero(g)) : HasType(g, EInt(n), TInt),
+    TBoolC(g: Ctx, b: BoolV, cz: CtxZero(g)) : HasType(g, EBool(b), TBool),
+    TUnitC(g: Ctx, cz: CtxZero(g)) : HasType(g, EUnit, TUnit),
+    TProofC(g: Ctx, cz: CtxZero(g)) : HasType(g, EProof, TProp),
+    TAdd(g: Ctx, g1: Ctx, g2: Ctx, a: Expr, b: Expr, cs: CtxSplit(g, g1, g2), ha: HasType(g1, a, TInt), hb: HasType(g2, b, TInt)) : HasType(g, EAdd(a, b), TInt),
+    TMul(g: Ctx, g1: Ctx, g2: Ctx, a: Expr, b: Expr, cs: CtxSplit(g, g1, g2), ha: HasType(g1, a, TInt), hb: HasType(g2, b, TInt)) : HasType(g, EMul(a, b), TInt),
+    TLt(g: Ctx, g1: Ctx, g2: Ctx, a: Expr, b: Expr, cs: CtxSplit(g, g1, g2), ha: HasType(g1, a, TInt), hb: HasType(g2, b, TInt)) : HasType(g, ELt(a, b), TBool),
+    TIf(g: Ctx, g1: Ctx, g2: Ctx, c: Expr, t: Expr, e: Expr, ty: Ty, cs: CtxSplit(g, g1, g2), hc: HasType(g1, c, TBool), ht: HasType(g2, t, ty), he: HasType(g2, e, ty)) : HasType(g, EIf(c, t, e), ty),
+    TLam(g: Ctx, m: Mult, a: Ty, b: Ty, body: Expr, hb: HasType(CCons(m, a, g), body, b)) : HasType(g, ELam(m, a, body), TFun(m, a, b)),
+    TApp(g: Ctx, g1: Ctx, g2: Ctx, m: Mult, a: Ty, b: Ty, f: Expr, arg: Expr, cs: CtxSplit(g, g1, ctx_scale(m, g2)), hf: HasType(g1, f, TFun(m, a, b)), ha: HasType(g2, arg, a)) : HasType(g, EApp(m, f, arg), b),
+    TPairC(g: Ctx, g1: Ctx, g2: Ctx, m1: Mult, m2: Mult, a: Ty, b: Ty, e1: Expr, e2: Expr, cs: CtxSplit(g, ctx_scale(m1, g1), ctx_scale(m2, g2)), h1: HasType(g1, e1, a), h2: HasType(g2, e2, b)) : HasType(g, EPair(m1, m2, e1, e2), TPair(m1, m2, a, b)),
+    TFst(g: Ctx, m1: Mult, m2: Mult, a: Ty, b: Ty, p: Expr, u1: Useable(m1), d2: Discardable(m2), hp: HasType(g, p, TPair(m1, m2, a, b))) : HasType(g, EFst(p), a),
+    TSnd(g: Ctx, m1: Mult, m2: Mult, a: Ty, b: Ty, p: Expr, d1: Discardable(m1), u2: Useable(m2), hp: HasType(g, p, TPair(m1, m2, a, b))) : HasType(g, ESnd(p), b),
+    TQuote(g: Ctx, e: Expr, a: Ty, cz: CtxZero(g), he: HasType(CNil, e, a)) : HasType(g, EQuote(e), TCode(a)),
+    TSplice(g: Ctx, e: Expr, a: Ty, he: HasType(g, e, TCode(a))) : HasType(g, ESplice(e), a)
+}
+
+proof mult_split_comm(m: Mult, m1: Mult, m2: Mult, ms: MultSplit(m, m1, m2)) : MultSplit(m, m2, m1) {
+    match ms {
+        Ms00() => Ms00(),
+        Ms1L() => Ms1R(),
+        Ms1R() => Ms1L(),
+        MsW(a, b) => MsW(m2, m1)
+    }
+}
+
+proof ctx_split_comm(g: Ctx, g1: Ctx, g2: Ctx, cs: CtxSplit(g, g1, g2)) : CtxSplit(g, g2, g1) {
+    match cs {
+        CsNil() => CsNil(),
+        CsCons(m, m1, m2, t, gr, g1r, g2r, ms, csr) => CsCons(m, m2, m1, t, gr, g2r, g1r, mult_split_comm(m, m1, m2, ms), ctx_split_comm(gr, g1r, g2r, csr))
+    }
+}
+
+proof linear_exclusivity_left(m2: Mult, ms: MultSplit(M1, M1, m2)) : Eq(m2, M0) {
+    match ms {
+        Ms1L() => refl
+    }
+}
+
+proof linear_exclusivity_right(m1: Mult, ms: MultSplit(M1, m1, M1)) : Eq(m1, M0) {
+    match ms {
+        Ms1R() => refl
+    }
+}
+
+proof ctx_scale_zero_is_zero(g: Ctx) : CtxZero(ctx_scale(M0, g)) {
+    match g {
+        CNil => CzNil(),
+        CCons(m, t, rest) => CzM0(t, ctx_scale(M0, rest), ctx_scale_zero_is_zero(rest))
+    }
+}
+
+proof split_nil_left(g1: Ctx, g2: Ctx, cs: CtxSplit(CNil, g1, g2)) : Eq(g1, CNil) {
+    match cs {
+        CsNil() => refl
+    }
+}
+
+proof split_nil_right(g1: Ctx, g2: Ctx, cs: CtxSplit(CNil, g1, g2)) : Eq(g2, CNil) {
+    match cs {
+        CsNil() => refl
+    }
+}
+
+proof ctx_scale_nil_inv(m: Mult, g: Ctx, eq: Eq(ctx_scale(m, g), CNil)) : Eq(g, CNil) {
+    match g {
+        CNil => refl,
+        CCons(bm, bt, rest) => absurd(eq)
+    }
+}
+
+proof m1_not_discardable(d: Discardable(M1)) : False {
+    match d {}
+}
+
+// =============================================================================
+// 3. Module `Semantics`: De Bruijn Shift/Subst, 23-Rule CBV Step, DataStack Safety
+// =============================================================================
+
+total fn shift_var(c: Nat, x: Nat) -> Nat {
+    match c {
+        Z => S(x),
+        S(pc) => match x {
+            Z => Z,
+            S(px) => S(shift_var(pc, px))
+        }
+    }
+}
+
+total fn shift_expr(c: Nat, e: Expr) -> Expr {
+    match e {
+        EVar(x) => EVar(shift_var(c, x)),
+        EInt(n) => EInt(n),
+        EBool(b) => EBool(b),
+        EUnit => EUnit,
+        EProof => EProof,
+        EAdd(a, b) => EAdd(shift_expr(c, a), shift_expr(c, b)),
+        EMul(a, b) => EMul(shift_expr(c, a), shift_expr(c, b)),
+        ELt(a, b) => ELt(shift_expr(c, a), shift_expr(c, b)),
+        EIf(cond, t, f) => EIf(shift_expr(c, cond), shift_expr(c, t), shift_expr(c, f)),
+        ELam(m, ty, body) => ELam(m, ty, shift_expr(S(c), body)),
+        EApp(m, f, a) => EApp(m, shift_expr(c, f), shift_expr(c, a)),
+        EPair(m1, m2, a, b) => EPair(m1, m2, shift_expr(c, a), shift_expr(c, b)),
+        EFst(p) => EFst(shift_expr(c, p)),
+        ESnd(p) => ESnd(shift_expr(c, p)),
+        EQuote(x) => EQuote(x),
+        ESplice(x) => ESplice(shift_expr(c, x))
+    }
+}
+
+total fn subst_var(k: Nat, x: Nat, v: Expr) -> Expr {
+    match k {
+        Z => match x {
+            Z => v,
+            S(px) => EVar(px)
+        },
+        S(pk) => match x {
+            Z => EVar(Z),
+            S(px) => shift_expr(Z, subst_var(pk, px, v))
+        }
+    }
+}
+
+total fn subst_expr(k: Nat, v: Expr, e: Expr) -> Expr {
+    match e {
+        EVar(x) => subst_var(k, x, v),
+        EInt(n) => EInt(n),
+        EBool(b) => EBool(b),
+        EUnit => EUnit,
+        EProof => EProof,
+        EAdd(a, b) => EAdd(subst_expr(k, v, a), subst_expr(k, v, b)),
+        EMul(a, b) => EMul(subst_expr(k, v, a), subst_expr(k, v, b)),
+        ELt(a, b) => ELt(subst_expr(k, v, a), subst_expr(k, v, b)),
+        EIf(c, t, f) => EIf(subst_expr(k, v, c), subst_expr(k, v, t), subst_expr(k, v, f)),
+        ELam(m, ty, body) => ELam(m, ty, subst_expr(S(k), v, body)),
+        EApp(m, f, a) => EApp(m, subst_expr(k, v, f), subst_expr(k, v, a)),
+        EPair(m1, m2, a, b) => EPair(m1, m2, subst_expr(k, v, a), subst_expr(k, v, b)),
+        EFst(p) => EFst(subst_expr(k, v, p)),
+        ESnd(p) => ESnd(subst_expr(k, v, p)),
+        EQuote(x) => EQuote(x),
+        ESplice(x) => ESplice(subst_expr(k, v, x))
+    }
+}
+
+proof subst_preserves_bound_under_lam(m1: Mult, m2: Mult, t1: Ty, t2: Ty) : Eq(subst_expr(Z, EInt(S(Z)), ELam(m1, t1, ELam(m2, t2, EVar(S(Z))))), ELam(m1, t1, ELam(m2, t2, EVar(S(Z))))) {
+    refl
+}
+
+proof subst_shifts_free_var_once(m1: Mult, t1: Ty) : Eq(subst_expr(Z, EVar(Z), ELam(m1, t1, EVar(S(Z)))), ELam(m1, t1, EVar(S(Z)))) {
+    refl
+}
+
+inductive Step(e1: Expr, e2: Expr) : Prop {
+    SAddL(a: Expr, a2: Expr, b: Expr, st: Step(a, a2)) : Step(EAdd(a, b), EAdd(a2, b)),
+    SAddR(a: Expr, b: Expr, b2: Expr, va: Eq(is_val(a), BTrue), st: Step(b, b2)) : Step(EAdd(a, b), EAdd(a, b2)),
+    SAddV(n: Nat, m: Nat) : Step(EAdd(EInt(n), EInt(m)), EInt(nat_add(n, m))),
+    SMulL(a: Expr, a2: Expr, b: Expr, st: Step(a, a2)) : Step(EMul(a, b), EMul(a2, b)),
+    SMulR(a: Expr, b: Expr, b2: Expr, va: Eq(is_val(a), BTrue), st: Step(b, b2)) : Step(EMul(a, b), EMul(a, b2)),
+    SMulV(n: Nat, m: Nat) : Step(EMul(EInt(n), EInt(m)), EInt(nat_mul(n, m))),
+    SLtL(a: Expr, a2: Expr, b: Expr, st: Step(a, a2)) : Step(ELt(a, b), ELt(a2, b)),
+    SLtR(a: Expr, b: Expr, b2: Expr, va: Eq(is_val(a), BTrue), st: Step(b, b2)) : Step(ELt(a, b), ELt(a, b2)),
+    SLtV(n: Nat, m: Nat) : Step(ELt(EInt(n), EInt(m)), EBool(nat_ltb(n, m))),
+    SIfC(c: Expr, c2: Expr, t: Expr, f: Expr, st: Step(c, c2)) : Step(EIf(c, t, f), EIf(c2, t, f)),
+    SIfT(t: Expr, f: Expr) : Step(EIf(EBool(BTrue), t, f), t),
+    SIfF(t: Expr, f: Expr) : Step(EIf(EBool(BFalse), t, f), f),
+    SAppL(m: Mult, f: Expr, f2: Expr, a: Expr, st: Step(f, f2)) : Step(EApp(m, f, a), EApp(m, f2, a)),
+    SAppR(m: Mult, f: Expr, a: Expr, a2: Expr, vf: Eq(is_val(f), BTrue), st: Step(a, a2)) : Step(EApp(m, f, a), EApp(m, f, a2)),
+    SAppBeta(m: Mult, ty: Ty, body: Expr, v: Expr, vv: Eq(is_val(v), BTrue)) : Step(EApp(m, ELam(m, ty, body), v), subst_expr(Z, v, body)),
+    SPairL(m1: Mult, m2: Mult, a: Expr, a2: Expr, b: Expr, st: Step(a, a2)) : Step(EPair(m1, m2, a, b), EPair(m1, m2, a2, b)),
+    SPairR(m1: Mult, m2: Mult, a: Expr, b: Expr, b2: Expr, va: Eq(is_val(a), BTrue), st: Step(b, b2)) : Step(EPair(m1, m2, a, b), EPair(m1, m2, a, b2)),
+    SFstE(p: Expr, p2: Expr, st: Step(p, p2)) : Step(EFst(p), EFst(p2)),
+    SFstV(m1: Mult, m2: Mult, v1: Expr, v2: Expr, hv1: Eq(is_val(v1), BTrue), hv2: Eq(is_val(v2), BTrue)) : Step(EFst(EPair(m1, m2, v1, v2)), v1),
+    SSndE(p: Expr, p2: Expr, st: Step(p, p2)) : Step(ESnd(p), ESnd(p2)),
+    SSndV(m1: Mult, m2: Mult, v1: Expr, v2: Expr, hv1: Eq(is_val(v1), BTrue), hv2: Eq(is_val(v2), BTrue)) : Step(ESnd(EPair(m1, m2, v1, v2)), v2),
+    SSpliceE(e: Expr, e2: Expr, st: Step(e, e2)) : Step(ESplice(e), ESplice(e2)),
+    SSpliceQuote(e: Expr) : Step(ESplice(EQuote(e)), e)
+}
+
+// Goose-Style DataStack Region Memory Model & Proofs
+
+total fn ds_push(s: NatList, v: Nat) -> NatList {
+    return nlist_append(s, NCons(v, NNil))
+}
+
+total fn ds_reset(s: NatList, mark: Nat) -> NatList {
+    return nlist_take(mark, s)
+}
+
+total fn ds_read(s: NatList, p: Nat) -> OptNat {
+    return nlist_get(s, p)
+}
+
+proof get_append_left(xs: NatList, ys: NatList, i: Nat, h: NatLt(i, nlist_len(xs))) : Eq(nlist_get(nlist_append(xs, ys), i), nlist_get(xs, i)) {
+    match xs {
+        NNil => absurd(nat_lt_zero_absurd(i, h)),
+        NCons(x, rest) => match i {
+            Z => refl,
+            S(pi) => get_append_left(rest, ys, pi, nat_lt_pred(pi, nlist_len(rest), h))
+        }
+    }
+}
+
+proof get_take_lt(xs: NatList, mark: Nat, i: Nat, h: NatLt(i, mark)) : Eq(nlist_get(nlist_take(mark, xs), i), nlist_get(xs, i)) {
+    match xs {
+        NNil => match mark {
+            Z => absurd(nat_lt_zero_absurd(i, h)),
+            S(pm) => match i { Z => refl, S(pi) => refl }
+        },
+        NCons(x, rest) => match mark {
+            Z => absurd(nat_lt_zero_absurd(i, h)),
+            S(pm) => match i {
+                Z => refl,
+                S(pi) => get_take_lt(rest, pm, pi, nat_lt_pred(pi, pm, h))
+            }
+        }
+    }
+}
+
+proof get_in_bounds(xs: NatList, i: Nat, h: NatLt(i, nlist_len(xs))) : Exists(v: Nat, Eq(nlist_get(xs, i), OSome(v))) {
+    match xs {
+        NNil => absurd(nat_lt_zero_absurd(i, h)),
+        NCons(x, rest) => match i {
+            Z => exists(x, refl),
+            S(pi) => get_in_bounds(rest, pi, nat_lt_pred(pi, nlist_len(rest), h))
+        }
+    }
+}
+
+proof ds_push_preserves_read(s: NatList, v: Nat, p: Nat, h: NatLt(p, nlist_len(s))) : Eq(ds_read(ds_push(s, v), p), ds_read(s, p)) {
+    get_append_left(s, NCons(v, NNil), p, h)
+}
+
+proof ds_reset_preserves_outer(s: NatList, mark: Nat, p: Nat, h: NatLt(p, mark)) : Eq(ds_read(ds_reset(s, mark), p), ds_read(s, p)) {
+    get_take_lt(s, mark, p, h)
+}
+
+proof ds_bce_sound(s: NatList, i: Nat, h: NatLt(i, nlist_len(s))) : Exists(v: Nat, Eq(ds_read(s, i), OSome(v))) {
+    get_in_bounds(s, i, h)
+}
+
+// =============================================================================
+// 4. Module `Soundness`: Canonical Forms, Progress, Preservation, Erasure, Extensions
+// =============================================================================
+
+proof lookup_nil_absurd(x: Nat, t: Ty, lk: Lookup(CNil, x, t)) : False {
+    match lk {}
+}
+
+proof canon_int(v: Expr, d: HasType(CNil, v, TInt), hv: Eq(is_val(v), BTrue)) : Exists(n: Nat, Eq(v, EInt(n))) {
+    match d {
+        TIntC(g, n, cz) => exists(n, refl),
+        TVar(g, x, t, lk) => absurd(lookup_nil_absurd(x, TInt, lk)),
+        TAdd(g, g1, g2, a, b, cs, ha, hb) => absurd(hv),
+        TMul(g, g1, g2, a, b, cs, ha, hb) => absurd(hv),
+        TIf(g, g1, g2, c, t, e, ty, cs, hc, ht, he) => absurd(hv),
+        TApp(g, g1, g2, m, a, b, f, arg, cs, hf, ha) => absurd(hv),
+        TFst(g, m1, m2, a, b, p, u1, d2, hp) => absurd(hv),
+        TSnd(g, m1, m2, a, b, p, d1, u2, hp) => absurd(hv),
+        TSplice(g, e, a, he) => absurd(hv)
+    }
+}
+
+proof canon_bool(v: Expr, d: HasType(CNil, v, TBool), hv: Eq(is_val(v), BTrue)) : Exists(b: BoolV, Eq(v, EBool(b))) {
+    match d {
+        TBoolC(g, b, cz) => exists(b, refl),
+        TVar(g, x, t, lk) => absurd(lookup_nil_absurd(x, TBool, lk)),
+        TLt(g, g1, g2, a, b, cs, ha, hb) => absurd(hv),
+        TIf(g, g1, g2, c, t, e, ty, cs, hc, ht, he) => absurd(hv),
+        TApp(g, g1, g2, m, a, b, f, arg, cs, hf, ha) => absurd(hv),
+        TFst(g, m1, m2, a, b, p, u1, d2, hp) => absurd(hv),
+        TSnd(g, m1, m2, a, b, p, d1, u2, hp) => absurd(hv),
+        TSplice(g, e, a, he) => absurd(hv)
+    }
+}
+
+proof canon_fun(v: Expr, m: Mult, a: Ty, b: Ty, d: HasType(CNil, v, TFun(m, a, b)), hv: Eq(is_val(v), BTrue)) : Exists(body: Expr, Eq(v, ELam(m, a, body))) {
+    match d {
+        TLam(g, m0, a0, b0, body, hb) => exists(body, refl),
+        TVar(g, x, t, lk) => absurd(lookup_nil_absurd(x, TFun(m, a, b), lk)),
+        TIf(g, g1, g2, c, t, e, ty, cs, hc, ht, he) => absurd(hv),
+        TApp(g, g1, g2, m0, a0, b0, f, arg, cs, hf, ha) => absurd(hv),
+        TFst(g, m1, m2, a0, b0, p, u1, d2, hp) => absurd(hv),
+        TSnd(g, m1, m2, a0, b0, p, d1, u2, hp) => absurd(hv),
+        TSplice(g, e, a0, he) => absurd(hv)
+    }
+}
+
+proof canon_pair(v: Expr, m1: Mult, m2: Mult, a: Ty, b: Ty, d: HasType(CNil, v, TPair(m1, m2, a, b)), hv: Eq(is_val(v), BTrue)) : Exists(v1: Expr, Exists(v2: Expr, And(Eq(is_val(v1), BTrue), And(Eq(is_val(v2), BTrue), Eq(v, EPair(m1, m2, v1, v2)))))) {
+    match d {
+        TPairC(g, g1, g2, m1a, m2a, a0, b0, e1, e2, cs, h1, h2) => exists(e1, exists(e2, pair(bv_and_left(is_val(e1), is_val(e2), hv), pair(bv_and_right(is_val(e1), is_val(e2), hv), refl)))),
+        TVar(g, x, t, lk) => absurd(lookup_nil_absurd(x, TPair(m1, m2, a, b), lk)),
+        TIf(g, g1, g2, c, t, e, ty, cs, hc, ht, he) => absurd(hv),
+        TApp(g, g1, g2, m0, a0, b0, f, arg, cs, hf, ha) => absurd(hv),
+        TFst(g, fm1, fm2, a0, b0, p, u1, d2, hp) => absurd(hv),
+        TSnd(g, sm1, sm2, a0, b0, p, d1, u2, hp) => absurd(hv),
+        TSplice(g, e, a0, he) => absurd(hv)
+    }
+}
+
+proof canon_code(v: Expr, a: Ty, d: HasType(CNil, v, TCode(a)), hv: Eq(is_val(v), BTrue)) : Exists(inner: Expr, Eq(v, EQuote(inner))) {
+    match d {
+        TQuote(g, inner, a0, cz, hi) => exists(inner, refl),
+        TVar(g, x, t, lk) => absurd(lookup_nil_absurd(x, TCode(a), lk)),
+        TIf(g, g1, g2, c, t, e, ty, cs, hc, ht, he) => absurd(hv),
+        TApp(g, g1, g2, m0, a0, b0, f, arg, cs, hf, ha) => absurd(hv),
+        TFst(g, m1, m2, a0, b0, p, u1, d2, hp) => absurd(hv),
+        TSnd(g, m1, m2, a0, b0, p, d1, u2, hp) => absurd(hv),
+        TSplice(g, e, a0, he) => absurd(hv)
+    }
+}
+
+proof progress_if_bool(b: BoolV, c: Expr, t: Expr, e: Expr, eqc: Eq(c, EBool(b))) : Or(Eq(is_val(EIf(c, t, e)), BTrue), Exists(e2: Expr, Step(EIf(c, t, e), e2))) {
+    match b {
+        BTrue => inr(exists(t, rw(eqc, SIfT(t, e)))),
+        BFalse => inr(exists(e, rw(eqc, SIfF(t, e))))
+    }
+}
+
+// Full Progress Theorem for Core-Rama (strictly structural on `d: HasType(g, e, t)`)
+proof progress_ctx(g: Ctx, e: Expr, t: Ty, d: HasType(g, e, t), eq: Eq(g, CNil)) : Or(Eq(is_val(e), BTrue), Exists(e2: Expr, Step(e, e2))) {
+    match d {
+        TVar(gv, x, tv, lk) => absurd(lookup_nil_absurd(x, t, subst(eq, lk))),
+        TIntC(gv, n, cz) => inl(refl),
+        TBoolC(gv, b, cz) => inl(refl),
+        TUnitC(gv, cz) => inl(refl),
+        TProofC(gv, cz) => inl(refl),
+        TLam(gv, m, a, b, body, hb) => inl(refl),
+        TQuote(gv, inner, a, cz, hi) => inl(refl),
+        TAdd(gv, g1, g2, a, b, cs, ha, hb) => {
+            let cs0 = subst(eq, cs)
+            let eqa = split_nil_left(g1, g2, cs0)
+            let eqb = split_nil_right(g1, g2, cs0)
+            match_or(progress_ctx(g1, a, TInt, ha, eqa),
+            |va| match_or(progress_ctx(g2, b, TInt, hb, eqb),
+            |vb| elim_exists(canon_int(a, subst(eqa, ha), va), |na, eqna|
+            elim_exists(canon_int(b, subst(eqb, hb), vb), |nb, eqnb|
+            inr(exists(EInt(nat_add(na, nb)), rw(eqna, rw(eqnb, SAddV(na, nb))))))),
+            |stb| elim_exists(stb, |b2, sb| inr(exists(EAdd(a, b2), SAddR(a, b, b2, va, sb))))),
+            |sta| elim_exists(sta, |a2, sa| inr(exists(EAdd(a2, b), SAddL(a, a2, b, sa)))))
+        },
+        TMul(gv, g1, g2, a, b, cs, ha, hb) => {
+            let cs0 = subst(eq, cs)
+            let eqa = split_nil_left(g1, g2, cs0)
+            let eqb = split_nil_right(g1, g2, cs0)
+            match_or(progress_ctx(g1, a, TInt, ha, eqa),
+            |va| match_or(progress_ctx(g2, b, TInt, hb, eqb),
+            |vb| elim_exists(canon_int(a, subst(eqa, ha), va), |na, eqna|
+            elim_exists(canon_int(b, subst(eqb, hb), vb), |nb, eqnb|
+            inr(exists(EInt(nat_mul(na, nb)), rw(eqna, rw(eqnb, SMulV(na, nb))))))),
+            |stb| elim_exists(stb, |b2, sb| inr(exists(EMul(a, b2), SMulR(a, b, b2, va, sb))))),
+            |sta| elim_exists(sta, |a2, sa| inr(exists(EMul(a2, b), SMulL(a, a2, b, sa)))))
+        },
+        TLt(gv, g1, g2, a, b, cs, ha, hb) => {
+            let cs0 = subst(eq, cs)
+            let eqa = split_nil_left(g1, g2, cs0)
+            let eqb = split_nil_right(g1, g2, cs0)
+            match_or(progress_ctx(g1, a, TInt, ha, eqa),
+            |va| match_or(progress_ctx(g2, b, TInt, hb, eqb),
+            |vb| elim_exists(canon_int(a, subst(eqa, ha), va), |na, eqna|
+            elim_exists(canon_int(b, subst(eqb, hb), vb), |nb, eqnb|
+            inr(exists(EBool(nat_ltb(na, nb)), rw(eqna, rw(eqnb, SLtV(na, nb))))))),
+            |stb| elim_exists(stb, |b2, sb| inr(exists(ELt(a, b2), SLtR(a, b, b2, va, sb))))),
+            |sta| elim_exists(sta, |a2, sa| inr(exists(ELt(a2, b), SLtL(a, a2, b, sa)))))
+        },
+        TIf(gv, g1, g2, c, tb, fb, ty, cs, hc, ht, hf) => {
+            let cs0 = subst(eq, cs)
+            let eqc = split_nil_left(g1, g2, cs0)
+            match_or(progress_ctx(g1, c, TBool, hc, eqc),
+            |vc| elim_exists(canon_bool(c, subst(eqc, hc), vc), |bv, eqbv| progress_if_bool(bv, c, tb, fb, eqbv)),
+            |stc| elim_exists(stc, |c2, sc| inr(exists(EIf(c2, tb, fb), SIfC(c, c2, tb, fb, sc)))))
+        },
+        TApp(gv, g1, g2, m, a, b, f, arg, cs, hf, ha) => {
+            let cs0 = subst(eq, cs)
+            let eqf = split_nil_left(g1, ctx_scale(m, g2), cs0)
+            let eqa = ctx_scale_nil_inv(m, g2, split_nil_right(g1, ctx_scale(m, g2), cs0))
+            match_or(progress_ctx(g1, f, TFun(m, a, t), hf, eqf),
+            |vf| match_or(progress_ctx(g2, arg, a, ha, eqa),
+            |va| elim_exists(canon_fun(f, m, a, t, subst(eqf, hf), vf), |body, eqbody|
+            inr(exists(subst_expr(Z, arg, body), rw(eqbody, SAppBeta(m, a, body, arg, va))))),
+            |sta| elim_exists(sta, |a2, sa| inr(exists(EApp(m, f, a2), SAppR(m, f, arg, a2, vf, sa))))),
+            |stf| elim_exists(stf, |f2, sf| inr(exists(EApp(m, f2, arg), SAppL(m, f, f2, arg, sf)))))
+        },
+        TPairC(gv, g1, g2, m1, m2, a, b, e1, e2, cs, h1, h2) => {
+            let cs0 = subst(eq, cs)
+            let eq1 = ctx_scale_nil_inv(m1, g1, split_nil_left(ctx_scale(m1, g1), ctx_scale(m2, g2), cs0))
+            let eq2 = ctx_scale_nil_inv(m2, g2, split_nil_right(ctx_scale(m1, g1), ctx_scale(m2, g2), cs0))
+            match_or(progress_ctx(g1, e1, a, h1, eq1),
+            |v1| match_or(progress_ctx(g2, e2, b, h2, eq2),
+            |v2| inl(rw(v1, rw(v2, refl))),
+            |st2| elim_exists(st2, |e2p, s2| inr(exists(EPair(m1, m2, e1, e2p), SPairR(m1, m2, e1, e2, e2p, v1, s2))))),
+            |st1| elim_exists(st1, |e1p, s1| inr(exists(EPair(m1, m2, e1p, e2), SPairL(m1, m2, e1, e1p, e2, s1)))))
+        },
+        TFst(gv, m1, m2, a, b, p, u1, d2, hp) => {
+            match_or(progress_ctx(g, p, TPair(m1, m2, t, b), hp, eq),
+            |vp| elim_exists(canon_pair(p, m1, m2, t, b, subst(eq, hp), vp), |v1, ex2|
+            elim_exists(ex2, |v2, pr|
+            inr(exists(v1, rw(snd(snd(pr)), SFstV(m1, m2, v1, v2, fst(pr), fst(snd(pr)))))))),
+            |stp| elim_exists(stp, |p2, sp| inr(exists(EFst(p2), SFstE(p, p2, sp)))))
+        },
+        TSnd(gv, m1, m2, a, b, p, d1, u2, hp) => {
+            match_or(progress_ctx(g, p, TPair(m1, m2, a, t), hp, eq),
+            |vp| elim_exists(canon_pair(p, m1, m2, a, t, subst(eq, hp), vp), |v1, ex2|
+            elim_exists(ex2, |v2, pr|
+            inr(exists(v2, rw(snd(snd(pr)), SSndV(m1, m2, v1, v2, fst(pr), fst(snd(pr)))))))),
+            |stp| elim_exists(stp, |p2, sp| inr(exists(ESnd(p2), SSndE(p, p2, sp)))))
+        },
+        TSplice(gv, inner, a, hi) => {
+            match_or(progress_ctx(g, inner, TCode(t), hi, eq),
+            |vi| elim_exists(canon_code(inner, t, subst(eq, hi), vi), |code, eqc|
+            inr(exists(code, rw(eqc, SSpliceQuote(code))))),
+            |sti| elim_exists(sti, |i2, si| inr(exists(ESplice(i2), SSpliceE(inner, i2, si)))))
+        }
+    }
+}
+
+proof progress(e: Expr, t: Ty, d: HasType(CNil, e, t)) : Or(Eq(is_val(e), BTrue), Exists(e2: Expr, Step(e, e2))) {
+    progress_ctx(CNil, e, t, d, refl)
+}
+
+// Preservation Theorems
+
+proof pres_add_v(n: Nat, m: Nat) : HasType(CNil, EInt(nat_add(n, m)), TInt) {
+    TIntC(CNil, nat_add(n, m), CzNil())
+}
+
+proof pres_mul_v(n: Nat, m: Nat) : HasType(CNil, EInt(nat_mul(n, m)), TInt) {
+    TIntC(CNil, nat_mul(n, m), CzNil())
+}
+
+proof pres_lt_v(n: Nat, m: Nat) : HasType(CNil, EBool(nat_ltb(n, m)), TBool) {
+    TBoolC(CNil, nat_ltb(n, m), CzNil())
+}
+
+proof pres_if_t(t: Expr, e: Expr, ty: Ty, d: HasType(CNil, EIf(EBool(BTrue), t, e), ty)) : HasType(CNil, t, ty) {
+    match d {
+        TIf(g, g1, g2, c, tb, eb, ty0, cs, hc, ht, he) => subst(split_nil_right(g1, g2, cs), ht)
+    }
+}
+
+proof pres_if_f(t: Expr, e: Expr, ty: Ty, d: HasType(CNil, EIf(EBool(BFalse), t, e), ty)) : HasType(CNil, e, ty) {
+    match d {
+        TIf(g, g1, g2, c, tb, eb, ty0, cs, hc, ht, he) => subst(split_nil_right(g1, g2, cs), he)
+    }
+}
+
+proof pres_splice_quote(e: Expr, a: Ty, d: HasType(CNil, ESplice(EQuote(e)), a)) : HasType(CNil, e, a) {
+    match d {
+        TSplice(g, inner, a0, hq) => match hq {
+            TQuote(g0, e0, a1, cz, he) => he
+        }
+    }
+}
+
+proof pres_fst(m1: Mult, m2: Mult, v1: Expr, v2: Expr, a: Ty, b: Ty, d: HasType(CNil, EFst(EPair(m1, m2, v1, v2)), a)) : HasType(CNil, v1, a) {
+    match d {
+        TFst(g, m1a, m2a, a0, b0, p, u1, d2, hp) => match hp {
+            TPairC(gp, g1, g2, m1b, m2b, a1, b1, e1, e2, cs, h1, h2) => subst(ctx_scale_nil_inv(m1, g1, split_nil_left(ctx_scale(m1, g1), ctx_scale(m2, g2), cs)), h1)
+        }
+    }
+}
+
+proof pres_snd(m1: Mult, m2: Mult, v1: Expr, v2: Expr, a: Ty, b: Ty, d: HasType(CNil, ESnd(EPair(m1, m2, v1, v2)), b)) : HasType(CNil, v2, b) {
+    match d {
+        TSnd(g, m1a, m2a, a0, b0, p, d1, u2, hp) => match hp {
+            TPairC(gp, g1, g2, m1b, m2b, a1, b1, e1, e2, cs, h1, h2) => subst(ctx_scale_nil_inv(m2, g2, split_nil_right(ctx_scale(m1, g1), ctx_scale(m2, g2), cs)), h2)
+        }
+    }
+}
+
+// General Open-Context Quantitative Weakening, Shift, Substitution, Preservation & Multi-Step Safety
+
+total fn ctx_len(g: Ctx) -> Nat {
+    match g {
+        CNil => Z,
+        CCons(m, t, rest) => S(ctx_len(rest))
+    }
+}
+
+total fn ctx_app(g1: Ctx, g2: Ctx) -> Ctx {
+    match g1 {
+        CNil => g2,
+        CCons(m, t, rest) => CCons(m, t, ctx_app(rest, g2))
+    }
+}
+
+total fn ctx_insert_m0(n: Nat, s: Ty, g: Ctx) -> Ctx {
+    match n {
+        Z => CCons(M0, s, g),
+        S(pn) => match g {
+            CNil => CCons(M0, s, CNil),
+            CCons(m, t, rest) => CCons(m, t, ctx_insert_m0(pn, s, rest))
+        }
+    }
+}
+
+inductive MultLe(a: Mult, b: Mult) : Prop {
+    MleRefl(m: Mult) : MultLe(m, m),
+    Mle0W() : MultLe(M0, MW),
+    Mle1W() : MultLe(M1, MW)
+}
+
+inductive CtxLe(g1: Ctx, g2: Ctx) : Prop {
+    ClNil() : CtxLe(CNil, CNil),
+    ClCons(m1: Mult, m2: Mult, t: Ty, r1: Ctx, r2: Ctx, h: MultLe(m1, m2), hr: CtxLe(r1, r2)) : CtxLe(CCons(m1, t, r1), CCons(m2, t, r2))
+}
+
+proof mult_le_trans(a: Mult, b: Mult, c: Mult, h1: MultLe(a, b), h2: MultLe(b, c)) : MultLe(a, c) {
+    match h1 {
+        MleRefl(m) => h2,
+        Mle0W() => match h2 { MleRefl(m) => Mle0W() },
+        Mle1W() => match h2 { MleRefl(m) => Mle1W() }
+    }
+}
+
+proof ctx_le_refl(g: Ctx) : CtxLe(g, g) {
+    match g {
+        CNil => ClNil(),
+        CCons(m, t, r) => ClCons(m, m, t, r, r, MleRefl(m), ctx_le_refl(r))
+    }
+}
+
+proof ctx_le_trans(g1: Ctx, g2: Ctx, g3: Ctx, h1: CtxLe(g1, g2), h2: CtxLe(g2, g3)) : CtxLe(g1, g3) {
+    match h1 {
+        ClNil() => h2,
+        ClCons(m1, m2, t, r1, r2, hm, hr) => match h2 {
+            ClCons(m2b, m3, tb, r2b, r3, hm2, hr2) => ClCons(m1, m3, t, r1, r3, mult_le_trans(m1, m2, m3, hm, hm2), ctx_le_trans(r1, r2, r3, hr, hr2))
+        }
+    }
+}
+
+proof ctx_scale_one(g: Ctx) : Eq(ctx_scale(M1, g), g) {
+    match g {
+        CNil => refl,
+        CCons(m, t, r) => rw(ctx_scale_one(r), refl)
+    }
+}
+
+proof ctx_scale_app(k: Mult, g1: Ctx, g2: Ctx) : Eq(ctx_scale(k, ctx_app(g1, g2)), ctx_app(ctx_scale(k, g1), ctx_scale(k, g2))) {
+    match g1 {
+        CNil => refl,
+        CCons(m, t, r) => rw(ctx_scale_app(k, r, g2), refl)
+    }
+}
+
+proof ctx_scale_len(k: Mult, g: Ctx) : Eq(ctx_len(ctx_scale(k, g)), ctx_len(g)) {
+    match g {
+        CNil => refl,
+        CCons(m, t, r) => rw(ctx_scale_len(k, r), refl)
+    }
+}
+
+proof ctx_split_len_l(g: Ctx, g1: Ctx, g2: Ctx, cs: CtxSplit(g, g1, g2)) : Eq(ctx_len(g1), ctx_len(g)) {
+    match cs {
+        CsNil() => refl,
+        CsCons(m, m1, m2, t, gr, g1r, g2r, ms, csr) => rw(ctx_split_len_l(gr, g1r, g2r, csr), refl)
+    }
+}
+
+proof ctx_split_len_r(g: Ctx, g1: Ctx, g2: Ctx, cs: CtxSplit(g, g1, g2)) : Eq(ctx_len(g2), ctx_len(g)) {
+    match cs {
+        CsNil() => refl,
+        CsCons(m, m1, m2, t, gr, g1r, g2r, ms, csr) => rw(ctx_split_len_r(gr, g1r, g2r, csr), refl)
+    }
+}
+
+proof ctx_scale_discard_zero(m: Mult, g: Ctx, dm: Discardable(m)) : CtxZero(ctx_scale(m, g)) {
+    match dm {
+        DiscM0() => ctx_scale_zero_is_zero(g),
+        DiscMW() => match g {
+            CNil => CzNil(),
+            CCons(bm, bt, r) => match bm {
+                M0 => CzM0(bt, ctx_scale(MW, r), ctx_scale_discard_zero(MW, r, DiscMW())),
+                M1 => CzMW(bt, ctx_scale(MW, r), ctx_scale_discard_zero(MW, r, DiscMW())),
+                MW => CzMW(bt, ctx_scale(MW, r), ctx_scale_discard_zero(MW, r, DiscMW()))
+            }
+        }
+    }
+}
+
+proof mult_le_useable_scale(m: Mult, a: Mult, u: Useable(m)) : MultLe(a, mult_mul(m, a)) {
+    match u {
+        UseM1() => MleRefl(a),
+        UseMW() => match a {
+            M0 => MleRefl(M0),
+            M1 => Mle1W(),
+            MW => MleRefl(MW)
+        }
+    }
+}
+
+proof ctx_le_useable_scale(m: Mult, g: Ctx, u: Useable(m)) : CtxLe(g, ctx_scale(m, g)) {
+    match g {
+        CNil => ClNil(),
+        CCons(bm, bt, r) => ClCons(bm, mult_mul(m, bm), bt, r, ctx_scale(m, r), mult_le_useable_scale(m, bm, u), ctx_le_useable_scale(m, r, u))
+    }
+}
+
+proof mult_split_zero_left(m: Mult, m1: Mult, m2: Mult, ms: MultSplit(m, m1, m2), d2: Discardable(m2)) : MultLe(m1, m) {
+    match ms {
+        Ms00() => MleRefl(M0),
+        Ms1L() => MleRefl(M1),
+        Ms1R() => absurd(m1_not_discardable(d2)),
+        MsW(a, b) => match m1 {
+            M0 => Mle0W(),
+            M1 => Mle1W(),
+            MW => MleRefl(MW)
+        }
+    }
+}
+
+proof ctx_split_zero_left(g: Ctx, g1: Ctx, g2: Ctx, cs: CtxSplit(g, g1, g2), cz2: CtxZero(g2)) : CtxLe(g1, g) {
+    match cs {
+        CsNil() => ClNil(),
+        CsCons(m, m1, m2, t, gr, g1r, g2r, ms, csr) => match cz2 {
+            CzM0(t0, g0, czr) => ClCons(m1, m, t, g1r, gr, mult_split_zero_left(m, m1, M0, ms, DiscM0()), ctx_split_zero_left(gr, g1r, g2r, csr, czr)),
+            CzMW(t0, g0, czr) => ClCons(m1, m, t, g1r, gr, mult_split_zero_left(m, m1, MW, ms, DiscMW()), ctx_split_zero_left(gr, g1r, g2r, csr, czr))
+        }
+    }
+}
+
+proof ctx_split_zero_right(g: Ctx, g1: Ctx, g2: Ctx, cs: CtxSplit(g, g1, g2), cz1: CtxZero(g1)) : CtxLe(g2, g) {
+    ctx_split_zero_left(g, g2, g1, ctx_split_comm(g, g1, g2, cs), cz1)
+}
+
+proof ctx_split_zero_both(g: Ctx, g1: Ctx, g2: Ctx, cs: CtxSplit(g, g1, g2), cz1: CtxZero(g1), cz2: CtxZero(g2)) : CtxZero(g) {
+    match cs {
+        CsNil() => CzNil(),
+        CsCons(m, m1, m2, t, gr, g1r, g2r, ms, csr) => match cz1 {
+            CzM0(t1, r1, h1) => match cz2 {
+                CzM0(t2, r2, h2) => match ms {
+                    Ms00() => CzM0(t, gr, ctx_split_zero_both(gr, g1r, g2r, csr, h1, h2)),
+                    MsW(a, b) => CzMW(t, gr, ctx_split_zero_both(gr, g1r, g2r, csr, h1, h2))
+                },
+                CzMW(t2, r2, h2) => match ms {
+                    MsW(a, b) => CzMW(t, gr, ctx_split_zero_both(gr, g1r, g2r, csr, h1, h2))
+                }
+            },
+            CzMW(t1, r1, h1) => match cz2 {
+                CzM0(t2, r2, h2) => match ms {
+                    MsW(a, b) => CzMW(t, gr, ctx_split_zero_both(gr, g1r, g2r, csr, h1, h2))
+                },
+                CzMW(t2, r2, h2) => match ms {
+                    MsW(a, b) => CzMW(t, gr, ctx_split_zero_both(gr, g1r, g2r, csr, h1, h2))
+                }
+            }
+        }
+    }
+}
+
+proof mult_split_le(m: Mult, mp: Mult, m1: Mult, m2: Mult, le: MultLe(m, mp), ms: MultSplit(m, m1, m2)) : MultSplit(mp, m1, m2) {
+    match le {
+        MleRefl(k) => ms,
+        Mle0W() => MsW(m1, m2),
+        Mle1W() => MsW(m1, m2)
+    }
+}
+
+proof ctx_split_le(g: Ctx, gp: Ctx, g1: Ctx, g2: Ctx, le: CtxLe(g, gp), cs: CtxSplit(g, g1, g2)) : CtxSplit(gp, g1, g2) {
+    match le {
+        ClNil() => cs,
+        ClCons(m, mp, t, r, rp, hm, hr) => match cs {
+            CsCons(m0, m1, m2, t0, gr, g1r, g2r, ms, csr) => CsCons(mp, m1, m2, t, rp, g1r, g2r, mult_split_le(m, mp, m1, m2, hm, ms), ctx_split_le(r, rp, g1r, g2r, hr, csr))
+        }
+    }
+}
+
+proof ctx_zero_le(g: Ctx, gp: Ctx, le: CtxLe(g, gp), cz: CtxZero(g)) : CtxZero(gp) {
+    match le {
+        ClNil() => CzNil(),
+        ClCons(m, mp, t, r, rp, hm, hr) => match cz {
+            CzM0(t0, r0, czr) => match hm {
+                MleRefl(k) => CzM0(t, rp, ctx_zero_le(r, rp, hr, czr)),
+                Mle0W() => CzMW(t, rp, ctx_zero_le(r, rp, hr, czr))
+            },
+            CzMW(t0, r0, czr) => match hm {
+                MleRefl(k) => CzMW(t, rp, ctx_zero_le(r, rp, hr, czr))
+            }
+        }
+    }
+}
+
+proof lookup_le(g: Ctx, gp: Ctx, x: Nat, t: Ty, le: CtxLe(g, gp), lk: Lookup(g, x, t)) : Lookup(gp, x, t) {
+    match le {
+        ClNil() => lk,
+        ClCons(m, mp, s, r, rp, hm, hr) => match lk {
+            LkHere1(t0, r0, cz) => match hm {
+                MleRefl(k) => LkHere1(s, rp, ctx_zero_le(r, rp, hr, cz)),
+                Mle1W() => LkHereW(s, rp, ctx_zero_le(r, rp, hr, cz))
+            },
+            LkHereW(t0, r0, cz) => match hm {
+                MleRefl(k) => LkHereW(s, rp, ctx_zero_le(r, rp, hr, cz))
+            },
+            LkThere0(t0, s0, px, r0, lkr) => match hm {
+                MleRefl(k) => LkThere0(t, s, px, rp, lookup_le(r, rp, px, t, hr, lkr)),
+                Mle0W() => LkThereW(t, s, px, rp, lookup_le(r, rp, px, t, hr, lkr))
+            },
+            LkThereW(t0, s0, px, r0, lkr) => match hm {
+                MleRefl(k) => LkThereW(t, s, px, rp, lookup_le(r, rp, px, t, hr, lkr))
+            }
+        }
+    }
+}
+
+proof ctx_weaken(g: Ctx, gp: Ctx, e: Expr, t: Ty, le: CtxLe(g, gp), ht: HasType(g, e, t)) : HasType(gp, e, t) {
+    match ht {
+        TVar(gv, x, tv, lk) => TVar(gp, x, t, lookup_le(g, gp, x, t, le, lk)),
+        TIntC(gv, n, cz) => TIntC(gp, n, ctx_zero_le(g, gp, le, cz)),
+        TBoolC(gv, b, cz) => TBoolC(gp, b, ctx_zero_le(g, gp, le, cz)),
+        TUnitC(gv, cz) => TUnitC(gp, ctx_zero_le(g, gp, le, cz)),
+        TProofC(gv, cz) => TProofC(gp, ctx_zero_le(g, gp, le, cz)),
+        TAdd(gv, g1, g2, a, b, cs, ha, hb) => TAdd(gp, g1, g2, a, b, ctx_split_le(g, gp, g1, g2, le, cs), ha, hb),
+        TMul(gv, g1, g2, a, b, cs, ha, hb) => TMul(gp, g1, g2, a, b, ctx_split_le(g, gp, g1, g2, le, cs), ha, hb),
+        TLt(gv, g1, g2, a, b, cs, ha, hb) => TLt(gp, g1, g2, a, b, ctx_split_le(g, gp, g1, g2, le, cs), ha, hb),
+        TIf(gv, g1, g2, c, tb, fb, ty, cs, hc, htb, hfb) => TIf(gp, g1, g2, c, tb, fb, t, ctx_split_le(g, gp, g1, g2, le, cs), hc, htb, hfb),
+        TLam(gv, m, a, b, body, hb) => TLam(gp, m, a, b, body, ctx_weaken(CCons(m, a, g), CCons(m, a, gp), body, b, ClCons(m, m, a, g, gp, MleRefl(m), le), hb)),
+        TApp(gv, g1, g2, m, a, b, f, arg, cs, hf, ha) => TApp(gp, g1, g2, m, a, t, f, arg, ctx_split_le(g, gp, g1, ctx_scale(m, g2), le, cs), hf, ha),
+        TPairC(gv, g1, g2, m1, m2, a, b, e1, e2, cs, h1, h2) => TPairC(gp, g1, g2, m1, m2, a, b, e1, e2, ctx_split_le(g, gp, ctx_scale(m1, g1), ctx_scale(m2, g2), le, cs), h1, h2),
+        TFst(gv, m1, m2, a, b, p, u1, d2, hp) => TFst(gp, m1, m2, t, b, p, u1, d2, ctx_weaken(g, gp, p, TPair(m1, m2, t, b), le, hp)),
+        TSnd(gv, m1, m2, a, b, p, d1, u2, hp) => TSnd(gp, m1, m2, a, t, p, d1, u2, ctx_weaken(g, gp, p, TPair(m1, m2, a, t), le, hp)),
+        TQuote(gv, inner, a, cz, hi) => TQuote(gp, inner, a, ctx_zero_le(g, gp, le, cz), hi),
+        TSplice(gv, inner, a, hi) => TSplice(gp, inner, t, ctx_weaken(g, gp, inner, TCode(t), le, hi))
+    }
+}
+
+// De Bruijn Shift Weakening (`ctx_insert_m0`)
+
+proof ctx_scale_insert_m0(m: Mult, k: Nat, s: Ty, g: Ctx) : Eq(ctx_scale(m, ctx_insert_m0(k, s, g)), ctx_insert_m0(k, s, ctx_scale(m, g))) {
+    match k {
+        Z => rw(mult_mul_zero_r(m), refl),
+        S(pk) => match g {
+            CNil => rw(mult_mul_zero_r(m), refl),
+            CCons(bm, bt, r) => rw(ctx_scale_insert_m0(m, pk, s, r), refl)
+        }
+    }
+}
+
+proof ctx_zero_insert_m0(k: Nat, s: Ty, g: Ctx, cz: CtxZero(g)) : CtxZero(ctx_insert_m0(k, s, g)) {
+    match k {
+        Z => CzM0(s, g, cz),
+        S(pk) => match cz {
+            CzNil() => CzM0(s, CNil, CzNil()),
+            CzM0(t, r, czr) => CzM0(t, ctx_insert_m0(pk, s, r), ctx_zero_insert_m0(pk, s, r, czr)),
+            CzMW(t, r, czr) => CzMW(t, ctx_insert_m0(pk, s, r), ctx_zero_insert_m0(pk, s, r, czr))
+        }
+    }
+}
+
+proof ctx_split_insert_m0(k: Nat, s: Ty, g: Ctx, g1: Ctx, g2: Ctx, cs: CtxSplit(g, g1, g2)) : CtxSplit(ctx_insert_m0(k, s, g), ctx_insert_m0(k, s, g1), ctx_insert_m0(k, s, g2)) {
+    match k {
+        Z => CsCons(M0, M0, M0, s, g, g1, g2, Ms00(), cs),
+        S(pk) => match cs {
+            CsNil() => CsCons(M0, M0, M0, s, CNil, CNil, CNil, Ms00(), CsNil()),
+            CsCons(m, m1, m2, t, gr, g1r, g2r, ms, csr) => CsCons(m, m1, m2, t, ctx_insert_m0(pk, s, gr), ctx_insert_m0(pk, s, g1r), ctx_insert_m0(pk, s, g2r), ms, ctx_split_insert_m0(pk, s, gr, g1r, g2r, csr))
+        }
+    }
+}
+
+proof lookup_insert_m0(k: Nat, s: Ty, g: Ctx, x: Nat, t: Ty, lk: Lookup(g, x, t)) : Lookup(ctx_insert_m0(k, s, g), shift_var(k, x), t) {
+    match k {
+        Z => LkThere0(t, s, x, g, lk),
+        S(pk) => match lk {
+            LkHere1(t0, r, cz) => LkHere1(t, ctx_insert_m0(pk, s, r), ctx_zero_insert_m0(pk, s, r, cz)),
+            LkHereW(t0, r, cz) => LkHereW(t, ctx_insert_m0(pk, s, r), ctx_zero_insert_m0(pk, s, r, cz)),
+            LkThere0(t0, s0, px, r, lkr) => LkThere0(t, s0, shift_var(pk, px), ctx_insert_m0(pk, s, r), lookup_insert_m0(pk, s, r, px, t, lkr)),
+            LkThereW(t0, s0, px, r, lkr) => LkThereW(t, s0, shift_var(pk, px), ctx_insert_m0(pk, s, r), lookup_insert_m0(pk, s, r, px, t, lkr))
+        }
+    }
+}
+
+proof shift_weaken(k: Nat, s: Ty, g: Ctx, e: Expr, t: Ty, ht: HasType(g, e, t)) : HasType(ctx_insert_m0(k, s, g), shift_expr(k, e), t) {
+    match ht {
+        TVar(gv, x, tv, lk) => TVar(ctx_insert_m0(k, s, g), shift_var(k, x), t, lookup_insert_m0(k, s, g, x, t, lk)),
+        TIntC(gv, n, cz) => TIntC(ctx_insert_m0(k, s, g), n, ctx_zero_insert_m0(k, s, g, cz)),
+        TBoolC(gv, b, cz) => TBoolC(ctx_insert_m0(k, s, g), b, ctx_zero_insert_m0(k, s, g, cz)),
+        TUnitC(gv, cz) => TUnitC(ctx_insert_m0(k, s, g), ctx_zero_insert_m0(k, s, g, cz)),
+        TProofC(gv, cz) => TProofC(ctx_insert_m0(k, s, g), ctx_zero_insert_m0(k, s, g, cz)),
+        TAdd(gv, g1, g2, a, b, cs, ha, hb) => TAdd(ctx_insert_m0(k, s, g), ctx_insert_m0(k, s, g1), ctx_insert_m0(k, s, g2), shift_expr(k, a), shift_expr(k, b), ctx_split_insert_m0(k, s, g, g1, g2, cs), shift_weaken(k, s, g1, a, TInt, ha), shift_weaken(k, s, g2, b, TInt, hb)),
+        TMul(gv, g1, g2, a, b, cs, ha, hb) => TMul(ctx_insert_m0(k, s, g), ctx_insert_m0(k, s, g1), ctx_insert_m0(k, s, g2), shift_expr(k, a), shift_expr(k, b), ctx_split_insert_m0(k, s, g, g1, g2, cs), shift_weaken(k, s, g1, a, TInt, ha), shift_weaken(k, s, g2, b, TInt, hb)),
+        TLt(gv, g1, g2, a, b, cs, ha, hb) => TLt(ctx_insert_m0(k, s, g), ctx_insert_m0(k, s, g1), ctx_insert_m0(k, s, g2), shift_expr(k, a), shift_expr(k, b), ctx_split_insert_m0(k, s, g, g1, g2, cs), shift_weaken(k, s, g1, a, TInt, ha), shift_weaken(k, s, g2, b, TInt, hb)),
+        TIf(gv, g1, g2, c, tb, fb, ty, cs, hc, htb, hfb) => TIf(ctx_insert_m0(k, s, g), ctx_insert_m0(k, s, g1), ctx_insert_m0(k, s, g2), shift_expr(k, c), shift_expr(k, tb), shift_expr(k, fb), t, ctx_split_insert_m0(k, s, g, g1, g2, cs), shift_weaken(k, s, g1, c, TBool, hc), shift_weaken(k, s, g2, tb, t, htb), shift_weaken(k, s, g2, fb, t, hfb)),
+        TLam(gv, m, a, b, body, hb) => TLam(ctx_insert_m0(k, s, g), m, a, b, shift_expr(S(k), body), shift_weaken(S(k), s, CCons(m, a, g), body, b, hb)),
+        TApp(gv, g1, g2, m, a, b, f, arg, cs, hf, ha) => TApp(ctx_insert_m0(k, s, g), ctx_insert_m0(k, s, g1), ctx_insert_m0(k, s, g2), m, a, t, shift_expr(k, f), shift_expr(k, arg), subst_rev(ctx_scale_insert_m0(m, k, s, g2), ctx_split_insert_m0(k, s, g, g1, ctx_scale(m, g2), cs)), shift_weaken(k, s, g1, f, TFun(m, a, t), hf), shift_weaken(k, s, g2, arg, a, ha)),
+        TPairC(gv, g1, g2, m1, m2, a, b, e1, e2, cs, h1, h2) => TPairC(ctx_insert_m0(k, s, g), ctx_insert_m0(k, s, g1), ctx_insert_m0(k, s, g2), m1, m2, a, b, shift_expr(k, e1), shift_expr(k, e2), subst_rev(ctx_scale_insert_m0(m1, k, s, g1), subst_rev(ctx_scale_insert_m0(m2, k, s, g2), ctx_split_insert_m0(k, s, g, ctx_scale(m1, g1), ctx_scale(m2, g2), cs))), shift_weaken(k, s, g1, e1, a, h1), shift_weaken(k, s, g2, e2, b, h2)),
+        TFst(gv, m1, m2, a, b, p, u1, d2, hp) => TFst(ctx_insert_m0(k, s, g), m1, m2, t, b, shift_expr(k, p), u1, d2, shift_weaken(k, s, g, p, TPair(m1, m2, t, b), hp)),
+        TSnd(gv, m1, m2, a, b, p, d1, u2, hp) => TSnd(ctx_insert_m0(k, s, g), m1, m2, a, t, shift_expr(k, p), d1, u2, shift_weaken(k, s, g, p, TPair(m1, m2, a, t), hp)),
+        TQuote(gv, inner, a, cz, hi) => TQuote(ctx_insert_m0(k, s, g), inner, a, ctx_zero_insert_m0(k, s, g, cz), hi),
+        TSplice(gv, inner, a, hi) => TSplice(ctx_insert_m0(k, s, g), shift_expr(k, inner), t, shift_weaken(k, s, g, inner, TCode(t), hi))
+    }
+}
+
+// Closed-term shift invariance & open-context quote weakening (for `SSpliceQuote`)
+
+proof lookup_shift_id(g: Ctx, x: Nat, t: Ty, lk: Lookup(g, x, t)) : Eq(shift_var(ctx_len(g), x), x) {
+    match lk {
+        LkHere1(t0, r, cz) => refl,
+        LkHereW(t0, r, cz) => refl,
+        LkThere0(t0, s0, px, r, lkr) => rw(lookup_shift_id(r, px, t, lkr), refl),
+        LkThereW(t0, s0, px, r, lkr) => rw(lookup_shift_id(r, px, t, lkr), refl)
+    }
+}
+
+proof typed_shift_id(g: Ctx, e: Expr, t: Ty, ht: HasType(g, e, t)) : Eq(shift_expr(ctx_len(g), e), e) {
+    match ht {
+        TVar(gv, x, tv, lk) => rw(lookup_shift_id(g, x, t, lk), refl),
+        TIntC(gv, n, cz) => refl,
+        TBoolC(gv, b, cz) => refl,
+        TUnitC(gv, cz) => refl,
+        TProofC(gv, cz) => refl,
+        TAdd(gv, g1, g2, a, b, cs, ha, hb) => {
+            let eqa = subst(ctx_split_len_l(g, g1, g2, cs), typed_shift_id(g1, a, TInt, ha))
+            let eqb = subst(ctx_split_len_r(g, g1, g2, cs), typed_shift_id(g2, b, TInt, hb))
+            rw(eqa, rw(eqb, refl))
+        },
+        TMul(gv, g1, g2, a, b, cs, ha, hb) => {
+            let eqa = subst(ctx_split_len_l(g, g1, g2, cs), typed_shift_id(g1, a, TInt, ha))
+            let eqb = subst(ctx_split_len_r(g, g1, g2, cs), typed_shift_id(g2, b, TInt, hb))
+            rw(eqa, rw(eqb, refl))
+        },
+        TLt(gv, g1, g2, a, b, cs, ha, hb) => {
+            let eqa = subst(ctx_split_len_l(g, g1, g2, cs), typed_shift_id(g1, a, TInt, ha))
+            let eqb = subst(ctx_split_len_r(g, g1, g2, cs), typed_shift_id(g2, b, TInt, hb))
+            rw(eqa, rw(eqb, refl))
+        },
+        TIf(gv, g1, g2, c, tb, fb, ty, cs, hc, htb, hfb) => {
+            let eqc = subst(ctx_split_len_l(g, g1, g2, cs), typed_shift_id(g1, c, TBool, hc))
+            let eqt = subst(ctx_split_len_r(g, g1, g2, cs), typed_shift_id(g2, tb, t, htb))
+            let eqf = subst(ctx_split_len_r(g, g1, g2, cs), typed_shift_id(g2, fb, t, hfb))
+            rw(eqc, rw(eqt, rw(eqf, refl)))
+        },
+        TLam(gv, m, a, b, body, hb) => rw(typed_shift_id(CCons(m, a, g), body, b, hb), refl),
+        TApp(gv, g1, g2, m, a, b, f, arg, cs, hf, ha) => {
+            let eqf = subst(ctx_split_len_l(g, g1, ctx_scale(m, g2), cs), typed_shift_id(g1, f, TFun(m, a, t), hf))
+            let eqa = subst(trans(sym(ctx_scale_len(m, g2)), ctx_split_len_r(g, g1, ctx_scale(m, g2), cs)), typed_shift_id(g2, arg, a, ha))
+            rw(eqf, rw(eqa, refl))
+        },
+        TPairC(gv, g1, g2, m1, m2, a, b, e1, e2, cs, h1, h2) => {
+            let eq1 = subst(trans(sym(ctx_scale_len(m1, g1)), ctx_split_len_l(g, ctx_scale(m1, g1), ctx_scale(m2, g2), cs)), typed_shift_id(g1, e1, a, h1))
+            let eq2 = subst(trans(sym(ctx_scale_len(m2, g2)), ctx_split_len_r(g, ctx_scale(m1, g1), ctx_scale(m2, g2), cs)), typed_shift_id(g2, e2, b, h2))
+            rw(eq1, rw(eq2, refl))
+        },
+        TFst(gv, m1, m2, a, b, p, u1, d2, hp) => rw(typed_shift_id(g, p, TPair(m1, m2, t, b), hp), refl),
+        TSnd(gv, m1, m2, a, b, p, d1, u2, hp) => rw(typed_shift_id(g, p, TPair(m1, m2, a, t), hp), refl),
+        TQuote(gv, inner, a, cz, hi) => refl,
+        TSplice(gv, inner, a, hi) => rw(typed_shift_id(g, inner, TCode(t), hi), refl)
+    }
+}
+
+proof ctx_weaken_from_nil(g: Ctx, e: Expr, t: Ty, cz: CtxZero(g), ht: HasType(CNil, e, t)) : HasType(g, e, t) {
+    match cz {
+        CzNil() => ht,
+        CzM0(s, r, czr) => {
+            let h0 = shift_weaken(Z, s, r, e, t, ctx_weaken_from_nil(r, e, t, czr, ht))
+            subst(typed_shift_id(CNil, e, t, ht), h0)
+        },
+        CzMW(s, r, czr) => {
+            let h0 = shift_weaken(Z, s, r, e, t, ctx_weaken_from_nil(r, e, t, czr, ht))
+            let h1 = subst(typed_shift_id(CNil, e, t, ht), h0)
+            ctx_weaken(CCons(M0, s, r), CCons(MW, s, r), e, t, ClCons(M0, MW, s, r, r, Mle0W(), ctx_le_refl(r)), h1)
+        }
+    }
+}
+
+// Quantitative Split Reassociation & General Substitution Theorem
+
+proof mult_add_split(a: Mult, b: Mult) : MultSplit(mult_add(a, b), a, b) {
+    match a {
+        M0 => match b { M0 => Ms00(), M1 => Ms1R(), MW => MsW(M0, MW) },
+        M1 => match b { M0 => Ms1L(), M1 => MsW(M1, M1), MW => MsW(M1, MW) },
+        MW => MsW(MW, b)
+    }
+}
+
+proof mult_mul_assoc(a: Mult, b: Mult, c: Mult) : Eq(mult_mul(mult_mul(a, b), c), mult_mul(a, mult_mul(b, c))) {
+    match a {
+        M0 => refl,
+        M1 => refl,
+        MW => match b {
+            M0 => refl,
+            M1 => refl,
+            MW => match c { M0 => refl, M1 => refl, MW => refl }
+        }
+    }
+}
+
+proof mult_split_m0_inv(a: Mult, b: Mult, ms: MultSplit(M0, a, b)) : And(Eq(a, M0), Eq(b, M0)) {
+    match ms {
+        Ms00() => pair(refl, refl)
+    }
+}
+
+proof mult_split_mul_zero(m: Mult, k1: Mult, k2: Mult, ml: Mult, mr: Mult, r2: Mult, msm: MultSplit(m, mult_mul(k1, ml), mult_mul(k2, mr)), eq0: Eq(mult_mul(m, r2), M0)) : And(Eq(mult_mul(k1, mult_mul(ml, r2)), M0), Eq(mult_mul(k2, mult_mul(mr, r2)), M0)) {
+    match r2 {
+        M0 => pair(rw(mult_mul_zero_r(ml), mult_mul_zero_r(k1)), rw(mult_mul_zero_r(mr), mult_mul_zero_r(k2))),
+        M1 => match m {
+            M0 => {
+                let p = mult_split_m0_inv(mult_mul(k1, ml), mult_mul(k2, mr), msm)
+                pair(rw(mult_mul_one_r(ml), fst(p)), rw(mult_mul_one_r(mr), snd(p)))
+            },
+            M1 => absurd(eq0),
+            MW => absurd(eq0)
+        },
+        MW => match m {
+            M0 => {
+                let p = mult_split_m0_inv(mult_mul(k1, ml), mult_mul(k2, mr), msm)
+                pair(rw_rev(mult_mul_assoc(k1, ml, MW), rw(fst(p), refl)), rw_rev(mult_mul_assoc(k2, mr, MW), rw(snd(p), refl)))
+            },
+            M1 => absurd(eq0),
+            MW => absurd(eq0)
+        }
+    }
+}
+
+proof mult_mul_eq_m1(m: Mult, r2: Mult, eq1: Eq(mult_mul(m, r2), M1)) : And(Eq(m, M1), Eq(r2, M1)) {
+    match m {
+        M0 => absurd(eq1),
+        M1 => pair(refl, eq1),
+        MW => match r2 { M0 => absurd(eq1), M1 => absurd(eq1), MW => absurd(eq1) }
+    }
+}
+
+proof mult_mul_add_zero(a: Mult, b: Mult, c: Mult, h1: Eq(mult_mul(a, b), M0), h2: Eq(mult_mul(a, c), M0)) : Eq(mult_mul(a, mult_add(b, c)), M0) {
+    rw(mult_distrib_l(a, b, c), rw(h1, rw(h2, refl)))
+}
+
+proof mult_mul_add_keep_l(a: Mult, b: Mult, c: Mult, h2: Eq(mult_mul(a, c), M0)) : Eq(mult_mul(a, mult_add(b, c)), mult_mul(a, b)) {
+    rw(mult_distrib_l(a, b, c), rw(h2, mult_add_zero_r(mult_mul(a, b))))
+}
+
+proof mult_mul_add_keep_r(a: Mult, b: Mult, c: Mult, h1: Eq(mult_mul(a, b), M0)) : Eq(mult_mul(a, mult_add(b, c)), mult_mul(a, c)) {
+    rw(mult_distrib_l(a, b, c), rw(h1, refl))
+}
+
+proof mult_reassoc_scaled_aux(k1: Mult, k2: Mult, m: Mult, ml: Mult, mr: Mult, r: Mult, r1: Mult, r1l: Mult, r1r: Mult, r2: Mult, mr2: Mult, eq_mr2: Eq(mult_mul(m, r2), mr2), msm: MultSplit(m, mult_mul(k1, ml), mult_mul(k2, mr)), csr: MultSplit(r, r1, mr2), cs1: MultSplit(r1, mult_mul(k1, r1l), mult_mul(k2, r1r))) : MultSplit(r, mult_mul(k1, mult_add(r1l, mult_mul(ml, r2))), mult_mul(k2, mult_add(r1r, mult_mul(mr, r2)))) {
+    match csr {
+        MsW(a, b) => MsW(mult_mul(k1, mult_add(r1l, mult_mul(ml, r2))), mult_mul(k2, mult_add(r1r, mult_mul(mr, r2)))),
+        Ms00() => {
+            let zp = mult_split_mul_zero(m, k1, k2, ml, mr, r2, msm, eq_mr2)
+            let p1 = mult_split_m0_inv(mult_mul(k1, r1l), mult_mul(k2, r1r), cs1)
+            let e1 = mult_mul_add_zero(k1, r1l, mult_mul(ml, r2), fst(p1), fst(zp))
+            let e2 = mult_mul_add_zero(k2, r1r, mult_mul(mr, r2), snd(p1), snd(zp))
+            rw(e1, rw(e2, Ms00()))
+        },
+        Ms1L() => {
+            let zp = mult_split_mul_zero(m, k1, k2, ml, mr, r2, msm, eq_mr2)
+            let e1 = mult_mul_add_keep_l(k1, r1l, mult_mul(ml, r2), fst(zp))
+            let e2 = mult_mul_add_keep_l(k2, r1r, mult_mul(mr, r2), snd(zp))
+            rw(e1, rw(e2, cs1))
+        },
+        Ms1R() => {
+            let p1 = mult_split_m0_inv(mult_mul(k1, r1l), mult_mul(k2, r1r), cs1)
+            let mp = mult_mul_eq_m1(m, r2, eq_mr2)
+            let e1 = mult_mul_add_keep_r(k1, r1l, mult_mul(ml, r2), fst(p1))
+            let e2 = mult_mul_add_keep_r(k2, r1r, mult_mul(mr, r2), snd(p1))
+            rw(e1, rw(e2, rw(snd(mp), rw(mult_mul_one_r(ml), rw(mult_mul_one_r(mr), subst(fst(mp), msm))))))
+        }
+    }
+}
+
+proof mult_reassoc_scaled(k1: Mult, k2: Mult, m: Mult, ml: Mult, mr: Mult, r: Mult, r1: Mult, r1l: Mult, r1r: Mult, r2: Mult, msm: MultSplit(m, mult_mul(k1, ml), mult_mul(k2, mr)), csr: MultSplit(r, r1, mult_mul(m, r2)), cs1: MultSplit(r1, mult_mul(k1, r1l), mult_mul(k2, r1r))) : MultSplit(r, mult_mul(k1, mult_add(r1l, mult_mul(ml, r2))), mult_mul(k2, mult_add(r1r, mult_mul(mr, r2)))) {
+    mult_reassoc_scaled_aux(k1, k2, m, ml, mr, r, r1, r1l, r1r, r2, mult_mul(m, r2), refl, msm, csr, cs1)
+}
+
+inductive ReassocRes(g: Ctx, g1l: Ctx, g1r: Ctx, g2: Ctx, k1: Mult, k2: Mult, ml: Mult, mr: Mult) : Prop {
+    RrPack(g: Ctx, g1l: Ctx, g1r: Ctx, g2: Ctx, k1: Mult, k2: Mult, ml: Mult, mr: Mult, gl_out: Ctx, gr_out: Ctx, cs_top: CtxSplit(g, ctx_scale(k1, gl_out), ctx_scale(k2, gr_out)), cs_l: CtxSplit(gl_out, g1l, ctx_scale(ml, g2)), cs_r: CtxSplit(gr_out, g1r, ctx_scale(mr, g2))) : ReassocRes(g, g1l, g1r, g2, k1, k2, ml, mr)
+}
+
+proof ctx_reassoc_scaled(k1: Mult, k2: Mult, m: Mult, ml: Mult, mr: Mult, g: Ctx, g1: Ctx, g1l: Ctx, g1r: Ctx, g2: Ctx, msm: MultSplit(m, mult_mul(k1, ml), mult_mul(k2, mr)), cs1: CtxSplit(g, g1, ctx_scale(m, g2)), cs2: CtxSplit(g1, ctx_scale(k1, g1l), ctx_scale(k2, g1r))) : ReassocRes(g, g1l, g1r, g2, k1, k2, ml, mr) {
+    match g {
+        CNil => match g1 {
+            CCons(x1, t1, r1) => match cs1 {},
+            CNil => match g2 {
+                CCons(x2, t2, r2) => match cs1 {},
+                CNil => match g1l {
+                    CCons(xl, tl, rl) => match cs2 {},
+                    CNil => match g1r {
+                        CCons(xr, tr, rr) => match cs2 {},
+                        CNil => RrPack(CNil, CNil, CNil, CNil, k1, k2, ml, mr, CNil, CNil, CsNil(), CsNil(), CsNil())
+                    }
+                }
+            }
+        },
+        CCons(r, t, gr) => match g2 {
+            CNil => match cs1 {},
+            CCons(r2, t2, g2r) => match g1 {
+                CNil => match cs1 {},
+                CCons(r1, t1, g1_rest) => match g1l {
+                    CNil => match cs2 {},
+                    CCons(r1l, t1l, g1l_rest) => match g1r {
+                        CNil => match cs2 {},
+                        CCons(r1r, t1r, g1r_rest) => match cs1 {
+                            CsCons(ra, r1a, mr2a, ta, gra, g1a, g2sa, msr, cs1_rest) => match cs2 {
+                                CsCons(r1b, kr1lb, kr1rb, tb, g1b, g1lb, g1rb, ms1, cs2_rest) => {
+                                    let rrec = ctx_reassoc_scaled(k1, k2, m, ml, mr, gr, g1_rest, g1l_rest, g1r_rest, g2r, msm, cs1_rest, cs2_rest)
+                                    match rrec {
+                                        RrPack(ga, gla, gra0, g2a, k1a, k2a, mla, mra, glo, gro, cs_top, cs_l, cs_r) => RrPack(CCons(r, t, gr), CCons(r1l, t, g1l_rest), CCons(r1r, t, g1r_rest), CCons(r2, t, g2r), k1, k2, ml, mr, CCons(mult_add(r1l, mult_mul(ml, r2)), t, glo), CCons(mult_add(r1r, mult_mul(mr, r2)), t, gro), CsCons(r, mult_mul(k1, mult_add(r1l, mult_mul(ml, r2))), mult_mul(k2, mult_add(r1r, mult_mul(mr, r2))), t, gr, ctx_scale(k1, glo), ctx_scale(k2, gro), mult_reassoc_scaled(k1, k2, m, ml, mr, r, r1, r1l, r1r, r2, msm, msr, ms1), cs_top), CsCons(mult_add(r1l, mult_mul(ml, r2)), r1l, mult_mul(ml, r2), t, glo, g1l_rest, ctx_scale(ml, g2r), mult_add_split(r1l, mult_mul(ml, r2)), cs_l), CsCons(mult_add(r1r, mult_mul(mr, r2)), r1r, mult_mul(mr, r2), t, gro, g1r_rest, ctx_scale(mr, g2r), mult_add_split(r1r, mult_mul(mr, r2)), cs_r))
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+inductive AppSplit(pre: Ctx, m: Mult, a: Ty, g1: Ctx, k1: Mult, k2: Mult, gl: Ctx, gr: Ctx) : Prop {
+    AsPack(pre: Ctx, m: Mult, a: Ty, g1: Ctx, k1: Mult, k2: Mult, pre1: Ctx, pre2: Ctx, ml: Mult, mr: Mult, g1l: Ctx, g1r: Ctx, csp: CtxSplit(pre, ctx_scale(k1, pre1), ctx_scale(k2, pre2)), msm: MultSplit(m, mult_mul(k1, ml), mult_mul(k2, mr)), csg: CtxSplit(g1, ctx_scale(k1, g1l), ctx_scale(k2, g1r))) : AppSplit(pre, m, a, g1, k1, k2, ctx_app(pre1, CCons(ml, a, g1l)), ctx_app(pre2, CCons(mr, a, g1r)))
+}
+
+proof decomp_app_split(pre: Ctx, m: Mult, a: Ty, g1: Ctx, k1: Mult, k2: Mult, gl: Ctx, gr: Ctx, cs: CtxSplit(ctx_app(pre, CCons(m, a, g1)), ctx_scale(k1, gl), ctx_scale(k2, gr))) : AppSplit(pre, m, a, g1, k1, k2, gl, gr) {
+    match pre {
+        CNil => match gl {
+            CNil => match cs {},
+            CCons(ml, al, g1l) => match gr {
+                CNil => match cs {},
+                CCons(mr, ar, g1r) => match cs {
+                    CsCons(m0, k1ml, k2mr, a0, g10, g1ls, g1rs, msm, csg) => AsPack(CNil, m, a, g1, k1, k2, CNil, CNil, ml, mr, g1l, g1r, CsNil(), msm, csg)
+                }
+            }
+        },
+        CCons(pm, pt, prest) => match gl {
+            CNil => match cs {},
+            CCons(plm, plt, gl_rest) => match gr {
+                CNil => match cs {},
+                CCons(prm, prt, gr_rest) => match cs {
+                    CsCons(pm0, k1p, k2p, pt0, tail0, gls, grs, msp, cs_rest) => {
+                        let drec = decomp_app_split(prest, m, a, g1, k1, k2, gl_rest, gr_rest, cs_rest)
+                        match drec {
+                            AsPack(pa, ma, aa, g1a, k1a, k2a, pre1, pre2, ml, mr, g1l, g1r, csp, msm, csg) => AsPack(CCons(pm, pt, prest), m, a, g1, k1, k2, CCons(plm, pt, pre1), CCons(prm, pt, pre2), ml, mr, g1l, g1r, CsCons(pm, mult_mul(k1, plm), mult_mul(k2, prm), pt, prest, ctx_scale(k1, pre1), ctx_scale(k2, pre2), msp, csp), msm, csg)
+                        }
+                    }
+                }
+            }
+        }
+    }
+}
+
+proof ctx_split_app(p: Ctx, p1: Ctx, p2: Ctx, g: Ctx, g1: Ctx, g2: Ctx, csp: CtxSplit(p, p1, p2), csg: CtxSplit(g, g1, g2)) : CtxSplit(ctx_app(p, g), ctx_app(p1, g1), ctx_app(p2, g2)) {
+    match csp {
+        CsNil() => csg,
+        CsCons(m, m1, m2, t, pr, p1r, p2r, ms, cspr) => CsCons(m, m1, m2, t, ctx_app(pr, g), ctx_app(p1r, g1), ctx_app(p2r, g2), ms, ctx_split_app(pr, p1r, p2r, g, g1, g2, cspr, csg))
+    }
+}
+
+proof ctx_zero_subst(pre: Ctx, g: Ctx, g1: Ctx, g2: Ctx, m: Mult, a: Ty, cz: CtxZero(ctx_app(pre, CCons(m, a, g1))), cs: CtxSplit(g, g1, ctx_scale(m, g2))) : CtxZero(ctx_app(pre, g)) {
+    match pre {
+        CNil => match cz {
+            CzM0(a0, g10, cz1) => ctx_split_zero_both(g, g1, ctx_scale(M0, g2), cs, cz1, ctx_scale_zero_is_zero(g2)),
+            CzMW(a0, g10, cz1) => ctx_split_zero_both(g, g1, ctx_scale(MW, g2), cs, cz1, ctx_scale_discard_zero(MW, g2, DiscMW()))
+        },
+        CCons(pm, pt, prest) => match cz {
+            CzM0(pt0, tail0, czr) => CzM0(pt, ctx_app(prest, g), ctx_zero_subst(prest, g, g1, g2, m, a, czr, cs)),
+            CzMW(pt0, tail0, czr) => CzMW(pt, ctx_app(prest, g), ctx_zero_subst(prest, g, g1, g2, m, a, czr, cs))
+        }
+    }
+}
+
+proof subst_var_pres(pre: Ctx, g: Ctx, g1: Ctx, g2: Ctx, m: Mult, a: Ty, b: Ty, x: Nat, v: Expr, lk: Lookup(ctx_app(pre, CCons(m, a, g1)), x, b), cs: CtxSplit(g, g1, ctx_scale(m, g2)), hv: HasType(g2, v, a)) : HasType(ctx_app(pre, g), subst_var(ctx_len(pre), x, v), b) {
+    match pre {
+        CNil => match lk {
+            LkHere1(a0, g10, cz1) => {
+                let le = subst(ctx_scale_one(g2), ctx_split_zero_right(g, g1, ctx_scale(M1, g2), cs, cz1))
+                ctx_weaken(g2, g, v, a, le, hv)
+            },
+            LkHereW(a0, g10, cz1) => {
+                let le = ctx_le_trans(g2, ctx_scale(MW, g2), g, ctx_le_useable_scale(MW, g2, UseMW()), ctx_split_zero_right(g, g1, ctx_scale(MW, g2), cs, cz1))
+                ctx_weaken(g2, g, v, a, le, hv)
+            },
+            LkThere0(b0, a0, px, g10, lk1) => {
+                let le = ctx_split_zero_left(g, g1, ctx_scale(M0, g2), cs, ctx_scale_zero_is_zero(g2))
+                TVar(g, px, b, lookup_le(g1, g, px, b, le, lk1))
+            },
+            LkThereW(b0, a0, px, g10, lk1) => {
+                let le = ctx_split_zero_left(g, g1, ctx_scale(MW, g2), cs, ctx_scale_discard_zero(MW, g2, DiscMW()))
+                TVar(g, px, b, lookup_le(g1, g, px, b, le, lk1))
+            }
+        },
+        CCons(pm, pt, prest) => match lk {
+            LkHere1(pt0, tail0, cz_tail) => TVar(CCons(M1, pt, ctx_app(prest, g)), Z, pt, LkHere1(pt, ctx_app(prest, g), ctx_zero_subst(prest, g, g1, g2, m, a, cz_tail, cs))),
+            LkHereW(pt0, tail0, cz_tail) => TVar(CCons(MW, pt, ctx_app(prest, g)), Z, pt, LkHereW(pt, ctx_app(prest, g), ctx_zero_subst(prest, g, g1, g2, m, a, cz_tail, cs))),
+            LkThere0(b0, pt0, px, tail0, lkr) => shift_weaken(Z, pt, ctx_app(prest, g), subst_var(ctx_len(prest), px, v), b, subst_var_pres(prest, g, g1, g2, m, a, b, px, v, lkr, cs, hv)),
+            LkThereW(b0, pt0, px, tail0, lkr) => {
+                let h0 = shift_weaken(Z, pt, ctx_app(prest, g), subst_var(ctx_len(prest), px, v), b, subst_var_pres(prest, g, g1, g2, m, a, b, px, v, lkr, cs, hv))
+                ctx_weaken(CCons(M0, pt, ctx_app(prest, g)), CCons(MW, pt, ctx_app(prest, g)), shift_expr(Z, subst_var(ctx_len(prest), px, v)), b, ClCons(M0, MW, pt, ctx_app(prest, g), ctx_app(prest, g), Mle0W(), ctx_le_refl(ctx_app(prest, g))), h0)
+            }
+        }
+    }
+}
+
+proof ccons_cong(m: Mult, a: Ty, g1: Ctx, g2: Ctx, eq: Eq(g1, g2)) : Eq(CCons(m, a, g1), CCons(m, a, g2)) {
+    rw(eq, refl)
+}
+
+proof subst_pres_aux(g_all: Ctx, body: Expr, b: Ty, hb: HasType(g_all, body, b), pre: Ctx, g: Ctx, g1: Ctx, g2: Ctx, m: Mult, a: Ty, v: Expr, eq: Eq(g_all, ctx_app(pre, CCons(m, a, g1))), cs: CtxSplit(g, g1, ctx_scale(m, g2)), hv: HasType(g2, v, a)) : HasType(ctx_app(pre, g), subst_expr(ctx_len(pre), v, body), b) {
+    match hb {
+        TVar(gv, x, tv, lk) => subst_var_pres(pre, g, g1, g2, m, a, b, x, v, subst(eq, lk), cs, hv),
+        TIntC(gv, n, cz) => TIntC(ctx_app(pre, g), n, ctx_zero_subst(pre, g, g1, g2, m, a, subst(eq, cz), cs)),
+        TBoolC(gv, bv, cz) => TBoolC(ctx_app(pre, g), bv, ctx_zero_subst(pre, g, g1, g2, m, a, subst(eq, cz), cs)),
+        TUnitC(gv, cz) => TUnitC(ctx_app(pre, g), ctx_zero_subst(pre, g, g1, g2, m, a, subst(eq, cz), cs)),
+        TProofC(gv, cz) => TProofC(ctx_app(pre, g), ctx_zero_subst(pre, g, g1, g2, m, a, subst(eq, cz), cs)),
+        TAdd(gv, gl, gr, e1, e2, cs0, h1, h2) => {
+            let cs_sc = subst_rev(ctx_scale_one(gl), subst_rev(ctx_scale_one(gr), subst(eq, cs0)))
+            let ds = decomp_app_split(pre, m, a, g1, M1, M1, gl, gr, cs_sc)
+            match ds {
+                AsPack(pa, ma, aa, g1a, k1a, k2a, pre1, pre2, ml, mr, g1l, g1r, csp, msm, csg) => {
+                    let rr = ctx_reassoc_scaled(M1, M1, m, ml, mr, g, g1, g1l, g1r, g2, msm, cs, csg)
+                    match rr {
+                        RrPack(ga, gla, gra, g2a, k1b, k2b, mlb, mrb, glo, gro, cs_top, cs_l, cs_r) => {
+                            let eq1 = trans(sym(ctx_scale_len(M1, pre1)), ctx_split_len_l(pre, ctx_scale(M1, pre1), ctx_scale(M1, pre2), csp))
+                            let eq2 = trans(sym(ctx_scale_len(M1, pre2)), ctx_split_len_r(pre, ctx_scale(M1, pre1), ctx_scale(M1, pre2), csp))
+                            let r1 = subst(eq1, subst_pres_aux(ctx_app(pre1, CCons(ml, a, g1l)), e1, TInt, h1, pre1, glo, g1l, g2, ml, a, v, refl, cs_l, hv))
+                            let r2 = subst(eq2, subst_pres_aux(ctx_app(pre2, CCons(mr, a, g1r)), e2, TInt, h2, pre2, gro, g1r, g2, mr, a, v, refl, cs_r, hv))
+                            let cso = subst(ctx_scale_one(pre1), subst(ctx_scale_one(pre2), subst(ctx_scale_one(glo), subst(ctx_scale_one(gro), ctx_split_app(pre, ctx_scale(M1, pre1), ctx_scale(M1, pre2), g, ctx_scale(M1, glo), ctx_scale(M1, gro), csp, cs_top)))))
+                            TAdd(ctx_app(pre, g), ctx_app(pre1, glo), ctx_app(pre2, gro), subst_expr(ctx_len(pre), v, e1), subst_expr(ctx_len(pre), v, e2), cso, r1, r2)
+                        }
+                    }
+                }
+            }
+        },
+        TMul(gv, gl, gr, e1, e2, cs0, h1, h2) => {
+            let cs_sc = subst_rev(ctx_scale_one(gl), subst_rev(ctx_scale_one(gr), subst(eq, cs0)))
+            let ds = decomp_app_split(pre, m, a, g1, M1, M1, gl, gr, cs_sc)
+            match ds {
+                AsPack(pa, ma, aa, g1a, k1a, k2a, pre1, pre2, ml, mr, g1l, g1r, csp, msm, csg) => {
+                    let rr = ctx_reassoc_scaled(M1, M1, m, ml, mr, g, g1, g1l, g1r, g2, msm, cs, csg)
+                    match rr {
+                        RrPack(ga, gla, gra, g2a, k1b, k2b, mlb, mrb, glo, gro, cs_top, cs_l, cs_r) => {
+                            let eq1 = trans(sym(ctx_scale_len(M1, pre1)), ctx_split_len_l(pre, ctx_scale(M1, pre1), ctx_scale(M1, pre2), csp))
+                            let eq2 = trans(sym(ctx_scale_len(M1, pre2)), ctx_split_len_r(pre, ctx_scale(M1, pre1), ctx_scale(M1, pre2), csp))
+                            let r1 = subst(eq1, subst_pres_aux(ctx_app(pre1, CCons(ml, a, g1l)), e1, TInt, h1, pre1, glo, g1l, g2, ml, a, v, refl, cs_l, hv))
+                            let r2 = subst(eq2, subst_pres_aux(ctx_app(pre2, CCons(mr, a, g1r)), e2, TInt, h2, pre2, gro, g1r, g2, mr, a, v, refl, cs_r, hv))
+                            let cso = subst(ctx_scale_one(pre1), subst(ctx_scale_one(pre2), subst(ctx_scale_one(glo), subst(ctx_scale_one(gro), ctx_split_app(pre, ctx_scale(M1, pre1), ctx_scale(M1, pre2), g, ctx_scale(M1, glo), ctx_scale(M1, gro), csp, cs_top)))))
+                            TMul(ctx_app(pre, g), ctx_app(pre1, glo), ctx_app(pre2, gro), subst_expr(ctx_len(pre), v, e1), subst_expr(ctx_len(pre), v, e2), cso, r1, r2)
+                        }
+                    }
+                }
+            }
+        },
+        TLt(gv, gl, gr, e1, e2, cs0, h1, h2) => {
+            let cs_sc = subst_rev(ctx_scale_one(gl), subst_rev(ctx_scale_one(gr), subst(eq, cs0)))
+            let ds = decomp_app_split(pre, m, a, g1, M1, M1, gl, gr, cs_sc)
+            match ds {
+                AsPack(pa, ma, aa, g1a, k1a, k2a, pre1, pre2, ml, mr, g1l, g1r, csp, msm, csg) => {
+                    let rr = ctx_reassoc_scaled(M1, M1, m, ml, mr, g, g1, g1l, g1r, g2, msm, cs, csg)
+                    match rr {
+                        RrPack(ga, gla, gra, g2a, k1b, k2b, mlb, mrb, glo, gro, cs_top, cs_l, cs_r) => {
+                            let eq1 = trans(sym(ctx_scale_len(M1, pre1)), ctx_split_len_l(pre, ctx_scale(M1, pre1), ctx_scale(M1, pre2), csp))
+                            let eq2 = trans(sym(ctx_scale_len(M1, pre2)), ctx_split_len_r(pre, ctx_scale(M1, pre1), ctx_scale(M1, pre2), csp))
+                            let r1 = subst(eq1, subst_pres_aux(ctx_app(pre1, CCons(ml, a, g1l)), e1, TInt, h1, pre1, glo, g1l, g2, ml, a, v, refl, cs_l, hv))
+                            let r2 = subst(eq2, subst_pres_aux(ctx_app(pre2, CCons(mr, a, g1r)), e2, TInt, h2, pre2, gro, g1r, g2, mr, a, v, refl, cs_r, hv))
+                            let cso = subst(ctx_scale_one(pre1), subst(ctx_scale_one(pre2), subst(ctx_scale_one(glo), subst(ctx_scale_one(gro), ctx_split_app(pre, ctx_scale(M1, pre1), ctx_scale(M1, pre2), g, ctx_scale(M1, glo), ctx_scale(M1, gro), csp, cs_top)))))
+                            TLt(ctx_app(pre, g), ctx_app(pre1, glo), ctx_app(pre2, gro), subst_expr(ctx_len(pre), v, e1), subst_expr(ctx_len(pre), v, e2), cso, r1, r2)
+                        }
+                    }
+                }
+            }
+        },
+        TIf(gv, gl, gr, c, tb, fb, ty, cs0, hc, htb, hfb) => {
+            let cs_sc = subst_rev(ctx_scale_one(gl), subst_rev(ctx_scale_one(gr), subst(eq, cs0)))
+            let ds = decomp_app_split(pre, m, a, g1, M1, M1, gl, gr, cs_sc)
+            match ds {
+                AsPack(pa, ma, aa, g1a, k1a, k2a, pre1, pre2, ml, mr, g1l, g1r, csp, msm, csg) => {
+                    let rr = ctx_reassoc_scaled(M1, M1, m, ml, mr, g, g1, g1l, g1r, g2, msm, cs, csg)
+                    match rr {
+                        RrPack(ga, gla, gra, g2a, k1b, k2b, mlb, mrb, glo, gro, cs_top, cs_l, cs_r) => {
+                            let eq1 = trans(sym(ctx_scale_len(M1, pre1)), ctx_split_len_l(pre, ctx_scale(M1, pre1), ctx_scale(M1, pre2), csp))
+                            let eq2 = trans(sym(ctx_scale_len(M1, pre2)), ctx_split_len_r(pre, ctx_scale(M1, pre1), ctx_scale(M1, pre2), csp))
+                            let rc = subst(eq1, subst_pres_aux(ctx_app(pre1, CCons(ml, a, g1l)), c, TBool, hc, pre1, glo, g1l, g2, ml, a, v, refl, cs_l, hv))
+                            let rt = subst(eq2, subst_pres_aux(ctx_app(pre2, CCons(mr, a, g1r)), tb, b, htb, pre2, gro, g1r, g2, mr, a, v, refl, cs_r, hv))
+                            let rf = subst(eq2, subst_pres_aux(ctx_app(pre2, CCons(mr, a, g1r)), fb, b, hfb, pre2, gro, g1r, g2, mr, a, v, refl, cs_r, hv))
+                            let cso = subst(ctx_scale_one(pre1), subst(ctx_scale_one(pre2), subst(ctx_scale_one(glo), subst(ctx_scale_one(gro), ctx_split_app(pre, ctx_scale(M1, pre1), ctx_scale(M1, pre2), g, ctx_scale(M1, glo), ctx_scale(M1, gro), csp, cs_top)))))
+                            TIf(ctx_app(pre, g), ctx_app(pre1, glo), ctx_app(pre2, gro), subst_expr(ctx_len(pre), v, c), subst_expr(ctx_len(pre), v, tb), subst_expr(ctx_len(pre), v, fb), b, cso, rc, rt, rf)
+                        }
+                    }
+                }
+            }
+        },
+        TLam(gv, lm, la, lb, lbody, hlb) => {
+            let eqc = ccons_cong(lm, la, g_all, ctx_app(pre, CCons(m, a, g1)), eq)
+            TLam(ctx_app(pre, g), lm, la, lb, subst_expr(S(ctx_len(pre)), v, lbody), subst_pres_aux(CCons(lm, la, g_all), lbody, lb, hlb, CCons(lm, la, pre), g, g1, g2, m, a, v, eqc, cs, hv))
+        },
+        TApp(gv, gl, gr, km, ka, kb, f, arg, cs0, hf, harg) => {
+            let cs_sc = subst_rev(ctx_scale_one(gl), subst(eq, cs0))
+            let ds = decomp_app_split(pre, m, a, g1, M1, km, gl, gr, cs_sc)
+            match ds {
+                AsPack(pa, ma, aa, g1a, k1a, k2a, pre1, pre2, ml, mr, g1l, g1r, csp, msm, csg) => {
+                    let rr = ctx_reassoc_scaled(M1, km, m, ml, mr, g, g1, g1l, g1r, g2, msm, cs, csg)
+                    match rr {
+                        RrPack(ga, gla, gra, g2a, k1b, k2b, mlb, mrb, glo, gro, cs_top, cs_l, cs_r) => {
+                            let eq1 = trans(sym(ctx_scale_len(M1, pre1)), ctx_split_len_l(pre, ctx_scale(M1, pre1), ctx_scale(km, pre2), csp))
+                            let eq2 = trans(sym(ctx_scale_len(km, pre2)), ctx_split_len_r(pre, ctx_scale(M1, pre1), ctx_scale(km, pre2), csp))
+                            let rf = subst(eq1, subst_pres_aux(ctx_app(pre1, CCons(ml, a, g1l)), f, TFun(km, ka, b), hf, pre1, glo, g1l, g2, ml, a, v, refl, cs_l, hv))
+                            let rarg = subst(eq2, subst_pres_aux(ctx_app(pre2, CCons(mr, a, g1r)), arg, ka, harg, pre2, gro, g1r, g2, mr, a, v, refl, cs_r, hv))
+                            let cso = subst(ctx_scale_one(pre1), subst(ctx_scale_one(glo), subst_rev(ctx_scale_app(km, pre2, gro), ctx_split_app(pre, ctx_scale(M1, pre1), ctx_scale(km, pre2), g, ctx_scale(M1, glo), ctx_scale(km, gro), csp, cs_top))))
+                            TApp(ctx_app(pre, g), ctx_app(pre1, glo), ctx_app(pre2, gro), km, ka, b, subst_expr(ctx_len(pre), v, f), subst_expr(ctx_len(pre), v, arg), cso, rf, rarg)
+                        }
+                    }
+                }
+            }
+        },
+        TPairC(gv, gl, gr, m1, m2, ta, tb, e1, e2, cs0, h1, h2) => {
+            let ds = decomp_app_split(pre, m, a, g1, m1, m2, gl, gr, subst(eq, cs0))
+            match ds {
+                AsPack(pa, ma, aa, g1a, k1a, k2a, pre1, pre2, ml, mr, g1l, g1r, csp, msm, csg) => {
+                    let rr = ctx_reassoc_scaled(m1, m2, m, ml, mr, g, g1, g1l, g1r, g2, msm, cs, csg)
+                    match rr {
+                        RrPack(ga, gla, gra, g2a, k1b, k2b, mlb, mrb, glo, gro, cs_top, cs_l, cs_r) => {
+                            let eq1 = trans(sym(ctx_scale_len(m1, pre1)), ctx_split_len_l(pre, ctx_scale(m1, pre1), ctx_scale(m2, pre2), csp))
+                            let eq2 = trans(sym(ctx_scale_len(m2, pre2)), ctx_split_len_r(pre, ctx_scale(m1, pre1), ctx_scale(m2, pre2), csp))
+                            let r1 = subst(eq1, subst_pres_aux(ctx_app(pre1, CCons(ml, a, g1l)), e1, ta, h1, pre1, glo, g1l, g2, ml, a, v, refl, cs_l, hv))
+                            let r2 = subst(eq2, subst_pres_aux(ctx_app(pre2, CCons(mr, a, g1r)), e2, tb, h2, pre2, gro, g1r, g2, mr, a, v, refl, cs_r, hv))
+                            let cso = subst_rev(ctx_scale_app(m1, pre1, glo), subst_rev(ctx_scale_app(m2, pre2, gro), ctx_split_app(pre, ctx_scale(m1, pre1), ctx_scale(m2, pre2), g, ctx_scale(m1, glo), ctx_scale(m2, gro), csp, cs_top)))
+                            TPairC(ctx_app(pre, g), ctx_app(pre1, glo), ctx_app(pre2, gro), m1, m2, ta, tb, subst_expr(ctx_len(pre), v, e1), subst_expr(ctx_len(pre), v, e2), cso, r1, r2)
+                        }
+                    }
+                }
+            }
+        },
+        TFst(gv, m1, m2, ta, tb, p, u1, d2, hp) => TFst(ctx_app(pre, g), m1, m2, b, tb, subst_expr(ctx_len(pre), v, p), u1, d2, subst_pres_aux(g_all, p, TPair(m1, m2, b, tb), hp, pre, g, g1, g2, m, a, v, eq, cs, hv)),
+        TSnd(gv, m1, m2, ta, tb, p, d1, u2, hp) => TSnd(ctx_app(pre, g), m1, m2, ta, b, subst_expr(ctx_len(pre), v, p), d1, u2, subst_pres_aux(g_all, p, TPair(m1, m2, ta, b), hp, pre, g, g1, g2, m, a, v, eq, cs, hv)),
+        TQuote(gv, inner, qa, cz, hi) => TQuote(ctx_app(pre, g), inner, qa, ctx_zero_subst(pre, g, g1, g2, m, a, subst(eq, cz), cs), hi),
+        TSplice(gv, inner, sa, hi) => TSplice(ctx_app(pre, g), subst_expr(ctx_len(pre), v, inner), b, subst_pres_aux(g_all, inner, TCode(b), hi, pre, g, g1, g2, m, a, v, eq, cs, hv))
+    }
+}
+
+proof subst_pres(g: Ctx, g1: Ctx, g2: Ctx, m: Mult, a: Ty, b: Ty, body: Expr, v: Expr, cs: CtxSplit(g, g1, ctx_scale(m, g2)), hb: HasType(CCons(m, a, g1), body, b), hv: HasType(g2, v, a)) : HasType(g, subst_expr(Z, v, body), b) {
+    subst_pres_aux(CCons(m, a, g1), body, b, hb, CNil, g, g1, g2, m, a, v, refl, cs, hv)
+}
+
+// Full 23-Rule Open-Context Type Preservation Theorem (structural on `st: Step(e, e2)`)
+proof preservation(g: Ctx, e: Expr, e2: Expr, t: Ty, ht: HasType(g, e, t), st: Step(e, e2)) : HasType(g, e2, t) {
+    match st {
+        SAddL(a, a2, b, sta) => match ht {
+            TAdd(gv, g1, g2, a0, b0, cs, ha, hb) => TAdd(g, g1, g2, a2, b, cs, preservation(g1, a, a2, TInt, ha, sta), hb)
+        },
+        SAddR(a, b, b2, va, stb) => match ht {
+            TAdd(gv, g1, g2, a0, b0, cs, ha, hb) => TAdd(g, g1, g2, a, b2, cs, ha, preservation(g2, b, b2, TInt, hb, stb))
+        },
+        SAddV(n, m) => match ht {
+            TAdd(gv, g1, g2, a0, b0, cs, ha, hb) => match ha {
+                TIntC(g1a, na, cz1) => match hb {
+                    TIntC(g2b, mb, cz2) => TIntC(g, nat_add(n, m), ctx_split_zero_both(g, g1, g2, cs, cz1, cz2))
+                }
+            }
+        },
+        SMulL(a, a2, b, sta) => match ht {
+            TMul(gv, g1, g2, a0, b0, cs, ha, hb) => TMul(g, g1, g2, a2, b, cs, preservation(g1, a, a2, TInt, ha, sta), hb)
+        },
+        SMulR(a, b, b2, va, stb) => match ht {
+            TMul(gv, g1, g2, a0, b0, cs, ha, hb) => TMul(g, g1, g2, a, b2, cs, ha, preservation(g2, b, b2, TInt, hb, stb))
+        },
+        SMulV(n, m) => match ht {
+            TMul(gv, g1, g2, a0, b0, cs, ha, hb) => match ha {
+                TIntC(g1a, na, cz1) => match hb {
+                    TIntC(g2b, mb, cz2) => TIntC(g, nat_mul(n, m), ctx_split_zero_both(g, g1, g2, cs, cz1, cz2))
+                }
+            }
+        },
+        SLtL(a, a2, b, sta) => match ht {
+            TLt(gv, g1, g2, a0, b0, cs, ha, hb) => TLt(g, g1, g2, a2, b, cs, preservation(g1, a, a2, TInt, ha, sta), hb)
+        },
+        SLtR(a, b, b2, va, stb) => match ht {
+            TLt(gv, g1, g2, a0, b0, cs, ha, hb) => TLt(g, g1, g2, a, b2, cs, ha, preservation(g2, b, b2, TInt, hb, stb))
+        },
+        SLtV(n, m) => match ht {
+            TLt(gv, g1, g2, a0, b0, cs, ha, hb) => match ha {
+                TIntC(g1a, na, cz1) => match hb {
+                    TIntC(g2b, mb, cz2) => TBoolC(g, nat_ltb(n, m), ctx_split_zero_both(g, g1, g2, cs, cz1, cz2))
+                }
+            }
+        },
+        SIfC(c, c2, tb, fb, stc) => match ht {
+            TIf(gv, g1, g2, c0, tb0, fb0, ty, cs, hc, htb, hfb) => TIf(g, g1, g2, c2, tb, fb, t, cs, preservation(g1, c, c2, TBool, hc, stc), htb, hfb)
+        },
+        SIfT(tb, fb) => match ht {
+            TIf(gv, g1, g2, c0, tb0, fb0, ty, cs, hc, htb, hfb) => match hc {
+                TBoolC(g1a, b0, cz1) => ctx_weaken(g2, g, e2, t, ctx_split_zero_right(g, g1, g2, cs, cz1), htb)
+            }
+        },
+        SIfF(tb, fb) => match ht {
+            TIf(gv, g1, g2, c0, tb0, fb0, ty, cs, hc, htb, hfb) => match hc {
+                TBoolC(g1a, b0, cz1) => ctx_weaken(g2, g, e2, t, ctx_split_zero_right(g, g1, g2, cs, cz1), hfb)
+            }
+        },
+        SAppL(m, f, f2, arg, stf) => match ht {
+            TApp(gv, g1, g2, m0, a, b, f0, arg0, cs, hf, ha) => TApp(g, g1, g2, m, a, t, f2, arg, cs, preservation(g1, f, f2, TFun(m, a, t), hf, stf), ha)
+        },
+        SAppR(m, f, arg, arg2, vf, sta) => match ht {
+            TApp(gv, g1, g2, m0, a, b, f0, arg0, cs, hf, ha) => TApp(g, g1, g2, m, a, t, f, arg2, cs, hf, preservation(g2, arg, arg2, a, ha, sta))
+        },
+        SAppBeta(m, ty, body, v, vv) => match ht {
+            TApp(gv, g1, g2, m0, a, b, f0, arg0, cs, hf, ha) => match hf {
+                TLam(gf, m1, a1, b1, body1, hbody) => subst_pres(g, g1, g2, m, ty, t, body, v, cs, hbody, ha)
+            }
+        },
+        SPairL(m1, m2, a, a2, b, sta) => match ht {
+            TPairC(gv, g1, g2, m1a, m2a, ta, tb, e1a, e2a, cs, h1, h2) => TPairC(g, g1, g2, m1, m2, ta, tb, a2, b, cs, preservation(g1, a, a2, ta, h1, sta), h2)
+        },
+        SPairR(m1, m2, a, b, b2, va, stb) => match ht {
+            TPairC(gv, g1, g2, m1a, m2a, ta, tb, e1a, e2a, cs, h1, h2) => TPairC(g, g1, g2, m1, m2, ta, tb, a, b2, cs, h1, preservation(g2, b, b2, tb, h2, stb))
+        },
+        SFstE(p, p2, stp) => match ht {
+            TFst(gv, m1, m2, ta, tb, p0, u1, d2, hp) => TFst(g, m1, m2, t, tb, p2, u1, d2, preservation(g, p, p2, TPair(m1, m2, t, tb), hp, stp))
+        },
+        SFstV(m1, m2, v1, v2, hv1, hv2) => match ht {
+            TFst(gv, m1a, m2a, ta, tb, p0, u1, d2, hp) => match hp {
+                TPairC(gp, g1, g2, m1b, m2b, ta1, tb1, e1a, e2a, cs, h1, h2) => ctx_weaken(g1, g, e2, t, ctx_le_trans(g1, ctx_scale(m1, g1), g, ctx_le_useable_scale(m1, g1, u1), ctx_split_zero_left(g, ctx_scale(m1, g1), ctx_scale(m2, g2), cs, ctx_scale_discard_zero(m2, g2, d2))), h1)
+            }
+        },
+        SSndE(p, p2, stp) => match ht {
+            TSnd(gv, m1, m2, ta, tb, p0, d1, u2, hp) => TSnd(g, m1, m2, ta, t, p2, d1, u2, preservation(g, p, p2, TPair(m1, m2, ta, t), hp, stp))
+        },
+        SSndV(m1, m2, v1, v2, hv1, hv2) => match ht {
+            TSnd(gv, m1a, m2a, ta, tb, p0, d1, u2, hp) => match hp {
+                TPairC(gp, g1, g2, m1b, m2b, ta1, tb1, e1a, e2a, cs, h1, h2) => ctx_weaken(g2, g, e2, t, ctx_le_trans(g2, ctx_scale(m2, g2), g, ctx_le_useable_scale(m2, g2, u2), ctx_split_zero_right(g, ctx_scale(m1, g1), ctx_scale(m2, g2), cs, ctx_scale_discard_zero(m1, g1, d1))), h2)
+            }
+        },
+        SSpliceE(inner, inner2, sti) => match ht {
+            TSplice(gv, i0, ta, hi) => TSplice(g, inner2, t, preservation(g, inner, inner2, TCode(t), hi, sti))
+        },
+        SSpliceQuote(inner) => match ht {
+            TSplice(gv, i0, ta, hi) => match hi {
+                TQuote(gq, inner0, qa, cz, hinner) => ctx_weaken_from_nil(g, e2, t, cz, hinner)
+            }
+        }
+    }
+}
+
+inductive MultiStep(e1: Expr, e2: Expr) : Prop {
+    MsRefl(e: Expr) : MultiStep(e, e),
+    MsStep(e1: Expr, e2: Expr, e3: Expr, st: Step(e1, e2), rest: MultiStep(e2, e3)) : MultiStep(e1, e3)
+}
+
+proof multistep_preservation(g: Ctx, e1: Expr, e2: Expr, t: Ty, ht: HasType(g, e1, t), ms: MultiStep(e1, e2)) : HasType(g, e2, t) {
+    match ms {
+        MsRefl(e) => ht,
+        MsStep(ea, eb, ec, st, rest) => multistep_preservation(g, eb, e2, t, preservation(g, e1, eb, t, ht, st), rest)
+    }
+}
+
+proof type_safety(e1: Expr, e2: Expr, t: Ty, ht: HasType(CNil, e1, t), ms: MultiStep(e1, e2)) : Or(Eq(is_val(e2), BTrue), Exists(e3: Expr, Step(e2, e3))) {
+    progress(e2, t, multistep_preservation(CNil, e1, e2, t, ht, ms))
+}
+
+// Proof Erasure Soundness
+
+proof erase_preserves_val(e: Expr, h: Eq(is_val(e), BTrue)) : Eq(is_val(erase(e)), BTrue) {
+    match e {
+        EInt(n) => refl,
+        EBool(b) => refl,
+        EUnit => refl,
+        EProof => refl,
+        ELam(m, ty, body) => refl,
+        EQuote(x) => refl,
+        EPair(m1, m2, a, b) => match m1 {
+            M0 => match m2 {
+                M0 => refl,
+                M1 => erase_preserves_val(b, bv_and_right(is_val(a), is_val(b), h)),
+                MW => erase_preserves_val(b, bv_and_right(is_val(a), is_val(b), h))
+            },
+            M1 => match m2 {
+                M0 => rw(erase_preserves_val(a, bv_and_left(is_val(a), is_val(b), h)), refl),
+                M1 => rw(erase_preserves_val(a, bv_and_left(is_val(a), is_val(b), h)), rw(erase_preserves_val(b, bv_and_right(is_val(a), is_val(b), h)), refl)),
+                MW => rw(erase_preserves_val(a, bv_and_left(is_val(a), is_val(b), h)), rw(erase_preserves_val(b, bv_and_right(is_val(a), is_val(b), h)), refl))
+            },
+            MW => match m2 {
+                M0 => rw(erase_preserves_val(a, bv_and_left(is_val(a), is_val(b), h)), refl),
+                M1 => rw(erase_preserves_val(a, bv_and_left(is_val(a), is_val(b), h)), rw(erase_preserves_val(b, bv_and_right(is_val(a), is_val(b), h)), refl)),
+                MW => rw(erase_preserves_val(a, bv_and_left(is_val(a), is_val(b), h)), rw(erase_preserves_val(b, bv_and_right(is_val(a), is_val(b), h)), refl))
+            }
+        },
+        EVar(x) => absurd(h),
+        EAdd(a, b) => absurd(h),
+        EMul(a, b) => absurd(h),
+        ELt(a, b) => absurd(h),
+        EIf(c, t, f) => absurd(h),
+        EApp(m, f, a) => absurd(h),
+        EFst(p) => absurd(h),
+        ESnd(p) => absurd(h),
+        ESplice(x) => absurd(h)
+    }
+}
+
+// Extension Kernel Trust-Boundary Soundness (polymorphic over `Surface: Type0`)
+
+proof extension_soundness(Surface: Type0, t: Ty, elab: Fn<Surface, OptExpr>, src: Surface, out: Expr, eq: Eq(app(elab, src), OESome(out)), ht: HasType(CNil, out, t)) : Or(Eq(is_val(out), BTrue), Exists(e2: Expr, Step(out, e2))) {
+    progress(out, t, ht)
+}
+
+// =============================================================================
+// 5. Module `Lowering`: Constant Folding & Stack-IR Compiler Lowering Soundness
+// =============================================================================
+
+inductive AExpr {
+    ALit(n: Nat),
+    AAdd(a: AExpr, b: AExpr),
+    ASub(a: AExpr, b: AExpr),
+    AMul(a: AExpr, b: AExpr)
+}
+
+total fn aeval(e: AExpr) -> Nat {
+    match e {
+        ALit(n) => n,
+        AAdd(a, b) => nat_add(aeval(a), aeval(b)),
+        ASub(a, b) => nat_sub(aeval(a), aeval(b)),
+        AMul(a, b) => nat_mul(aeval(a), aeval(b))
+    }
+}
+
+total fn cfold_add(u: AExpr, v: AExpr) -> AExpr {
+    match u {
+        ALit(n) => match v {
+            ALit(m) => ALit(nat_add(n, m)),
+            AAdd(p, q) => AAdd(ALit(n), AAdd(p, q)),
+            ASub(p, q) => AAdd(ALit(n), ASub(p, q)),
+            AMul(p, q) => AAdd(ALit(n), AMul(p, q))
+        },
+        AAdd(p, q) => AAdd(AAdd(p, q), v),
+        ASub(p, q) => AAdd(ASub(p, q), v),
+        AMul(p, q) => AAdd(AMul(p, q), v)
+    }
+}
+
+total fn cfold_sub(u: AExpr, v: AExpr) -> AExpr {
+    match u {
+        ALit(n) => match v {
+            ALit(m) => ALit(nat_sub(n, m)),
+            AAdd(p, q) => ASub(ALit(n), AAdd(p, q)),
+            ASub(p, q) => ASub(ALit(n), ASub(p, q)),
+            AMul(p, q) => ASub(ALit(n), AMul(p, q))
+        },
+        AAdd(p, q) => ASub(AAdd(p, q), v),
+        ASub(p, q) => ASub(ASub(p, q), v),
+        AMul(p, q) => ASub(AMul(p, q), v)
+    }
+}
+
+total fn cfold_mul(u: AExpr, v: AExpr) -> AExpr {
+    match u {
+        ALit(n) => match v {
+            ALit(m) => ALit(nat_mul(n, m)),
+            AAdd(p, q) => AMul(ALit(n), AAdd(p, q)),
+            ASub(p, q) => AMul(ALit(n), ASub(p, q)),
+            AMul(p, q) => AMul(ALit(n), AMul(p, q))
+        },
+        AAdd(p, q) => AMul(AAdd(p, q), v),
+        ASub(p, q) => AMul(ASub(p, q), v),
+        AMul(p, q) => AMul(AMul(p, q), v)
+    }
+}
+
+total fn cfold(e: AExpr) -> AExpr {
+    match e {
+        ALit(n) => ALit(n),
+        AAdd(a, b) => cfold_add(cfold(a), cfold(b)),
+        ASub(a, b) => cfold_sub(cfold(a), cfold(b)),
+        AMul(a, b) => cfold_mul(cfold(a), cfold(b))
+    }
+}
+
+proof cfold_add_sound(u: AExpr, v: AExpr) : Eq(aeval(cfold_add(u, v)), nat_add(aeval(u), aeval(v))) {
+    match u {
+        ALit(n) => match v { ALit(m) => refl, AAdd(p, q) => refl, ASub(p, q) => refl, AMul(p, q) => refl },
+        AAdd(p, q) => refl,
+        ASub(p, q) => refl,
+        AMul(p, q) => refl
+    }
+}
+
+proof cfold_sub_sound(u: AExpr, v: AExpr) : Eq(aeval(cfold_sub(u, v)), nat_sub(aeval(u), aeval(v))) {
+    match u {
+        ALit(n) => match v { ALit(m) => refl, AAdd(p, q) => refl, ASub(p, q) => refl, AMul(p, q) => refl },
+        AAdd(p, q) => refl,
+        ASub(p, q) => refl,
+        AMul(p, q) => refl
+    }
+}
+
+proof cfold_mul_sound(u: AExpr, v: AExpr) : Eq(aeval(cfold_mul(u, v)), nat_mul(aeval(u), aeval(v))) {
+    match u {
+        ALit(n) => match v { ALit(m) => refl, AAdd(p, q) => refl, ASub(p, q) => refl, AMul(p, q) => refl },
+        AAdd(p, q) => refl,
+        ASub(p, q) => refl,
+        AMul(p, q) => refl
+    }
+}
+
+proof cfold_sound(e: AExpr) : Eq(aeval(cfold(e)), aeval(e)) {
+    match e {
+        ALit(n) => refl,
+        AAdd(a, b) => rw(cfold_add_sound(cfold(a), cfold(b)), rw(cfold_sound(a), rw(cfold_sound(b), refl))),
+        ASub(a, b) => rw(cfold_sub_sound(cfold(a), cfold(b)), rw(cfold_sound(a), rw(cfold_sound(b), refl))),
+        AMul(a, b) => rw(cfold_mul_sound(cfold(a), cfold(b)), rw(cfold_sound(a), rw(cfold_sound(b), refl)))
+    }
+}
+
+inductive Instr {
+    IPush(n: Nat),
+    IAdd,
+    ISub,
+    IMul
+}
+
+inductive Prog {
+    PNil,
+    PCons(h: Instr, t: Prog)
+}
+
+total fn prog_append(p: Prog, q: Prog) -> Prog {
+    match p {
+        PNil => q,
+        PCons(h, t) => PCons(h, prog_append(t, q))
+    }
+}
+
+total fn exec_step(ins: Instr, stk: NatList) -> OptNList {
+    match ins {
+        IPush(n) => OLSome(NCons(n, stk)),
+        IAdd => match stk {
+            NNil => OLNone,
+            NCons(b, rest) => match rest {
+                NNil => OLNone,
+                NCons(a, s2) => OLSome(NCons(nat_add(a, b), s2))
+            }
+        },
+        ISub => match stk {
+            NNil => OLNone,
+            NCons(b, rest) => match rest {
+                NNil => OLNone,
+                NCons(a, s2) => OLSome(NCons(nat_sub(a, b), s2))
+            }
+        },
+        IMul => match stk {
+            NNil => OLNone,
+            NCons(b, rest) => match rest {
+                NNil => OLNone,
+                NCons(a, s2) => OLSome(NCons(nat_mul(a, b), s2))
+            }
+        }
+    }
+}
+
+total fn exec(p: Prog, stk: NatList) -> OptNList {
+    match p {
+        PNil => OLSome(stk),
+        PCons(ins, rest) => match exec_step(ins, stk) {
+            OLNone => OLNone,
+            OLSome(s) => exec(rest, s)
+        }
+    }
+}
+
+total fn opt_exec(r: OptNList, q: Prog) -> OptNList {
+    match r {
+        OLNone => OLNone,
+        OLSome(s) => exec(q, s)
+    }
+}
+
+total fn compile(e: AExpr) -> Prog {
+    match e {
+        ALit(n) => PCons(IPush(n), PNil),
+        AAdd(a, b) => prog_append(compile(a), prog_append(compile(b), PCons(IAdd, PNil))),
+        ASub(a, b) => prog_append(compile(a), prog_append(compile(b), PCons(ISub, PNil))),
+        AMul(a, b) => prog_append(compile(a), prog_append(compile(b), PCons(IMul, PNil)))
+    }
+}
+
+proof exec_append(p: Prog, q: Prog, stk: NatList) : Eq(exec(prog_append(p, q), stk), opt_exec(exec(p, stk), q)) {
+    match p {
+        PNil => refl,
+        PCons(ins, rest) => match ins {
+            IPush(n) => exec_append(rest, q, NCons(n, stk)),
+            IAdd => match stk {
+                NNil => refl,
+                NCons(b, s1) => match s1 {
+                    NNil => refl,
+                    NCons(a, s2) => exec_append(rest, q, NCons(nat_add(a, b), s2))
+                }
+            },
+            ISub => match stk {
+                NNil => refl,
+                NCons(b, s1) => match s1 {
+                    NNil => refl,
+                    NCons(a, s2) => exec_append(rest, q, NCons(nat_sub(a, b), s2))
+                }
+            },
+            IMul => match stk {
+                NNil => refl,
+                NCons(b, s1) => match s1 {
+                    NNil => refl,
+                    NCons(a, s2) => exec_append(rest, q, NCons(nat_mul(a, b), s2))
+                }
+            }
+        }
+    }
+}
+
+proof compile_sound(e: AExpr, stk: NatList) : Eq(exec(compile(e), stk), OLSome(NCons(aeval(e), stk))) {
+    match e {
+        ALit(n) => refl,
+        AAdd(a, b) => rw(
+        exec_append(compile(a), prog_append(compile(b), PCons(IAdd, PNil)), stk),
+        rw(compile_sound(a, stk),
+        rw(exec_append(compile(b), PCons(IAdd, PNil), NCons(aeval(a), stk)),
+        rw(compile_sound(b, NCons(aeval(a), stk)), refl)))
+        ),
+        ASub(a, b) => rw(
+        exec_append(compile(a), prog_append(compile(b), PCons(ISub, PNil)), stk),
+        rw(compile_sound(a, stk),
+        rw(exec_append(compile(b), PCons(ISub, PNil), NCons(aeval(a), stk)),
+        rw(compile_sound(b, NCons(aeval(a), stk)), refl)))
+        ),
+        AMul(a, b) => rw(
+        exec_append(compile(a), prog_append(compile(b), PCons(IMul, PNil)), stk),
+        rw(compile_sound(a, stk),
+        rw(exec_append(compile(b), PCons(IMul, PNil), NCons(aeval(a), stk)),
+        rw(compile_sound(b, NCons(aeval(a), stk)), refl)))
+        )
+    }
+}
+
+// =============================================================================
+// 6. Module `GpuEquiv`: CPU/GPU SPIR-V Semantic Equivalence & Fusion Soundness
+// =============================================================================
+
+inductive KExpr {
+    KGid,
+    KConst(n: Nat),
+    KLoad(buf: Nat, idx: KExpr),
+    KAdd(a: KExpr, b: KExpr),
+    KSub(a: KExpr, b: KExpr),
+    KMul(a: KExpr, b: KExpr)
+}
+
+total fn keval(k: KExpr, env: Fn<Nat, Fn<Nat, Nat>>, gid: Nat) -> Nat {
+    match k {
+        KGid => gid,
+        KConst(n) => n,
+        KLoad(buf, idx) => app(app(env, buf), keval(idx, env, gid)),
+        KAdd(a, b) => nat_add(keval(a, env, gid), keval(b, env, gid)),
+        KSub(a, b) => nat_sub(keval(a, env, gid), keval(b, env, gid)),
+        KMul(a, b) => nat_mul(keval(a, env, gid), keval(b, env, gid))
+    }
+}
+
+inductive SpvOp {
+    SpvGlobalInvocationId,
+    SpvConst(n: Nat),
+    SpvLoadBuf(buf: Nat),
+    SpvIAdd,
+    SpvISub,
+    SpvIMul
+}
+
+inductive SpvProg {
+    SNil,
+    SCons(h: SpvOp, t: SpvProg)
+}
+
+total fn spv_append(p: SpvProg, q: SpvProg) -> SpvProg {
+    match p {
+        SNil => q,
+        SCons(h, t) => SCons(h, spv_append(t, q))
+    }
+}
+
+total fn spv_step(op: SpvOp, env: Fn<Nat, Fn<Nat, Nat>>, gid: Nat, stk: NatList) -> OptNList {
+    match op {
+        SpvGlobalInvocationId => OLSome(NCons(gid, stk)),
+        SpvConst(n) => OLSome(NCons(n, stk)),
+        SpvLoadBuf(buf) => match stk {
+            NNil => OLNone,
+            NCons(idx, rest) => OLSome(NCons(app(app(env, buf), idx), rest))
+        },
+        SpvIAdd => match stk {
+            NNil => OLNone,
+            NCons(b, s1) => match s1 {
+                NNil => OLNone,
+                NCons(a, s2) => OLSome(NCons(nat_add(a, b), s2))
+            }
+        },
+        SpvISub => match stk {
+            NNil => OLNone,
+            NCons(b, s1) => match s1 {
+                NNil => OLNone,
+                NCons(a, s2) => OLSome(NCons(nat_sub(a, b), s2))
+            }
+        },
+        SpvIMul => match stk {
+            NNil => OLNone,
+            NCons(b, s1) => match s1 {
+                NNil => OLNone,
+                NCons(a, s2) => OLSome(NCons(nat_mul(a, b), s2))
+            }
+        }
+    }
+}
+
+total fn spv_exec(p: SpvProg, env: Fn<Nat, Fn<Nat, Nat>>, gid: Nat, stk: NatList) -> OptNList {
+    match p {
+        SNil => OLSome(stk),
+        SCons(op, rest) => match spv_step(op, env, gid, stk) {
+            OLNone => OLNone,
+            OLSome(s) => spv_exec(rest, env, gid, s)
+        }
+    }
+}
+
+total fn spv_opt_exec(r: OptNList, q: SpvProg, env: Fn<Nat, Fn<Nat, Nat>>, gid: Nat) -> OptNList {
+    match r {
+        OLNone => OLNone,
+        OLSome(s) => spv_exec(q, env, gid, s)
+    }
+}
+
+total fn compile_spv(k: KExpr) -> SpvProg {
+    match k {
+        KGid => SCons(SpvGlobalInvocationId, SNil),
+        KConst(n) => SCons(SpvConst(n), SNil),
+        KLoad(buf, idx) => spv_append(compile_spv(idx), SCons(SpvLoadBuf(buf), SNil)),
+        KAdd(a, b) => spv_append(compile_spv(a), spv_append(compile_spv(b), SCons(SpvIAdd, SNil))),
+        KSub(a, b) => spv_append(compile_spv(a), spv_append(compile_spv(b), SCons(SpvISub, SNil))),
+        KMul(a, b) => spv_append(compile_spv(a), spv_append(compile_spv(b), SCons(SpvIMul, SNil)))
+    }
+}
+
+proof spv_exec_append(p: SpvProg, q: SpvProg, env: Fn<Nat, Fn<Nat, Nat>>, gid: Nat, stk: NatList) : Eq(spv_exec(spv_append(p, q), env, gid, stk), spv_opt_exec(spv_exec(p, env, gid, stk), q, env, gid)) {
+    match p {
+        SNil => refl,
+        SCons(op, rest) => match op {
+            SpvGlobalInvocationId => spv_exec_append(rest, q, env, gid, NCons(gid, stk)),
+            SpvConst(n) => spv_exec_append(rest, q, env, gid, NCons(n, stk)),
+            SpvLoadBuf(buf) => match stk {
+                NNil => refl,
+                NCons(idx, s1) => spv_exec_append(rest, q, env, gid, NCons(app(app(env, buf), idx), s1))
+            },
+            SpvIAdd => match stk {
+                NNil => refl,
+                NCons(b, s1) => match s1 {
+                    NNil => refl,
+                    NCons(a, s2) => spv_exec_append(rest, q, env, gid, NCons(nat_add(a, b), s2))
+                }
+            },
+            SpvISub => match stk {
+                NNil => refl,
+                NCons(b, s1) => match s1 {
+                    NNil => refl,
+                    NCons(a, s2) => spv_exec_append(rest, q, env, gid, NCons(nat_sub(a, b), s2))
+                }
+            },
+            SpvIMul => match stk {
+                NNil => refl,
+                NCons(b, s1) => match s1 {
+                    NNil => refl,
+                    NCons(a, s2) => spv_exec_append(rest, q, env, gid, NCons(nat_mul(a, b), s2))
+                }
+            }
+        }
+    }
+}
+
+proof cpu_gpu_equiv(k: KExpr, env: Fn<Nat, Fn<Nat, Nat>>, gid: Nat, stk: NatList) : Eq(spv_exec(compile_spv(k), env, gid, stk), OLSome(NCons(keval(k, env, gid), stk))) {
+    match k {
+        KGid => refl,
+        KConst(n) => refl,
+        KLoad(buf, idx) => rw(
+        spv_exec_append(compile_spv(idx), SCons(SpvLoadBuf(buf), SNil), env, gid, stk),
+        rw(cpu_gpu_equiv(idx, env, gid, stk), refl)
+        ),
+        KAdd(a, b) => rw(
+        spv_exec_append(compile_spv(a), spv_append(compile_spv(b), SCons(SpvIAdd, SNil)), env, gid, stk),
+        rw(cpu_gpu_equiv(a, env, gid, stk),
+        rw(spv_exec_append(compile_spv(b), SCons(SpvIAdd, SNil), env, gid, NCons(keval(a, env, gid), stk)),
+        rw(cpu_gpu_equiv(b, env, gid, NCons(keval(a, env, gid), stk)), refl)))
+        ),
+        KSub(a, b) => rw(
+        spv_exec_append(compile_spv(a), spv_append(compile_spv(b), SCons(SpvISub, SNil)), env, gid, stk),
+        rw(cpu_gpu_equiv(a, env, gid, stk),
+        rw(spv_exec_append(compile_spv(b), SCons(SpvISub, SNil), env, gid, NCons(keval(a, env, gid), stk)),
+        rw(cpu_gpu_equiv(b, env, gid, NCons(keval(a, env, gid), stk)), refl)))
+        ),
+        KMul(a, b) => rw(
+        spv_exec_append(compile_spv(a), spv_append(compile_spv(b), SCons(SpvIMul, SNil)), env, gid, stk),
+        rw(cpu_gpu_equiv(a, env, gid, stk),
+        rw(spv_exec_append(compile_spv(b), SCons(SpvIMul, SNil), env, gid, NCons(keval(a, env, gid), stk)),
+        rw(cpu_gpu_equiv(b, env, gid, NCons(keval(a, env, gid), stk)), refl)))
+        )
+    }
+}
+
+total fn spv_top(r: OptNList) -> OptNat {
+    match r {
+        OLNone => ONone,
+        OLSome(xs) => match xs {
+            NNil => ONone,
+            NCons(v, rest) => OSome(v)
+        }
+    }
+}
+
+total fn dispatch_cpu_range(k: KExpr, env: Fn<Nat, Fn<Nat, Nat>>, base: Nat, count: Nat) -> NatList {
+    match count {
+        Z => NNil,
+        S(pc) => NCons(keval(k, env, base), dispatch_cpu_range(k, env, S(base), pc))
+    }
+}
+
+total fn dispatch_gpu_range(k: KExpr, env: Fn<Nat, Fn<Nat, Nat>>, base: Nat, count: Nat) -> OptNatList {
+    match count {
+        Z => ONLNil,
+        S(pc) => ONLCons(spv_top(spv_exec(compile_spv(k), env, base, NNil)), dispatch_gpu_range(k, env, S(base), pc))
+    }
+}
+
+total fn lift_some(xs: NatList) -> OptNatList {
+    match xs {
+        NNil => ONLNil,
+        NCons(x, rest) => ONLCons(OSome(x), lift_some(rest))
+    }
+}
+
+proof dispatch_cpu_gpu_parity(k: KExpr, env: Fn<Nat, Fn<Nat, Nat>>, base: Nat, count: Nat) : Eq(dispatch_gpu_range(k, env, base, count), lift_some(dispatch_cpu_range(k, env, base, count))) {
+    match count {
+        Z => refl,
+        S(pc) => rw(cpu_gpu_equiv(k, env, base, NNil), rw(dispatch_cpu_gpu_parity(k, env, S(base), pc), refl))
+    }
+}
+
+total fn fuse_add(k1: KExpr, k2: KExpr) -> KExpr {
+    return KAdd(k1, k2)
+}
+
+proof fusion_gpu_sound(k1: KExpr, k2: KExpr, env: Fn<Nat, Fn<Nat, Nat>>, gid: Nat) : Eq(spv_exec(compile_spv(fuse_add(k1, k2)), env, gid, NNil), OLSome(NCons(nat_add(keval(k1, env, gid), keval(k2, env, gid)), NNil))) {
+    cpu_gpu_equiv(KAdd(k1, k2), env, gid, NNil)
+}

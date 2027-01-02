@@ -1,0 +1,417 @@
+//! # rama-web Flat-Arena Compressed Radix Trie Router (`apps/web/radix.rama`)
+//!
+//! Zero-allocation lookup router using typed `Vec` and `Vec<u8>` arenas:
+//! - Per-HTTP-method compressed radix trees (GET/POST/PUT/DELETE/PATCH/HEAD/OPTIONS)
+//! - Frozen L1-hot contiguous child-byte arrays + 128-entry ASCII root jump table
+//! - Static priority > `:param` > `*catchall` with clean backtracking
+//! - Backed by `radix_lcp_ok` proved in `apps/web/core.rama`
+
+use apps/web/core
+
+// HTTP method IDs
+pub const M_GET = 0
+pub const M_POST = 1
+pub const M_PUT = 2
+pub const M_DELETE = 3
+pub const M_PATCH = 4
+pub const M_HEAD = 5
+pub const M_OPTIONS = 6
+
+// Node kinds
+const NK_STATIC = 0
+const NK_PARAM = 1
+const NK_WILD = 2
+
+// Node field indices (11 i64 slots per node in `Router.nodes`)
+const NF_EOFF = 0
+const NF_ELEN = 1
+const NF_KIND = 2
+const NF_HANDLER = 3
+const NF_FIRST_CHILD = 4
+const NF_NEXT_SIB = 5
+const NF_FIRST_BYTE = 6
+const NF_CSTART = 7
+const NF_CCOUNT = 8
+const NF_PARAM_CHILD = 9
+const NF_WILD_CHILD = 10
+const NF_STRIDE = 11
+
+/// Maps HTTP method string to method slot 0..6, or -1 if unsupported.
+@pure
+pub fn method_id(m: str) -> i64 {
+    if m == "GET" { return M_GET }
+    if m == "POST" { return M_POST }
+    if m == "PUT" { return M_PUT }
+    if m == "DELETE" { return M_DELETE }
+    if m == "PATCH" { return M_PATCH }
+    if m == "HEAD" { return M_HEAD }
+    if m == "OPTIONS" { return M_OPTIONS }
+    return -1
+}
+
+/// Reusable zero-allocation match output (up to 16 captured parameter spans).
+/// Each span occupies 4 slots in `spans`: [key_off, key_len, val_off, val_len].
+pub struct RouteMatch {
+    handler_id: i64,
+    param_count: i64,
+    spans: Vec
+}
+
+impl RouteMatch {
+    pub fn new() -> RouteMatch {
+        return RouteMatch { handler_id: -1, param_count: 0, spans: Vec.zeros(64) }
+    }
+
+    pub fn reset(self) -> i64 {
+        self.handler_id = -1
+        self.param_count = 0
+        return 0
+    }
+
+    pub fn param_val(self, rt_edges: Vec<u8>, path: str, name: str) -> str {
+        let nlen = name.len()
+        for i in 0..self.param_count {
+            let base = i * 4
+            let koff = self.spans[base]
+            let klen = self.spans[base + 1]
+            if klen == nlen {
+                mut ok = true
+                for j in 0..nlen {
+                    if rt_edges[koff + j] != name[j] { ok = false; break }
+                }
+                if ok {
+                    return path.slice(self.spans[base + 2], self.spans[base + 3])
+                }
+            }
+        }
+        return ""
+    }
+}
+
+/// Flat-arena compressed Radix Trie router.
+pub struct Router {
+    roots: Vec, // 7 root node IDs
+    root_lut: Vec, // 7 * 128 ASCII jump table
+    nodes: Vec, // flat i64 arena (node_cnt * 11)
+    node_cnt: i64,
+    edges: Vec<u8>, // compressed edge byte pool
+    c_bytes: Vec<u8>, // frozen child first-bytes
+    c_nodes: Vec, // frozen child node IDs
+    frozen: i64
+}
+
+fn rt_nd_get(r: Router, nid: i64, field: i64) -> i64 {
+    return r.nodes[nid * NF_STRIDE + field]
+}
+
+fn rt_nd_set(r: Router, nid: i64, field: i64, v: i64) -> i64 {
+    r.nodes[nid * NF_STRIDE + field] = v
+    return 0
+}
+
+fn rt_alloc_node(r: Router, kind: i64, eoff: i64, elen: i64, fb: i64) -> i64 {
+    let id = r.node_cnt
+    r.node_cnt = id + 1
+    r.nodes.push(eoff).push(elen).push(kind).push(-1)
+    r.nodes.push(-1).push(-1).push(fb).push(0).push(0)
+    r.nodes.push(-1).push(-1)
+    return id
+}
+
+fn rt_push_edge(r: Router, s: str, off: i64, len: i64) -> i64 {
+    let start = r.edges.len()
+    for i in 0..len { r.edges.push(s[off + i]) }
+    return start
+}
+
+fn rt_find_static_child(r: Router, nid: i64, fb: i64) -> i64 {
+    mut ch = rt_nd_get(r, nid, NF_FIRST_CHILD)
+    while ch >= 0 {
+        if rt_nd_get(r, ch, NF_FIRST_BYTE) == fb { return ch }
+        ch = rt_nd_get(r, ch, NF_NEXT_SIB)
+    }
+    return -1
+}
+
+fn rt_insert_static(r: Router, cur_in: i64, pat: str, p0_in: i64, p1: i64) -> i64 {
+    fn split_node(r: Router, ch: i64, eoff: i64, elen: i64, lcp: i64) {
+        let suf_fb = r.edges[eoff + lcp]
+        let suf = rt_alloc_node(r, NK_STATIC, eoff + lcp, elen - lcp, suf_fb)
+        rt_nd_set(r, suf, NF_HANDLER, rt_nd_get(r, ch, NF_HANDLER))
+        rt_nd_set(r, suf, NF_FIRST_CHILD, rt_nd_get(r, ch, NF_FIRST_CHILD))
+        rt_nd_set(r, suf, NF_PARAM_CHILD, rt_nd_get(r, ch, NF_PARAM_CHILD))
+        rt_nd_set(r, suf, NF_WILD_CHILD, rt_nd_get(r, ch, NF_WILD_CHILD))
+
+        rt_nd_set(r, ch, NF_ELEN, lcp)
+        rt_nd_set(r, ch, NF_HANDLER, -1)
+        rt_nd_set(r, ch, NF_FIRST_CHILD, suf)
+        rt_nd_set(r, ch, NF_PARAM_CHILD, -1)
+        rt_nd_set(r, ch, NF_WILD_CHILD, -1)
+    }
+
+    mut cur = cur_in
+    mut p0 = p0_in
+    while p0 < p1 {
+        let fb = pat[p0]
+        let ch = rt_find_static_child(r, cur, fb)
+        if ch < 0 {
+            let eoff = rt_push_edge(r, pat, p0, p1 - p0)
+            let nn = rt_alloc_node(r, NK_STATIC, eoff, p1 - p0, fb)
+            rt_nd_set(r, nn, NF_NEXT_SIB, rt_nd_get(r, cur, NF_FIRST_CHILD))
+            rt_nd_set(r, cur, NF_FIRST_CHILD, nn)
+            return nn
+        }
+        let eoff = rt_nd_get(r, ch, NF_EOFF)
+        let elen = rt_nd_get(r, ch, NF_ELEN)
+        let rem = p1 - p0
+        let lim = if elen < rem { elen } else { rem }
+        mut lcp = 0
+        while lcp < lim && r.edges[eoff + lcp] == pat[p0 + lcp] { lcp += 1 }
+        if !radix_lcp_ok(lcp, elen, rem) { return cur }
+        if lcp < elen { split_node(r, ch, eoff, elen, lcp) }
+        cur = ch
+        p0 += lcp
+    }
+    return cur
+}
+
+fn rt_edge_eq(r: Router, nid: i64, pat: str, st: i64, elen: i64) -> bool {
+    if rt_nd_get(r, nid, NF_ELEN) != elen { return false }
+    let eoff = rt_nd_get(r, nid, NF_EOFF)
+    for j in 0..elen {
+        if r.edges[eoff + j] != pat[st + j] { return false }
+    }
+    return true
+}
+
+fn rt_record_span(out: RouteMatch, koff: i64, klen: i64, voff: i64, vlen: i64) -> i64 {
+    let pc = out.param_count
+    if pc < 16 {
+        let b = pc * 4
+        out.spans[b] = koff
+        out.spans[b + 1] = klen
+        out.spans[b + 2] = voff
+        out.spans[b + 3] = vlen
+        out.param_count = pc + 1
+    }
+    return 0
+}
+
+fn rt_match_rec(r: Router, nid: i64, path: str, plen: i64, pos: i64, out: RouteMatch, depth: i64) -> i64 {
+    if depth > 64 { return -1 }
+    if pos == plen {
+        let h = rt_nd_get(r, nid, NF_HANDLER)
+        if h >= 0 {
+            out.handler_id = h
+            return h
+        }
+        let wc = rt_nd_get(r, nid, NF_WILD_CHILD)
+        if wc >= 0 && rt_nd_get(r, wc, NF_HANDLER) >= 0 {
+            rt_record_span(out, rt_nd_get(r, wc, NF_EOFF), rt_nd_get(r, wc, NF_ELEN), pos, 0)
+            let wh = rt_nd_get(r, wc, NF_HANDLER)
+            out.handler_id = wh
+            return wh
+        }
+        return -1
+    }
+
+    // 1. Try matching static child edge
+    let b0 = path[pos]
+    mut sc = -1
+    if r.frozen != 0 {
+        let cs = rt_nd_get(r, nid, NF_CSTART)
+        let cc = rt_nd_get(r, nid, NF_CCOUNT)
+        for k in 0..cc {
+            if r.c_bytes[cs + k] == b0 {
+                sc = r.c_nodes[cs + k]
+                break
+            }
+        }
+    } else {
+        sc = rt_find_static_child(r, nid, b0)
+    }
+    if sc >= 0 {
+        let eoff = rt_nd_get(r, sc, NF_EOFF)
+        let elen = rt_nd_get(r, sc, NF_ELEN)
+        if pos + elen <= plen {
+            mut eq = true
+            for j in 1..elen {
+                if r.edges[eoff + j] != path[pos + j] { eq = false; break }
+            }
+            if eq {
+                let h = rt_match_rec(r, sc, path, plen, pos + elen, out, depth + 1)
+                if h >= 0 { return h }
+            }
+        }
+    }
+
+    // 2. Try `:param` child (captures up to next '/' or end)
+    let pc_nd = rt_nd_get(r, nid, NF_PARAM_CHILD)
+    if pc_nd >= 0 && b0 != '/' {
+        mut seg_end = pos
+        while seg_end < plen && path[seg_end] != '/' { seg_end += 1 }
+        if seg_end > pos {
+            let saved = out.param_count
+            rt_record_span(out, rt_nd_get(r, pc_nd, NF_EOFF), rt_nd_get(r, pc_nd, NF_ELEN), pos, seg_end - pos)
+            let h = rt_match_rec(r, pc_nd, path, plen, seg_end, out, depth + 1)
+            if h >= 0 { return h }
+            out.param_count = saved
+        }
+    }
+
+    // 3. Try `*catchall` child (captures entire remainder)
+    let wc_nd = rt_nd_get(r, nid, NF_WILD_CHILD)
+    if wc_nd >= 0 && rt_nd_get(r, wc_nd, NF_HANDLER) >= 0 {
+        rt_record_span(out, rt_nd_get(r, wc_nd, NF_EOFF), rt_nd_get(r, wc_nd, NF_ELEN), pos, plen - pos)
+        let wh = rt_nd_get(r, wc_nd, NF_HANDLER)
+        out.handler_id = wh
+        return wh
+    }
+    return -1
+}
+
+impl Router {
+    pub fn new() -> Router {
+        let r = Router {
+            roots: Vec.zeros(7),
+            root_lut: Vec.fill(7 * 128, -1),
+            nodes: [],
+            node_cnt: 0,
+            edges: Vec<u8>.with_cap(512),
+            c_bytes: Vec<u8>.with_cap(128),
+            c_nodes: [],
+            frozen: 0
+        }
+        for m in 0..7 {
+            r.roots[m] = rt_alloc_node(r, NK_STATIC, 0, 0, 0)
+        }
+        return r
+    }
+
+    pub fn add(self, mid: i64, pattern: str, handler_id: i64) -> Router {
+        if mid < 0 || mid >= 7 { return self }
+        let n = pattern.len()
+        mut pcnt = 0
+        for pi in 0..n {
+            if pattern[pi] == ':' || pattern[pi] == '*' { pcnt += 1 }
+        }
+        if pcnt > 16 { return self }
+        self.frozen = 0
+        mut cur = self.roots[mid]
+        mut i = 0
+        while i < n {
+            let c = pattern[i]
+            if c == ':' || c == '*' {
+                let is_wild = c == '*'
+                let kstart = i + 1
+                mut kend = kstart
+                while kend < n && pattern[kend] != '/' { kend += 1 }
+                let klen = kend - kstart
+                if is_wild {
+                    mut wc = rt_nd_get(self, cur, NF_WILD_CHILD)
+                    if wc < 0 {
+                        let eoff = rt_push_edge(self, pattern, kstart, klen)
+                        wc = rt_alloc_node(self, NK_WILD, eoff, klen, 0)
+                        rt_nd_set(self, cur, NF_WILD_CHILD, wc)
+                    } else if !rt_edge_eq(self, wc, pattern, kstart, klen) {
+                        return self
+                    }
+                    cur = wc
+                    i = n
+                    break
+                } else {
+                    mut pc = rt_nd_get(self, cur, NF_PARAM_CHILD)
+                    if pc < 0 {
+                        let eoff = rt_push_edge(self, pattern, kstart, klen)
+                        pc = rt_alloc_node(self, NK_PARAM, eoff, klen, 0)
+                        rt_nd_set(self, cur, NF_PARAM_CHILD, pc)
+                    } else if !rt_edge_eq(self, pc, pattern, kstart, klen) {
+                        return self
+                    }
+                    cur = pc
+                    i = kend
+                }
+            } else {
+                let s0 = i
+                while i < n && pattern[i] != ':' && pattern[i] != '*' { i += 1 }
+                cur = rt_insert_static(self, cur, pattern, s0, i)
+            }
+        }
+        rt_nd_set(self, cur, NF_HANDLER, handler_id)
+        return self
+    }
+
+    pub fn get(self, pat: str, id: i64) -> Router = self.add(M_GET, pat, id)
+    pub fn post(self, pat: str, id: i64) -> Router = self.add(M_POST, pat, id)
+    pub fn put(self, pat: str, id: i64) -> Router = self.add(M_PUT, pat, id)
+    pub fn delete(self, pat: str, id: i64) -> Router = self.add(M_DELETE, pat, id)
+    pub fn patch(self, pat: str, id: i64) -> Router = self.add(M_PATCH, pat, id)
+
+    /// Freezes linked child lists into contiguous L1-hot arrays and builds the 128-byte ASCII jump table.
+    pub fn freeze(self) -> Router {
+        self.c_bytes = Vec<u8>.with_cap(self.node_cnt + 16)
+        self.c_nodes = []
+        for nid in 0..self.node_cnt {
+            let cs = self.c_bytes.len()
+            mut ch = rt_nd_get(self, nid, NF_FIRST_CHILD)
+            mut cnt = 0
+            while ch >= 0 {
+                self.c_bytes.push(rt_nd_get(self, ch, NF_FIRST_BYTE))
+                self.c_nodes.push(ch)
+                cnt += 1
+                ch = rt_nd_get(self, ch, NF_NEXT_SIB)
+            }
+            rt_nd_set(self, nid, NF_CSTART, cs)
+            rt_nd_set(self, nid, NF_CCOUNT, cnt)
+        }
+        for k in 0..7 * 128 { self.root_lut[k] = -1 }
+        for m in 0..7 {
+            let root = self.roots[m]
+            let sl = rt_find_static_child(self, root, '/')
+            if sl >= 0 && rt_nd_get(self, sl, NF_ELEN) == 1 {
+                let cs = rt_nd_get(self, sl, NF_CSTART)
+                let cc = rt_nd_get(self, sl, NF_CCOUNT)
+                for ci in 0..cc {
+                    let fb = self.c_bytes[cs + ci]
+                    if fb < 128 {
+                        self.root_lut[m * 128 + fb] = self.c_nodes[cs + ci]
+                    }
+                }
+            }
+        }
+        self.frozen = 1
+        return self
+    }
+
+    /// Zero-allocation route lookup. Returns matched handler ID (>= 0) or -1.
+    pub fn lookup(self, mid: i64, path: str, out: RouteMatch) -> i64 {
+        out.reset()
+        if mid < 0 || mid >= 7 { return -1 }
+        let plen = path.len()
+        if self.frozen != 0 && plen >= 2 && path[0] == '/' {
+            let b1 = path[1]
+            if b1 < 128 {
+                let cand = self.root_lut[mid * 128 + b1]
+                if cand >= 0 {
+                    let eoff = rt_nd_get(self, cand, NF_EOFF)
+                    let elen = rt_nd_get(self, cand, NF_ELEN)
+                    if 1 + elen <= plen {
+                        mut eq = true
+                        for j in 1..elen {
+                            if self.edges[eoff + j] != path[1 + j] { eq = false; break }
+                        }
+                        if eq {
+                            let h = rt_match_rec(self, cand, path, plen, 1 + elen, out, 1)
+                            if h >= 0 { return h }
+                        }
+                    }
+                }
+            }
+        }
+        return rt_match_rec(self, self.roots[mid], path, plen, 0, out, 0)
+    }
+
+    pub fn edge_bytes(self) -> Vec<u8> { return self.edges }
+    pub fn node_count(self) -> i64 { return self.node_cnt }
+    pub fn edge_len(self) -> i64 { return self.edges.len() }
+}

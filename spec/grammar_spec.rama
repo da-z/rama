@@ -1,0 +1,114 @@
+//! # Rama Canonical Grammar Specification (`spec/grammar_spec.rama`)
+//!
+//! Single source of truth for Rama's lexical and syntactic categories.
+//! Verified by Rama's own proof kernel (`rama prove spec/grammar_spec.rama`) and
+//! consumed by `tools/syntax_gen.rama` to emit Tree-sitter, TextMate, Zed, Neovim,
+//! and Emacs syntax definitions in lockstep with the compiler.
+
+use spec/version
+
+// --- Formal Grammar Specification Proofs (0 axioms, 0 holes) ---
+
+inductive StrKind {
+    SKStd,
+    SKMulti,
+    SKFmt,
+    SKFmtMulti,
+    SKRaw,
+    SKRawMulti
+}
+
+total fn str_kind_is_raw(k: StrKind) -> i64 {
+    match k {
+        SKStd => 0,
+        SKMulti => 0,
+        SKFmt => 0,
+        SKFmtMulti => 0,
+        SKRaw => 1,
+        SKRawMulti => 1
+    }
+}
+
+total fn str_kind_is_multi(k: StrKind) -> i64 {
+    match k {
+        SKStd => 0,
+        SKMulti => 1,
+        SKFmt => 0,
+        SKFmtMulti => 1,
+        SKRaw => 0,
+        SKRawMulti => 1
+    }
+}
+
+total fn str_kind_is_fmt(k: StrKind) -> i64 {
+    match k {
+        SKStd => 0,
+        SKMulti => 0,
+        SKFmt => 1,
+        SKFmtMulti => 1,
+        SKRaw => 0,
+        SKRawMulti => 0
+    }
+}
+
+proof sk_std_flags() : Eq(str_kind_is_raw(SKStd) + str_kind_is_multi(SKStd) + str_kind_is_fmt(SKStd), 0) { refl }
+proof sk_multi_is_multi() : Eq(str_kind_is_multi(SKMulti), 1) { refl }
+proof sk_multi_not_raw() : Eq(str_kind_is_raw(SKMulti), 0) { refl }
+proof sk_multi_not_fmt() : Eq(str_kind_is_fmt(SKMulti), 0) { refl }
+proof sk_fmt_is_fmt() : Eq(str_kind_is_fmt(SKFmt), 1) { refl }
+proof sk_fmt_not_raw() : Eq(str_kind_is_raw(SKFmt), 0) { refl }
+proof sk_fmt_not_multi() : Eq(str_kind_is_multi(SKFmt), 0) { refl }
+proof sk_fmt_multi_both() : Eq(str_kind_is_fmt(SKFmtMulti) + str_kind_is_multi(SKFmtMulti), 2) { refl }
+proof sk_fmt_multi_not_raw() : Eq(str_kind_is_raw(SKFmtMulti), 0) { refl }
+proof sk_raw_is_raw() : Eq(str_kind_is_raw(SKRaw), 1) { refl }
+proof sk_raw_not_multi() : Eq(str_kind_is_multi(SKRaw), 0) { refl }
+proof sk_raw_not_fmt() : Eq(str_kind_is_fmt(SKRaw), 0) { refl }
+proof sk_raw_multi_both() : Eq(str_kind_is_raw(SKRawMulti) + str_kind_is_multi(SKRawMulti), 2) { refl }
+proof sk_raw_multi_not_fmt() : Eq(str_kind_is_fmt(SKRawMulti), 0) { refl }
+
+// --- Canonical Lexical & Syntactic Tables ---
+
+pub fn grammar_version() -> str = RAMA_VERSION
+pub fn grammar_lang_name() -> str { return "Rama" }
+pub fn grammar_lang_id() -> str { return "rama" }
+pub fn grammar_file_ext() -> str { return "rama" }
+
+/// Declaration and module keywords.
+pub fn grammar_kw_decl() -> str {
+    return "fn struct enum inductive proof axiom proto impl use as pub mod comptime total checkfree ghost"
+}
+
+/// Control-flow and binding keywords.
+pub fn grammar_kw_control() -> str {
+    return "let if else match while for in loop return break continue is_a is_not_a"
+}
+
+/// Ownership, QTT, region memory, and capability/contract keywords.
+pub fn grammar_kw_memory() -> str {
+    return "mut own move region provide needs requires ensures"
+}
+
+/// Proof tactics and logic primitives.
+pub fn grammar_kw_proof() -> str {
+    return "refl omega ring decide rw rw_rev trans cong sym absurd sorry Eq And Or Not False"
+}
+
+/// Built-in declarative Datalog keywords.
+pub fn grammar_kw_logic() -> str {
+    return "fact rule query"
+}
+
+/// Built-in primitive types.
+pub fn grammar_kw_types() -> str {
+    return "i64 i32 u64 u32 u8 f64 f32 bool str ptr void Code"
+}
+
+/// Boolean literals.
+pub fn grammar_kw_bools() -> str {
+    return "true false"
+}
+
+/// Multi-character and primary operators.
+pub fn grammar_operators() -> str {
+    return "|> -> => :- .. <= >= == != && || << >> += -= + - * / % < > = ! & | ^ ~ @"
+}

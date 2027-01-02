@@ -1,0 +1,133 @@
+//! # Polyglot Paradigm & Versioned Pure-Rama Extension Interoperability Test
+//!
+//! Demonstrates Clojure (`clj!`), OCaml/Haskell (`ml!`), native JSON & jq (`json!`, `jq!`),
+//! native XML (`xml!`, `xml_query!`), compile-time typed SQL (`sql!`), Goose region memory
+//! (`ext/noheap@0.1.0`), Blood traits (`ext/blood_traits@0.1.0`), imperative `region`/`mut`
+//! loops, declarative Datalog (`fact`/`rule`/`query`), and dependent `proof`s interoperating
+//! inside a single `.rama` file.
+
+use ext/noheap@0.1.0
+use ext/blood_traits@0.1.0
+use ext/clj@0.1.0
+use ext/ml@0.1.0
+use ext/json@0.1.0 as json
+use ext/xml@0.1.0
+use ext/sqlite@0.1.0
+
+// 1. Declarative Datalog relations
+fact edge(1, 2)
+fact edge(2, 3)
+fact edge(3, 4)
+rule reach(x, y) :- edge(x, y)
+rule reach(x, z) :- edge(x, y), reach(y, z)
+
+// 2. Blood-checked pure proto + impl
+proto Scorer {
+    fn score(self: i64) -> i64
+}
+
+impl Scorer for i64 {
+    fn score(self) -> i64 {
+        return self * 2
+    }
+}
+
+// 3. Goose-checked checkfree imperative region function
+checkfree fn imperative_sum(n: i64) -> i64 {
+    region scratch {
+        let v = stack_vec_new(16)
+        mut i = 1
+        mut acc = 0
+        while i <= n {
+            stack_vec_push(v, i)
+            acc += i
+            i += 1
+        }
+        return acc
+    }
+}
+
+// 4. Clojure functions calling Core-Rama AND ML
+clj! {
+    (defn lisp-double [x] (* x 2))
+    (defn lisp-combine [x]
+        (let [s (imperative_sum x)
+              f (ml_fact 5)]
+            (+ s f)))
+}
+
+// 5. OCaml / Haskell ML functions calling Lisp AND Core-Rama
+ml! {
+    let rec ml_fact n =
+        if n <= 1 then 1 else n * ml_fact (n - 1)
+
+    let ml_classify n =
+        match n with
+        | 0 -> 100
+        | 1 -> 200
+        | _ -> n |> lisp_double |> imperative_sum
+}
+
+// 6. Dependent proof verified in the same file
+proof polyglot_identity(a: i64, b: i64) : Eq((a + b) - b, a) {
+    bv_decide
+}
+
+fn main() -> i64 {
+    // Call ML -> Lisp -> Imperative Region -> ML
+    let f5 = ml_fact(5)
+    let combined = lisp_combine(4)
+    let cls = ml_classify(3)
+    let inline_lisp = clj! {
+        (let [a 10 b 32] (+ a b))
+    }
+    let inline_ml = ml! {
+        let base = 7 in base |> lisp_double
+    }
+    let has_path = query reach(1, 4)
+
+    // 7. Compile-time validated native JSON + jq pipeline
+    let doc = json! {
+        "lang": "Rama",
+        "items": [
+            {"name": "core", "active": true},
+            {"name": "legacy", "active": false},
+            {"name": "gpu", "active": true}
+        ]
+    }
+    let active_json = json.write(jq!(doc) { .items[] | select(.active) | .name })
+
+    // 8. Compile-time tag-validated native XML + XPath-like query
+    let cfg = xml! {
+        <service name="rama">
+            <mode>self-hosted</mode>
+        </service>
+    }
+    let svc_name = xml_query! { cfg / @name }
+    let svc_mode = xml_query! { cfg / mode }
+
+    // 9. SQL with types checked at compile time, in SQLite
+    let db = sqlite_open(":memory:")
+    let sql_rows = sql!(db) {
+        CREATE TABLE langs (id INT, name TEXT);
+        INSERT INTO langs (id, name) VALUES (1, 'Rama');
+        SELECT name FROM langs WHERE id = 1;
+    }
+    let sql_out = sql_rows[0].col(0)
+    db.close()
+
+    mut ok = 1
+    if f5 != 120 { ok = 0 }
+    if combined != 130 { ok = 0 }
+    if cls != 21 { ok = 0 }
+    if inline_lisp != 42 { ok = 0 }
+    if inline_ml != 14 { ok = 0 }
+    if !has_path { ok = 0 }
+    if !str_eq(active_json, "[\"core\",\"gpu\"]") { ok = 0 }
+    if !str_eq(svc_name, "rama") || !str_eq(svc_mode, "self-hosted") { ok = 0 }
+    if !str_eq(sql_out, "Rama") { ok = 0 }
+
+    println(f"polyglot ok={ok} f5={f5} comb={combined} cls={cls} lisp={inline_lisp} ml={inline_ml} json={active_json} xml={svc_name}/{svc_mode} sql={sql_out}")
+    if ok == 1 { return 0 }
+    return 1
+}

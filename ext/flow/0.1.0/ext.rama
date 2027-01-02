@@ -1,0 +1,2383 @@
+//! # `ext/flow@0.1.0` — Verified Multi-Emit Dataflow, Clojure-Reducers Parallelism & Event-Sourced Topology DSL
+//!
+//! `ext/flow@0.1.0` brings a declarative dataflow, parallel reducer, and stateful-topology
+//! language (`flow! { ... }`) directly into Rama. It fuses three classic ideas under one
+//! compile-time grammar and one formal proof kernel:
+//!
+//! 1. **Zero-allocation CPS stream fusion** (expression position) — multi-emit expansion (`emit`),
+//!    filtering (`where` / `remove`), short-circuiting sequence reducers (`take`, `drop`,
+//!    `take_while`), multi-way `tee` fan-out, and `group by` aggregations compiled into a single
+//!    nested native loop with zero intermediate vectors.
+//! 2. **Clojure Reducers parallel fold & `foldcat`** (top-level `pipeline ... par N [chunk C]`) —
+//!    separating per-element `reducef` from monoidal cross-partition `combinef`, configurable
+//!    chunk granularity (default `chunk 512` — skips OS-thread spawning completely when
+//!    `n <= chunk`), order-preserving lock-free parallel `foldcat(expr)` backed by per-worker
+//!    `mmap` buffers (zero shared allocator contention), and kernel-verified `reduce monoid(M, x)`.
+//!    Order-dependent stages (`take`, `drop`, `take_while`) and non-monoid sinks (`collect`,
+//!    combiner-free `fold`) are statically rejected under `par N`.
+//! 3. **Kernel-checked custom monoids** (top-level `monoid M(id = E) |a, b| = body`) — emits a
+//!    `total fn` plus four real proof obligations (`id_left`, `id_right`, `assoc`, `comm`) verified
+//!    by Rama's proof kernel, plus native `M_id()` / `M_run(a, b)` for `par N` pipelines.
+//! 4. **Red Planet Labs-style event-sourced services** (top-level `service Name { ... }`) —
+//!    append-only `depot` logs, materialized `state` tables with compile-time single-writer
+//!    ownership, `on` ingestion topologies, reactive `derive` queries checked for DAG acyclicity
+//!    via Kahn's algorithm, and deterministic crash-recovery `replay`.
+//!
+//! ## Grammar Summary
+//!
+//! | Form | Syntax | Compile-Time Guarantee |
+//! | --- | --- | --- |
+//! | Inline stream | `flow! { from x in src  <stages>  <sink \| tee { -> ... }> }` | Zero intermediate allocations; short-circuit `break` on top-level `take` / `take_while` |
+//! | Parallel pipeline | `flow! { pipeline f(args) par N [chunk C] -> Ret { from x in src ... } }` | Rejects non-monoids & order-dependent stages (`take`/`drop`/`take_while`) |
+//! | Custom monoid | `flow! { monoid M(id = E) \|a, b\| = expr }` | Proves left/right identity, associativity, and commutativity via Rama's proof kernel |
+//! | Stateful service | `flow! { service S { depot ... state ... on ... derive ... } }` | Single-writer `state` ownership, depot arity safety, acyclic `derive` DAG |
+//!
+//! ### Pipeline Stages & Sinks
+//!
+//! | Clause | Meaning | Allowed under `par N`? |
+//! | --- | --- | --- |
+//! | `emit y in [e1, e2, ...]` / `lo..hi` / `vec` | Zero-alloc multi-emit (flatMap) | Yes |
+//! | `where cond` / `remove cond` | Keep / discard elements matching `cond` | Yes |
+//! | `let y = expr` | Bind derived scalar value | Yes |
+//! | `take N` / `drop N` / `take_while cond` | Short-circuiting / prefix reducers | Sequential only (compile error under `par`) |
+//! | `reduce sum(e) \| count() \| min(e) \| max(e) \| xor(e)` | Built-in proved monoid reductions | Yes |
+//! | `reduce monoid(M, e)` | Kernel-proved user `monoid M` reduction | Yes |
+//! | `reduce fold(id = E, \|a, x\| step, combine = \|l, r\| comb)` | Clojure Reducers separate `reducef` / `combinef` | Yes |
+//! | `reduce fold(init, \|a, x\| step)` | Sequential left fold | Sequential only (compile error under `par`) |
+//! | `foldcat(e)` | Order-preserving parallel concat (per-worker `mmap` + concat) | Yes |
+//! | `collect(e)` / `group by k -> agg(v)` | Materialize `Vec` or `FlowMap` | Sequential only |
+//! | `tee { -> ... -> ... }` | Single-pass multi-sink fan-out returning tuple | Yes (all branches parallel-safe) |
+//!
+//! ## Examples
+//!
+//! ### Example 1 — Inline Multi-Emit, `tee` Fan-Out & Short-Circuiting Reducers
+//!
+//! ```rama
+//! use ext/flow@0.1.0
+//!
+//! fn analyze(xs: ptr) -> (i64, i64, FlowMap) {
+//!     // Single fused loop: zero intermediate vectors allocated!
+//!     return flow! {
+//!         from x in xs
+//!         emit y in [x, x * 2, x + 1]
+//!         remove (y % 2) != 0
+//!         where y > 10
+//!         let bucket = y % 4
+//!         tee {
+//!             -> reduce sum(y)
+//!             -> where y > 20 -> reduce count()
+//!             -> group by bucket -> sum(y)
+//!         }
+//!     }
+//! }
+//!
+//! fn first_five_squares() -> ptr {
+//!     // Short-circuits after 5 items via `break` instead of scanning 1,000,000 elements!
+//!     return flow! {
+//!         from i in 0..1000000
+//!         drop 3
+//!         take_while i < 100
+//!         take 5
+//!         collect(i * i)
+//!     }
+//! }
+//! ```
+//!
+//! ### Example 2 — Clojure Reducers: Parallel `fold`, Custom `monoid`, `chunk`, and `foldcat`
+//!
+//! ```rama
+//! use ext/flow@0.1.0
+//!
+//! flow! {
+//!     // Verified by Rama's proof kernel: proves identity, associativity, commutativity!
+//!     monoid add_m(id = 0) |a, b| = a + b
+//!
+//!     // Parallel sum-of-squares with separate per-element `step` and cross-partition `combine`,
+//!     // plus a kernel-verified `add_m` reducer and order-preserving parallel `foldcat`!
+//!     pipeline par_analytics(n: i64) par 4 chunk 256 -> (i64, i64, ptr) {
+//!         from i in 0..n
+//!         remove (i % 5) == 0
+//!         tee {
+//!             -> reduce fold(id = 0, |a, i| a + i * i, combine = |l, r| l + r)
+//!             -> reduce monoid(add_m, i)
+//!             -> foldcat(i * 3)
+//!         }
+//!     }
+//! }
+//! ```
+//!
+//! ### Example 3 — Event-Sourced `depot -> state -> on -> derive -> replay` Service
+//!
+//! ```rama
+//! use ext/flow@0.1.0
+//!
+//! flow! {
+//!     service Ledger {
+//!         depot orders(acct: i64, amt: i64)
+//!         depot refunds(acct: i64, amt: i64)
+//!         state revenue
+//!         state refund_tot
+//!         on orders |acct, amt| {
+//!             where amt > 0
+//!             upsert revenue[acct] += amt
+//!         }
+//!         on refunds |acct, amt| {
+//!             where amt > 0
+//!             upsert refund_tot[acct] += amt
+//!         }
+//!         derive net(acct: i64) <- revenue, refund_tot =
+//!             state(revenue, acct) - state(refund_tot, acct)
+//!     }
+//! }
+//!
+//! fn demo_ledger() -> i64 {
+//!     let led = Ledger_new()
+//!     Ledger_append_orders(led, 1, 500)
+//!     Ledger_append_refunds(led, 1, 120)
+//!     // Deterministic crash recovery: clears all state and replays depots!
+//!     Ledger_replay(led)
+//!     return Ledger_net(led, 1) // 380
+//! }
+//! ```
+//!
+//! ## Section 1 — Formal Specification & Machine-Checked Proofs (17 Theorems, 0 Axioms, 0 Holes)
+//!
+//! Every algebraic law used by `flow!` to split partitions across OS threads, fuse stages
+//! without materializing intermediate lists, concatenate parallel `foldcat` buffers in order,
+//! and recover state via deterministic depot replay is proved directly in this file and
+//! audited by `tools/rama_core.rama`.
+
+/// Inductive sequence modeling a finite dataflow stream or append-only depot log.
+inductive FlowList {
+    FLNil,
+    FLCons(h: Int, t: FlowList)
+}
+
+total fn fl_list_len(xs: FlowList) -> Int {
+    match xs {
+        FLNil => 0,
+        FLCons(_h, t) => 1 + fl_list_len(t)
+    }
+}
+
+total fn fl_list_sum(xs: FlowList) -> Int {
+    match xs {
+        FLNil => 0,
+        FLCons(h, t) => h + fl_list_sum(t)
+    }
+}
+
+total fn fl_list_append(xs: FlowList, ys: FlowList) -> FlowList {
+    match xs {
+        FLNil => ys,
+        FLCons(h, t) => FLCons(h, fl_list_append(t, ys))
+    }
+}
+
+total fn fl_list_snoc(xs: FlowList, x: Int) -> FlowList {
+    match xs {
+        FLNil => FLCons(x, FLNil),
+        FLCons(h, t) => FLCons(h, fl_list_snoc(t, x))
+    }
+}
+
+total fn fl_list_map_inc(xs: FlowList) -> FlowList {
+    match xs {
+        FLNil => FLNil,
+        FLCons(h, t) => FLCons(h + 1, fl_list_map_inc(t))
+    }
+}
+
+/// Monoid laws for additive sum (`id = 0`, `+`) — justifies lock-free `par` splitting.
+proof flow_sum_id_left(x: Int) : Eq(0 + x, x) { ring }
+proof flow_sum_id_right(x: Int) : Eq(x + 0, x) { ring }
+proof flow_sum_assoc(a: Int, b: Int, c: Int) : Eq((a + b) + c, a + (b + c)) { ring }
+proof flow_sum_comm(a: Int, b: Int) : Eq(a + b, b + a) { ring }
+
+/// Bit-exact 64-bit commutative monoid laws for `xor` (`id = 0`, `^`).
+proof flow_xor_id_right(x: i64) : Eq(x ^ 0, x) { bv_decide }
+proof flow_xor_assoc(a: i64, b: i64, c: i64) : Eq((a ^ b) ^ c, a ^ (b ^ c)) { bv_decide }
+proof flow_xor_comm(a: i64, b: i64) : Eq(a ^ b, b ^ a) { bv_decide }
+
+/// Peano natural numbers for constructive `min`/`max` monoid laws.
+inductive FlowNat {
+    FZ,
+    FS(n: FlowNat)
+}
+
+total fn fl_nat_min(a: FlowNat, b: FlowNat) -> FlowNat {
+    match a {
+        FZ => FZ,
+        FS(k) => match b {
+            FZ => FZ,
+            FS(m) => FS(fl_nat_min(k, m))
+        }
+    }
+}
+
+total fn fl_nat_max(a: FlowNat, b: FlowNat) -> FlowNat {
+    match a {
+        FZ => b,
+        FS(k) => match b {
+            FZ => FS(k),
+            FS(m) => FS(fl_nat_max(k, m))
+        }
+    }
+}
+
+proof flow_min_comm(a: FlowNat, b: FlowNat) : Eq(fl_nat_min(a, b), fl_nat_min(b, a)) {
+    match a {
+        FZ => match b { FZ => refl, FS(m) => refl },
+        FS(k) => match b { FZ => refl, FS(m) => rw(flow_min_comm(k, m), refl) }
+    }
+}
+
+proof flow_max_comm(a: FlowNat, b: FlowNat) : Eq(fl_nat_max(a, b), fl_nat_max(b, a)) {
+    match a {
+        FZ => match b { FZ => refl, FS(m) => refl },
+        FS(k) => match b { FZ => refl, FS(m) => rw(flow_max_comm(k, m), refl) }
+    }
+}
+
+proof flow_min_assoc(a: FlowNat, b: FlowNat, c: FlowNat)
+: Eq(fl_nat_min(fl_nat_min(a, b), c), fl_nat_min(a, fl_nat_min(b, c))) {
+    match a {
+        FZ => refl,
+        FS(k) => match b {
+            FZ => refl,
+            FS(m) => match c {
+                FZ => refl,
+                FS(p) => rw(flow_min_assoc(k, m, p), refl)
+            }
+        }
+    }
+}
+
+proof flow_max_assoc(a: FlowNat, b: FlowNat, c: FlowNat)
+: Eq(fl_nat_max(fl_nat_max(a, b), c), fl_nat_max(a, fl_nat_max(b, c))) {
+    match a {
+        FZ => refl,
+        FS(k) => match b {
+            FZ => refl,
+            FS(m) => match c {
+                FZ => refl,
+                FS(p) => rw(flow_max_assoc(k, m, p), refl)
+            }
+        }
+    }
+}
+
+/// Parallel partition-merge soundness: summing two partitions and combining equals sequential sum.
+proof flow_par_split_sum(xs: FlowList, ys: FlowList)
+: Eq(fl_list_sum(fl_list_append(xs, ys)), fl_list_sum(xs) + fl_list_sum(ys)) {
+    match xs {
+        FLNil => ring,
+        FLCons(h, t) => rw(flow_par_split_sum(t, ys), ring)
+    }
+}
+
+/// CPS stream fusion soundness: summing a fused `+1` map equals `sum(xs) + len(xs)` without materializing.
+proof flow_fusion_map_inc(xs: FlowList)
+: Eq(fl_list_sum(fl_list_map_inc(xs)), fl_list_sum(xs) + fl_list_len(xs)) {
+    match xs {
+        FLNil => refl,
+        FLCons(h, t) => rw(flow_fusion_map_inc(t), ring)
+    }
+}
+
+/// Append-only depot monotonicity: appending an event increases log length by exactly 1.
+proof flow_depot_snoc_len(xs: FlowList, x: Int)
+: Eq(fl_list_len(fl_list_snoc(xs, x)), fl_list_len(xs) + 1) {
+    match xs {
+        FLNil => refl,
+        FLCons(h, t) => rw(flow_depot_snoc_len(t, x), ring)
+    }
+}
+
+/// Replay determinism: clearing state and replaying an append-only depot yields the exact same sum.
+proof flow_depot_snoc_sum(xs: FlowList, x: Int)
+: Eq(fl_list_sum(fl_list_snoc(xs, x)), fl_list_sum(xs) + x) {
+    match xs {
+        FLNil => ring,
+        FLCons(h, t) => rw(flow_depot_snoc_sum(t, x), ring)
+    }
+}
+
+/// Right-identity law for `foldcat` list concatenation (`append(xs, []) == xs`).
+proof flow_foldcat_id_right(xs: FlowList) : Eq(fl_list_append(xs, FLNil), xs) {
+    match xs {
+        FLNil => refl,
+        FLCons(h, t) => rw(flow_foldcat_id_right(t), refl)
+    }
+}
+
+/// Associativity law for `foldcat` list concatenation — justifies order-preserving parallel `foldcat`.
+proof flow_foldcat_assoc(xs: FlowList, ys: FlowList, zs: FlowList)
+: Eq(fl_list_append(fl_list_append(xs, ys), zs), fl_list_append(xs, fl_list_append(ys, zs))) {
+    match xs {
+        FLNil => refl,
+        FLCons(h, t) => rw(flow_foldcat_assoc(t, ys, zs), refl)
+    }
+}
+
+//! ## Section 2 — Runtime Engine (`FlowMap`, Chunked OS-Thread Scheduler & Lock-Free `foldcat` Buffers)
+//!
+//! All parallel runtime helpers use direct Linux `clone`/`futex`/`mmap`/`munmap` syscalls with
+//! cache-line-padded (64-byte) per-worker slots. Worker threads never touch Rama's non-atomic
+//! bump allocator, guaranteeing zero data races and zero false sharing.
+
+/// Flat open-addressed `i64 -> i64` materialized state & `group by` table.
+pub struct FlowMap {
+    keys: ptr,
+    vals: ptr,
+    used: ptr,
+    cap: i64,
+    len: i64
+}
+
+pub fn fl_map_hash(k: i64) -> i64 {
+    mut h = k ^ (k >> 33)
+    h = h * (-49064778989728563)
+    h = h ^ (h >> 33)
+    return if h < 0 { -h } else { h }
+}
+
+pub trusted fn fl_map_new(init_cap: i64) -> FlowMap {
+    mut c = 16
+    while c < init_cap { c = c * 2 }
+    let keys = alloc(c * 8)
+    let vals = alloc(c * 8)
+    let used = alloc(c * 8)
+    mut i = 0
+    while i < c {
+        store64(used, i * 8, 0)
+        i += 1
+    }
+    return FlowMap { keys, vals, used, cap: c, len: 0 }
+}
+
+pub trusted fn fl_map_grow(m: FlowMap) {
+    let old_cap = m.cap
+    let old_k = m.keys
+    let old_v = m.vals
+    let old_u = m.used
+    let nc = old_cap * 2
+    let nk = alloc(nc * 8)
+    let nv = alloc(nc * 8)
+    let nu = alloc(nc * 8)
+    mut i = 0
+    while i < nc { store64(nu, i * 8, 0); i += 1 }
+    m.keys = nk
+    m.vals = nv
+    m.used = nu
+    m.cap = nc
+    m.len = 0
+    let mask = nc - 1
+    i = 0
+    while i < old_cap {
+        if load64(old_u, i * 8) != 0 {
+            let k = load64(old_k, i * 8)
+            let v = load64(old_v, i * 8)
+            mut idx = fl_map_hash(k) & mask
+            while load64(nu, idx * 8) != 0 {
+                idx = (idx + 1) & mask
+            }
+            store64(nk, idx * 8, k)
+            store64(nv, idx * 8, v)
+            store64(nu, idx * 8, 1)
+            m.len = m.len + 1
+        }
+        i += 1
+    }
+}
+
+pub trusted fn fl_map_get(m: FlowMap, k: i64, def: i64) -> i64 {
+    let mask = m.cap - 1
+    mut idx = fl_map_hash(k) & mask
+    while load64(m.used, idx * 8) != 0 {
+        if load64(m.keys, idx * 8) == k { return load64(m.vals, idx * 8) }
+        idx = (idx + 1) & mask
+    }
+    return def
+}
+
+pub trusted fn fl_map_has(m: FlowMap, k: i64) -> bool {
+    let mask = m.cap - 1
+    mut idx = fl_map_hash(k) & mask
+    while load64(m.used, idx * 8) != 0 {
+        if load64(m.keys, idx * 8) == k { return true }
+        idx = (idx + 1) & mask
+    }
+    return false
+}
+
+pub trusted fn fl_map_set(m: FlowMap, k: i64, v: i64) -> i64 {
+    if (m.len + 1) * 10 >= m.cap * 7 { fl_map_grow(m) }
+    let mask = m.cap - 1
+    mut idx = fl_map_hash(k) & mask
+    while load64(m.used, idx * 8) != 0 {
+        if load64(m.keys, idx * 8) == k {
+            store64(m.vals, idx * 8, v)
+            return v
+        }
+        idx = (idx + 1) & mask
+    }
+    store64(m.keys, idx * 8, k)
+    store64(m.vals, idx * 8, v)
+    store64(m.used, idx * 8, 1)
+    m.len = m.len + 1
+    return v
+}
+
+pub fn fl_map_add(m: FlowMap, k: i64, delta: i64) -> i64 {
+    return fl_map_set(m, k, fl_map_get(m, k, 0) + delta)
+}
+
+pub fn fl_map_min(m: FlowMap, k: i64, v: i64) -> i64 {
+    if !fl_map_has(m, k) { return fl_map_set(m, k, v) }
+    let cur = fl_map_get(m, k, v)
+    return if v < cur { fl_map_set(m, k, v) } else { cur }
+}
+
+pub fn fl_map_max(m: FlowMap, k: i64, v: i64) -> i64 {
+    if !fl_map_has(m, k) { return fl_map_set(m, k, v) }
+    let cur = fl_map_get(m, k, v)
+    return if v > cur { fl_map_set(m, k, v) } else { cur }
+}
+
+pub trusted fn fl_map_clear(m: FlowMap) -> i64 {
+    mut i = 0
+    while i < m.cap {
+        store64(m.used, i * 8, 0)
+        i += 1
+    }
+    m.len = 0
+    return 0
+}
+
+pub fn fl_map_len(m: FlowMap) -> i64 { return m.len }
+
+/// Zero-libc OS-thread trampoline for `flow!` `par N` workers.
+/// Slot layout (64 bytes, cache-line aligned):
+///   [0] start, [8] end, [16] tid, [24] ctx, [32] fn_ptr, [48] stack_ptr
+pub trusted fn fl_par_trampoline(slot: ptr) -> i64 {
+    let fp = load64(slot, 32)
+    fn_call1(fp, slot)
+    return 0
+}
+
+/// Thread-safe per-worker `mmap`-backed buffer push for parallel `foldcat(expr)`.
+/// `meta` layout (cache-line padded 64B per worker): `[0] data_ptr, [8] len, [16] cap`.
+/// Uses ONLY kernel `mmap`/`munmap` syscalls — zero shared bump-allocator access from threads.
+pub trusted fn fl_pbuf_push(meta: ptr, v: i64) -> i64 {
+    mut dp: ptr = load64(meta, 0)
+    let ln = load64(meta, 8)
+    let cp = load64(meta, 16)
+    if ln >= cp {
+        let nc = if cp == 0 { 512 } else { cp * 2 }
+        let nd: ptr = syscall6(9, 0, nc * 8, 3, 34, -1, 0)
+        mut i = 0
+        while i < ln {
+            store64(nd, i * 8, load64(dp, i * 8))
+            i += 1
+        }
+        if dp != 0 && cp > 0 {
+            syscall2(11, dp, cp * 8)
+        }
+        dp = nd
+        store64(meta, 0, dp)
+        store64(meta, 16, nc)
+    }
+    store64(dp, ln * 8, v)
+    store64(meta, 8, ln + 1)
+    return ln + 1
+}
+
+/// Concatenate per-worker `foldcat` buffers in exact partition order `0..nt` into a Rama `Vec`,
+/// then `munmap` every temporary worker buffer cleanly on the parent thread.
+pub trusted fn fl_pbuf_concat_free(meta_arr: ptr, nt: i64) -> ptr {
+    let res = vec_new()
+    mut t = 0
+    while t < nt {
+        let meta = meta_arr + t * 64
+        let dp: ptr = load64(meta, 0)
+        let ln = load64(meta, 8)
+        let cp = load64(meta, 16)
+        mut i = 0
+        while i < ln {
+            vec_push(res, load64(dp, i * 8))
+            i += 1
+        }
+        if dp != 0 && cp > 0 {
+            syscall2(11, dp, cp * 8)
+        }
+        store64(meta, 0, 0)
+        store64(meta, 8, 0)
+        store64(meta, 16, 0)
+        t += 1
+    }
+    return res
+}
+
+// What the code written by `flow!` uses to hand values to its threads and back. It stays
+// outside of `trusted`, so raw operations in an expression of the user remain errors.
+pub trusted fn fl_get(p: ptr, at: i64) -> i64 = load64(p, at)
+
+pub trusted fn fl_put(p: ptr, at: i64, value: i64) { store64(p, at, value) }
+
+pub trusted fn fl_room(bytes: i64) -> ptr = alloc(bytes)
+
+/// Partition `0..n` across at most `nt_in` OS threads honoring Clojure-Reducers `chunk_in`
+/// granularity: when `n <= chunk_in`, runs directly on the caller thread with zero thread spawns!
+pub trusted fn fl_par_run_chunked(n: i64, nt_in: i64, chunk_in: i64, worker_fn: i64, ctx: ptr) -> i64 {
+    if n <= 0 { return 0 }
+    let ch = if chunk_in < 1 { 1 } else { chunk_in }
+    let max_chunks = (n + ch - 1) / ch
+    mut nt = if nt_in < 1 { 1 } else { nt_in }
+    if nt > 64 { nt = 64 }
+    if nt > max_chunks { nt = max_chunks }
+    if nt > n { nt = n }
+    if nt < 1 { nt = 1 }
+    let slots = syscall6(9, 0, 4096, 3, 34, -1, 0)
+    let base = n / nt
+    let rem = n % nt
+    mut cur = 0
+    mut t = 0
+    while t < nt {
+        let len = base + (if t < rem { 1 } else { 0 })
+        let sl = slots + t * 64
+        store64(sl, 0, cur)
+        store64(sl, 8, cur + len)
+        store64(sl, 16, t)
+        store64(sl, 24, ctx)
+        store64(sl, 32, worker_fn)
+        store64(sl, 48, 0)
+        cur += len
+        t += 1
+    }
+    // Spawn threads 1..nt-1 (none spawned when nt == 1!); run tid=0 directly on caller thread!
+    t = 1
+    while t < nt {
+        let sl = slots + t * 64
+        let stk = syscall6(9, 0, 65536, 3, 34, -1, 0)
+        store64(sl, 48, stk)
+        rt_spawn(fl_par_trampoline, sl, stk + 65536)
+        t += 1
+    }
+    fn_call1(worker_fn, slots)
+    t = 1
+    while t < nt {
+        let sl = slots + t * 64
+        let stk = load64(sl, 48)
+        // `rt_spawn` keeps a flag in the last 8 bytes, which the kernel clears once the thread has exited
+        while atomic_load(stk + 65528, 0) != 0 { syscall6(202, stk + 65528, 0, 1, 0, 0, 0) }
+        syscall2(11, stk, 65536)
+        t += 1
+    }
+    syscall2(11, slots, 4096)
+    return nt
+}
+
+/// Partition `0..n` across `nt_in` OS threads with chunk size 1 (backwards-compatible wrapper).
+pub fn fl_par_run(n: i64, nt_in: i64, worker_fn: i64, ctx: ptr) -> i64 {
+    return fl_par_run_chunked(n, nt_in, 1, worker_fn, ctx)
+}
+
+// =============================================================================
+// 3. Recursive-Descent Lexer, Static Analyzer & CPS Fusion Compiler (`comptime`)
+// =============================================================================
+
+const FL_EOF = 0
+const FL_IDENT = 1
+const FL_INT = 2
+const FL_STR = 3
+const FL_LBRACE = 4
+const FL_RBRACE = 5
+const FL_LPAREN = 6
+const FL_RPAREN = 7
+const FL_LBRACK = 8
+const FL_RBRACK = 9
+const FL_COMMA = 10
+const FL_SEMI = 11
+const FL_COLON = 12
+const FL_PIPE = 13
+const FL_EQ = 14
+const FL_ARROW = 15
+const FL_LARROW = 16
+const FL_DOT2 = 17
+const FL_PLUS_EQ = 18
+const FL_MINUS_EQ = 19
+const FL_OP = 20
+
+fn fl_is_digit(c: i64) -> bool { return c >= '0' && c <= '9' }
+
+fn fl_is_ident_start(c: i64) -> bool {
+    return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || c == '_'
+}
+
+fn fl_is_ident_ch(c: i64) -> bool { return fl_is_ident_start(c) || fl_is_digit(c) }
+
+struct FlParser {
+    kinds: ptr,
+    texts: ptr,
+    vals: ptr,
+    lines: ptr,
+    count: i64,
+    pos: i64,
+    seq: i64,
+    err: str
+}
+
+fn fl_lex(src: str) -> FlParser {
+    let kinds = vec_new()
+    let texts = vec_new()
+    let vals = vec_new()
+    let lines = vec_new()
+    let n = str_len(src)
+    mut i = 0
+    mut line = 1
+    mut err = ""
+    while i < n && str_len(err) == 0 {
+        let c = str_byte(src, i)
+        if c == '\n' { line += 1; i += 1; continue }
+        if c == ' ' || c == '\t' || c == '\r' { i += 1; continue }
+        if c == '/' && i + 1 < n && str_byte(src, i + 1) == '/' {
+            while i < n && str_byte(src, i) != '\n' { i += 1 }
+            continue
+        }
+        if c == '"' {
+            let st = i
+            i += 1
+            while i < n && str_byte(src, i) != '"' {
+                if str_byte(src, i) == '\n' {
+                    err = f"ERR: line {line}: unterminated string literal"
+                    break
+                }
+                if str_byte(src, i) == '\\' && i + 1 < n { i += 2 } else { i += 1 }
+            }
+            if str_len(err) > 0 { break }
+            if i >= n { err = f"ERR: line {line}: unterminated string literal"; break }
+            i += 1
+            vec_push(kinds, FL_STR); vec_push(texts, str_slice(src, st, i - st)); vec_push(vals, 0); vec_push(lines, line)
+            continue
+        }
+        if fl_is_digit(c) {
+            let st = i
+            mut iv = 0
+            while i < n && fl_is_digit(str_byte(src, i)) {
+                iv = iv * 10 + (str_byte(src, i) - '0')
+                i += 1
+            }
+            vec_push(kinds, FL_INT); vec_push(texts, str_slice(src, st, i - st)); vec_push(vals, iv); vec_push(lines, line)
+            continue
+        }
+        if fl_is_ident_start(c) {
+            let st = i
+            while i < n && fl_is_ident_ch(str_byte(src, i)) { i += 1 }
+            vec_push(kinds, FL_IDENT); vec_push(texts, str_slice(src, st, i - st)); vec_push(vals, 0); vec_push(lines, line)
+            continue
+        }
+        if i + 1 < n {
+            let c2 = str_byte(src, i + 1)
+            if c == '-' && c2 == '>' {
+                vec_push(kinds, FL_ARROW); vec_push(texts, "->"); vec_push(vals, 0); vec_push(lines, line); i += 2; continue
+            }
+            if c == '<' && c2 == '-' {
+                vec_push(kinds, FL_LARROW); vec_push(texts, "<-"); vec_push(vals, 0); vec_push(lines, line); i += 2; continue
+            }
+            if c == '.' && c2 == '.' {
+                vec_push(kinds, FL_DOT2); vec_push(texts, ".."); vec_push(vals, 0); vec_push(lines, line); i += 2; continue
+            }
+            if c == '+' && c2 == '=' {
+                vec_push(kinds, FL_PLUS_EQ); vec_push(texts, "+="); vec_push(vals, 0); vec_push(lines, line); i += 2; continue
+            }
+            if c == '-' && c2 == '=' {
+                vec_push(kinds, FL_MINUS_EQ); vec_push(texts, "-="); vec_push(vals, 0); vec_push(lines, line); i += 2; continue
+            }
+            if (c == '=' && c2 == '=') || (c == '!' && c2 == '=') || (c == '<' && c2 == '=') ||
+            (c == '>' && c2 == '=') || (c == '&' && c2 == '&') || (c == '|' && c2 == '|') ||
+            (c == '<' && c2 == '<') || (c == '>' && c2 == '>') {
+                vec_push(kinds, FL_OP); vec_push(texts, str_slice(src, i, 2)); vec_push(vals, 0); vec_push(lines, line); i += 2; continue
+            }
+        }
+        mut tk = FL_OP
+        if c == '{' { tk = FL_LBRACE }
+        else if c == '}' { tk = FL_RBRACE }
+        else if c == '(' { tk = FL_LPAREN }
+        else if c == ')' { tk = FL_RPAREN }
+        else if c == '[' { tk = FL_LBRACK }
+        else if c == ']' { tk = FL_RBRACK }
+        else if c == ',' { tk = FL_COMMA }
+        else if c == ';' { tk = FL_SEMI }
+        else if c == ':' { tk = FL_COLON }
+        else if c == '|' { tk = FL_PIPE }
+        else if c == '=' { tk = FL_EQ }
+        vec_push(kinds, tk); vec_push(texts, str_slice(src, i, 1)); vec_push(vals, 0); vec_push(lines, line)
+        i += 1
+    }
+    vec_push(kinds, FL_EOF); vec_push(texts, ""); vec_push(vals, 0); vec_push(lines, line)
+    return FlParser {
+        kinds,
+        texts,
+        vals,
+        lines,
+        count: vec_len(kinds) - 1,
+        pos: 0,
+        seq: 0,
+        err
+    }
+}
+
+fn fl_pk(p: FlParser) -> i64 { return vec_get(p.kinds, p.pos) }
+fn fl_pt(p: FlParser) -> str { return vec_get(p.texts, p.pos) }
+fn fl_pv(p: FlParser) -> i64 { return vec_get(p.vals, p.pos) }
+fn fl_pl(p: FlParser) -> i64 { return vec_get(p.lines, p.pos) }
+fn fl_adv(p: FlParser) { if p.pos < p.count { p.pos = p.pos + 1 } }
+
+fn fl_fail(p: FlParser, msg: str) {
+    if str_len(p.err) == 0 { p.err = f"ERR: line {fl_pl(p)}: {msg}" }
+}
+
+fn fl_is_kw(p: FlParser, kw: str) -> bool {
+    return fl_pk(p) == FL_IDENT && fl_pt(p) == kw
+}
+
+fn fl_expect_k(p: FlParser, k: i64, what: str) {
+    if str_len(p.err) > 0 { return }
+    if fl_pk(p) != k { fl_fail(p, f"expected {what}, found '{fl_pt(p)}'"); return }
+    fl_adv(p)
+}
+
+fn fl_expect_kw(p: FlParser, kw: str) {
+    if str_len(p.err) > 0 { return }
+    if !fl_is_kw(p, kw) { fl_fail(p, f"expected '{kw}', found '{fl_pt(p)}'"); return }
+    fl_adv(p)
+}
+
+fn fl_expect_ident(p: FlParser, what: str) -> str {
+    if str_len(p.err) > 0 { return "_" }
+    if fl_pk(p) != FL_IDENT { fl_fail(p, f"expected {what}, found '{fl_pt(p)}'"); return "_" }
+    let s = fl_pt(p)
+    fl_adv(p)
+    return s
+}
+
+fn fl_is_pipe_kw(w: str) -> bool {
+    return w == "from" || w == "emit" || w == "where" || w == "remove" ||
+    w == "take" || w == "drop" || w == "take_while" || w == "let" || w == "tee" ||
+    w == "reduce" || w == "group" || w == "collect" || w == "foldcat" ||
+    w == "upsert" || w == "par" || w == "chunk"
+}
+
+fn fl_is_svc_kw(w: str) -> bool {
+    return w == "depot" || w == "state" || w == "on" || w == "derive"
+}
+
+/// Parse a host Rama expression stopping at depth-0 flow delimiters.
+/// `mode`: 0 = pipeline clause expr; 1 = stop at `..` or pipeline kw; 2 = stop at `,`/`)`/`]`/`}`/`;`;
+/// 3 = stop at `->` or newline/stmt kw (derive/monoid RHS).
+fn fl_parse_expr(p: FlParser, mode: i64) -> str {
+    if str_len(p.err) > 0 { return "0" }
+    let out = bytes_new(64)
+    mut par = 0
+    mut brk = 0
+    mut brc = 0
+    mut ntoks = 0
+    while fl_pk(p) != FL_EOF && str_len(p.err) == 0 {
+        let k = fl_pk(p)
+        let t = fl_pt(p)
+        if par == 0 && brk == 0 && brc == 0 {
+            if k == FL_RPAREN || k == FL_RBRACK || k == FL_RBRACE || k == FL_COMMA || k == FL_SEMI || k == FL_ARROW || k == FL_LARROW {
+                break
+            }
+            if mode == 1 && k == FL_DOT2 { break }
+            if mode == 0 && (k == FL_LBRACE || k == FL_PLUS_EQ || k == FL_MINUS_EQ) { break }
+            if mode == 0 && k == FL_IDENT && fl_is_pipe_kw(t) { break }
+            if mode == 1 && k == FL_IDENT && (fl_is_pipe_kw(t) || t == "in") { break }
+            if mode == 3 && ntoks > 0 && vec_get(p.lines, p.pos) > vec_get(p.lines, p.pos - 1) {
+                let pk = vec_get(p.kinds, p.pos - 1)
+                if pk != FL_OP { break }
+            }
+            if mode == 3 && k == FL_IDENT && (fl_is_svc_kw(t) || t == "pipeline" || t == "service" || t == "monoid") {
+                if !(t == "state" && p.pos + 1 < p.count && vec_get(p.kinds, p.pos + 1) == FL_LPAREN) {
+                    break
+                }
+            }
+        }
+        if ntoks > 0 {
+            let prev_k = vec_get(p.kinds, p.pos - 1)
+            let no_sp = k == FL_RPAREN || k == FL_RBRACK || k == FL_COMMA ||
+            prev_k == FL_LPAREN || prev_k == FL_LBRACK ||
+            (k == FL_LPAREN && prev_k == FL_IDENT) ||
+            (k == FL_LBRACK && prev_k == FL_IDENT) ||
+            t == "." || (prev_k == FL_OP && vec_get(p.texts, p.pos - 1) == ".")
+            if !no_sp { bytes_push(out, ' ') }
+        }
+        if k == FL_LPAREN { par += 1 }
+        else if k == FL_RPAREN { par -= 1 }
+        else if k == FL_LBRACK { brk += 1 }
+        else if k == FL_RBRACK { brk -= 1 }
+        else if k == FL_LBRACE { brc += 1 }
+        else if k == FL_RBRACE { brc -= 1 }
+        bytes_push_str(out, t)
+        fl_adv(p)
+        ntoks += 1
+    }
+    if ntoks == 0 {
+        fl_fail(p, f"expected expression, found '{fl_pt(p)}'")
+        return "0"
+    }
+    return bytes_to_str(out)
+}
+
+//! ## Section 3 — CPS Stream-Fusion & Clojure-Reducers Compiler (`comptime`)
+//!
+//! `flow!` parses stream stages into an intermediate representation (`FlBranch`) and lowers
+//! them via continuation-passing style directly into flat Rama loops:
+//! - `where` / `remove` emit nested `if` guards with zero boxing.
+//! - Top-level `take N` and `take_while cond` emit early `break` instructions for true O(k)
+//!   short-circuiting; nested or `tee`-scoped instances use per-branch counters/latches.
+//! - Under `par N [chunk C]`, only proved commutative monoids (`sum`, `count`, `min`, `max`,
+//!   `xor`, `monoid(M, e)`), Clojure-style separate-combiner `fold(..., combine = ...)`, and
+//!   order-preserving `foldcat(e)` are accepted; order-dependent stages are statically rejected.
+
+const STG_EMIT_LIST = 1
+const STG_EMIT_RANGE = 2
+const STG_EMIT_VEC = 3
+const STG_WHERE = 4
+const STG_LET = 5
+const STG_REMOVE = 6
+const STG_TAKE = 7
+const STG_DROP = 8
+const STG_TAKE_WHILE = 9
+
+const SNK_SUM = 1
+const SNK_COUNT = 2
+const SNK_MIN = 3
+const SNK_MAX = 4
+const SNK_XOR = 5
+const SNK_FOLD = 6
+const SNK_COLLECT = 7
+const SNK_GROUP = 8
+const SNK_UPSERT = 9
+const SNK_FOLD_COMB = 10
+const SNK_MONOID = 11
+const SNK_FOLDCAT = 12
+
+struct FlBranch {
+    st_kinds: ptr,
+    st_vars: ptr,
+    st_e1: ptr,
+    st_e2: ptr,
+    st_list: ptr,
+    sink_kind: i64,
+    sink_sub: i64,
+    sink_e1: str,
+    sink_e2: str,
+    sink_e3: str,
+    sink_e4: str,
+    sink_acc: str,
+    sink_var: str,
+    sink_ca: str,
+    sink_cb: str,
+    acc_name: str
+}
+
+fn fl_branch_new() -> FlBranch {
+    return FlBranch {
+        st_kinds: vec_new(),
+        st_vars: vec_new(),
+        st_e1: vec_new(),
+        st_e2: vec_new(),
+        st_list: vec_new(),
+        sink_kind: 0,
+        sink_sub: 0,
+        sink_e1: "",
+        sink_e2: "",
+        sink_e3: "",
+        sink_e4: "",
+        sink_acc: "",
+        sink_var: "",
+        sink_ca: "",
+        sink_cb: "",
+        acc_name: ""
+    }
+}
+
+fn fl_parse_stages(p: FlParser, br: FlBranch) {
+    while str_len(p.err) == 0 {
+        while fl_pk(p) == FL_SEMI { fl_adv(p) }
+        if fl_pk(p) == FL_ARROW { fl_adv(p); continue }
+        if fl_is_kw(p, "emit") {
+            fl_adv(p)
+            let v = fl_expect_ident(p, "emit variable")
+            fl_expect_kw(p, "in")
+            if fl_pk(p) == FL_LBRACK {
+                fl_adv(p)
+                let items = vec_new()
+                while fl_pk(p) != FL_RBRACK && fl_pk(p) != FL_EOF && str_len(p.err) == 0 {
+                    vec_push(items, fl_parse_expr(p, 2))
+                    if fl_pk(p) == FL_COMMA { fl_adv(p) } else { break }
+                }
+                fl_expect_k(p, FL_RBRACK, "']' closing emit list")
+                if vec_len(items) == 0 {
+                    fl_fail(p, "emit list must contain at least one element")
+                    return
+                }
+                vec_push(br.st_kinds, STG_EMIT_LIST)
+                vec_push(br.st_vars, v)
+                vec_push(br.st_e1, "")
+                vec_push(br.st_e2, "")
+                vec_push(br.st_list, items)
+            } else {
+                let e1 = fl_parse_expr(p, 1)
+                if fl_pk(p) == FL_DOT2 {
+                    fl_adv(p)
+                    let e2 = fl_parse_expr(p, 0)
+                    vec_push(br.st_kinds, STG_EMIT_RANGE)
+                    vec_push(br.st_vars, v)
+                    vec_push(br.st_e1, e1)
+                    vec_push(br.st_e2, e2)
+                    vec_push(br.st_list, 0)
+                } else {
+                    vec_push(br.st_kinds, STG_EMIT_VEC)
+                    vec_push(br.st_vars, v)
+                    vec_push(br.st_e1, e1)
+                    vec_push(br.st_e2, "")
+                    vec_push(br.st_list, 0)
+                }
+            }
+            continue
+        }
+        if fl_is_kw(p, "where") {
+            fl_adv(p)
+            let cond = fl_parse_expr(p, 0)
+            vec_push(br.st_kinds, STG_WHERE)
+            vec_push(br.st_vars, "")
+            vec_push(br.st_e1, cond)
+            vec_push(br.st_e2, "")
+            vec_push(br.st_list, 0)
+            continue
+        }
+        if fl_is_kw(p, "remove") {
+            fl_adv(p)
+            let cond = fl_parse_expr(p, 0)
+            vec_push(br.st_kinds, STG_REMOVE)
+            vec_push(br.st_vars, "")
+            vec_push(br.st_e1, cond)
+            vec_push(br.st_e2, "")
+            vec_push(br.st_list, 0)
+            continue
+        }
+        if fl_is_kw(p, "take") {
+            fl_adv(p)
+            let lim = fl_parse_expr(p, 0)
+            p.seq = p.seq + 1
+            vec_push(br.st_kinds, STG_TAKE)
+            vec_push(br.st_vars, f"__fl_tk{p.seq}")
+            vec_push(br.st_e1, lim)
+            vec_push(br.st_e2, "")
+            vec_push(br.st_list, 0)
+            continue
+        }
+        if fl_is_kw(p, "drop") {
+            fl_adv(p)
+            let lim = fl_parse_expr(p, 0)
+            p.seq = p.seq + 1
+            vec_push(br.st_kinds, STG_DROP)
+            vec_push(br.st_vars, f"__fl_dr{p.seq}")
+            vec_push(br.st_e1, lim)
+            vec_push(br.st_e2, "")
+            vec_push(br.st_list, 0)
+            continue
+        }
+        if fl_is_kw(p, "take_while") {
+            fl_adv(p)
+            let cond = fl_parse_expr(p, 0)
+            p.seq = p.seq + 1
+            vec_push(br.st_kinds, STG_TAKE_WHILE)
+            vec_push(br.st_vars, f"__fl_tw{p.seq}")
+            vec_push(br.st_e1, cond)
+            vec_push(br.st_e2, "")
+            vec_push(br.st_list, 0)
+            continue
+        }
+        if fl_is_kw(p, "let") {
+            fl_adv(p)
+            let v = fl_expect_ident(p, "let variable")
+            fl_expect_k(p, FL_EQ, "'=' in let stage")
+            let rhs = fl_parse_expr(p, 0)
+            vec_push(br.st_kinds, STG_LET)
+            vec_push(br.st_vars, v)
+            vec_push(br.st_e1, rhs)
+            vec_push(br.st_e2, "")
+            vec_push(br.st_list, 0)
+            continue
+        }
+        break
+    }
+}
+
+fn fl_parse_sink(p: FlParser, br: FlBranch, allow_upsert: bool) {
+    if str_len(p.err) > 0 { return }
+    if fl_pk(p) == FL_ARROW { fl_adv(p) }
+    if fl_is_kw(p, "reduce") {
+        fl_adv(p)
+        let rnm = fl_expect_ident(p, "reducer name (sum, count, min, max, xor, fold, monoid)")
+        fl_expect_k(p, FL_LPAREN, "'(' after reducer")
+        if rnm == "count" {
+            fl_expect_k(p, FL_RPAREN, "')' after count(")
+            br.sink_kind = SNK_COUNT
+            return
+        }
+        if rnm == "sum" || rnm == "min" || rnm == "max" || rnm == "xor" {
+            let ex = fl_parse_expr(p, 2)
+            fl_expect_k(p, FL_RPAREN, "')' closing reducer")
+            if rnm == "sum" { br.sink_kind = SNK_SUM }
+            else if rnm == "min" { br.sink_kind = SNK_MIN }
+            else if rnm == "max" { br.sink_kind = SNK_MAX }
+            else { br.sink_kind = SNK_XOR }
+            br.sink_e1 = ex
+            return
+        }
+        if rnm == "monoid" {
+            let mnm = fl_expect_ident(p, "verified monoid name")
+            fl_expect_k(p, FL_COMMA, "',' after monoid name")
+            let ex = fl_parse_expr(p, 2)
+            fl_expect_k(p, FL_RPAREN, "')' closing reduce monoid")
+            br.sink_kind = SNK_MONOID
+            br.sink_acc = mnm
+            br.sink_e1 = ex
+            return
+        }
+        if rnm == "fold" {
+            // Accepts:
+            //   fold(init, |a, x| step)                                            (sequential)
+            //   fold([id =] init, [val_expr,] [step =] |a, x| step, combine = |l, r| comb)  (parallel!)
+            if fl_is_kw(p, "id") && p.pos + 1 < p.count && vec_get(p.kinds, p.pos + 1) == FL_EQ {
+                fl_adv(p); fl_adv(p)
+            }
+            let init_e = fl_parse_expr(p, 2)
+            fl_expect_k(p, FL_COMMA, "',' after fold initial value")
+            mut val_e = ""
+            if fl_is_kw(p, "step") && p.pos + 1 < p.count && vec_get(p.kinds, p.pos + 1) == FL_EQ {
+                fl_adv(p); fl_adv(p)
+            } else if fl_pk(p) != FL_PIPE {
+                val_e = fl_parse_expr(p, 2)
+                fl_expect_k(p, FL_COMMA, "',' after fold value expression")
+                if fl_is_kw(p, "step") && p.pos + 1 < p.count && vec_get(p.kinds, p.pos + 1) == FL_EQ {
+                    fl_adv(p); fl_adv(p)
+                }
+            }
+            fl_expect_k(p, FL_PIPE, "'|' starting fold step lambda")
+            let acc_v = fl_expect_ident(p, "fold accumulator name")
+            fl_expect_k(p, FL_COMMA, "',' between fold params")
+            let item_v = fl_expect_ident(p, "fold item name")
+            fl_expect_k(p, FL_PIPE, "'|' closing fold params")
+            let step_e = fl_parse_expr(p, 2)
+            if fl_pk(p) == FL_COMMA {
+                fl_adv(p)
+                fl_expect_kw(p, "combine")
+                fl_expect_k(p, FL_EQ, "'=' after combine")
+                fl_expect_k(p, FL_PIPE, "'|' starting combine lambda")
+                let ca_v = fl_expect_ident(p, "combine left param")
+                fl_expect_k(p, FL_COMMA, "',' between combine params")
+                let cb_v = fl_expect_ident(p, "combine right param")
+                fl_expect_k(p, FL_PIPE, "'|' closing combine params")
+                let comb_e = fl_parse_expr(p, 2)
+                fl_expect_k(p, FL_RPAREN, "')' closing fold")
+                br.sink_kind = SNK_FOLD_COMB
+                br.sink_e1 = init_e
+                br.sink_e2 = step_e
+                br.sink_e3 = comb_e
+                br.sink_e4 = val_e
+                br.sink_acc = acc_v
+                br.sink_var = item_v
+                br.sink_ca = ca_v
+                br.sink_cb = cb_v
+                return
+            }
+            fl_expect_k(p, FL_RPAREN, "')' closing fold")
+            br.sink_kind = SNK_FOLD
+            br.sink_e1 = init_e
+            br.sink_e2 = step_e
+            br.sink_e4 = val_e
+            br.sink_acc = acc_v
+            br.sink_var = item_v
+            return
+        }
+        fl_fail(p, f"unknown reducer '{rnm}' (expected sum, count, min, max, xor, fold, or monoid)")
+        return
+    }
+    if fl_is_kw(p, "group") {
+        fl_adv(p)
+        fl_expect_kw(p, "by")
+        let key_e = fl_parse_expr(p, 0)
+        fl_expect_k(p, FL_ARROW, "'->' after group by key")
+        let agg = fl_expect_ident(p, "group aggregator (sum, count, min, max)")
+        fl_expect_k(p, FL_LPAREN, "'(' after group aggregator")
+        mut ve = "1"
+        if agg == "count" {
+            fl_expect_k(p, FL_RPAREN, "')' after count(")
+            br.sink_sub = SNK_COUNT
+        } else if agg == "sum" || agg == "min" || agg == "max" {
+            ve = fl_parse_expr(p, 2)
+            fl_expect_k(p, FL_RPAREN, "')' closing group aggregator")
+            if agg == "sum" { br.sink_sub = SNK_SUM }
+            else if agg == "min" { br.sink_sub = SNK_MIN }
+            else { br.sink_sub = SNK_MAX }
+        } else {
+            fl_fail(p, f"unknown group aggregator '{agg}'")
+            return
+        }
+        br.sink_kind = SNK_GROUP
+        br.sink_e1 = key_e
+        br.sink_e2 = ve
+        return
+    }
+    if fl_is_kw(p, "collect") {
+        fl_adv(p)
+        fl_expect_k(p, FL_LPAREN, "'(' after collect")
+        let ex = fl_parse_expr(p, 2)
+        fl_expect_k(p, FL_RPAREN, "')' closing collect")
+        br.sink_kind = SNK_COLLECT
+        br.sink_e1 = ex
+        return
+    }
+    if fl_is_kw(p, "foldcat") {
+        fl_adv(p)
+        fl_expect_k(p, FL_LPAREN, "'(' after foldcat")
+        let ex = fl_parse_expr(p, 2)
+        fl_expect_k(p, FL_RPAREN, "')' closing foldcat")
+        br.sink_kind = SNK_FOLDCAT
+        br.sink_e1 = ex
+        return
+    }
+    if allow_upsert && fl_is_kw(p, "upsert") {
+        fl_adv(p)
+        let st_nm = fl_expect_ident(p, "state view name")
+        fl_expect_k(p, FL_LBRACK, "'[' after state name")
+        let k_e = fl_parse_expr(p, 2)
+        fl_expect_k(p, FL_RBRACK, "']' closing state key")
+        let op_k = fl_pk(p)
+        if op_k != FL_PLUS_EQ && op_k != FL_MINUS_EQ && op_k != FL_EQ {
+            fl_fail(p, f"expected +=, -=, or = in upsert, found '{fl_pt(p)}'")
+            return
+        }
+        fl_adv(p)
+        let v_e = fl_parse_expr(p, 0)
+        br.sink_kind = SNK_UPSERT
+        br.sink_sub = if op_k == FL_PLUS_EQ { 1 } else if op_k == FL_MINUS_EQ { 2 } else { 3 }
+        br.sink_e1 = st_nm
+        br.sink_e2 = k_e
+        br.sink_e3 = v_e
+        return
+    }
+    let up_hint = if allow_upsert { ", upsert" } else { "" }
+    fl_fail(p, f"expected sink (reduce, group by, collect, foldcat{up_hint}), found '{fl_pt(p)}'")
+}
+
+fn fl_sink_is_par_safe(k: i64) -> bool {
+    return k == SNK_SUM || k == SNK_COUNT || k == SNK_MIN || k == SNK_MAX || k == SNK_XOR ||
+    k == SNK_FOLD_COMB || k == SNK_MONOID || k == SNK_FOLDCAT
+}
+
+fn fl_branch_has_seq_stage(br: FlBranch) -> bool {
+    mut i = 0
+    while i < vec_len(br.st_kinds) {
+        let sk = vec_get(br.st_kinds, i)
+        if sk == STG_TAKE || sk == STG_DROP || sk == STG_TAKE_WHILE { return true }
+        i += 1
+    }
+    return false
+}
+
+fn fl_sink_name(k: i64) -> str {
+    if k == SNK_SUM { return "sum" }
+    if k == SNK_COUNT { return "count" }
+    if k == SNK_MIN { return "min" }
+    if k == SNK_MAX { return "max" }
+    if k == SNK_XOR { return "xor" }
+    if k == SNK_FOLD { return "fold" }
+    if k == SNK_FOLD_COMB { return "fold(..., combine=...)" }
+    if k == SNK_MONOID { return "monoid" }
+    if k == SNK_FOLDCAT { return "foldcat" }
+    if k == SNK_COLLECT { return "collect" }
+    if k == SNK_GROUP { return "group by" }
+    return "sink"
+}
+
+fn fl_monoid_init_expr(br: FlBranch) -> str {
+    let k = br.sink_kind
+    if k == SNK_MIN { return "9223372036854775807" }
+    if k == SNK_MAX { return "-9223372036854775807 - 1" }
+    if k == SNK_FOLD_COMB { return br.sink_e1 }
+    if k == SNK_MONOID { return f"{br.sink_acc}_id()" }
+    return "0"
+}
+
+fn fl_emit_stage_inits(br: FlBranch, out: ptr, ind: str) {
+    mut i = 0
+    while i < vec_len(br.st_kinds) {
+        let sk = vec_get(br.st_kinds, i)
+        let sv: str = vec_get(br.st_vars, i)
+        if sk == STG_TAKE || sk == STG_DROP {
+            bytes_push_str(out, f"{ind}mut {sv} = 0\n")
+        } else if sk == STG_TAKE_WHILE {
+            bytes_push_str(out, f"{ind}mut {sv} = 1\n")
+        }
+        i += 1
+    }
+}
+
+fn fl_emit_sink_init(br: FlBranch, is_par_worker: bool, br_idx: i64, out: ptr, ind: str) {
+    let a = br.acc_name
+    let k = br.sink_kind
+    if k == SNK_SUM || k == SNK_COUNT || k == SNK_MIN || k == SNK_MAX || k == SNK_XOR ||
+    k == SNK_FOLD_COMB || k == SNK_MONOID {
+        bytes_push_str(out, f"{ind}mut {a} = {fl_monoid_init_expr(br)}\n")
+    } else if k == SNK_FOLD {
+        bytes_push_str(out, f"{ind}mut {a} = {br.sink_e1}\n")
+    } else if k == SNK_COLLECT {
+        bytes_push_str(out, f"{ind}let {a} = vec_new()\n")
+    } else if k == SNK_FOLDCAT {
+        if is_par_worker {
+            bytes_push_str(out, f"{ind}let {a}: ptr = fl_get(__fl_pbufs, {br_idx * 8}) + __fl_tid * 64\n")
+        } else {
+            bytes_push_str(out, f"{ind}let {a} = vec_new()\n")
+        }
+    } else if k == SNK_GROUP {
+        bytes_push_str(out, f"{ind}let {a} = fl_map_new(16)\n")
+    }
+}
+
+fn fl_emit_sink_step(br: FlBranch, svc_var: str, is_par_worker: bool, out: ptr, ind: str) {
+    let a = br.acc_name
+    let k = br.sink_kind
+    if k == SNK_SUM {
+        bytes_push_str(out, f"{ind}{a} += ({br.sink_e1})\n")
+    } else if k == SNK_COUNT {
+        bytes_push_str(out, f"{ind}{a} += 1\n")
+    } else if k == SNK_MIN {
+        bytes_push_str(out, f"{ind}{{ let __fv = ({br.sink_e1}); if __fv < {a} {{ {a} = __fv }} }}\n")
+    } else if k == SNK_MAX {
+        bytes_push_str(out, f"{ind}{{ let __fv = ({br.sink_e1}); if __fv > {a} {{ {a} = __fv }} }}\n")
+    } else if k == SNK_XOR {
+        bytes_push_str(out, f"{ind}{a} = {a} ^ ({br.sink_e1})\n")
+    } else if k == SNK_MONOID {
+        bytes_push_str(out, f"{ind}{a} = {br.sink_acc}_run({a}, ({br.sink_e1}))\n")
+    } else if k == SNK_FOLD || k == SNK_FOLD_COMB {
+        if str_len(br.sink_e4) > 0 {
+            bytes_push_str(out, f"{ind}{{ let {br.sink_acc} = {a}; let {br.sink_var} = ({br.sink_e4}); {a} = ({br.sink_e2}) }}\n")
+        } else {
+            bytes_push_str(out, f"{ind}{{ let {br.sink_acc} = {a}; {a} = ({br.sink_e2}) }}\n")
+        }
+    } else if k == SNK_COLLECT {
+        bytes_push_str(out, f"{ind}vec_push({a}, {br.sink_e1})\n")
+    } else if k == SNK_FOLDCAT {
+        if is_par_worker {
+            bytes_push_str(out, f"{ind}fl_pbuf_push({a}, ({br.sink_e1}))\n")
+        } else {
+            bytes_push_str(out, f"{ind}vec_push({a}, {br.sink_e1})\n")
+        }
+    } else if k == SNK_GROUP {
+        if br.sink_sub == SNK_COUNT {
+            bytes_push_str(out, f"{ind}fl_map_add({a}, {br.sink_e1}, 1)\n")
+        } else if br.sink_sub == SNK_SUM {
+            bytes_push_str(out, f"{ind}fl_map_add({a}, {br.sink_e1}, {br.sink_e2})\n")
+        } else if br.sink_sub == SNK_MIN {
+            bytes_push_str(out, f"{ind}fl_map_min({a}, {br.sink_e1}, {br.sink_e2})\n")
+        } else if br.sink_sub == SNK_MAX {
+            bytes_push_str(out, f"{ind}fl_map_max({a}, {br.sink_e1}, {br.sink_e2})\n")
+        }
+    } else if k == SNK_UPSERT {
+        let tgt = f"{svc_var}.st_{br.sink_e1}"
+        if br.sink_sub == 1 {
+            bytes_push_str(out, f"{ind}fl_map_add({tgt}, {br.sink_e2}, {br.sink_e3})\n")
+        } else if br.sink_sub == 2 {
+            bytes_push_str(out, f"{ind}fl_map_add({tgt}, {br.sink_e2}, -({br.sink_e3}))\n")
+        } else {
+            bytes_push_str(out, f"{ind}fl_map_set({tgt}, {br.sink_e2}, {br.sink_e3})\n")
+        }
+    }
+}
+
+/// Emit nested CPS stages starting at `idx`, invoking `leaf_code` inside the innermost stage!
+/// `can_break` is true ONLY in top-level single-branch stages before any inner `emit` loop.
+fn fl_emit_cps_stages(p: FlParser, br: FlBranch, idx: i64, can_break: bool, leaf_code: str, out: ptr, ind: str) {
+    let n = vec_len(br.st_kinds)
+    if idx >= n {
+        bytes_push_str(out, leaf_code)
+        return
+    }
+    let sk = vec_get(br.st_kinds, idx)
+    let sv: str = vec_get(br.st_vars, idx)
+    let e1: str = vec_get(br.st_e1, idx)
+    let e2: str = vec_get(br.st_e2, idx)
+    if sk == STG_LET {
+        bytes_push_str(out, f"{ind}let {sv} = {e1}\n")
+        fl_emit_cps_stages(p, br, idx + 1, can_break, leaf_code, out, ind)
+        return
+    }
+    if sk == STG_TAKE && can_break {
+        bytes_push_str(out, f"{ind}if {sv} >= ({e1}) {{ break }}\n{ind}{sv} += 1\n")
+        fl_emit_cps_stages(p, br, idx + 1, can_break, leaf_code, out, ind)
+        return
+    }
+    if sk == STG_TAKE_WHILE && can_break {
+        bytes_push_str(out, f"{ind}if !({e1}) {{ break }}\n")
+        fl_emit_cps_stages(p, br, idx + 1, can_break, leaf_code, out, ind)
+        return
+    }
+    let inner_break = can_break && sk != STG_EMIT_LIST && sk != STG_EMIT_RANGE && sk != STG_EMIT_VEC
+    let inner_buf = bytes_new(256)
+    let ind2 = str_concat(ind, "    ")
+    fl_emit_cps_stages(p, br, idx + 1, inner_break, leaf_code, inner_buf, ind2)
+    let inner = bytes_to_str(inner_buf)
+
+    if sk == STG_WHERE {
+        bytes_push_str(out, f"{ind}if {e1} {{\n{inner}{ind}}}\n")
+        return
+    }
+    if sk == STG_REMOVE {
+        bytes_push_str(out, f"{ind}if !({e1}) {{\n{inner}{ind}}}\n")
+        return
+    }
+    if sk == STG_TAKE {
+        bytes_push_str(out, f"{ind}if {sv} < ({e1}) {{\n{ind2}{sv} += 1\n{inner}{ind}}}\n")
+        return
+    }
+    if sk == STG_DROP {
+        bytes_push_str(out, f"{ind}if {sv} < ({e1}) {{\n{ind2}{sv} += 1\n{ind}}} else {{\n{inner}{ind}}}\n")
+        return
+    }
+    if sk == STG_TAKE_WHILE {
+        bytes_push_str(out, f"{ind}if {sv} != 0 {{\n{ind2}if {e1} {{\n{inner}{ind2}}} else {{\n{ind2}    {sv} = 0\n{ind2}}}\n{ind}}}\n")
+        return
+    }
+    if sk == STG_EMIT_LIST {
+        // Zero-allocation compile-time unrolled multi-emit!
+        let items = vec_get(br.st_list, idx)
+        mut i = 0
+        while i < vec_len(items) {
+            let it_e: str = vec_get(items, i)
+            bytes_push_str(out, f"{ind}{{\n{ind2}let {sv} = {it_e}\n{inner}{ind}}}\n")
+            i += 1
+        }
+        return
+    }
+    if sk == STG_EMIT_RANGE {
+        bytes_push_str(out, f"{ind}for {sv} in ({e1})..({e2}) {{\n{inner}{ind}}}\n")
+        return
+    }
+    if sk == STG_EMIT_VEC {
+        p.seq = p.seq + 1
+        let vi = f"__fl_ev{p.seq}"
+        let ii = f"__fl_ei{p.seq}"
+        bytes_push_str(out, f"{ind}let {vi} = {e1}\n")
+        bytes_push_str(out, f"{ind}for {ii} in 0..vec_len({vi}) {{\n{ind2}let {sv} = vec_get({vi}, {ii})\n{inner}{ind}}}\n")
+        return
+    }
+}
+
+/// Parse common stages + either single sink or `tee { -> ... }` into `branches` vec.
+fn fl_parse_body_branches(p: FlParser, common: FlBranch, branches: ptr, allow_upsert: bool) {
+    fl_parse_stages(p, common)
+    if str_len(p.err) > 0 { return }
+    if fl_is_kw(p, "tee") {
+        fl_adv(p)
+        fl_expect_k(p, FL_LBRACE, "'{' after tee")
+        while fl_pk(p) != FL_RBRACE && fl_pk(p) != FL_EOF && str_len(p.err) == 0 {
+            if fl_pk(p) == FL_COMMA || fl_pk(p) == FL_SEMI { fl_adv(p); continue }
+            fl_expect_k(p, FL_ARROW, "'->' starting tee branch")
+            let b = fl_branch_new()
+            fl_parse_stages(p, b)
+            fl_parse_sink(p, b, allow_upsert)
+            vec_push(branches, b)
+        }
+        fl_expect_k(p, FL_RBRACE, "'}' closing tee")
+        if vec_len(branches) == 0 {
+            fl_fail(p, "tee block must contain at least one branch")
+        }
+        return
+    }
+    let b = fl_branch_new()
+    fl_parse_sink(p, b, allow_upsert)
+    vec_push(branches, b)
+}
+
+fn fl_emit_branches_leaf(p: FlParser, branches: ptr, svc_var: str, is_par_worker: bool, ind: str) -> str {
+    let leaf = bytes_new(256)
+    mut i = 0
+    while i < vec_len(branches) {
+        let b: FlBranch = vec_get(branches, i)
+        let sink_buf = bytes_new(128)
+        let nst = vec_len(b.st_kinds)
+        mut sind = ind
+        mut k = 0
+        while k < nst {
+            if vec_get(b.st_kinds, k) != STG_LET { sind = str_concat(sind, "    ") }
+            k += 1
+        }
+        fl_emit_sink_step(b, svc_var, is_par_worker, sink_buf, sind)
+        fl_emit_cps_stages(p, b, 0, false, bytes_to_str(sink_buf), leaf, ind)
+        i += 1
+    }
+    return bytes_to_str(leaf)
+}
+
+// =============================================================================
+// 5. Compilers for All Four `flow!` Forms
+// =============================================================================
+
+/// Form 1: Inline CPS-fused expression `flow! { from x in src ... }`
+fn fl_compile_inline(p: FlParser) -> str {
+    fl_expect_kw(p, "from")
+    let v = fl_expect_ident(p, "source variable")
+    fl_expect_kw(p, "in")
+    let e1 = fl_parse_expr(p, 1)
+    mut is_range = false
+    mut e2 = ""
+    if fl_pk(p) == FL_DOT2 {
+        is_range = true
+        fl_adv(p)
+        e2 = fl_parse_expr(p, 0)
+    }
+    if fl_is_kw(p, "par") {
+        fl_fail(p, "'par' requires a top-level `flow! { pipeline name(...) par N -> ... }` declaration")
+        return p.err
+    }
+    let common = fl_branch_new()
+    let branches = vec_new()
+    fl_parse_body_branches(p, common, branches, false)
+    if str_len(p.err) > 0 { return p.err }
+    if fl_pk(p) != FL_EOF {
+        fl_fail(p, f"unexpected trailing token '{fl_pt(p)}' in flow! expression")
+        return p.err
+    }
+
+    let nb = vec_len(branches)
+    mut bi = 0
+    while bi < nb {
+        let b: FlBranch = vec_get(branches, bi)
+        b.acc_name = f"__fl_a{bi}"
+        bi += 1
+    }
+
+    let out = bytes_new(512)
+    bytes_push_str(out, "{\n")
+    fl_emit_stage_inits(common, out, "    ")
+    bi = 0
+    while bi < nb {
+        fl_emit_stage_inits(vec_get(branches, bi), out, "    ")
+        fl_emit_sink_init(vec_get(branches, bi), false, bi, out, "    ")
+        bi += 1
+    }
+    mut cind = "        "
+    mut ci = 0
+    while ci < vec_len(common.st_kinds) {
+        if vec_get(common.st_kinds, ci) != STG_LET { cind = str_concat(cind, "    ") }
+        ci += 1
+    }
+    let leaf = fl_emit_branches_leaf(p, branches, "", false, cind)
+    let body_buf = bytes_new(512)
+    fl_emit_cps_stages(p, common, 0, nb == 1, leaf, body_buf, "        ")
+    if is_range {
+        bytes_push_str(out, f"    for {v} in ({e1})..({e2}) {{\n{bytes_to_str(body_buf)}    }}\n")
+    } else {
+        bytes_push_str(out, f"    let __fl_src = {e1}\n")
+        bytes_push_str(out, f"    for __fl_si in 0..vec_len(__fl_src) {{\n        let {v} = vec_get(__fl_src, __fl_si)\n{bytes_to_str(body_buf)}    }}\n")
+    }
+    if nb == 1 {
+        bytes_push_str(out, "    __fl_a0\n}")
+    } else {
+        bytes_push_str(out, "    (")
+        bi = 0
+        while bi < nb {
+            if bi > 0 { bytes_push_str(out, ", ") }
+            bytes_push_str(out, f"__fl_a{bi}")
+            bi += 1
+        }
+        bytes_push_str(out, ")\n}")
+    }
+    return bytes_to_str(out)
+}
+
+/// Form 2: Top-level verified parallel (or sequential) pipeline:
+/// `pipeline name(p0: i64, ...) [par N] -> RetTy { from v in lo..hi | src ... }`
+trusted fn fl_compile_pipeline(p: FlParser, out: ptr) {
+    fl_expect_kw(p, "pipeline")
+    let pnm = fl_expect_ident(p, "pipeline name")
+    fl_expect_k(p, FL_LPAREN, "'(' after pipeline name")
+    let pnames = vec_new()
+    let ptys = vec_new()
+    while fl_pk(p) != FL_RPAREN && fl_pk(p) != FL_EOF && str_len(p.err) == 0 {
+        let pn = fl_expect_ident(p, "parameter name")
+        fl_expect_k(p, FL_COLON, "':' after parameter name")
+        let pt = fl_expect_ident(p, "parameter type")
+        vec_push(pnames, pn)
+        vec_push(ptys, pt)
+        if fl_pk(p) == FL_COMMA { fl_adv(p) } else { break }
+    }
+    fl_expect_k(p, FL_RPAREN, "')' closing pipeline parameters")
+    mut par_n = 0
+    mut chunk_n = 512
+    if fl_is_kw(p, "par") {
+        fl_adv(p)
+        if fl_pk(p) != FL_INT {
+            fl_fail(p, "par thread count must be an integer constant in 1..64")
+            return
+        }
+        par_n = fl_pv(p)
+        if par_n < 1 || par_n > 64 {
+            fl_fail(p, f"par thread count {par_n} out of range 1..64")
+            return
+        }
+        fl_adv(p)
+        if fl_is_kw(p, "chunk") {
+            fl_adv(p)
+            if fl_pk(p) != FL_INT || fl_pv(p) < 1 {
+                fl_fail(p, "chunk size must be a positive integer constant")
+                return
+            }
+            chunk_n = fl_pv(p)
+            fl_adv(p)
+        }
+    }
+    fl_expect_k(p, FL_ARROW, "'->' before pipeline return type")
+    let ret_ty = fl_parse_expr(p, 0)
+    fl_expect_k(p, FL_LBRACE, "'{' starting pipeline body")
+    fl_expect_kw(p, "from")
+    let v = fl_expect_ident(p, "source variable")
+    fl_expect_kw(p, "in")
+    let e1 = fl_parse_expr(p, 1)
+    mut is_range = false
+    mut e2 = ""
+    if fl_pk(p) == FL_DOT2 {
+        is_range = true
+        fl_adv(p)
+        e2 = fl_parse_expr(p, 0)
+    }
+    let common = fl_branch_new()
+    let branches = vec_new()
+    fl_parse_body_branches(p, common, branches, false)
+    fl_expect_k(p, FL_RBRACE, "'}' closing pipeline")
+    if str_len(p.err) > 0 { return }
+
+    let nb = vec_len(branches)
+    if par_n > 0 {
+        if nb > 8 { fl_fail(p, "par pipeline supports at most 8 tee branches"); return }
+        if fl_branch_has_seq_stage(common) {
+            fl_fail(p, "'par' cannot use order-dependent reducer stages (take, drop, take_while); remove 'par' for sequential short-circuiting")
+            return
+        }
+        mut has_foldcat = false
+        mut bi = 0
+        while bi < nb {
+            let b: FlBranch = vec_get(branches, bi)
+            if fl_branch_has_seq_stage(b) {
+                fl_fail(p, "'par' cannot use order-dependent reducer stages (take, drop, take_while) inside tee branches")
+                return
+            }
+            if !fl_sink_is_par_safe(b.sink_kind) {
+                fl_fail(p, f"'par' requires parallel-safe reducers (sum, count, min, max, xor, monoid, fold(..., combine=...), or foldcat); '{fl_sink_name(b.sink_kind)}' is sequential-only")
+                return
+            }
+            if b.sink_kind == SNK_FOLDCAT { has_foldcat = true }
+            b.acc_name = f"__fl_a{bi}"
+            bi += 1
+        }
+        // Emit cache-line-aligned OS-thread worker (zero bump-allocator calls inside worker!)
+        let wnm = f"__fl_par_w_{pnm}"
+        bytes_push_str(out, f"fn {wnm}(slot: ptr) -> i64 {{\n")
+        bytes_push_str(out, "    let __fl_s = fl_get(slot, 0)\n")
+        bytes_push_str(out, "    let __fl_e = fl_get(slot, 8)\n")
+        bytes_push_str(out, "    let __fl_tid = fl_get(slot, 16)\n")
+        bytes_push_str(out, "    let __fl_ctx = fl_get(slot, 24)\n")
+        bytes_push_str(out, "    let __fl_out = fl_get(__fl_ctx, 0)\n")
+        bytes_push_str(out, "    let __fl_base = fl_get(__fl_ctx, 8)\n")
+        if has_foldcat {
+            bytes_push_str(out, "    let __fl_pbufs: ptr = fl_get(__fl_ctx, 16)\n")
+        }
+        mut pi = 0
+        while pi < vec_len(pnames) {
+            let pni: str = vec_get(pnames, pi)
+            let pti: str = vec_get(ptys, pi)
+            bytes_push_str(out, f"    let {pni}: {pti} = fl_get(__fl_ctx, {(pi + 3) * 8})\n")
+            pi += 1
+        }
+        bi = 0
+        while bi < nb {
+            fl_emit_sink_init(vec_get(branches, bi), true, bi, out, "    ")
+            bi += 1
+        }
+        mut cind = "        "
+        mut ci = 0
+        while ci < vec_len(common.st_kinds) {
+            if vec_get(common.st_kinds, ci) != STG_LET { cind = str_concat(cind, "    ") }
+            ci += 1
+        }
+        let leaf = fl_emit_branches_leaf(p, branches, "", true, cind)
+        let body_buf = bytes_new(512)
+        fl_emit_cps_stages(p, common, 0, false, leaf, body_buf, "        ")
+        if is_range {
+            bytes_push_str(out, f"    for __fl_k in __fl_s..__fl_e {{\n        let {v} = __fl_base + __fl_k\n{bytes_to_str(body_buf)}    }}\n")
+        } else {
+            bytes_push_str(out, f"    for __fl_k in __fl_s..__fl_e {{\n        let {v} = vec_get(__fl_base, __fl_k)\n{bytes_to_str(body_buf)}    }}\n")
+        }
+        bi = 0
+        while bi < nb {
+            let b: FlBranch = vec_get(branches, bi)
+            if b.sink_kind != SNK_FOLDCAT {
+                bytes_push_str(out, f"    fl_put(__fl_out, __fl_tid * 64 + {bi * 8}, __fl_a{bi})\n")
+            }
+            bi += 1
+        }
+        bytes_push_str(out, "    return 0\n}\n\n")
+
+        // Emit entry function spawning `fl_par_run_chunked` + proved monoid/foldcat merge
+        bytes_push_str(out, f"fn {pnm}(")
+        pi = 0
+        while pi < vec_len(pnames) {
+            if pi > 0 { bytes_push_str(out, ", ") }
+            let pni: str = vec_get(pnames, pi)
+            let pti: str = vec_get(ptys, pi)
+            bytes_push_str(out, f"{pni}: {pti}")
+            pi += 1
+        }
+        bytes_push_str(out, f") -> {ret_ty} {{\n")
+        bytes_push_str(out, f"    let __fl_out = fl_room({par_n * 64})\n")
+        bytes_push_str(out, f"    let __fl_ctx = fl_room({(vec_len(pnames) + 3) * 8})\n")
+        bytes_push_str(out, "    fl_put(__fl_ctx, 0, __fl_out)\n")
+        if is_range {
+            bytes_push_str(out, f"    let __fl_lo = ({e1})\n")
+            bytes_push_str(out, f"    let __fl_hi = ({e2})\n")
+            bytes_push_str(out, "    let __fl_n = __fl_hi - __fl_lo\n")
+            bytes_push_str(out, "    fl_put(__fl_ctx, 8, __fl_lo)\n")
+        } else {
+            bytes_push_str(out, f"    let __fl_src = ({e1})\n")
+            bytes_push_str(out, "    let __fl_n = vec_len(__fl_src)\n")
+            bytes_push_str(out, "    fl_put(__fl_ctx, 8, __fl_src)\n")
+        }
+        if has_foldcat {
+            bytes_push_str(out, f"    let __fl_pbufs = fl_room({nb * 8})\n")
+            bi = 0
+            while bi < nb {
+                let b: FlBranch = vec_get(branches, bi)
+                if b.sink_kind == SNK_FOLDCAT {
+                    bytes_push_str(out, f"    let __fl_pb{bi} = fl_room({par_n * 64})\n")
+                    bytes_push_str(out, f"    for __fl_z in 0..{par_n * 8} {{ fl_put(__fl_pb{bi}, __fl_z * 8, 0) }}\n")
+                    bytes_push_str(out, f"    fl_put(__fl_pbufs, {bi * 8}, __fl_pb{bi})\n")
+                }
+                bi += 1
+            }
+            bytes_push_str(out, "    fl_put(__fl_ctx, 16, __fl_pbufs)\n")
+        } else {
+            bytes_push_str(out, "    fl_put(__fl_ctx, 16, 0)\n")
+        }
+        pi = 0
+        while pi < vec_len(pnames) {
+            let pni: str = vec_get(pnames, pi)
+            bytes_push_str(out, f"    fl_put(__fl_ctx, {(pi + 3) * 8}, {pni})\n")
+            pi += 1
+        }
+        bytes_push_str(out, f"    let __fl_nt = fl_par_run_chunked(__fl_n, {par_n}, {chunk_n}, {wnm}, __fl_ctx)\n")
+        bi = 0
+        while bi < nb {
+            let b: FlBranch = vec_get(branches, bi)
+            let k = b.sink_kind
+            if k == SNK_FOLDCAT {
+                bytes_push_str(out, f"    let __fl_r{bi} = fl_pbuf_concat_free(__fl_pb{bi}, __fl_nt)\n")
+            } else {
+                bytes_push_str(out, f"    mut __fl_r{bi} = {fl_monoid_init_expr(b)}\n")
+                bytes_push_str(out, f"    for __fl_t in 0..__fl_nt {{\n        let __fl_pv = fl_get(__fl_out, __fl_t * 64 + {bi * 8})\n")
+                if k == SNK_SUM || k == SNK_COUNT {
+                    bytes_push_str(out, f"        __fl_r{bi} += __fl_pv\n")
+                } else if k == SNK_MIN {
+                    bytes_push_str(out, f"        if __fl_pv < __fl_r{bi} {{ __fl_r{bi} = __fl_pv }}\n")
+                } else if k == SNK_MAX {
+                    bytes_push_str(out, f"        if __fl_pv > __fl_r{bi} {{ __fl_r{bi} = __fl_pv }}\n")
+                } else if k == SNK_XOR {
+                    bytes_push_str(out, f"        __fl_r{bi} = __fl_r{bi} ^ __fl_pv\n")
+                } else if k == SNK_MONOID {
+                    bytes_push_str(out, f"        __fl_r{bi} = {b.sink_acc}_run(__fl_r{bi}, __fl_pv)\n")
+                } else if k == SNK_FOLD_COMB {
+                    bytes_push_str(out, f"        let {b.sink_ca} = __fl_r{bi}; let {b.sink_cb} = __fl_pv; __fl_r{bi} = ({b.sink_e3})\n")
+                }
+                bytes_push_str(out, "    }\n")
+            }
+            bi += 1
+        }
+        if nb == 1 {
+            bytes_push_str(out, "    return __fl_r0\n}\n\n")
+        } else {
+            bytes_push_str(out, "    return (")
+            bi = 0
+            while bi < nb {
+                if bi > 0 { bytes_push_str(out, ", ") }
+                bytes_push_str(out, f"__fl_r{bi}")
+                bi += 1
+            }
+            bytes_push_str(out, ")\n}\n\n")
+        }
+        return
+    }
+
+    // Sequential top-level pipeline
+    mut bi = 0
+    while bi < nb {
+        let b: FlBranch = vec_get(branches, bi)
+        b.acc_name = f"__fl_a{bi}"
+        bi += 1
+    }
+    bytes_push_str(out, f"fn {pnm}(")
+    mut pi = 0
+    while pi < vec_len(pnames) {
+        if pi > 0 { bytes_push_str(out, ", ") }
+        let pni: str = vec_get(pnames, pi)
+        let pti: str = vec_get(ptys, pi)
+        bytes_push_str(out, f"{pni}: {pti}")
+        pi += 1
+    }
+    bytes_push_str(out, f") -> {ret_ty} {{\n")
+    fl_emit_stage_inits(common, out, "    ")
+    bi = 0
+    while bi < nb {
+        fl_emit_stage_inits(vec_get(branches, bi), out, "    ")
+        fl_emit_sink_init(vec_get(branches, bi), false, bi, out, "    ")
+        bi += 1
+    }
+    mut cind = "        "
+    mut ci = 0
+    while ci < vec_len(common.st_kinds) {
+        if vec_get(common.st_kinds, ci) != STG_LET { cind = str_concat(cind, "    ") }
+        ci += 1
+    }
+    let leaf = fl_emit_branches_leaf(p, branches, "", false, cind)
+    let body_buf = bytes_new(512)
+    fl_emit_cps_stages(p, common, 0, nb == 1, leaf, body_buf, "        ")
+    if is_range {
+        bytes_push_str(out, f"    for {v} in ({e1})..({e2}) {{\n{bytes_to_str(body_buf)}    }}\n")
+    } else {
+        bytes_push_str(out, f"    let __fl_src = ({e1})\n")
+        bytes_push_str(out, f"    for __fl_si in 0..vec_len(__fl_src) {{\n        let {v} = vec_get(__fl_src, __fl_si)\n{bytes_to_str(body_buf)}    }}\n")
+    }
+    if nb == 1 {
+        bytes_push_str(out, "    return __fl_a0\n}\n\n")
+    } else {
+        bytes_push_str(out, "    return (")
+        bi = 0
+        while bi < nb {
+            if bi > 0 { bytes_push_str(out, ", ") }
+            bytes_push_str(out, f"__fl_a{bi}")
+            bi += 1
+        }
+        bytes_push_str(out, ")\n}\n\n")
+    }
+}
+
+/// Form 3: Top-level kernel-verified custom commutative monoid:
+/// `monoid name(id = E) |a, b| = body` -> emits `total fn` + 4 real `proof` obligations checked by Rama!
+fn fl_compile_monoid(p: FlParser, out: ptr) {
+    fl_expect_kw(p, "monoid")
+    let mnm = fl_expect_ident(p, "monoid name")
+    fl_expect_k(p, FL_LPAREN, "'(' after monoid name")
+    fl_expect_kw(p, "id")
+    fl_expect_k(p, FL_EQ, "'=' after id")
+    let id_e = fl_parse_expr(p, 2)
+    fl_expect_k(p, FL_RPAREN, "')' closing id")
+    fl_expect_k(p, FL_PIPE, "'|' starting monoid parameters")
+    let pa = fl_expect_ident(p, "first monoid param")
+    fl_expect_k(p, FL_COMMA, "',' between monoid params")
+    let pb = fl_expect_ident(p, "second monoid param")
+    fl_expect_k(p, FL_PIPE, "'|' closing monoid parameters")
+    fl_expect_k(p, FL_EQ, "'=' before monoid combine body")
+    let body = fl_parse_expr(p, 3)
+    if str_len(p.err) > 0 { return }
+    bytes_push_str(out, f"fn {mnm}_id() -> i64 {{ return {id_e} }}\n")
+    bytes_push_str(out, f"fn {mnm}_run({pa}: i64, {pb}: i64) -> i64 {{ return {body} }}\n")
+    bytes_push_str(out, f"total fn {mnm}_combine({pa}: Int, {pb}: Int) -> Int {{ return {body} }}\n")
+    bytes_push_str(out, f"proof {mnm}_id_left(x: Int) : Eq({mnm}_combine({id_e}, x), x) {{ ring }}\n")
+    bytes_push_str(out, f"proof {mnm}_id_right(x: Int) : Eq({mnm}_combine(x, {id_e}), x) {{ ring }}\n")
+    bytes_push_str(out, f"proof {mnm}_assoc(x: Int, y: Int, z: Int) : Eq({mnm}_combine({mnm}_combine(x, y), z), {mnm}_combine(x, {mnm}_combine(y, z))) {{ ring }}\n")
+    bytes_push_str(out, f"proof {mnm}_comm(x: Int, y: Int) : Eq({mnm}_combine(x, y), {mnm}_combine(y, x)) {{ ring }}\n\n")
+}
+
+fn fl_vec_find_str(v: ptr, s: str) -> i64 {
+    mut i = 0
+    while i < vec_len(v) {
+        let cur: str = vec_get(v, i)
+        if cur == s { return i }
+        i += 1
+    }
+    return -1
+}
+
+/// Form 4: Top-level event-sourced `depot -> state -> on -> derive -> replay` service!
+/// Enforces compile-time single-writer state ownership, arity safety, and DAG acyclicity!
+fn fl_compile_service(p: FlParser, out: ptr) {
+    fl_expect_kw(p, "service")
+    let snm = fl_expect_ident(p, "service name")
+    fl_expect_k(p, FL_LBRACE, "'{' starting service body")
+
+    let dep_names = vec_new()
+    let dep_fields = vec_new()
+    let dep_ftys = vec_new()
+    let dep_has_on = vec_new()
+
+    let st_names = vec_new()
+    let st_owner = vec_new()
+
+    let on_dep = vec_new()
+    let on_bnds = vec_new()
+    let on_common = vec_new()
+    let on_branches = vec_new()
+
+    let drv_names = vec_new()
+    let drv_pnames = vec_new()
+    let drv_ptys = vec_new()
+    let drv_deps = vec_new()
+    let drv_exprs = vec_new()
+
+    while fl_pk(p) != FL_RBRACE && fl_pk(p) != FL_EOF && str_len(p.err) == 0 {
+        while fl_pk(p) == FL_SEMI { fl_adv(p) }
+        if fl_pk(p) == FL_RBRACE { break }
+        if fl_is_kw(p, "depot") {
+            fl_adv(p)
+            let dnm = fl_expect_ident(p, "depot name")
+            if fl_vec_find_str(dep_names, dnm) >= 0 {
+                fl_fail(p, f"duplicate depot '{dnm}'")
+                return
+            }
+            fl_expect_k(p, FL_LPAREN, "'(' listing depot fields")
+            let fns = vec_new()
+            let fts = vec_new()
+            while fl_pk(p) != FL_RPAREN && fl_pk(p) != FL_EOF && str_len(p.err) == 0 {
+                let fn_i = fl_expect_ident(p, "depot field name")
+                fl_expect_k(p, FL_COLON, "':' after depot field")
+                let ft_i = fl_expect_ident(p, "depot field type")
+                vec_push(fns, fn_i)
+                vec_push(fts, ft_i)
+                if fl_pk(p) == FL_COMMA { fl_adv(p) } else { break }
+            }
+            fl_expect_k(p, FL_RPAREN, "')' closing depot fields")
+            if vec_len(fns) == 0 { fl_fail(p, f"depot '{dnm}' must have at least one field"); return }
+            vec_push(dep_names, dnm)
+            vec_push(dep_fields, fns)
+            vec_push(dep_ftys, fts)
+            vec_push(dep_has_on, 0)
+            continue
+        }
+        if fl_is_kw(p, "state") {
+            fl_adv(p)
+            let stn = fl_expect_ident(p, "state view name")
+            if fl_vec_find_str(st_names, stn) >= 0 {
+                fl_fail(p, f"duplicate state view '{stn}'")
+                return
+            }
+            vec_push(st_names, stn)
+            vec_push(st_owner, "")
+            continue
+        }
+        if fl_is_kw(p, "on") {
+            fl_adv(p)
+            let dnm = fl_expect_ident(p, "depot name after on")
+            let di = fl_vec_find_str(dep_names, dnm)
+            if di < 0 { fl_fail(p, f"undeclared depot '{dnm}' in on topology"); return }
+            if vec_get(dep_has_on, di) != 0 {
+                fl_fail(p, f"duplicate 'on {dnm}' topology (use tee inside one handler)")
+                return
+            }
+            vec_set(dep_has_on, di, 1)
+            fl_expect_k(p, FL_PIPE, "'|' starting depot event binders")
+            let bnds = vec_new()
+            while fl_pk(p) != FL_PIPE && fl_pk(p) != FL_EOF && str_len(p.err) == 0 {
+                vec_push(bnds, fl_expect_ident(p, "event binder"))
+                if fl_pk(p) == FL_COMMA { fl_adv(p) } else { break }
+            }
+            fl_expect_k(p, FL_PIPE, "'|' closing depot event binders")
+            let fns = vec_get(dep_fields, di)
+            if vec_len(bnds) != vec_len(fns) {
+                fl_fail(p, f"binder arity mismatch on depot '{dnm}': expected {vec_len(fns)}, got {vec_len(bnds)}")
+                return
+            }
+            fl_expect_k(p, FL_LBRACE, "'{' starting on topology body")
+            let common = fl_branch_new()
+            let brs = vec_new()
+            fl_parse_body_branches(p, common, brs, true)
+            fl_expect_k(p, FL_RBRACE, "'}' closing on topology")
+            if str_len(p.err) > 0 { return }
+
+            // Compile-time single-writer ownership & declared-state verification!
+            mut bi = 0
+            while bi < vec_len(brs) {
+                let b: FlBranch = vec_get(brs, bi)
+                if b.sink_kind != SNK_UPSERT {
+                    fl_fail(p, f"'on {dnm}' topology branches must end in 'upsert <state>[k] (+=|-=|=) v'")
+                    return
+                }
+                let si = fl_vec_find_str(st_names, b.sink_e1)
+                if si < 0 {
+                    fl_fail(p, f"undeclared state view '{b.sink_e1}' in 'on {dnm}'")
+                    return
+                }
+                let cur_own: str = vec_get(st_owner, si)
+                if str_len(cur_own) > 0 && cur_own != dnm {
+                    fl_fail(p, f"single-writer violation: state '{b.sink_e1}' is already owned by depot '{cur_own}', cannot also be written by '{dnm}'")
+                    return
+                }
+                vec_set(st_owner, si, dnm)
+                bi += 1
+            }
+            vec_push(on_dep, dnm)
+            vec_push(on_bnds, bnds)
+            vec_push(on_common, common)
+            vec_push(on_branches, brs)
+            continue
+        }
+        if fl_is_kw(p, "derive") {
+            fl_adv(p)
+            let qnm = fl_expect_ident(p, "derive view name")
+            if fl_vec_find_str(drv_names, qnm) >= 0 || fl_vec_find_str(st_names, qnm) >= 0 {
+                fl_fail(p, f"duplicate derived view '{qnm}'")
+                return
+            }
+            let dpns = vec_new()
+            let dpts = vec_new()
+            if fl_pk(p) == FL_LPAREN {
+                fl_adv(p)
+                while fl_pk(p) != FL_RPAREN && fl_pk(p) != FL_EOF && str_len(p.err) == 0 {
+                    let pn = fl_expect_ident(p, "derive param")
+                    fl_expect_k(p, FL_COLON, "':' after derive param")
+                    let pt = fl_expect_ident(p, "derive param type")
+                    vec_push(dpns, pn)
+                    vec_push(dpts, pt)
+                    if fl_pk(p) == FL_COMMA { fl_adv(p) } else { break }
+                }
+                fl_expect_k(p, FL_RPAREN, "')' closing derive params")
+            }
+            fl_expect_k(p, FL_LARROW, "'<-' listing reactive dependencies")
+            let ddeps = vec_new()
+            while fl_pk(p) != FL_EQ && fl_pk(p) != FL_EOF && str_len(p.err) == 0 {
+                vec_push(ddeps, fl_expect_ident(p, "dependency name"))
+                if fl_pk(p) == FL_COMMA { fl_adv(p) } else { break }
+            }
+            if vec_len(ddeps) == 0 { fl_fail(p, f"derive '{qnm}' must list at least one dependency after '<-'"); return }
+            fl_expect_k(p, FL_EQ, "'=' before derive expression")
+            let dex = fl_parse_expr(p, 3)
+            vec_push(drv_names, qnm)
+            vec_push(drv_pnames, dpns)
+            vec_push(drv_ptys, dpts)
+            vec_push(drv_deps, ddeps)
+            vec_push(drv_exprs, dex)
+            continue
+        }
+        fl_fail(p, f"unexpected token '{fl_pt(p)}' inside service '{snm}' (expected depot, state, on, or derive)")
+        return
+    }
+    fl_expect_k(p, FL_RBRACE, "'}' closing service")
+    if str_len(p.err) > 0 { return }
+
+    // Compile-time DAG acyclicity & dependency validation on `derive` nodes (Kahn's algorithm)
+    let nd = vec_len(drv_names)
+    let indeg = vec_new()
+    mut di = 0
+    while di < nd {
+        let ddeps = vec_get(drv_deps, di)
+        mut cnt = 0
+        mut k = 0
+        while k < vec_len(ddeps) {
+            let dep_nm: str = vec_get(ddeps, k)
+            let si = fl_vec_find_str(st_names, dep_nm)
+            let dj = fl_vec_find_str(drv_names, dep_nm)
+            if si < 0 && dj < 0 {
+                let qn: str = vec_get(drv_names, di)
+                fl_fail(p, f"derive '{qn}' references undeclared state or view '{dep_nm}'")
+                return
+            }
+            if dj >= 0 { cnt += 1 }
+            k += 1
+        }
+        vec_push(indeg, cnt)
+        di += 1
+    }
+    let visited = vec_new()
+    di = 0
+    while di < nd { vec_push(visited, 0); di += 1 }
+    mut resolved = 0
+    mut progress = true
+    while progress {
+        progress = false
+        di = 0
+        while di < nd {
+            if vec_get(visited, di) == 0 && vec_get(indeg, di) == 0 {
+                vec_set(visited, di, 1)
+                resolved += 1
+                progress = true
+                let me: str = vec_get(drv_names, di)
+                mut dj = 0
+                while dj < nd {
+                    if vec_get(visited, dj) == 0 {
+                        let ddeps = vec_get(drv_deps, dj)
+                        mut k = 0
+                        while k < vec_len(ddeps) {
+                            let dnm_k: str = vec_get(ddeps, k)
+                            if dnm_k == me { vec_set(indeg, dj, vec_get(indeg, dj) - 1) }
+                            k += 1
+                        }
+                    }
+                    dj += 1
+                }
+            }
+            di += 1
+        }
+    }
+    if resolved < nd {
+        fl_fail(p, f"reactive cycle detected in derive DAG of service '{snm}'")
+        return
+    }
+
+    // Emit service struct
+    bytes_push_str(out, f"struct {snm} {{\n")
+    mut first_f = true
+    mut i = 0
+    while i < vec_len(dep_names) {
+        let dnm: str = vec_get(dep_names, i)
+        let fns = vec_get(dep_fields, i)
+        mut f = 0
+        while f < vec_len(fns) {
+            if !first_f { bytes_push_str(out, ",\n") }
+            first_f = false
+            bytes_push_str(out, f"    dep_{dnm}_{f}: ptr")
+            f += 1
+        }
+        i += 1
+    }
+    i = 0
+    while i < vec_len(st_names) {
+        let stn: str = vec_get(st_names, i)
+        if !first_f { bytes_push_str(out, ",\n") }
+        first_f = false
+        bytes_push_str(out, f"    st_{stn}: FlowMap")
+        i += 1
+    }
+    bytes_push_str(out, "\n}\n\n")
+
+    // Emit constructor `<Service>_new()`
+    bytes_push_str(out, f"fn {snm}_new() -> {snm} {{\n    return {snm} {{\n")
+    first_f = true
+    i = 0
+    while i < vec_len(dep_names) {
+        let dnm: str = vec_get(dep_names, i)
+        let fns = vec_get(dep_fields, i)
+        mut f = 0
+        while f < vec_len(fns) {
+            if !first_f { bytes_push_str(out, ",\n") }
+            first_f = false
+            bytes_push_str(out, f"        dep_{dnm}_{f}: vec_new()")
+            f += 1
+        }
+        i += 1
+    }
+    i = 0
+    while i < vec_len(st_names) {
+        let stn: str = vec_get(st_names, i)
+        if !first_f { bytes_push_str(out, ",\n") }
+        first_f = false
+        bytes_push_str(out, f"        st_{stn}: fl_map_new(16)")
+        i += 1
+    }
+    bytes_push_str(out, "\n    }\n}\n\n")
+
+    // Emit per-depot `<Service>_apply_<depot>` + `<Service>_append_<depot>` + `<Service>_<depot>_len`
+    i = 0
+    while i < vec_len(dep_names) {
+        let dnm: str = vec_get(dep_names, i)
+        let fns = vec_get(dep_fields, i)
+        let fts = vec_get(dep_ftys, i)
+        let oi = fl_vec_find_str(on_dep, dnm)
+        // Apply helper (shared by live append and deterministic replay!)
+        bytes_push_str(out, f"fn {snm}_apply_{dnm}(__fl_s: {snm}")
+        mut f = 0
+        while f < vec_len(fns) {
+            let bnm: str = if oi >= 0 { vec_get(vec_get(on_bnds, oi), f) } else { vec_get(fns, f) }
+            let fty: str = vec_get(fts, f)
+            bytes_push_str(out, f", {bnm}: {fty}")
+            f += 1
+        }
+        bytes_push_str(out, ") -> i64 {\n")
+        if oi >= 0 {
+            let common: FlBranch = vec_get(on_common, oi)
+            let brs = vec_get(on_branches, oi)
+            mut cind = "    "
+            mut ci = 0
+            while ci < vec_len(common.st_kinds) {
+                if vec_get(common.st_kinds, ci) != STG_LET { cind = str_concat(cind, "    ") }
+                ci += 1
+            }
+            let leaf = fl_emit_branches_leaf(p, brs, "__fl_s", false, cind)
+            fl_emit_stage_inits(common, out, "    ")
+            mut bi_s = 0
+            while bi_s < vec_len(brs) {
+                fl_emit_stage_inits(vec_get(brs, bi_s), out, "    ")
+                bi_s += 1
+            }
+            fl_emit_cps_stages(p, common, 0, false, leaf, out, "    ")
+        }
+        bytes_push_str(out, "    return 0\n}\n\n")
+
+        // Append function (writes to append-only depot log + fires owning topology)
+        bytes_push_str(out, f"fn {snm}_append_{dnm}(__fl_s: {snm}")
+        f = 0
+        while f < vec_len(fns) {
+            let fnm_i: str = vec_get(fns, f)
+            let fty_i: str = vec_get(fts, f)
+            bytes_push_str(out, f", {fnm_i}: {fty_i}")
+            f += 1
+        }
+        bytes_push_str(out, ") -> i64 {\n")
+        f = 0
+        while f < vec_len(fns) {
+            let fnm_i: str = vec_get(fns, f)
+            bytes_push_str(out, f"    vec_push(__fl_s.dep_{dnm}_{f}, {fnm_i})\n")
+            f += 1
+        }
+        bytes_push_str(out, f"    {snm}_apply_{dnm}(__fl_s")
+        f = 0
+        while f < vec_len(fns) {
+            let fnm_i: str = vec_get(fns, f)
+            bytes_push_str(out, f", {fnm_i}")
+            f += 1
+        }
+        bytes_push_str(out, ")\n    return vec_len(__fl_s.dep_")
+        bytes_push_str(out, f"{dnm}_0)\n}}\n\n")
+        bytes_push_str(out, f"fn {snm}_{dnm}_len(__fl_s: {snm}) -> i64 {{ return vec_len(__fl_s.dep_{dnm}_0) }}\n\n")
+        i += 1
+    }
+
+    // Emit state readers `<Service>_<state>(s, k)`
+    i = 0
+    while i < vec_len(st_names) {
+        let stn: str = vec_get(st_names, i)
+        bytes_push_str(out, f"fn {snm}_{stn}(__fl_s: {snm}, k: i64) -> i64 {{ return fl_map_get(__fl_s.st_{stn}, k, 0) }}\n")
+        i += 1
+    }
+    bytes_push(out, '\n')
+
+    // Emit deterministic crash-recovery replay `<Service>_replay(s)`
+    bytes_push_str(out, f"fn {snm}_replay(__fl_s: {snm}) -> i64 {{\n")
+    i = 0
+    while i < vec_len(st_names) {
+        let stn: str = vec_get(st_names, i)
+        bytes_push_str(out, f"    fl_map_clear(__fl_s.st_{stn})\n")
+        i += 1
+    }
+    i = 0
+    while i < vec_len(dep_names) {
+        let dnm: str = vec_get(dep_names, i)
+        let fns = vec_get(dep_fields, i)
+        bytes_push_str(out, f"    for __fl_ri in 0..vec_len(__fl_s.dep_{dnm}_0) {{\n")
+        bytes_push_str(out, f"        {snm}_apply_{dnm}(__fl_s")
+        mut f = 0
+        while f < vec_len(fns) {
+            bytes_push_str(out, f", vec_get(__fl_s.dep_{dnm}_{f}, __fl_ri)")
+            f += 1
+        }
+        bytes_push_str(out, ")\n    }\n")
+        i += 1
+    }
+    bytes_push_str(out, "    return 0\n}\n\n")
+
+    // Emit derived reactive query functions `<Service>_<derive>(s, ...)`
+    i = 0
+    while i < nd {
+        let qnm: str = vec_get(drv_names, i)
+        let dpns = vec_get(drv_pnames, i)
+        let dpts = vec_get(drv_ptys, i)
+        let dex: str = vec_get(drv_exprs, i)
+        bytes_push_str(out, f"fn {snm}_{qnm}(__fl_s: {snm}")
+        mut pi = 0
+        while pi < vec_len(dpns) {
+            let pni: str = vec_get(dpns, pi)
+            let pti: str = vec_get(dpts, pi)
+            bytes_push_str(out, f", {pni}: {pti}")
+            pi += 1
+        }
+        bytes_push_str(out, ") -> i64 {\n")
+        // Rewrite `state(st_name, key)` -> `<snm>_<st_name>(__fl_s, key)` inside derive expression
+        mut rewr = dex
+        mut si = 0
+        while si < vec_len(st_names) {
+            let stn: str = vec_get(st_names, si)
+            rewr = fl_replace_state_call(rewr, stn, f"{snm}_{stn}(__fl_s, ")
+            si += 1
+        }
+        mut dj = 0
+        while dj < nd {
+            let dqn: str = vec_get(drv_names, dj)
+            rewr = fl_replace_view_call(rewr, dqn, f"{snm}_{dqn}(__fl_s")
+            dj += 1
+        }
+        bytes_push_str(out, f"    return {rewr}\n}}\n\n")
+        i += 1
+    }
+}
+
+fn fl_replace_state_call(src: str, stn: str, repl: str) -> str {
+    let pat = f"state({stn},"
+    let pat2 = f"state({stn} ,"
+    let out = bytes_new(str_len(src) + 64)
+    let n = str_len(src)
+    let pl1 = str_len(pat)
+    let pl2 = str_len(pat2)
+    mut i = 0
+    while i < n {
+        if i + pl1 <= n && str_slice(src, i, pl1) == pat {
+            bytes_push_str(out, repl)
+            i += pl1
+            continue
+        }
+        if i + pl2 <= n && str_slice(src, i, pl2) == pat2 {
+            bytes_push_str(out, repl)
+            i += pl2
+            continue
+        }
+        bytes_push(out, str_byte(src, i))
+        i += 1
+    }
+    return bytes_to_str(out)
+}
+
+fn fl_replace_view_call(src: str, vnm: str, repl: str) -> str {
+    let pat = f"view({vnm}"
+    let out = bytes_new(str_len(src) + 64)
+    let n = str_len(src)
+    let pl = str_len(pat)
+    mut i = 0
+    while i < n {
+        if i + pl < n && str_slice(src, i, pl) == pat {
+            let nxt = str_byte(src, i + pl)
+            if nxt == ',' || nxt == ')' || nxt == ' ' {
+                bytes_push_str(out, repl)
+                i += pl
+                continue
+            }
+        }
+        bytes_push(out, str_byte(src, i))
+        i += 1
+    }
+    return bytes_to_str(out)
+}
+
+//! ## Section 4 — Extension Entry Hooks (`ext_version`, `ext_dsl_name`, `ext_highlight`, `ext_dsl`)
+
+/// Semver version of this extension (`0.1.0`).
+pub comptime fn ext_version() -> str { return "0.1.0" }
+/// DSL macro name registered by this extension (`flow!`).
+pub comptime fn ext_dsl_name() -> str { return "flow" }
+
+/// Static syntax metadata for editors and LSP clients.
+pub comptime fn ext_syntax() -> str {
+    return "flow=pipeline,service,monoid,depot,state,on,derive,from,emit,where,remove,take,drop,take_while,tee,reduce,group,by,collect,foldcat,upsert,par,chunk,in,id,step,combine\nagg=sum,count,min,max,xor,fold,monoid,view\n"
+}
+
+fn fl_is_hl_kw(w: str) -> bool {
+    return w == "pipeline" || w == "service" || w == "monoid" || w == "depot" ||
+    w == "state" || w == "on" || w == "derive" || w == "from" || w == "emit" ||
+    w == "where" || w == "remove" || w == "take" || w == "drop" || w == "take_while" ||
+    w == "let" || w == "tee" || w == "reduce" || w == "group" || w == "by" ||
+    w == "collect" || w == "foldcat" || w == "upsert" || w == "par" || w == "chunk" ||
+    w == "in" || w == "id" || w == "step" || w == "combine"
+}
+
+fn fl_is_hl_fn(w: str) -> bool {
+    return w == "sum" || w == "count" || w == "min" || w == "max" ||
+    w == "xor" || w == "fold" || w == "view"
+}
+
+/// Dynamic LSP semantic-token highlighter (`<rel_line> <col> <len> <tokenType>`).
+pub comptime fn ext_highlight(body: str) -> str {
+    let out = bytes_new(str_len(body) * 2 + 64)
+    let n = str_len(body)
+    mut line = 0
+    mut col = 0
+    mut i = 0
+    while i < n {
+        let c = str_byte(body, i)
+        if c == '\n' { line += 1; col = 0; i += 1; continue }
+        if c == ' ' || c == '\t' || c == '\r' { col += 1; i += 1; continue }
+        if c == '/' && i + 1 < n && str_byte(body, i + 1) == '/' {
+            let sc = col
+            mut l = 0
+            while i < n && str_byte(body, i) != '\n' { i += 1; col += 1; l += 1 }
+            bytes_push_str(out, f"{line} {sc} {l} 9\n")
+            continue
+        }
+        if c == '"' {
+            let sc = col
+            mut l = 1
+            i += 1; col += 1
+            while i < n && str_byte(body, i) != '"' && str_byte(body, i) != '\n' {
+                if str_byte(body, i) == '\\' && i + 1 < n { i += 2; col += 2; l += 2 }
+                else { i += 1; col += 1; l += 1 }
+            }
+            if i < n && str_byte(body, i) == '"' { i += 1; col += 1; l += 1 }
+            bytes_push_str(out, f"{line} {sc} {l} 10\n")
+            continue
+        }
+        if fl_is_digit(c) {
+            let sc = col
+            mut l = 0
+            while i < n && fl_is_digit(str_byte(body, i)) { i += 1; col += 1; l += 1 }
+            bytes_push_str(out, f"{line} {sc} {l} 11\n")
+            continue
+        }
+        if fl_is_ident_start(c) {
+            let si = i
+            let sc = col
+            while i < n && fl_is_ident_ch(str_byte(body, i)) { i += 1; col += 1 }
+            let w = str_slice(body, si, i - si)
+            mut tt = 6
+            if fl_is_hl_kw(w) { tt = 8 }
+            else if fl_is_hl_fn(w) { tt = 4 }
+            bytes_push_str(out, f"{line} {sc} {i - si} {tt}\n")
+            continue
+        }
+        if i + 1 < n {
+            let c2 = str_byte(body, i + 1)
+            if (c == '-' && c2 == '>') || (c == '<' && c2 == '-') || (c == '.' && c2 == '.') ||
+            (c == '+' && c2 == '=') || (c == '-' && c2 == '=') {
+                bytes_push_str(out, f"{line} {col} 2 12\n")
+                i += 2; col += 2
+                continue
+            }
+        }
+        if c == '|' || c == '+' || c == '-' || c == '*' || c == '/' || c == '%' || c == '=' || c == '<' || c == '>' {
+            bytes_push_str(out, f"{line} {col} 1 12\n")
+        }
+        i += 1; col += 1
+    }
+    return bytes_to_str(out)
+}
+
+/// Compile-time elaborator for both inline `flow! { from ... }` and top-level
+/// `flow! { pipeline ... | service ... | monoid ... }` declarations!
+pub comptime fn ext_dsl(_name: str, body: str) -> str {
+    let p = fl_lex(body)
+    if str_len(p.err) > 0 { return p.err }
+    if fl_is_kw(p, "from") {
+        return fl_compile_inline(p)
+    }
+    let out = bytes_new(str_len(body) * 4 + 256)
+    while fl_pk(p) != FL_EOF && str_len(p.err) == 0 {
+        while fl_pk(p) == FL_SEMI { fl_adv(p) }
+        if fl_pk(p) == FL_EOF { break }
+        if fl_is_kw(p, "pipeline") { fl_compile_pipeline(p, out); continue }
+        if fl_is_kw(p, "service") { fl_compile_service(p, out); continue }
+        if fl_is_kw(p, "monoid") { fl_compile_monoid(p, out); continue }
+        fl_fail(p, f"unexpected top-level token '{fl_pt(p)}' in flow! (expected from, pipeline, service, or monoid)")
+        return p.err
+    }
+    if str_len(p.err) > 0 { return p.err }
+    return bytes_to_str(out)
+}

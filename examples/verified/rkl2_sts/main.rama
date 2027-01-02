@@ -1,0 +1,550 @@
+//! # Verified 3D RKL2 Super-Time-Stepping Parabolic Diffusion Solver (`examples/verified/rkl2_sts/main.rama`)
+//!
+//! Pure-Rama (zero C glue, zero axioms) 2nd-order Runge-Kutta-Legendre (RKL2)
+//! super-time-stepping 3D Neumann diffusion solver matching
+//! `goose-antt-examples/examples/rkl2_sts` (Meyer, Balsara & Aslam 2012/2014):
+//! - Multi-stage Legendre polynomial recurrence (`3` super-steps x `s = 36` stages = `108`
+//!   explicit 3D stencil evaluations matching `960` Forward Euler CFL steps to `T = 144.0`)
+//! - Delta-form constant-field-preserving scalar kernels + AVX2+FMA `simd_f32_axpy`
+//!   row updates + persistent `ParPool` Z-slab parallelism (`64x64x32` smoke, `128x128x64` bench)
+//! - Zero-axiom formal proofs covering stage index bounds `2 <= j <= s`, 3D stencil
+//!   interior bounds, ping-pong buffer index bounds, super-CFL stability, grid strides,
+//!   and algebraic constant-field equilibrium.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// RKL2 stage index guard (`2 <= j <= s` with valid stage count `2 <= s <= 64`).
+@pure
+pub total fn rkl2_stage_ok(j: i64, s: i64) -> bool {
+    return j >= 2 && j <= s && s >= 2 && s <= 64
+}
+
+/// 3D stencil interior coordinate guard (`1 <= x <= nx - 2`, `1 <= y <= ny - 2`,
+/// `1 <= z <= nz - 2` on a grid with `nx, ny, nz >= 4`).
+@pure
+pub total fn rkl2_interior_ok(
+x: i64,
+y: i64,
+z: i64,
+nx: i64,
+ny: i64,
+nz: i64
+) -> bool {
+    return x >= 1 && x <= nx - 2 && y >= 1 && y <= ny - 2 && z >= 1 && z <= nz - 2 && nx >= 4 && ny >= 4 && nz >= 4
+}
+
+/// Ping-pong buffer selector guard (`0 <= b <= 1`).
+@pure
+pub total fn rkl2_ping_pong_ok(b: i64) -> bool {
+    return b >= 0 && b <= 1
+}
+
+/// Ping-pong buffer index flip (`0 <-> 1`).
+@pure
+pub total fn rkl2_ping_pong_flip(b: i64) -> i64 {
+    return 1 - b
+}
+
+/// Row-major 3D voxel index `(z * ny + y) * nx + x`.
+@pure
+pub total fn rkl2_vox_idx(x: i64, y: i64, z: i64, nx: i64, ny: i64) -> i64 {
+    return (z * ny + y) * nx + x
+}
+
+/// RKL2 super-CFL stability gate in milli-units:
+/// `4 * tau_milli <= (s * s + s - 2) * dt_exp_milli`.
+@pure
+pub total fn rkl2_super_cfl_milli_ok(tau_milli: i64, dt_exp_milli: i64, s: i64) -> bool {
+    return s >= 2 && tau_milli >= 1 && dt_exp_milli >= 1 && 4 * tau_milli <= (s * s + s - 2) * dt_exp_milli
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof rkl2_stage_accepts_min() : rkl2_stage_ok(2, 36) == true { refl }
+proof rkl2_stage_accepts_max() : rkl2_stage_ok(36, 36) == true { refl }
+proof rkl2_stage_accepts_s2() : rkl2_stage_ok(2, 2) == true { refl }
+proof rkl2_stage_accepts_s64() : rkl2_stage_ok(64, 64) == true { refl }
+proof rkl2_stage_rejects_j1() : rkl2_stage_ok(1, 36) == false { refl }
+proof rkl2_stage_rejects_over_s() : rkl2_stage_ok(37, 36) == false { refl }
+proof rkl2_stage_rejects_s1() : rkl2_stage_ok(2, 1) == false { refl }
+proof rkl2_stage_rejects_s65() : rkl2_stage_ok(2, 65) == false { refl }
+
+proof rkl2_interior_accepts_min() : rkl2_interior_ok(1, 1, 1, 128, 128, 64) == true { refl }
+proof rkl2_interior_accepts_max() : rkl2_interior_ok(126, 126, 62, 128, 128, 64) == true { refl }
+proof rkl2_interior_rejects_x0() : rkl2_interior_ok(0, 1, 1, 128, 128, 64) == false { refl }
+proof rkl2_interior_rejects_xhi() : rkl2_interior_ok(127, 1, 1, 128, 128, 64) == false { refl }
+proof rkl2_interior_rejects_y0() : rkl2_interior_ok(1, 0, 1, 128, 128, 64) == false { refl }
+proof rkl2_interior_rejects_yhi() : rkl2_interior_ok(1, 127, 1, 128, 128, 64) == false { refl }
+proof rkl2_interior_rejects_z0() : rkl2_interior_ok(1, 1, 0, 128, 128, 64) == false { refl }
+proof rkl2_interior_rejects_zhi() : rkl2_interior_ok(1, 1, 63, 128, 128, 64) == false { refl }
+proof rkl2_interior_rejects_tiny_x() : rkl2_interior_ok(1, 1, 1, 3, 4, 4) == false { refl }
+proof rkl2_interior_rejects_tiny_y() : rkl2_interior_ok(1, 1, 1, 4, 3, 4) == false { refl }
+proof rkl2_interior_rejects_tiny_z() : rkl2_interior_ok(1, 1, 1, 4, 4, 3) == false { refl }
+
+proof rkl2_pp_accepts_0() : rkl2_ping_pong_ok(0) == true { refl }
+proof rkl2_pp_accepts_1() : rkl2_ping_pong_ok(1) == true { refl }
+proof rkl2_pp_rejects_neg() : rkl2_ping_pong_ok(-1) == false { refl }
+proof rkl2_pp_rejects_2() : rkl2_ping_pong_ok(2) == false { refl }
+proof rkl2_pp_flip_0() : Eq(rkl2_ping_pong_flip(0), 1) { refl }
+proof rkl2_pp_flip_1() : Eq(rkl2_ping_pong_flip(1), 0) { refl }
+
+proof rkl2_vox_idx_sample() : Eq(rkl2_vox_idx(3, 5, 7, 16, 16), 1875) { refl }
+
+proof rkl2_cfl_accepts_bench() : rkl2_super_cfl_milli_ok(48000, 150, 36) == true { refl }
+proof rkl2_cfl_accepts_tight() : rkl2_super_cfl_milli_ok(18, 4, 4) == true { refl }
+proof rkl2_cfl_rejects_over_bench() : rkl2_super_cfl_milli_ok(49876, 150, 36) == false { refl }
+proof rkl2_cfl_rejects_over_tight() : rkl2_super_cfl_milli_ok(19, 4, 4) == false { refl }
+proof rkl2_cfl_rejects_zero_tau() : rkl2_super_cfl_milli_ok(0, 150, 36) == false { refl }
+proof rkl2_cfl_rejects_zero_dt() : rkl2_super_cfl_milli_ok(1, 0, 36) == false { refl }
+proof rkl2_cfl_rejects_s1() : rkl2_super_cfl_milli_ok(1, 150, 1) == false { refl }
+
+// --- Universally quantified stage, stencil, ping-pong & equilibrium theorems ---
+
+/// Stage index `2 <= j <= s <= 64` keeps recurrence predecessors `j - 1 >= 1` and `j - 2 >= 0`.
+proof rkl2_stage_prev_valid(j: i64, s: i64, h0: 2 <= j, h1: j <= s) : 1 <= j - 1 { omega }
+proof rkl2_stage_prev2_valid(j: i64, s: i64, h0: 2 <= j, h1: j <= s) : 0 <= j - 2 { omega }
+proof rkl2_stage_cap_bound(j: i64, s: i64, h0: 2 <= j, h1: j <= s, h2: s <= 64) : j <= 64 { omega }
+
+/// Interior 3D stencil coordinates `1 <= c <= n - 2` keep backward/forward neighbors in `[0, n)`.
+proof rkl2_stencil_xm_valid(x: i64, nx: i64, h0: 1 <= x, h1: x <= nx - 2) : 0 <= x - 1 { omega }
+proof rkl2_stencil_xp_valid(x: Int, nx: Int, h0: 1 <= x, h1: x <= nx - 2) : x + 1 < nx { omega }
+proof rkl2_stencil_ym_valid(y: i64, ny: i64, h0: 1 <= y, h1: y <= ny - 2) : 0 <= y - 1 { omega }
+proof rkl2_stencil_yp_valid(y: Int, ny: Int, h0: 1 <= y, h1: y <= ny - 2) : y + 1 < ny { omega }
+proof rkl2_stencil_zm_valid(z: i64, nz: i64, h0: 1 <= z, h1: z <= nz - 2) : 0 <= z - 1 { omega }
+proof rkl2_stencil_zp_valid(z: Int, nz: Int, h0: 1 <= z, h1: z <= nz - 2) : z + 1 < nz { omega }
+
+/// Ping-pong buffer selector involution and exact `[0, 1]` closure.
+proof rkl2_pp_involution(b: i64) : Eq(1 - (1 - b), b) { ring }
+proof rkl2_pp_sum(b: i64) : Eq(b + (1 - b), 1) { ring }
+proof rkl2_pp_flip_lo(b: i64, h0: 0 <= b, h1: b <= 1) : 0 <= 1 - b { omega }
+proof rkl2_pp_flip_hi(b: i64, h0: 0 <= b, h1: b <= 1) : 1 - b <= 1 { omega }
+
+/// Row-major 3D grid stride identities, exact volume corner, and algebraic constant equilibrium.
+proof rkl2_stride_y(x: i64, y: i64, z: i64, nx: i64, ny: i64) : Eq((z * ny + (y + 1)) * nx + x, (z * ny + y) * nx + x + nx) { ring }
+proof rkl2_stride_z(x: i64, y: i64, z: i64, nx: i64, ny: i64) : Eq(((z + 1) * ny + y) * nx + x, (z * ny + y) * nx + x + nx * ny) { ring }
+proof rkl2_max_corner_vol(nx: i64, ny: i64, nz: i64) : Eq(((nz - 1) * ny + (ny - 1)) * nx + (nx - 1) + 1, nx * ny * nz) { ring }
+proof rkl2_delta_const_eq(y0: i64, mu: i64, nu: i64) : Eq(y0 + mu * (y0 - y0) + nu * (y0 - y0), y0) { ring }
+proof rkl2_lap_const_zero(u: i64) : Eq(((u - u) + (u - u)) + ((u - u) + (u - u)) + ((u - u) + (u - u)), 0) { ring }
+
+// =============================================================================
+// 2. Core RKL2 Scalar Kernels (matching `rkl2_core.goose`)
+// =============================================================================
+
+@pure
+fn rkl2_b_coeff(j: f64) -> f64 {
+    let num = j * j + j - 2.0
+    let den = 2.0 * j * (j + 1.0)
+    return num / den
+}
+
+@pure
+fn rkl2_w1(s: f64) -> f64 {
+    let den = s * s + s - 2.0
+    return 4.0 / den
+}
+
+@pure
+fn rkl2_super_cfl_ok(dt_super: f64, dt_exp: f64, s: f64) -> bool {
+    let lhs = 4.0 * dt_super
+    let rhs = (s * s + s - 2.0) * dt_exp
+    return lhs <= rhs
+}
+
+@pure
+fn rkl2_laplacian_7pt(
+uc: f64,
+xm: f64,
+xp: f64,
+ym: f64,
+yp: f64,
+zm: f64,
+zp: f64
+) -> f64 {
+    let dx = (xm - uc) + (xp - uc)
+    let dy = (ym - uc) + (yp - uc)
+    let dz = (zm - uc) + (zp - uc)
+    return (dx + dy) + dz
+}
+
+@pure
+fn rkl2_stage1_step(y0: f64, f0: f64, mu_t1_dt: f64) -> f64 {
+    let r = fma_f64(mu_t1_dt, f0, y0)
+    return r
+}
+
+@pure
+fn rkl2_stage_step(
+y_prev: f64,
+y_prev2: f64,
+y0: f64,
+f_prev: f64,
+f0: f64,
+mu: f64,
+nu: f64,
+mu_t_dt: f64,
+gamma_t_dt: f64
+) -> f64 {
+    let d1 = y_prev - y0
+    let d2 = y_prev2 - y0
+    let lin = fma_f64(nu, d2, fma_f64(mu, d1, y0))
+    let rhs = fma_f64(gamma_t_dt, f0, mu_t_dt * f_prev)
+    return lin + rhs
+}
+
+@pure
+fn rkl2_strang_react(u: f64, rho_half_dt: f64) -> f64 {
+    let raw = fma_f64(rho_half_dt * u, 1.0 - u, u)
+    if raw < 0.0 { return 0.0 }
+    if raw > 1.0 { return 1.0 }
+    return raw
+}
+
+// =============================================================================
+// 3. AVX2+FMA `simd_f32_axpy` 3D RKL2 Workers (`ParPool` over Z-slices)
+// =============================================================================
+
+// Shared worker context layout (8-byte slots, 120 bytes):
+//   [0]=nx, [8]=ny, [16]=nz,
+//   [24]=y0, [32]=f0, [40]=ya, [48]=yb,
+//   [56]=y_prev, [64]=y_io,
+//   [72]=c_y0_bits, [80]=c_yp_bits, [88]=nu_m1_bits,
+//   [96]=mt_dt_bits, [104]=gt_dt_bits, [112]=is_stage2.
+
+/// Fused Stage 0 + Stage 1 worker: computes `f0 = L(y0)` and `yb = y0 + mt1_dt * f0`
+/// over Z-slices `r.start..r.end` using AVX2+FMA `simd_f32_axpy`.
+trusted fn rkl2_stage01_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let nx = load64(ctx, 0)
+    let ny = load64(ctx, 8)
+    let nz = load64(ctx, 16)
+    let y0 = load64(ctx, 24)
+    let f0 = load64(ctx, 32)
+    let yb = load64(ctx, 48)
+    let mt1_dt = bits_to_f64(load64(ctx, 96))
+
+    let row_b = nx << 2
+    let plane_b = (nx * ny) << 2
+    let nx_m1 = nx - 1
+    let last_b = nx_m1 << 2
+    let words = nx >> 1
+
+    for z in r.start..r.end {
+        let zm = if z > 0 { z - 1 } else { 0 }
+        let zp = if z + 1 < nz { z + 1 } else { nz - 1 }
+        let z_off = z * plane_b
+        let zm_off = zm * plane_b
+        let zp_off = zp * plane_b
+
+        for y in 0..ny {
+            let ym = if y > 0 { y - 1 } else { 0 }
+            let yp = if y + 1 < ny { y + 1 } else { ny - 1 }
+            let y_off = y * row_b
+            let row = z_off + y_off
+            let y0_rc = y0 + row
+            let f0_rc = f0 + row
+            let yb_rc = yb + row
+
+            for k in 0..words {
+                let ko = k << 3
+                store64(f0_rc, ko, 0)
+                store64(yb_rc, ko, load64(y0_rc, ko))
+            }
+
+            simd_f32_axpy(f0_rc, y0_rc, -6.0, nx)
+            simd_f32_axpy(f0_rc + 4, y0_rc, 1.0, nx_m1)
+            simd_f32_axpy(f0_rc, y0_rc + 4, 1.0, nx_m1)
+            simd_f32_axpy(f0_rc, y0 + z_off + ym * row_b, 1.0, nx)
+            simd_f32_axpy(f0_rc, y0 + z_off + yp * row_b, 1.0, nx)
+            simd_f32_axpy(f0_rc, y0 + zm_off + y_off, 1.0, nx)
+            simd_f32_axpy(f0_rc, y0 + zp_off + y_off, 1.0, nx)
+            store_f32(f0_rc, 0, load_f32(f0_rc, 0) + load_f32(y0_rc, 0))
+            store_f32(f0_rc, last_b, load_f32(f0_rc, last_b) + load_f32(y0_rc, last_b))
+
+            simd_f32_axpy(yb_rc, f0_rc, mt1_dt, nx)
+        }
+    }
+    return 0
+}
+
+/// Fused Stage `j` (`2 <= j <= s`) worker: overwrites `y_io` (`Y_{j-2} -> Y_j`) in place
+/// using AVX2+FMA `simd_f32_axpy` for the 7-point Neumann stencil + 3-term Legendre recurrence.
+trusted fn rkl2_stage_j_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let nx = load64(ctx, 0)
+    let ny = load64(ctx, 8)
+    let nz = load64(ctx, 16)
+    let y0 = load64(ctx, 24)
+    let f0 = load64(ctx, 32)
+    let y_prev = load64(ctx, 56)
+    let y_io = load64(ctx, 64)
+    let c_y0 = bits_to_f64(load64(ctx, 72))
+    let c_yp = bits_to_f64(load64(ctx, 80))
+    let nu_m1 = bits_to_f64(load64(ctx, 88))
+    let mt_dt = bits_to_f64(load64(ctx, 96))
+    let gt_dt = bits_to_f64(load64(ctx, 104))
+    let is_stage2 = load64(ctx, 112)
+
+    let row_b = nx << 2
+    let plane_b = (nx * ny) << 2
+    let nx_m1 = nx - 1
+    let last_b = nx_m1 << 2
+    let words = nx >> 1
+
+    for z in r.start..r.end {
+        let zm = if z > 0 { z - 1 } else { 0 }
+        let zp = if z + 1 < nz { z + 1 } else { nz - 1 }
+        let z_off = z * plane_b
+        let zm_off = zm * plane_b
+        let zp_off = zp * plane_b
+
+        for y in 0..ny {
+            let ym = if y > 0 { y - 1 } else { 0 }
+            let yp = if y + 1 < ny { y + 1 } else { ny - 1 }
+            let y_off = y * row_b
+            let row = z_off + y_off
+            let yp_rc = y_prev + row
+            let io_rc = y_io + row
+
+            if is_stage2 != 0 {
+                for k in 0..words {
+                    store64(io_rc, k << 3, 0)
+                }
+            } else {
+                simd_f32_axpy(io_rc, io_rc, nu_m1, nx)
+            }
+
+            simd_f32_axpy(io_rc, y0 + row, c_y0, nx)
+            simd_f32_axpy(io_rc, f0 + row, gt_dt, nx)
+            simd_f32_axpy(io_rc, yp_rc, c_yp, nx)
+            simd_f32_axpy(io_rc + 4, yp_rc, mt_dt, nx_m1)
+            simd_f32_axpy(io_rc, yp_rc + 4, mt_dt, nx_m1)
+            simd_f32_axpy(io_rc, y_prev + z_off + ym * row_b, mt_dt, nx)
+            simd_f32_axpy(io_rc, y_prev + z_off + yp * row_b, mt_dt, nx)
+            simd_f32_axpy(io_rc, y_prev + zm_off + y_off, mt_dt, nx)
+            simd_f32_axpy(io_rc, y_prev + zp_off + y_off, mt_dt, nx)
+            store_f32(io_rc, 0, fma_f64(mt_dt, load_f32(yp_rc, 0), load_f32(io_rc, 0)))
+            store_f32(io_rc, last_b, fma_f64(mt_dt, load_f32(yp_rc, last_b), load_f32(io_rc, last_b)))
+        }
+    }
+    return 0
+}
+
+/// Executes one full `s`-stage RKL2 super-step of duration `tau`. Returns pointer holding `Y_s`.
+trusted fn rkl2_super_step(
+pool: ParPool,
+ctx: ptr,
+nz: i64,
+stages: i64,
+tau: f64,
+y0: ptr,
+f0: ptr,
+ya: ptr,
+yb: ptr
+) -> ptr {
+    let w1 = rkl2_w1(to_f64(stages))
+    let b0 = 1.0 / 3.0
+    let b1 = 1.0 / 3.0
+    let mt1_dt = (b1 * w1) * tau
+
+    store64(ctx, 24, y0)
+    store64(ctx, 32, f0)
+    store64(ctx, 40, ya)
+    store64(ctx, 48, yb)
+    store64(ctx, 96, f64_bits(mt1_dt))
+    pool.run(nz, rkl2_stage01_worker, ctx)
+
+    mut b_jm2 = b0
+    mut b_jm1 = b1
+    // Ping-pong selector: `1` means `y_prev = yb` (`y_io = ya`), `0` means `y_prev = ya` (`y_io = yb`).
+    mut prev_sel = 1
+    for j in 2..(stages + 1) {
+        let jf = to_f64(j)
+        let b_j = rkl2_b_coeff(jf)
+        let mu = ((2.0 * jf - 1.0) / jf) * (b_j / b_jm1)
+        let nu = -((jf - 1.0) / jf) * (b_j / b_jm2)
+        let mt_dt = (mu * w1) * tau
+        let gt_dt = -(1.0 - b_jm1) * mt_dt
+
+        // Round weights in binary32 so `c_y0 + c_yp + 6*mt_dt + nu_eff == 1.0` preserves mass cleanly.
+        let mu_32 = bits_to_f32(f32_to_bits(mu))
+        let mt_32 = bits_to_f32(f32_to_bits(mt_dt))
+        let is_s2 = if j == 2 { 1 } else { 0 }
+        let nu_m1 = nu - 1.0
+        let nu_eff = if is_s2 != 0 { 0.0 } else { 1.0 + bits_to_f32(f32_to_bits(nu_m1)) }
+        let c_y0 = 1.0 - mu_32 - nu_eff
+        let c_yp = mu_32 - 6.0 * mt_32
+
+        let y_prev = if prev_sel == 1 { yb } else { ya }
+        let y_io = if prev_sel == 1 { ya } else { yb }
+        store64(ctx, 56, y_prev)
+        store64(ctx, 64, y_io)
+        store64(ctx, 72, f64_bits(c_y0))
+        store64(ctx, 80, f64_bits(c_yp))
+        store64(ctx, 88, f64_bits(nu_m1))
+        store64(ctx, 96, f64_bits(mt_32))
+        store64(ctx, 104, f64_bits(gt_dt))
+        store64(ctx, 112, is_s2)
+
+        pool.run(nz, rkl2_stage_j_worker, ctx)
+        prev_sel = rkl2_ping_pong_flip(prev_sel)
+        b_jm2 = b_jm1
+        b_jm1 = b_j
+    }
+
+    return if prev_sel == 1 { yb } else { ya }
+}
+
+// =============================================================================
+// 4. Verification Harness & Benchmark Main
+// =============================================================================
+
+fn verify_kernels() {
+    assert(rkl2_stage_ok(2, 36) && rkl2_stage_ok(36, 36) && !rkl2_stage_ok(1, 36))
+    assert(rkl2_interior_ok(1, 1, 1, 64, 64, 32) && rkl2_interior_ok(62, 62, 30, 64, 64, 32))
+    assert(rkl2_ping_pong_ok(0) && rkl2_ping_pong_ok(1))
+    assert_eq(rkl2_ping_pong_flip(rkl2_ping_pong_flip(0)), 0)
+    assert_eq(rkl2_vox_idx(3, 5, 7, 16, 16), 1875)
+    assert(rkl2_super_cfl_milli_ok(48000, 150, 36))
+
+    let b16 = rkl2_b_coeff(16.0)
+    assert(b16 >= 0.25 && b16 <= 0.5)
+    let w1 = rkl2_w1(16.0)
+    assert(w1 > 0.0 && w1 <= 1.0)
+    assert(rkl2_super_cfl_ok(18.0, 0.15, 22.0))
+    assert(rkl2_laplacian_7pt(0.5, 0.5, 0.5, 0.5, 0.5, 0.5, 0.5) == 0.0)
+    assert(rkl2_stage1_step(0.5, 0.0, 0.05) == 0.5)
+    assert(rkl2_stage_step(0.5, 0.5, 0.5, 0.0, 0.0, 2.0, -1.0, 0.05, -0.025) == 0.5)
+    let sr = rkl2_strang_react(0.5, 0.25)
+    assert(sr >= 0.0 && sr <= 1.0)
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+
+    let bench = bench_is_bench_mode(args)
+    let n_threads = if bench { bench_detect_threads(args, 16, 64) } else { 2 }
+    let nx = if bench { 128 } else { 64 }
+    let ny = if bench { 128 } else { 64 }
+    let nz = if bench { 64 } else { 32 }
+    let plane = nx * ny
+    let n_vox = plane * nz
+
+    let t_final = 144.0
+    let n_euler_equiv = 960
+    let n_super = 3
+    let stages = 36
+    let tau = t_final / to_f64(n_super)
+    assert(rkl2_super_cfl_ok(tau, 0.15, to_f64(stages)))
+
+    let pi = MATH_PI()
+    let cx1 = alloc(nx * 8)
+    let cx2 = alloc(nx * 8)
+    let cy1 = alloc(ny * 8)
+    let cy2 = alloc(ny * 8)
+    let cz1 = alloc(nz * 8)
+    let cz2 = alloc(nz * 8)
+
+    for x in 0..nx {
+        let xf = (to_f64(x) + 0.5) / to_f64(nx)
+        store64(cx1, x << 3, f64_bits(cos_f64(pi * xf)))
+        store64(cx2, x << 3, f64_bits(cos_f64(4.0 * pi * xf)))
+    }
+    for y in 0..ny {
+        let yf = (to_f64(y) + 0.5) / to_f64(ny)
+        store64(cy1, y << 3, f64_bits(cos_f64(pi * yf)))
+        store64(cy2, y << 3, f64_bits(cos_f64(4.0 * pi * yf)))
+    }
+    for z in 0..nz {
+        let zf = (to_f64(z) + 0.5) / to_f64(nz)
+        store64(cz1, z << 3, f64_bits(cos_f64(pi * zf)))
+        store64(cz2, z << 3, f64_bits(cos_f64(2.0 * pi * zf)))
+    }
+
+    let n_bytes = n_vox * 4
+    mut y0 = alloc(n_bytes)
+    let f0 = alloc(n_bytes)
+    mut ya = alloc(n_bytes)
+    mut yb = alloc(n_bytes)
+
+    for z in 0..nz {
+        let c1z = bits_to_f64(load64(cz1, z << 3))
+        let c2z = bits_to_f64(load64(cz2, z << 3))
+        for y in 0..ny {
+            let c1yz = bits_to_f64(load64(cy1, y << 3)) * c1z
+            let c2yz = bits_to_f64(load64(cy2, y << 3)) * c2z
+            let row = z * plane + y * nx
+            for x in 0..nx {
+                let m1 = 0.20 * bits_to_f64(load64(cx1, x << 3)) * c1yz
+                let m2 = 0.15 * bits_to_f64(load64(cx2, x << 3)) * c2yz
+                store_f32(y0, (row + x) << 2, 0.5 + m1 + m2)
+            }
+        }
+    }
+
+    let ctx = alloc(120)
+    store64(ctx, 0, nx)
+    store64(ctx, 8, ny)
+    store64(ctx, 16, nz)
+
+    let pool = ParPool.new(n_threads)
+    let t0 = clock_ns()
+    for _ in 0..n_super {
+        let y_out = rkl2_super_step(pool, ctx, nz, stages, tau, y0, f0, ya, yb)
+        if y_out == ya {
+            let old_y0 = y0
+            y0 = ya
+            ya = old_y0
+        } else {
+            let old_y0 = y0
+            y0 = yb
+            yb = old_y0
+        }
+    }
+    let t1 = clock_ns()
+    pool.close()
+
+    // Exact semi-discrete 3D Neumann eigenmode solution at T = 144.0
+    let lam1 = 2.0 * (1.0 - cos_f64(pi / to_f64(nx))) + 2.0 * (1.0 - cos_f64(pi / to_f64(ny))) + 2.0 * (1.0 - cos_f64(pi / to_f64(nz)))
+    let lam2 = 2.0 * (1.0 - cos_f64(4.0 * pi / to_f64(nx))) + 2.0 * (1.0 - cos_f64(4.0 * pi / to_f64(ny))) + 2.0 * (1.0 - cos_f64(2.0 * pi / to_f64(nz)))
+    let dec1 = exp_f64(-lam1 * t_final)
+    let dec2 = exp_f64(-lam2 * t_final)
+
+    mut max_err = 0.0
+    mut mass = 0.0
+    for z in 0..nz {
+        let c1z = bits_to_f64(load64(cz1, z << 3)) * dec1
+        let c2z = bits_to_f64(load64(cz2, z << 3)) * dec2
+        for y in 0..ny {
+            let c1yz = bits_to_f64(load64(cy1, y << 3)) * c1z
+            let c2yz = bits_to_f64(load64(cy2, y << 3)) * c2z
+            let row = z * plane + y * nx
+            for x in 0..nx {
+                let exact = 0.5 + 0.20 * bits_to_f64(load64(cx1, x << 3)) * c1yz + 0.15 * bits_to_f64(load64(cx2, x << 3)) * c2yz
+                let got = load_f32(y0, (row + x) << 2)
+                let d = fabs(got - exact)
+                if d > max_err { max_err = d }
+                mass += got
+            }
+        }
+    }
+    let err_tol = if bench { 0.01 } else { 0.05 }
+    assert(max_err < err_tol)
+    assert(fabs(mass - to_f64(n_vox) * 0.5) < 1.0)
+
+    if bench {
+        let dt_ns = t1 - t0
+        let eff_gvs = to_f64(n_vox * n_euler_equiv) / to_f64(dt_ns)
+        let mass_s = fmt_f64(mass, 4)
+        let err_s = fmt_f64(max_err, 6)
+        bench_emit("rkl2_sts", n_threads, eff_gvs, "G eff-vox-steps/s", dt_ns, f"max_err={err_s},mass={mass_s}")
+    } else {
+        println("PASS rkl2_sts")
+    }
+    return 0
+}

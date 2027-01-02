@@ -1,0 +1,39 @@
+//! # Blackwell `f32` 16-Stage RKL2 Super-Time-Stepping GPU Kernel (`kernel_rkl2_f32.rama`)
+//!
+//! 16-stage Meyer-Balsara-Aslam (2014) second-order Runge-Kutta-Legendre parabolic
+//! diffusion update on 16,777,216 voxels (268.4M effective voxel-steps per launch)
+//! with coalesced neighbor stencil loads and FMA recurrence stages.
+
+@gpu
+fn kernel(a: f64, b: f64) -> f64 {
+    let y0 = a
+    let xm = load(0, (gid - 1) & 16777215)
+    let xp = load(0, (gid + 1) & 16777215)
+    let y_bar = fma_f64(0.25, xm + xp, 0.5 * b)
+    let f0 = 6.0 * (y_bar - y0)
+
+    mut y_prev2 = y0
+    mut y_prev = fma_f64(0.024, f0, y0)
+    mut b_prev2 = 0.33333334
+    mut b_prev = 0.33333334
+
+    for s in 0..15 {
+        let j = s + 2.0
+        let b_cur = fma_f64(j, j, j - 2.0) / ((2.0 * j) * (j + 1.0))
+        let a_prev = 1.0 - b_prev
+        let c_m = (fma_f64(2.0, j, -1.0) / j) * (b_cur / b_prev)
+        let nu = (-((j - 1.0) / j)) * (b_cur / b_prev2)
+        let mu_t_dt = c_m * 0.072
+        let gamma_t_dt = (-a_prev) * mu_t_dt
+        let f_prev = 6.0 * (y_bar - y_prev)
+        let d1 = y_prev - y0
+        let d2 = y_prev2 - y0
+        let lin = fma_f64(nu, d2, fma_f64(c_m, d1, y0))
+        let y_next = lin + fma_f64(gamma_t_dt, f0, mu_t_dt * f_prev)
+        y_prev2 = y_prev
+        y_prev = y_next
+        b_prev2 = b_prev
+        b_prev = b_cur
+    }
+    return y_prev
+}

@@ -1,0 +1,1080 @@
+//! Modules: decides which definition every name in a program means.
+//!
+//! Each source file is a module. `use X` makes the names of X visible in a file, and `use X as m` makes them
+//! visible only as `m.name`. The loader records the items and the `use` lines of each file here. Before the
+//! semantic checks, `s1_modules_resolve` rewrites every `m.name` to the plain name of its definition.
+//!
+//! When two modules define the same name, each definition gets its own name, such as `json.escape`, and every
+//! reference is changed to match. Names that do not clash stay as they are, so this changes no other program.
+
+use stage1/lex
+use stage1/parse
+use stage1/derive
+use stage1/compiler
+use stage1/ext
+
+// Kinds of definitions
+const DEF_FN = 1 // functions, and proofs, which are used like functions
+const DEF_CONST = 2
+const DEF_TYPE = 4 // struct, enum, inductive, proto
+const DEF_VARIANT = 8
+const DEF_ANY = 15
+
+// Results of a lookup that are not the index of a definition
+const DEF_NONE = -1 // not defined by any module; later passes decide
+const DEF_TWICE = -2 // `hit` and `hit2` are the two definitions
+const DEF_HIDDEN = -3 // `hit` is defined, but not visible in this file
+
+struct S1Use {
+    target: i64, // module number
+    prefix: i64, // symbol after `as`, or 0
+    nd: i64
+}
+
+struct S1Module {
+    path: str,
+    identity: str,
+    file: i64, // number in `S1Ast.files`
+    loaded: i64,
+    is_ext: i64,
+    partial: i64, // 1 while only extensions use it: the program has only its runtime items
+    from: i64, // nodes `from..to` were parsed from this file
+    to: i64,
+    items: Vec,
+    uses: Vec<S1Use>
+}
+
+// Nodes `from..to` were written by the extension in module `ext`. When it writes `__ext.name` for its own functions,
+// all other names there mean the same as in the file around them. Otherwise, its own functions come first.
+struct S1Generated {
+    from: i64,
+    to: i64,
+    ext: i64,
+    has_prefix: bool
+}
+
+// `T: Show` of the generic function `fnd`
+struct S1Bound {
+    fnd: i64,
+    param: i64,
+    proto_sym: i64
+}
+
+struct S1Modules {
+    list: Vec<S1Module>,
+    main: i64, // the file given to the compiler; the last one loaded directly
+    main_dir: str, // folder of the main file of the program while one of its extensions is compiled, otherwise ""
+    prefixes: Vec<i64>, // every symbol after `as`
+    prefixed: i64, // 1 when a file has a prefix to resolve
+    generated: Vec<S1Generated>,
+    derived: Vec<i64>, // pairs of an `impl` whose body was generated from a type, and the module of the type
+    bounds: Vec<S1Bound>,
+    type_params: Vec<i64>, // pairs of a generic function and its type parameters, such as `K,V`
+    late: Vec<str>, // errors for calls `x.name()` that turn out not to be methods
+    in_ext: i64, // how many extensions are being loaded
+    ext_keys: Vec<str> // pairs of the path of an extension and the hash of its sources
+}
+
+struct S1Def {
+    sm: i64,
+    kind: i64,
+    mi: i64,
+    nd: i64,
+    is_pub: bool,
+    is_fixed: bool, // the name is used outside of the program, so it cannot change
+    is_captured: bool, // a local variable or function has the same name where a prefix shows this definition
+    next: i64, // next definition of the same symbol, or -1
+    name: i64 // the name in the program
+}
+
+struct S1Names {
+    ast: S1Ast,
+    defs: Vec<S1Def>,
+    first: Vec<i64>, // by symbol: 1 + its first definition
+    builtin: Vec<i64>, // by symbol: 1 for names that the compiler itself understands
+    groups: Vec<i64>, // names after `impl`, such as `prices` in `impl prices { .. }`, which needs no type
+    prelude: i64,
+    floats: i64, // `std/float`, which every file sees as soon as the program has fractions, or -1
+    reach: Vec<Vec>, // by module, then by module: 1 when a plain `use` of the first shows the names of the second
+    ext_of: Vec<i64>, // by node: 1 + the extension that wrote it, negative when it writes `__ext`
+    done: Vec<i64>, // by node: 1 when it has been resolved
+    // The file being resolved
+    cur: i64,
+    near: Vec<i64>, // by module: 1 when this file uses it
+    far: Vec<i64>, // by module: 1 when a file that uses this one also uses it
+    vars: Vec<i64>,
+    vars_from: i64, // variables below this index belong to an enclosing function
+    inner_fns: Vec<i64>,
+    type_params: Vec<i64>,
+    dropped_main: bool, // imported functions called `main` are not in the program
+    hit: i64,
+    hit2: i64
+}
+
+pub fn s1_modules_new() -> S1Modules = S1Modules {
+    list: [], main: -1, main_dir: "", prefixes: [], prefixed: 0,
+    generated: [], derived: [], bounds: [], type_params: [], late: [], in_ext: 0, ext_keys: []
+}
+
+// The same file has the same identity, however its path is written.
+trusted fn s1_file_identity(path: str) -> str {
+    let st = alloc(160)
+    if syscall2(4, path, st) != 0 { return path }
+    return f"{load64(st, 0)}:{load64(st, 8)}"
+}
+
+// The number of the module in this file. It is not loaded yet if this is the first use.
+pub fn s1_module_of(a: S1Ast, path: str) -> i64 {
+    let identity = s1_file_identity(path)
+    for i in 0..a.mods.list.len() {
+        let m: S1Module = a.mods.list[i]
+        if m.identity == identity { return i }
+    }
+    a.mods.list.push(S1Module { path, identity, file: 0, loaded: 0, is_ext: 0, partial: 0, from: 0, to: 0, items: [], uses: [] })
+    return a.mods.list.len() - 1
+}
+
+// The folder where imports start without a `project.rama`
+pub fn s1_main_dir(a: S1Ast) -> str = if a.mods.main_dir != "" { a.mods.main_dir } else { path_dirname(s1_module(a, a.mods.main).path) }
+
+pub fn s1_module(a: S1Ast, i: i64) -> S1Module {
+    let m: S1Module = a.mods.list[i]
+    return m
+}
+
+pub fn nm_contains(v: Vec<i64>, x: i64) -> bool {
+    for y in v { if y == x { return true } }
+    return false
+}
+
+fn nm_def(r: S1Names, i: i64) -> S1Def {
+    let d: S1Def = r.defs[i]
+    return d
+}
+
+fn nm_str(r: S1Names, sm: i64) -> str = s1_sym_str(r.ast.pool, sm)
+
+fn nm_path(r: S1Names, mi: i64) -> str = s1_module(r.ast, mi).path
+
+// Nodes written by an extension have no file in their line number.
+fn nm_err(r: S1Names, nd: i64, code: str, msg: str) {
+    let ln = nd_line(r.ast, nd)
+    s1_err(r.ast, if (ln >> LINE_BITS) == 0 { ln + (s1_module(r.ast, r.cur).file << LINE_BITS) } else { ln }, code, msg)
+}
+
+// --- Definitions ---
+
+fn nm_first(r: S1Names, sm: i64) -> i64 {
+    return if sm < r.first.len() { r.first[sm] - 1 } else { -1 }
+}
+
+fn nm_add_def(r: S1Names, mi: i64, sm: i64, kind: i64, nd: i64, is_pub: bool, is_fixed: bool) {
+    let id = r.defs.len()
+    r.defs.push(S1Def { sm, kind, mi, nd, is_pub, is_fixed, is_captured: false, next: -1, name: sm })
+    if r.first[sm] == 0 { r.first[sm] = id + 1; return }
+    mut last = nm_def(r, r.first[sm] - 1)
+    while last.next >= 0 { last = nm_def(r, last.next) }
+    last.next = id
+}
+
+// Two functions, types, or constants in one file cannot share a name: one of them would never be used.
+fn nm_check_twice(r: S1Names, d: S1Def) {
+    if d.kind == DEF_VARIANT || d.mi == r.prelude { return }
+    mut i = d.next
+    while i >= 0 {
+        let e = nm_def(r, i)
+        if e.mi == d.mi && e.kind != DEF_VARIANT && nm_same_space(d, e) && !(d.is_fixed && e.is_fixed && d.kind == DEF_FN) {
+            r.cur = e.mi
+            let line = nd_line(r.ast, d.nd) & ((1 << LINE_BITS) - 1)
+            nm_err(r, e.nd, "defined_twice", f"`{nm_str(r, d.sm)}` is already defined in line {line}")
+        }
+        i = e.next
+    }
+}
+
+fn nm_add_fn(r: S1Names, mi: i64, nd: i64, extern_pub: bool) {
+    let a = r.ast
+    let fl = nd_flags(a, nd)
+    if (fl & FN1_FLAG_METHOD) != 0 { return } // methods belong to their type
+    let result = nd_sym2(a, nd)
+    let is_kernel = (fl & FN1_FLAG_GPU) != 0 && (result == 0 || nm_str(r, result) == "unit")
+    let is_fixed = (fl & (FN1_FLAG_EXTERN | FN1_FLAG_COMPTIME)) != 0 || is_kernel || nm_str(r, nd_sym(a, nd)) == "main"
+    nm_add_def(r, mi, nd_sym(a, nd), DEF_FN, nd, extern_pub || (fl & FN1_FLAG_PUB) != 0, is_fixed)
+}
+
+fn nm_add_item(r: S1Names, mi: i64, nd: i64) {
+    let a = r.ast
+    let k = nd_kind(a, nd)
+    if k == ND1_FN { nm_add_fn(r, mi, nd, false) }
+    else if k == ND1_PROOF { nm_add_def(r, mi, nd_sym(a, nd), DEF_FN, nd, true, false) }
+    else if k == ND1_CONST && (nd_flags(a, nd) & FN1_FLAG_METHOD) == 0 { nm_add_def(r, mi, nd_sym(a, nd), DEF_CONST, nd, (nd_flags(a, nd) & FN1_FLAG_PUB) != 0, false) }
+    else if k == ND1_IMPL { if nd_sym(a, nd) == 0 { r.groups.push(nd_sym2(a, nd)) } }
+    else if k == ND1_EXTERN {
+        for i in 0..nd_klen(a, nd) { nm_add_fn(r, mi, nd_kid(a, nd, i), (nd_flags(a, nd) & FN1_FLAG_PUB) != 0) }
+    } else if k == ND1_STRUCT || k == ND1_PROTO || k == ND1_ENUM || k == ND1_INDUCTIVE {
+        nm_add_def(r, mi, nd_sym(a, nd), if k == ND1_STRUCT && nd_klen(a, nd) == 0 { DEF_TYPE | DEF_VARIANT } else { DEF_TYPE }, nd, true, false)
+        if k != ND1_ENUM && k != ND1_INDUCTIVE { return }
+        for i in 0..nd_klen(a, nd) {
+            let v = nd_kid(a, nd, i)
+            nm_add_def(r, mi, nd_sym(a, v), DEF_VARIANT, v, true, false)
+        }
+    }
+}
+
+// Names that mean something to the compiler without a definition
+pub fn nm_builtin_names() -> Vec<str> {
+    return [
+    "len assert assert_eq alloc argc argv atomic_add atomic_cas atomic_load atomic_store bits_to_f64 bss_get bss_set",
+    "clz64 cpu_dispatch ctz64 ds_alloc ds_mark ds_reset f64_bits fma_f64 fn_call1 gpu_code gpu_device_name probe wait_change",
+    "gpu_dispatch load16 load32 load64 load8 load_f32 popcnt64 #same rt_spawn simd_f32_axpy simd_f32_dot simd_f32_sum",
+    "simd_f64_axpy simd_f64_bcast_vs simd_f64_bcast_vv simd_f64_dot simd_f64_sum simd_i32_sum simd_i64_sum sqrt",
+    "store16 store32 store64 store8 store_f32 syscall0 syscall1 syscall2 syscall3 syscall4 syscall5 syscall6 to_f64",
+    "to_i64 vec_add4 vec_view absurd app bv_decide elim_exists exists fst grind inj inl inr match_or pair simp snd",
+    "subst subst_rev unfolding"
+    ]
+}
+
+// Types and values do not disturb each other. The name of a struct without fields is both.
+fn nm_same_space(x: S1Def, y: S1Def) -> bool {
+    return x.sm == y.sm && ((x.kind & y.kind & DEF_TYPE) != 0 || (x.kind != DEF_TYPE && y.kind != DEF_TYPE))
+}
+
+// Would this definition replace something that the compiler itself understands? Proofs and total functions have
+// always been free to use these names, and a new name would change their certificates.
+fn nm_hides_builtin(r: S1Names, d: S1Def) -> bool {
+    return r.builtin[d.sm] != 0 && (d.kind == DEF_CONST ||
+    (d.kind == DEF_FN && nd_kind(r.ast, d.nd) == ND1_FN && (nd_flags(r.ast, d.nd) & FN1_FLAG_TOTAL) == 0))
+}
+
+// Does another module define the same name? With `only_strong`, only names count that cannot change.
+fn nm_has_twin(r: S1Names, d: S1Def, only_strong: bool) -> bool {
+    mut i = r.first[d.sm] - 1
+    while i >= 0 {
+        let e = nm_def(r, i)
+        let counts = if only_strong { e.is_fixed || e.mi == r.prelude } else { !(d.is_fixed && e.is_fixed) }
+        if e.mi != d.mi && nm_same_space(d, e) && counts { return true }
+        i = e.next
+    }
+    return false
+}
+
+fn nm_clashes(r: S1Names, d: S1Def) -> bool {
+    return nm_has_twin(r, d, false) || (d.mi != r.prelude && !d.is_fixed && nm_hides_builtin(r, d))
+}
+
+// Must the definition in the main file give up its name to the prelude, the compiler, or a fixed name?
+fn nm_is_taken(r: S1Names, d: S1Def) -> bool = nm_has_twin(r, d, true) || nm_hides_builtin(r, d)
+
+// The name of a module in error messages and in the symbol table: `json`, or `json@0.1.0` and `web/util` when
+// two modules would have the same name.
+fn nm_label(r: S1Names, mi: i64) -> str {
+    let path = nm_path(r, mi)
+    let short = s1_ext_derive_name(path, "")
+    mut long = short
+    for i in 0..r.ast.mods.list.len() {
+        if i == mi || s1_ext_derive_name(nm_path(r, i), "") != short { continue }
+        let parts = path.split('/')
+        let n = parts.len()
+        let dir: str = if n > 1 { parts[n - 2] } else { "." }
+        long = if s1_module(r.ast, mi).is_ext != 0 { f"{short}@{dir}" } else { f"{dir}/{short}" }
+        let file: str = parts[n - 1]
+        if nm_path(r, i).ends_with(f"{dir}/{file}") { return path }
+    }
+    return long
+}
+
+fn nm_check_kernel(r: S1Names, d: S1Def) {
+    if (nd_flags(r.ast, d.nd) & FN1_FLAG_GPU) == 0 { return }
+    mut i = d.next
+    while i >= 0 {
+        let e = nm_def(r, i)
+        if e.mi != d.mi && e.is_fixed {
+            r.cur = e.mi
+            nm_err(r, e.nd, "ambiguous", f"the kernel {nm_str(r, d.sm)} is also in {nm_path(r, d.mi)}; programs start kernels by name, so rename one of them")
+        }
+        i = e.next
+    }
+}
+
+fn nm_bind(r: S1Names, shown: Vec<i64>, sm: i64) {
+    mut i = nm_first(r, sm)
+    while i >= 0 {
+        let d = nm_def(r, i)
+        if shown[d.mi] != 0 && !d.is_fixed { d.is_captured = true }
+        i = d.next
+    }
+}
+
+fn nm_type_params(r: S1Names, nd: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let pairs = r.ast.mods.type_params
+    if (nd_flags(r.ast, nd) & FN1_FLAG_GENERIC) == 0 { return out }
+    for i in 0..pairs.len() / 2 {
+        if pairs[2 * i] != nd { continue }
+        for p in nm_str(r, pairs[2 * i + 1]).split(',') { out.push(s1_intern(r.ast.pool, p)) }
+    }
+    return out
+}
+
+// The local names that a node declares
+fn nm_bind_locals(r: S1Names, shown: Vec<i64>, nd: i64) {
+    let a = r.ast
+    let k = nd_kind(a, nd)
+    if k == ND1_PARAM || k == ND1_LET || k == ND1_FOR || k == ND1_P_FORALL || k == ND1_REGION { nm_bind(r, shown, nd_sym(a, nd)) }
+    else if k == ND1_ARM || k == ND1_BLOCK {
+        for i in 0..nd_klen(a, nd) {
+            let x = nd_kid(a, nd, i)
+            if k == ND1_ARM || nd_kind(a, x) == ND1_FN { nm_bind(r, shown, nd_sym(a, x)) }
+        }
+    } else if k == ND1_FN {
+        if nd_b(a, nd) != 0 { nm_bind(r, shown, s1_intern(a.pool, "result")) }
+        if (nd_flags(a, nd) & FN1_FLAG_GPU) != 0 { nm_bind(r, shown, s1_intern(a.pool, "gpu")) }
+        for p in nm_type_params(r, nd) { nm_bind(r, shown, p) }
+    }
+}
+
+// `m.name` becomes the name of its definition, which must not mean a local variable or function there. Marks the
+// definitions that need a name of their own for this reason.
+fn nm_find_captured(r: S1Names) {
+    let n = r.ast.mods.list.len()
+    let by_ext = Vec<i64>.zeros(n) // `__ext` can be in any file
+    for g in r.ast.mods.generated {
+        let e: S1Generated = g
+        if e.has_prefix { nm_add_marks(by_ext, r.reach[e.ext]) }
+    }
+    let any = Vec<i64>.zeros(n)
+    for i in 0..n {
+        let m = s1_module(r.ast, i)
+        let shown = Vec<i64>.zeros(n)
+        nm_add_marks(shown, by_ext)
+        for u in m.uses {
+            let e: S1Use = u
+            if e.prefix != 0 { nm_add_marks(shown, r.reach[e.target]) }
+        }
+        nm_add_marks(any, shown)
+        if nm_contains(shown, 1) { for nd in m.from..m.to { nm_bind_locals(r, shown, nd) } }
+    }
+    for g in r.ast.mods.generated {
+        let e: S1Generated = g
+        for nd in e.from..e.to { nm_bind_locals(r, any, nd) }
+    }
+}
+
+fn nm_add_marks(marks: Vec<i64>, more: Vec<i64>) { for i in 0..more.len() { if more[i] != 0 { marks[i] = 1 } } }
+
+// Chooses the names in the program. Returns false when all of them stay the same.
+fn nm_choose_names(r: S1Names) -> bool {
+    mut changed = false
+    let labels: Vec<str> = []
+    for _ in 0..r.ast.mods.list.len() { labels.push("") }
+    for d in r.defs {
+        let e: S1Def = d
+        if e.is_fixed && e.kind == DEF_FN { nm_check_kernel(r, e) }
+        if e.mi == r.prelude || !(e.is_captured || nm_clashes(r, e)) { continue }
+        changed = true
+        if e.is_fixed || (e.mi == r.ast.mods.main && !e.is_captured && !nm_is_taken(r, e)) { continue }
+        if labels[e.mi] == "" { labels[e.mi] = nm_label(r, e.mi) }
+        e.name = s1_intern(r.ast.pool, f"{labels[e.mi]}.{nm_str(r, e.sm)}")
+    }
+    return changed
+}
+
+// --- Visibility ---
+
+fn nm_mark_reach(r: S1Names, mi: i64, skip: Vec<i64>, out: Vec) {
+    if mi == r.prelude || nm_contains(skip, mi) || out[mi] != 0 { return }
+    out[mi] = 1
+    for u in s1_module(r.ast, mi).uses {
+        let e: S1Use = u
+        if e.prefix == 0 { nm_mark_reach(r, e.target, skip, out) }
+    }
+}
+
+// Modules that this file uses only with a prefix
+fn nm_prefix_only(r: S1Names, mi: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    let uses = s1_module(r.ast, mi).uses
+    for u in uses {
+        let e: S1Use = u
+        mut plain = e.prefix == 0
+        for w in uses {
+            let f: S1Use = w
+            if f.target == e.target && f.prefix == 0 { plain = true }
+        }
+        if !plain { out.push(e.target) }
+    }
+    return out
+}
+
+fn nm_enter_file(r: S1Names, mi: i64) {
+    let n = r.ast.mods.list.len()
+    r.cur = mi
+    r.near = Vec.zeros(n)
+    r.far = Vec.zeros(n)
+    let skip = nm_prefix_only(r, mi)
+    nm_mark_reach(r, mi, skip, r.near)
+    for g in 0..n {
+        let shown: Vec = r.reach[g]
+        if shown[mi] == 0 { continue }
+        for m in 0..n { if shown[m] != 0 && !nm_contains(skip, m) { r.far[m] = 1 } }
+    }
+    let uses = s1_module(r.ast, mi).uses
+    for i in 0..uses.len() {
+        let u: S1Use = uses[i]
+        for j in 0..i {
+            let v: S1Use = uses[j]
+            if u.prefix != 0 && u.prefix == v.prefix && u.target != v.target {
+                nm_err(r, u.nd, "duplicate_prefix", f"`{nm_str(r, u.prefix)}` is already the prefix of {nm_path(r, v.target)}")
+            }
+        }
+    }
+}
+
+// --- Lookup ---
+
+// The definition of `sm` in one module, or -1
+fn nm_in_module(r: S1Names, mi: i64, sm: i64, kinds: i64) -> i64 {
+    mut i = nm_first(r, sm)
+    while i >= 0 {
+        let d = nm_def(r, i)
+        if d.mi == mi && (d.kind & kinds) != 0 { return i }
+        i = d.next
+    }
+    return -1
+}
+
+// The definition of `sm` in the modules marked in `seen`. Public definitions come before private ones, and two
+// modules can declare the same C function.
+fn nm_in_marked(r: S1Names, seen: Vec, sm: i64, kinds: i64) -> i64 {
+    mut found = -1
+    r.hit2 = -1
+    mut i = nm_first(r, sm)
+    while i >= 0 {
+        let d = nm_def(r, i)
+        if seen[d.mi] != 0 && (d.kind & kinds) != 0 {
+            if found < 0 || (d.is_pub && !nm_def(r, found).is_pub) { found = i; r.hit2 = -1 }
+            else if nm_def(r, found).is_pub == d.is_pub && nm_def(r, found).mi != d.mi && !(d.is_fixed && nm_def(r, found).is_fixed) { r.hit2 = i }
+        }
+        i = d.next
+    }
+    r.hit = found
+    return if r.hit2 >= 0 { DEF_TWICE } else { found }
+}
+
+// An imported definition `d`, unless the prelude or the compiler also has the name: a plain `use` must not change
+// what such a name means. A private definition gives way to them.
+fn nm_imported(r: S1Names, d: i64, kinds: i64) -> i64 {
+    let e = nm_def(r, d)
+    let p = if r.prelude >= 0 { nm_in_module(r, r.prelude, e.sm, kinds) } else { -1 }
+    if p < 0 && !nm_hides_builtin(r, e) { return d }
+    if !e.is_pub { return p }
+    r.hit = d
+    r.hit2 = p
+    return DEF_TWICE
+}
+
+fn nm_shows(r: S1Names, user: i64, mi: i64) -> bool {
+    let shown: Vec = r.reach[user]
+    return shown[mi] != 0
+}
+
+// What a name without a prefix means in the current file. `ext` is the extension that wrote it, or -1.
+fn nm_lookup(r: S1Names, sm: i64, kinds: i64, ext: i64) -> i64 {
+    if nm_first(r, sm) < 0 { return DEF_NONE }
+    let mine = nm_in_module(r, r.cur, sm, kinds)
+    if ext >= 0 {
+        let d = nm_in_marked(r, r.reach[ext], sm, kinds)
+        if d >= 0 && mine >= 0 && r.cur != ext {
+            r.hit = d
+            r.hit2 = mine
+            return DEF_TWICE
+        }
+        if d != DEF_NONE { return if d >= 0 && d != mine { nm_imported(r, d, kinds) } else { d } }
+    }
+    if mine >= 0 { return mine }
+    let near = nm_in_marked(r, r.near, sm, kinds)
+    if near != DEF_NONE { return if near >= 0 { nm_imported(r, near, kinds) } else { near } }
+    if r.prelude >= 0 {
+        let p = nm_in_module(r, r.prelude, sm, kinds)
+        if p >= 0 { return p }
+        let f = if r.floats >= 0 { nm_in_module(r, r.floats, sm, kinds) } else { -1 }
+        if f >= 0 { return f }
+    }
+    if r.builtin[sm] != 0 { return DEF_NONE }
+    let far = nm_in_marked(r, r.far, sm, kinds)
+    if far != DEF_NONE { return far }
+    mut i = nm_first(r, sm)
+    while i >= 0 {
+        let d = nm_def(r, i)
+        if (d.kind & kinds) != 0 {
+            r.hit = i
+            return DEF_HIDDEN
+        }
+        i = d.next
+    }
+    return DEF_NONE
+}
+
+// Text of the error for DEF_TWICE and DEF_HIDDEN, as `code: message`
+fn nm_lookup_error(r: S1Names, sm: i64, found: i64) -> str {
+    let name = nm_str(r, sm)
+    let m = nm_def(r, r.hit).mi
+    if found == DEF_TWICE {
+        let second = if r.hit2 >= 0 { f"in {nm_path(r, nm_def(r, r.hit2).mi)}" } else { "by the compiler" }
+        return f"ambiguous:`{name}` is defined in {nm_path(r, m)} and {second}; import modules with `as` and write the prefix"
+    }
+    for u in s1_module(r.ast, r.cur).uses {
+        let e: S1Use = u
+        if e.prefix != 0 && (e.target == m || nm_shows(r, e.target, m)) {
+            return f"not_visible:`{name}` needs its prefix here: write `{nm_str(r, e.prefix)}.{name}`"
+        }
+    }
+    return f"not_visible:`{name}` is defined in {nm_path(r, m)}, which this file does not use"
+}
+
+fn nm_report(r: S1Names, nd: i64, text: str) {
+    let (code, msg) = text.split_at(str_find_byte(text, 0, ':'))
+    nm_err(r, nd, code, msg[1..])
+}
+
+// The extension whose functions a name without a prefix means here, or -1
+fn nm_ext(r: S1Names, nd: i64) -> i64 = if r.ext_of[nd] > 0 { r.ext_of[nd] - 1 } else { -1 }
+
+// A call of the `main` of an imported file must not become a call of the `main` of the program.
+fn nm_check_main(r: S1Names, nd: i64, di: i64) {
+    let d = nm_def(r, di)
+    if !r.dropped_main || d.mi == r.ast.mods.main || d.kind != DEF_FN || nm_str(r, d.sm) != "main" { return }
+    nm_err(r, nd, "not_visible", f"`main` of {nm_path(r, d.mi)} is not in this program, because the main file has its own; give it another name")
+}
+
+// The name in the program for a name without a prefix
+fn nm_plain(r: S1Names, nd: i64, sm: i64, kinds: i64) -> i64 {
+    let d = nm_lookup(r, sm, kinds, nm_ext(r, nd))
+    if d >= 0 { nm_check_main(r, nd, d); return nm_def(r, d).name }
+    if d != DEF_NONE { nm_report(r, nd, nm_lookup_error(r, sm, d)) }
+    return sm
+}
+
+fn nm_is_var(r: S1Names, sm: i64) -> bool {
+    mut i = r.vars.len() - 1
+    while i >= r.vars_from {
+        if r.vars[i] == sm { return true }
+        i -= 1
+    }
+    return false
+}
+
+// The module behind a prefix, or -1. Code written by an extension can use `__ext` for the extension itself.
+fn nm_prefix(r: S1Names, nd: i64, sm: i64) -> i64 {
+    if r.ext_of[nd] < 0 && nm_str(r, sm) == "__ext" { return 0 - r.ext_of[nd] - 1 }
+    for u in s1_module(r.ast, r.cur).uses {
+        let e: S1Use = u
+        if e.prefix == sm { return e.target }
+    }
+    return -1
+}
+
+fn nm_kind_word(kinds: i64) -> str {
+    return if kinds == DEF_TYPE { "type" } else if (kinds & DEF_FN) != 0 { "function" } else { "variant or constant" }
+}
+
+// The definition of `prefix.sm`: an item of the module itself, or of the modules it uses without a prefix.
+// Reports an error and returns -1 when there is none. `kinds` is what the code expects.
+fn nm_member(r: S1Names, nd: i64, prefix: i64, sm: i64, kinds: i64) -> i64 {
+    let mi = nm_prefix(r, nd, prefix)
+    mut d = nm_in_module(r, mi, sm, kinds)
+    if d < 0 { d = nm_in_module(r, mi, sm, DEF_ANY) }
+    if d < 0 {
+        d = nm_in_marked(r, r.reach[mi], sm, kinds)
+        if d == DEF_NONE { d = nm_in_marked(r, r.reach[mi], sm, DEF_ANY) }
+    }
+    let m = nm_str(r, prefix)
+    let name = nm_str(r, sm)
+    if d == DEF_TWICE { nm_report(r, nd, nm_lookup_error(r, sm, d)); return -1 }
+    if d < 0 {
+        nm_err(r, nd, "unknown_name", f"module `{m}` has no {nm_kind_word(kinds)} `{name}`")
+        return -1
+    }
+    if !nm_def(r, d).is_pub && nm_def(r, d).mi != r.cur {
+        nm_err(r, nd, "private_name", f"`{name}` is private in module `{m}`; declare it with `pub` in {nm_path(r, nm_def(r, d).mi)}")
+        return -1
+    }
+    nm_check_main(r, nd, d)
+    if nm_def(r, d).name == sm && (nm_is_var(r, sm) || nm_contains(r.inner_fns, sm) || nm_contains(r.type_params, sm)) {
+        nm_err(r, nd, "ambiguous", f"`{name}` is also a local name here, and `{m}.{name}` keeps the name `{name}` in the program; rename the local one")
+        return -1
+    }
+    return d
+}
+
+// --- Types, which are text such as `Vec<web.Page>` ---
+
+fn nm_type_part(r: S1Names, nd: i64, part: str) -> str {
+    let sm = s1_intern(r.ast.pool, part)
+    let dot = part.find(".")
+    if dot < 0 {
+        if nm_contains(r.type_params, sm) { return part }
+        return nm_str(r, nm_plain(r, nd, sm, DEF_TYPE))
+    }
+    let prefix = s1_intern(r.ast.pool, part[..dot])
+    if nm_prefix(r, nd, prefix) < 0 {
+        let m = part[..dot]
+        nm_err(r, nd, "unknown_prefix", f"no `use ... as {m}` in this file")
+        return part
+    }
+    let d = nm_member(r, nd, prefix, s1_intern(r.ast.pool, part[dot + 1..]), DEF_TYPE)
+    return if d >= 0 { nm_str(r, nm_def(r, d).name) } else { part }
+}
+
+fn nm_is_type_char(c: i64) -> bool = is_id_cont(c) || c == '.'
+
+trusted fn nm_type(r: S1Names, nd: i64, sm: i64) -> i64 {
+    if sm == 0 { return 0 }
+    let s = nm_str(r, sm)
+    let n = s.len()
+    let out = Vec<u8>.with_cap(n + 16)
+    mut i = 0
+    while i < n {
+        mut e = i
+        while e < n && nm_is_type_char(load8(s, e)) { e += 1 }
+        if e > i { out.append(nm_type_part(r, nd, s[i..e])) }
+        else { out.push(load8(s, i)); e = i + 1 }
+        i = e
+    }
+    return s1_intern(r.ast.pool, out.to_str())
+}
+
+// --- Expressions ---
+
+fn nm_kids(r: S1Names, nd: i64) { for i in 0..nd_klen(r.ast, nd) { nm_walk(r, nd_kid(r.ast, nd, i)) } }
+
+fn nm_leave(r: S1Names, vars: i64, fns: i64) {
+    while r.vars.len() > vars { r.vars.pop() }
+    while r.inner_fns.len() > fns { r.inner_fns.pop() }
+}
+
+// Is this node the prefix of a module? A value or a type of the file itself with the same name comes first.
+fn nm_is_prefix(r: S1Names, nd: i64) -> bool {
+    let a = r.ast
+    if nd == 0 || nd_kind(a, nd) != ND1_IDENT || nm_is_var(r, nd_sym(a, nd)) || nm_prefix(r, nd, nd_sym(a, nd)) < 0 { return false }
+    return nm_in_module(r, r.cur, nd_sym(a, nd), DEF_CONST | DEF_TYPE) < 0
+}
+
+// Reports a name before a dot that nothing defines, such as the mistyped prefix in `jsn.parse(s)`.
+fn nm_check_receiver(r: S1Names, nd: i64) {
+    let sm = nd_sym(r.ast, nd)
+    let name = nm_str(r, sm)
+    if name.len() == 0 || name[0] < 'a' || name[0] > 'z' || nm_is_var(r, sm) || nm_contains(r.inner_fns, sm) || nm_contains(r.groups, sm) { return }
+    if nm_first(r, sm) >= 0 || r.builtin[sm] != 0 || name == "str" || name == "bool" || nm_is_prefix(r, nd) { return }
+    if (name[0] == 'i' || name[0] == 'u' || name[0] == 'f') && is_digit(name[1]) { return }
+    nm_err(r, nd, "unknown_prefix", f"`{name}` is neither a variable nor a prefix: this file has no `use ... as {name}`")
+}
+
+// Resolves `m.name`, or `m.Name<T>`, and returns the name in the program.
+fn nm_member_name(r: S1Names, nd: i64, prefix_nd: i64, sm: i64, kinds: i64) -> i64 {
+    r.done[prefix_nd] = 1
+    let s = nm_str(r, sm)
+    let lt = str_find_byte(s, 0, '<')
+    let base = if lt < 0 { sm } else { s1_intern(r.ast.pool, s[..lt]) }
+    let d = nm_member(r, nd, nd_sym(r.ast, prefix_nd), base, kinds)
+    if d < 0 { return sm }
+    let name = nm_def(r, d).name
+    if lt < 0 { return name }
+    let args = nm_type(r, nd, s1_intern(r.ast.pool, s[lt..]))
+    return s1_intern(r.ast.pool, str_concat(nm_str(r, name), nm_str(r, args)))
+}
+
+// The name in the program of the variant `sm` of the enum called `ty` in the program, or 0
+fn nm_variant_of(r: S1Names, ty: i64, sm: i64) -> i64 {
+    mut i = nm_first(r, sm)
+    while i >= 0 {
+        let d = nm_def(r, i)
+        if d.kind == DEF_VARIANT && nm_owns_type(r, d.mi, ty) { return d.name }
+        i = d.next
+    }
+    return 0
+}
+
+// The same for a value `Enum.Variant`. Two enums in one file can have variants with the same name, which stand for one
+// of them only, so the name of the enum would not choose the variant.
+fn nm_enum_value(r: S1Names, nd: i64, ty: i64, sm: i64) -> i64 {
+    let v = nm_variant_of(r, ty, sm)
+    mut i = if v != 0 { nm_first(r, sm) } else { -1 }
+    mut n = 0
+    while i >= 0 {
+        let d = nm_def(r, i)
+        if d.kind == DEF_VARIANT && d.name == v && nm_owns_type(r, d.mi, ty) { n += 1 }
+        i = d.next
+    }
+    if n > 1 { nm_err(r, nd, "ambiguous", f"two enums in the file of `{nm_str(r, ty)}` have a variant `{nm_str(r, sm)}`; rename one of them") }
+    return v
+}
+
+fn nm_owns_type(r: S1Names, mi: i64, name: i64) -> bool {
+    for x in r.defs {
+        let d: S1Def = x
+        if d.mi == mi && d.kind == DEF_TYPE && d.name == name { return true }
+    }
+    return false
+}
+
+fn nm_ident(r: S1Names, nd: i64, kinds: i64) {
+    let a = r.ast
+    let sm = nd_sym(a, nd)
+    if sm == 0 || nm_is_var(r, sm) || nm_contains(r.inner_fns, sm) { return }
+    if str_find_byte(nm_str(r, sm), 0, '<') >= 0 { nd_set_sym(a, nd, nm_type(r, nd, sm)); return }
+    if nm_lookup(r, sm, kinds, nm_ext(r, nd)) == DEF_NONE {
+        if kinds != DEF_ANY { nm_ident(r, nd, DEF_ANY); return }
+        if nm_is_prefix(r, nd) {
+            let m = nm_str(r, sm)
+            nm_err(r, nd, "prefix_value", f"`{m}` is the prefix of a module, not a value; write `{m}.name`")
+        }
+        return
+    }
+    nd_set_sym(a, nd, nm_plain(r, nd, sm, kinds))
+}
+
+// The value before a dot: a type or a constant before a function
+fn nm_receiver(r: S1Names, nd: i64) {
+    if nd_kind(r.ast, nd) == ND1_IDENT && r.done[nd] == 0 {
+        r.done[nd] = 1
+        nm_check_receiver(r, nd)
+        nm_ident(r, nd, DEF_TYPE | DEF_CONST)
+    } else if nd_kind(r.ast, nd) == ND1_FIELD_GET { nm_field(r, nd, DEF_TYPE | DEF_CONST) }
+    else { nm_walk(r, nd) }
+}
+
+fn nm_field(r: S1Names, nd: i64, kinds: i64) {
+    let a = r.ast
+    if r.done[nd] != 0 { return }
+    r.done[nd] = 1
+    let recv = nd_a(a, nd)
+    if nm_is_prefix(r, recv) {
+        nd_set_sym(a, nd, nm_member_name(r, nd, recv, nd_sym(a, nd), kinds))
+        nd_set_kind(a, nd, ND1_IDENT)
+        nd_set_a(a, nd, 0)
+        return
+    }
+    nm_receiver(r, recv)
+    if nd_kind(a, recv) != ND1_IDENT || nm_is_var(r, nd_sym(a, recv)) { return }
+    let v = nm_enum_value(r, nd, nd_sym(a, recv), nd_sym(a, nd))
+    if v != 0 { nd_set_sym(a, nd, v); nd_set_kind(a, nd, ND1_IDENT); nd_set_a(a, nd, 0) } // `m.Color.Red`
+}
+
+// Makes a call of a plain name: `m.f(x)` becomes `f(x)`.
+fn nm_set_callee(r: S1Names, nd: i64, callee: i64, sm: i64) {
+    let a = r.ast
+    let args: Vec = []
+    for i in 0..nd_klen(a, nd) { if nd_kid(a, nd, i) != callee { args.push(nd_kid(a, nd, i)) } }
+    nd_set_kids(a, nd, args)
+    nd_set_kind(a, callee, ND1_IDENT)
+    nd_set_sym(a, callee, sm)
+    nd_set_sym(a, nd, sm)
+    nd_set_op(a, nd, 0)
+}
+
+// A call `recv.name(...)`: a function of a module, or a method, or a function with `recv` as its first argument.
+// Only the semantic checks know the type of `recv`, so the function goes into the value of the node for them.
+fn nm_method_call(r: S1Names, nd: i64) {
+    let a = r.ast
+    let recv = nd_a(a, nd)
+    let sm = nd_sym(a, nd)
+    if nm_is_prefix(r, recv) {
+        nm_set_callee(r, nd, recv, nm_member_name(r, nd, recv, sm, DEF_FN | DEF_VARIANT))
+        nm_kids(r, nd)
+        return
+    }
+    nm_receiver(r, recv)
+    nm_kids(r, nd)
+    if nd_kind(a, recv) == ND1_IDENT && !nm_is_var(r, nd_sym(a, recv)) {
+        let v = nm_enum_value(r, nd, nd_sym(a, recv), sm)
+        if v != 0 { nm_set_callee(r, nd, recv, v); return } // `m.Color.Mix(1, 2)`
+    }
+    let d = nm_lookup(r, sm, DEF_FN, nm_ext(r, nd))
+    if d >= 0 {
+        if nm_def(r, d).name != sm { nd_set_ival(a, nd, nm_def(r, d).name) }
+    } else if d != DEF_NONE {
+        a.mods.late.push(nm_lookup_error(r, sm, d))
+        nd_set_ival(a, nd, 0 - a.mods.late.len())
+    }
+}
+
+fn nm_call(r: S1Names, nd: i64) {
+    let a = r.ast
+    nd_set_sym2(a, nd, nm_type(r, nd, nd_sym2(a, nd)))
+    if nd_op(a, nd) == 1 { nm_method_call(r, nd); return }
+    let callee = nd_a(a, nd)
+    let sm = nd_sym(a, nd)
+    if callee != 0 && nd_kind(a, callee) == ND1_FIELD_GET && nm_is_prefix(r, nd_a(a, callee)) { // `m.f<T>(x)` and `x |> m.f`
+        r.done[callee] = 1
+        nm_set_callee(r, nd, callee, nm_member_name(r, nd, nd_a(a, callee), nd_sym(a, callee), DEF_FN | DEF_VARIANT))
+    } else if sm == 0 {
+        nm_walk(r, callee)
+    } else if (nd_flags(a, nd) & CALL1_FLAG_INTRINSIC) == 0 && !nm_contains(r.inner_fns, sm) {
+        let called = nm_plain(r, nd, sm, DEF_ANY)
+        nd_set_sym(a, nd, called)
+        if callee != 0 && nd_kind(a, callee) == ND1_IDENT { nd_set_sym(a, callee, called); r.done[callee] = 1 }
+    }
+    nm_kids(r, nd)
+}
+
+fn nm_pattern(r: S1Names, pat: i64) {
+    let a = r.ast
+    let sm = nd_sym(a, pat)
+    let ty = nd_sym2(a, pat)
+    if nd_op(a, pat) == ARM1_TYPE { nd_set_sym(a, pat, nm_type(r, pat, sm)); return }
+    if nd_op(a, pat) != 0 || sm == 0 { return }
+    if ty == 0 {
+        // `IoError =>` in a `match` on `str | IoError`
+        if nm_lookup(r, sm, DEF_VARIANT | DEF_CONST, nm_ext(r, pat)) == DEF_NONE { nd_set_sym(a, pat, nm_type(r, pat, sm)); return }
+        if nm_str(r, sm) != "_" { nd_set_sym(a, pat, nm_plain(r, pat, sm, DEF_VARIANT | DEF_CONST)) }
+        return
+    }
+    if str_find_byte(nm_str(r, ty), 0, '.') < 0 && nm_prefix(r, pat, ty) >= 0 { // `m.Variant`
+        let d = nm_member(r, pat, ty, sm, DEF_VARIANT | DEF_CONST | DEF_TYPE)
+        nd_set_sym2(a, pat, 0)
+        if d >= 0 { nd_set_sym(a, pat, nm_def(r, d).name) }
+        return
+    }
+    let name = nm_type(r, pat, ty)
+    nd_set_sym2(a, pat, name)
+    let v = nm_variant_of(r, name, sm)
+    if v != 0 { nd_set_sym(a, pat, v) }
+}
+
+fn nm_arm(r: S1Names, arm: i64) {
+    let a = r.ast
+    mut pat = arm
+    while pat != 0 {
+        nm_pattern(r, pat)
+        pat = nd_c(a, pat)
+    }
+    let vars = r.vars.len()
+    for i in 0..nd_klen(a, arm) { r.vars.push(nd_sym(a, nd_kid(a, arm, i))) }
+    nm_walk(r, nd_b(a, arm))
+    nm_walk(r, nd_a(a, arm))
+    nm_leave(r, vars, r.inner_fns.len())
+}
+
+// Parameters, fields, and bindings. The names of parameters are visible from here on.
+fn nm_params(r: S1Names, nd: i64) {
+    let a = r.ast
+    for i in 0..nd_klen(a, nd) {
+        let p = nd_kid(a, nd, i)
+        nd_set_sym2(a, p, nm_type(r, p, nd_sym2(a, p)))
+        nm_walk(r, nd_a(a, p))
+        if nd_sym(a, p) != 0 { r.vars.push(nd_sym(a, p)) }
+    }
+}
+
+fn nm_fn(r: S1Names, nd: i64) {
+    let a = r.ast
+    let vars = r.vars.len()
+    let fns = r.inner_fns.len()
+    let from = r.vars_from
+    let params = r.type_params
+    r.vars_from = vars
+    // A method has the type that it belongs to there, and a generic function its type parameters
+    let is_generic = (nd_flags(a, nd) & FN1_FLAG_GENERIC) != 0
+    if nd_c(a, nd) != 0 && !is_generic { nd_set_c(a, nd, nm_type(r, nd, nd_c(a, nd))) }
+    let own_params = nm_type_params(r, nd)
+    if own_params.len() > 0 { r.type_params = own_params }
+    for b in a.mods.bounds { if b.fnd == nd { b.proto_sym = nm_type(r, nd, b.proto_sym) } }
+    if (nd_flags(a, nd) & FN1_FLAG_GPU) != 0 { r.vars.push(s1_intern(a.pool, "gpu")) }
+    nm_params(r, nd)
+    nd_set_sym2(a, nd, nm_type(r, nd, nd_sym2(a, nd)))
+    let needed = nd_ival(a, nd)
+    for i in 0..(if needed != 0 { nd_klen(a, needed) } else { 0 }) {
+        let n = nd_kid(a, needed, i)
+        nd_set_sym(a, n, nm_type(r, n, nd_sym(a, n)))
+        if i == 0 { nd_set_sym(a, needed, nd_sym(a, n)) }
+    }
+    let contract = nd_b(a, nd)
+    if contract != 0 {
+        nm_walk(r, nd_a(a, contract))
+        r.vars.push(s1_intern(a.pool, "result"))
+        nm_walk(r, nd_b(a, contract))
+        r.vars.pop()
+    }
+    nm_walk(r, nd_a(a, nd))
+    nm_leave(r, vars, fns)
+    r.vars_from = from
+    r.type_params = params
+}
+
+fn nm_block(r: S1Names, nd: i64) {
+    let a = r.ast
+    let vars = r.vars.len()
+    let fns = r.inner_fns.len()
+    for i in 0..nd_klen(a, nd) {
+        let s = nd_kid(a, nd, i)
+        if nd_kind(a, s) == ND1_FN { r.inner_fns.push(nd_sym(a, s)) }
+    }
+    nm_kids(r, nd)
+    nm_leave(r, vars, fns)
+}
+
+// Nodes that bring names into scope. Returns false for every other node.
+fn nm_walk_scope(r: S1Names, nd: i64, k: i64) -> bool {
+    let a = r.ast
+    let vars = r.vars.len()
+    let sm = nd_sym(a, nd)
+    if k == ND1_BLOCK { nm_block(r, nd); return true }
+    if k == ND1_FN { nm_fn(r, nd); return true }
+    if k == ND1_LET { // visible until the end of the block
+        nm_walk(r, nd_a(a, nd))
+        nd_set_sym2(a, nd, nm_type(r, nd, nd_sym2(a, nd)))
+        r.vars.push(sm)
+        return true
+    }
+    if k == ND1_LET_TUPLE {
+        nm_walk(r, nd_a(a, nd))
+        nm_params(r, nd)
+        return true
+    }
+    if k == ND1_FOR {
+        nm_walk(r, nd_a(a, nd))
+        nm_walk(r, nd_b(a, nd))
+        r.vars.push(sm)
+        nm_walk(r, nd_c(a, nd))
+    } else if k == ND1_LAMBDA {
+        nm_params(r, nd)
+        nm_walk(r, nd_a(a, nd))
+    } else if k == ND1_P_FORALL || k == ND1_REGION {
+        nd_set_sym2(a, nd, nm_type(r, nd, nd_sym2(a, nd)))
+        r.vars.push(sm)
+        nm_walk(r, nd_a(a, nd))
+    } else if k == ND1_PROOF {
+        nm_params(r, nd)
+        nm_walk(r, nd_a(a, nd))
+        nm_walk(r, nd_b(a, nd))
+    } else if k == ND1_TEST || k == ND1_FUZZ {
+        for i in 0..nd_klen(a, nd) { nm_kids(r, nd_kid(a, nd, i)) }
+        if nd_b(a, nd) != 0 { nm_params(r, nd_b(a, nd)) }
+        nm_walk(r, nd_a(a, nd))
+    } else if k == ND1_ENUM || k == ND1_INDUCTIVE {
+        if nd_a(a, nd) != 0 { nm_params(r, nd_a(a, nd)) }
+        for i in 0..nd_klen(a, nd) {
+            let from = r.vars.len()
+            nm_params(r, nd_kid(a, nd, i))
+            nm_walk(r, nd_a(a, nd_kid(a, nd, i)))
+            nm_leave(r, from, r.inner_fns.len())
+        }
+    } else { return false }
+    nm_leave(r, vars, r.inner_fns.len())
+    return true
+}
+
+fn nm_walk(r: S1Names, nd: i64) {
+    let a = r.ast
+    if nd == 0 || r.done[nd] != 0 { return }
+    let k = nd_kind(a, nd)
+    if k == ND1_FIELD_GET { nm_field(r, nd, DEF_FN | DEF_CONST | DEF_VARIANT); return }
+    r.done[nd] = 1
+    if nm_walk_scope(r, nd, k) { return }
+    if k == ND1_IDENT { nm_ident(r, nd, DEF_FN | DEF_CONST | DEF_VARIANT) }
+    else if k == ND1_CALL { nm_call(r, nd) }
+    else if k == ND1_MATCH {
+        nm_walk(r, nd_a(a, nd))
+        for i in 0..nd_klen(a, nd) { nm_arm(r, nd_kid(a, nd, i)) }
+    } else if k == ND1_STRUCT_LIT {
+        nd_set_sym(a, nd, nm_type(r, nd, nd_sym(a, nd)))
+        for i in 0..nd_klen(a, nd) { nm_walk(r, nd_a(a, nd_kid(a, nd, i))) }
+    } else if k == ND1_PROVIDE || k == ND1_STRUCT {
+        for i in 0..nd_klen(a, nd) {
+            let f = nd_kid(a, nd, i)
+            if k == ND1_PROVIDE { nd_set_sym(a, f, nm_type(r, f, nd_sym(a, f))) } else { nm_walk(r, nd_a(a, f)) } // the default value
+            nd_set_sym2(a, f, nm_type(r, f, nd_sym2(a, f)))
+        }
+        nm_walk(r, nd_a(a, nd))
+    } else if k == ND1_IMPL {
+        nd_set_sym(a, nd, nm_type(r, nd, nd_sym(a, nd)))
+        for b in a.mods.bounds { if b.fnd == nd { b.proto_sym = nm_type(r, nd, b.proto_sym) } }
+        if (nd_flags(a, nd) & FN1_FLAG_GENERIC) == 0 { nd_set_sym2(a, nd, nm_type(r, nd, nd_sym2(a, nd))) } // otherwise it is `Vec<T>`
+        nm_kids(r, nd)
+    } else if k != ND1_RULE { // the fields of a rule are symbols
+        if k == ND1_CONST || k == ND1_IS_A { nd_set_sym2(a, nd, nm_type(r, nd, nd_sym2(a, nd))) }
+        nm_walk(r, nd_a(a, nd))
+        nm_walk(r, nd_b(a, nd))
+        nm_walk(r, nd_c(a, nd))
+        nm_kids(r, nd)
+    }
+}
+
+// --- The pass ---
+
+// An imported `main` would replace the `main` of the program.
+fn nm_drop_imported_main(r: S1Names, items: ptr) {
+    let a = r.ast
+    let main = s1_intern(a.pool, "main")
+    if nm_in_module(r, a.mods.main, main, DEF_FN) < 0 { return }
+    mut kept = 0
+    for i in 0..vec_len(items) {
+        let nd = vec_get(items, i)
+        if nd_kind(a, nd) == ND1_FN && nd_sym(a, nd) == main && !nm_is_own(r, nd) { r.dropped_main = true; continue }
+        vec_set(items, kept, nd)
+        kept += 1
+    }
+    while vec_len(items) > kept { vec_pop(items) }
+}
+
+fn nm_is_own(r: S1Names, nd: i64) -> bool = nm_contains(s1_module(r.ast, r.ast.mods.main).items, nd)
+
+fn nm_new(a: S1Ast) -> S1Names {
+    let nsyms = vec_len(a.pool.strs) + 256 // symbols added here have no definition
+    let r = S1Names {
+        ast: a, defs: [], first: Vec.zeros(nsyms), builtin: Vec.zeros(nsyms), groups: [], prelude: -1, floats: -1, reach: [],
+        ext_of: Vec.zeros(vec_len(a.nodes)), done: Vec.zeros(vec_len(a.nodes)), cur: 0, near: [], far: [],
+        vars: [], vars_from: 0, inner_fns: [], type_params: [], dropped_main: false, hit: -1, hit2: -1
+    }
+    for line in nm_builtin_names() {
+        for w in line.split(' ') { r.builtin[s1_intern(a.pool, w)] = 1 }
+    }
+    let prelude = s1_find_std("std/prelude.rama", s1_module(a, a.mods.main).path, s1_main_dir(a))
+    if prelude != "" { r.prelude = s1_module_of(a, prelude) }
+    if r.prelude == a.mods.main { r.prelude = -1 }
+    if a.pool.has_floats && r.prelude >= 0 {
+        for i in 0..a.mods.list.len() { if s1_module(a, i).path.ends_with("std/float.rama") { r.floats = i } }
+    }
+    return r
+}
+
+// Runs once, after all files are loaded and before the semantic checks.
+pub fn s1_modules_resolve(a: S1Ast, items: ptr) {
+    if a.pool.has_floats { s1_load_floats(a, items) }
+    s1_derive(a, items)
+    if a.had_err != 0 { return }
+    let r = nm_new(a)
+    let n = a.mods.list.len()
+    let live = Vec.zeros(vec_len(a.nodes))
+    for i in 0..vec_len(items) { live[vec_get(items, i)] = 1 }
+    for m in 0..n {
+        for nd in s1_module(a, m).items { if live[nd] != 0 { nm_add_item(r, m, nd) } }
+    }
+    for d in r.defs { nm_check_twice(r, d) }
+    nm_drop_imported_main(r, items)
+    for m in 0..n {
+        r.reach.push(Vec.zeros(n))
+        nm_mark_reach(r, m, [], r.reach[m])
+    }
+    if a.mods.prefixed != 0 { nm_find_captured(r) }
+    let renamed = nm_choose_names(r)
+    if !renamed && a.mods.prefixed == 0 && !r.dropped_main { return }
+    for g in a.mods.generated {
+        let e: S1Generated = g
+        for i in e.from..e.to { r.ext_of[i] = if e.has_prefix { 0 - e.ext - 1 } else { e.ext + 1 } }
+    }
+    for i in 0..a.mods.derived.len() / 2 {
+        nm_enter_file(r, a.mods.derived[2 * i + 1])
+        nm_kids(r, a.mods.derived[2 * i])
+    }
+    for m in 0..n {
+        if m == r.prelude { continue }
+        nm_enter_file(r, m)
+        for nd in s1_module(a, m).items { if live[nd] != 0 { nm_walk(r, nd) } }
+    }
+    for d in r.defs {
+        let e: S1Def = d
+        nd_set_sym(a, e.nd, e.name)
+    }
+}

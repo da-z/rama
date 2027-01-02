@@ -1,0 +1,131 @@
+//! Collects what a watched program did on the GPU; see `std/gpu_trace.rama` for the other side.
+
+// The same as in `std/gpu_trace.rama`, which a compiler that is profiled must not hold
+const GPU_TRACE_BUFFERS = 64
+const GPU_TRACE_BYTES = 4194304
+const GPU_TRACE_HEAD = 4096
+
+struct GpuTrace {
+    fd: i64,
+    memory: ptr,
+    work: Vec<i64>, // groups of GPU_WORK: kind, start, end, queue, name, bytes or groups, threads of a group, recording
+    names: Vec<str>, // of kernels
+    places: Vec<i64>, // where the watched program keeps each name
+    sensors: Vec<i64>, // groups of GPU_SENSORS: time, watts, degrees, MHz, MiB in use
+    tool: i64, // the process and the pipe of `nvidia-smi`
+    pipe: i64,
+    rest: Vec<u8>, // the begin of a line
+    unread: i64
+}
+
+pub const GPU_WORK = 8
+pub const GPU_SENSORS = 5
+pub const GPU_COPY = 1
+pub const GPU_FILL = 2
+pub const GPU_KERNEL = 10
+
+pub trusted fn gpu_trace_new() -> GpuTrace {
+    let g = GpuTrace { fd: -1, memory: 0, work: [], names: [], places: [], sensors: [], tool: 0, pipe: -1, rest: [], unread: 0 }
+    g.fd = #syscall2(319, "rama-gpu-trace", 0) // memfd_create
+    if g.fd < 0 { return g }
+    let size = GPU_TRACE_HEAD + GPU_TRACE_BUFFERS * GPU_TRACE_BYTES
+    #syscall2(77, g.fd, size)
+    let m = #syscall6(9, 0, size, 3, 1, g.fd, 0)
+    g.memory = if m < 0 && m > -4096 { 0 } else { m }
+    return g
+}
+
+impl GpuTrace {
+    /// Starts the tool of the driver that reads the sensors five times a second
+    pub trusted fn watch_sensors(self, envp: ptr) {
+        let tool = "/usr/bin/nvidia-smi"
+        if !file_exists(tool) { return }
+        let ends = #alloc(8)
+        #syscall2(293, ends, 0x80800) // closes on exec, never waits
+        let pid = #syscall0(57)
+        if pid == 0 {
+            #syscall3(33, #load32(ends, 4), 1, 0)
+            let args = [tool, "--query-gpu=power.draw,temperature.gpu,clocks.sm,memory.used", "--format=csv,noheader,nounits", "-lms", "200", ""]
+            let argv = #alloc(48)
+            for i in 0..5 { #store64(argv, i * 8, args[i]) }
+            #store64(argv, 40, 0)
+            #syscall3(59, tool, argv, envp)
+            #syscall1(231, 127)
+        }
+        #syscall1(3, #load32(ends, 4))
+        self.tool = pid
+        self.pipe = #load32(ends, 0)
+    }
+
+    pub trusted fn read_sensors(self, now: i64) {
+        if self.pipe < 0 { return }
+        let buf = #alloc(1024)
+        let n = #syscall3(0, self.pipe, buf, 1024)
+        for i in 0..n {
+            let c = #load8(buf, i)
+            if c != '\n' { bytes_push(self.rest, c); continue }
+            let parts = bytes_to_str(self.rest).split(',')
+            self.rest = []
+            if parts.len() != 4 { continue } // more than one GPU is not supported yet
+            self.sensors.push(now)
+            for p in parts { self.sensors.push(str_to_int(str_trim(p))) }
+        }
+    }
+
+    pub trusted fn stop_sensors(self) {
+        if self.tool <= 0 { return }
+        #syscall2(62, self.tool, 15)
+        #syscall4(61, self.tool, 0, 0, 0)
+        #syscall1(3, self.pipe)
+    }
+
+    /// Empties the buffers that are full
+    pub trusted fn drain(self, pid: i64) {
+        let m = self.memory
+        if m == 0 { return }
+        for i in 0..GPU_TRACE_BUFFERS {
+            let n = #load64(m, 64 + i * 8)
+            if n <= 0 { continue }
+            self.records(m + GPU_TRACE_HEAD + i * GPU_TRACE_BYTES, n - 1, pid, #load64(m, 8) - #load64(m, 16))
+            #store64(m, 64 + i * 8, 0)
+        }
+    }
+
+    /// `shift` turns times of CUPTI into times of the host
+    trusted fn records(self, at: ptr, n: i64, pid: i64, shift: i64) {
+        mut p = 0
+        while p + 56 <= n {
+            let r = at + p
+            let kind = #load32(r, 0)
+            let size = match kind { GPU_KERNEL => 248, GPU_COPY => 112, GPU_FILL => 104, 17 => 56, _ => 0 }
+            if size == 0 { self.unread += n - p; return }
+            p += size
+            if kind == 17 { continue }
+            let start = #load64(r, 16) + shift
+            let end = #load64(r, 24) + shift
+            if kind == GPU_KERNEL {
+                let groups = #load32(r, 52) * #load32(r, 56) * #load32(r, 60)
+                let threads = #load32(r, 64) * #load32(r, 68) * #load32(r, 72)
+                for x in [kind, start, end, #load32(r, 48), self.name_at(#load64(r, 104), pid), groups, threads, #load32(r, 156)] { self.work.push(x) }
+            } else {
+                let way = if kind == GPU_COPY { #load8(r, 4) } else { 0 }
+                let graph = if kind == GPU_COPY { #load32(r, 72) } else { 0 }
+                for x in [kind, start, end, #load32(r, 40), way, #load64(r, 8), 0, graph] { self.work.push(x) }
+            }
+        }
+    }
+
+    trusted fn name_at(self, place: i64, pid: i64) -> i64 {
+        for i in 0..self.places.len() { if self.places[i] == place { return i } }
+        let io = #alloc(32 + 256)
+        #store64(io, 0, io + 32)
+        #store64(io, 8, 255)
+        #store64(io, 16, place)
+        #store64(io, 24, min(255, 4096 - (place & 4095)))
+        let n = #syscall6(310, pid, io, 1, io + 16, 1, 0)
+        #store8(io + 32, max(n, 0), 0)
+        self.places.push(place)
+        self.names.push(if n > 0 { str_concat(io + 32, "") } else { "(a kernel)" })
+        return self.places.len() - 1
+    }
+}

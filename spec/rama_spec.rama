@@ -1,0 +1,193 @@
+//! # The Rama Language Specification (v0.4)
+//!
+//! > "Nowhere in Rama had there been any trace of artistic expression; everything was
+//! > purely functional. Perhaps the Ramans felt that they already knew the ultimate
+//! > secrets of the universe, and were no longer haunted by the yearnings and
+//! > aspirations that drove mankind."
+//! > — Arthur C. Clarke, *Rendezvous with Rama*
+//!
+//! ## 1. The five pillars of Rama
+//!
+//! | Pillar | Design rule | Mechanism |
+//! | --- | --- | --- |
+//! | 1. Small, uniform core | Few keywords, one obvious way to do each thing | `rama fmt`, inferred local types, slices, `?`, a compact standard library |
+//! | 2. Formal correctness in proofs | Proofs live beside the code and cost nothing at runtime | `total fn`, `proof`, `omega`, `ring`, `bv_decide`, `.ramacert` replay |
+//! | 3. Memory safety and effects without a GC | Ownership and capabilities are checked at compile time | QTT linearity, `region`, `@safe` / `trusted fn`, `proto` / `with` |
+//! | 4. Versioned extensions | Evolving domains live in libraries, not in the core | `use ext/<name>@<ver>`, per-file isolation, `ext_version()` |
+//! | 5. Direct native compilation and self-hosting | Compile to machine code without an external assembler, linker, or C compiler | Single-pass ELF64 and JIT, SPIR-V 1.3, bit-identical bootstrap |
+//!
+//! ## 2. Lexical structure and string literals
+//!
+//! Rama source files use UTF-8 encoding, LF line endings, and four-space indentation
+//! enforced by `rama fmt`. Line comments begin with `//`, literate doc comments begin
+//! with `///` (item-level) or `//!` (module-level), and block comments use `/* ... */`.
+//!
+//! | String form | Syntax | Escapes | Interpolation | Multiline |
+//! | --- | --- | --- | --- | --- |
+//! | Standard | `"text\n"` | Yes | No | No |
+//! | Multiline | `"""\nline 1\nline 2"""` | Yes | No | Yes |
+//! | Template | `f"val={x}"` | Yes | `{expr}` | No |
+//! | Multiline template | `f"""\nval={x}"""` | Yes | `{expr}` | Yes |
+//! | Raw | `r"a\b"`, `r#"a "b""#` | No | No | No (single-delimited; newlines allowed) |
+//! | Raw multiline | `r"""\nraw"""`, `r#"""..."""#` | No | No | Yes |
+//!
+//! ## 3. Quantitative type theory and memory safety
+//!
+//! Every binding carries a quantitative multiplicity (`0`, `1`, or unrestricted `W`)
+//! forming an ordered semiring. Linear (`1`) resources cannot be duplicated or silently
+//! dropped; zero-multiplicity (`0`) proof arguments are erased completely at runtime.
+
+inductive Mult {
+    M0,
+    M1,
+    MW
+}
+
+/// Quantitative multiplicity addition used when splitting contexts across subexpressions.
+total fn mult_add(a: Mult, b: Mult) -> Mult {
+    match a {
+        M0 => b,
+        M1 => match b { M0 => M1, M1 => MW, MW => MW },
+        MW => MW
+    }
+}
+
+/// Quantitative multiplicity multiplication used when scaling function argument contexts.
+total fn mult_mul(a: Mult, b: Mult) -> Mult {
+    match a {
+        M0 => M0,
+        M1 => b,
+        MW => match b { M0 => M0, M1 => MW, MW => MW }
+    }
+}
+
+/// Additive identity on left (`0 + m = m`).
+proof spec_mult_add_zero_l(m: Mult) : Eq(mult_add(M0, m), m) {
+    refl
+}
+
+/// Additive identity on right (`m + 0 = m`).
+proof spec_mult_add_zero_r(m: Mult) : Eq(mult_add(m, M0), m) {
+    match m { M0 => refl, M1 => refl, MW => refl }
+}
+
+/// Multiplicative identity on left (`1 * m = m`).
+proof spec_mult_mul_one_l(m: Mult) : Eq(mult_mul(M1, m), m) {
+    refl
+}
+
+/// Multiplicative annihilation on right (`m * 0 = 0`, runtime proof erasure).
+proof spec_mult_mul_zero_r(m: Mult) : Eq(mult_mul(m, M0), M0) {
+    match m { M0 => refl, M1 => refl, MW => refl }
+}
+
+/// Commutativity of multiplicity addition (`a + b = b + a`).
+proof spec_mult_add_comm(a: Mult, b: Mult) : Eq(mult_add(a, b), mult_add(b, a)) {
+    match a {
+        M0 => match b { M0 => refl, M1 => refl, MW => refl },
+        M1 => match b { M0 => refl, M1 => refl, MW => refl },
+        MW => match b { M0 => refl, M1 => refl, MW => refl }
+    }
+}
+
+//! ## 4. Versioned file-scoped language extensions
+//!
+//! Language extensions are ordinary `.rama` libraries stored under
+//! `ext/<name>/<semver>/ext.rama`. Resolution, version verification, DSL elaboration,
+//! and static checks apply strictly to the importing file before its AST merges into
+//! the caller. Two files in the same binary may therefore pin incompatible versions
+//! (`@0.1.0` and `@0.2.0`) of the same extension without collision.
+//!
+//! | Hook | Visibility | Requirement |
+//! | --- | --- | --- |
+//! | `ext_version() -> str` | `pub comptime fn` | Must match `@<ver>` or fail with `ext_version_mismatch` |
+//! | `ext_dsl_name() -> str` | `pub comptime fn` | Comma-separated `<dsl>!` block names handled by this extension |
+//! | `ext_dsl(name, body) -> str` | `pub comptime fn` | Returns core Rama source or `"ERR:<msg>\n"` |
+//! | `ext_check(src) -> str` | `pub comptime fn` | Returns `"ERR:<line>:<code>:<msg>\n"` diagnostics |
+//! | Runtime helpers | `pub fn` / `struct` / `enum` | Imported once as the extension's runtime library API |
+//!
+//! ### Modules and prefixes
+//!
+//! Each source file is a module, and the same file is loaded once even if it is imported
+//! several times. `use X` makes the names of `X`, and of the files `X` imports with a plain
+//! `use`, visible in the importing file. `use X as m` makes them visible only as `m.name`.
+//!
+//! An unprefixed name means the first match in this list:
+//!
+//! 1. A local variable or parameter.
+//! 2. A definition in the same file.
+//! 3. A definition that a plain `use` makes visible.
+//! 4. A definition in the prelude or a compiler builtin.
+//! 5. A definition in a file that is imported, with a plain `use`, by a file that also
+//!    imports this one.
+//!
+//! | Error | Cause |
+//! | --- | --- |
+//! | `ambiguous` | Two modules in the same step define the name, or a module in step 3 and step 4 both do |
+//! | `not_visible` | The name is defined only by a module that needs a prefix here |
+//! | `unknown_name` | `m.name`, and module `m` has no such item |
+//! | `private_name` | `m.name`, and the function or constant is not `pub` |
+//! | `duplicate_prefix` | One prefix stands for two modules in a file |
+//! | `prefix_value` | A prefix is used as a value |
+//!
+//! `m.name` finds the items of `X` first, then the items that `X` imports with a plain `use`.
+//! It never finds the prelude. Types and enum variants do not need `pub`. Methods and proto
+//! implementations belong to their type and never need a prefix.
+//!
+//! When two modules define the same name, the compiled program contains both, and the symbols
+//! are `json.parse` and `html.parse`. Names that do not clash, `extern` functions, and `main`
+//! keep their plain symbols.
+
+inductive ExtGate {
+    GatePass,
+    GateFail
+}
+
+/// Combined admission verdict for a versioned compile-time extension:
+/// both proof verification and semver matching must pass.
+total fn ext_admit(proof_ok: ExtGate, ver_ok: ExtGate) -> ExtGate {
+    match proof_ok {
+        GateFail => GateFail,
+        GatePass => ver_ok
+    }
+}
+
+/// An extension that fails strict proof verification is always rejected.
+proof spec_ext_unproved_rejected(v: ExtGate) : Eq(ext_admit(GateFail, v), GateFail) {
+    refl
+}
+
+/// An extension with a mismatched version is always rejected even if proved.
+proof spec_ext_mismatch_rejected(p: ExtGate) : Eq(ext_admit(p, GateFail), GateFail) {
+    match p { GatePass => refl, GateFail => refl }
+}
+
+//! ## 5. Homoiconic CPU and GPU execution
+//!
+//! Quoted expressions (`'(...)`) produce first-class `Code` values that can be
+//! inspected, constant-folded, evaluated on the CPU via `eval_code`/`cpu_dispatch`,
+//! or lowered into SPIR-V 1.3 compute shaders and dispatched on Vulkan GPUs via
+//! `gpu_dispatch`. Both paths agree element-for-element on arithmetic, masked shifts,
+//! divide-by-zero returning `0`, and out-of-bounds loads returning `0`.
+//!
+//! ## 6. Embedded proof kernel and algebraic tactics
+//!
+//! Rama verifies `inductive`, `total fn`, and `proof` items strictly with zero axioms
+//! and zero holes. Built-in tactics include `refl` (WHNF normalization), `omega`
+//! (linear integer arithmetic), `ring` (multivariate integer polynomial ring solver
+//! with equality-hypothesis ideal reduction), `rw`, `sym`, `cong`, `absurd`, and
+//! structural induction via `match`. Theorem proving can also be imported and evolved
+//! per file via versioned extensions such as `use ext/prover@0.1.0`.
+
+/// Region watermark arithmetic invariant: allocating `n >= 0` bytes and resetting back
+/// restores the exact outer watermark.
+proof spec_region_watermark_restore(mark: i64, alloc_sz: i64) : Eq((mark + alloc_sz) - alloc_sz, mark) {
+    ring
+}
+
+/// Ring tactic soundness check: Pythagorean area conservation `(a + b)² = c² + 2ab`
+/// implies `a² + b² = c²` for all integer side lengths.
+proof spec_ring_pythagoras(a: i64, b: i64, c: i64, h: Eq((a + b) * (a + b), c * c + 2 * a * b)) :
+Eq(a * a + b * b, c * c) {
+    ring
+}

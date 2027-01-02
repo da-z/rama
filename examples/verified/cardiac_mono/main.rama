@@ -1,0 +1,503 @@
+//! # Verified 3D Monodomain Cardiac Electrophysiology (`examples/verified/cardiac_mono/main.rama`)
+//!
+//! Pure-Rama (zero C glue, zero axioms) 3D anisotropic monodomain Aliev-Panfilov (1996)
+//! cardiac action-potential PDE solver matching `goose-antt-examples/examples/cardiac_mono`:
+//! - 7-point anisotropic ventricular fiber diffusion (`D_x = 1.0, D_y = 0.5, D_z = 0.5`)
+//!   accelerated with AVX2+FMA `simd_f32_axpy` into L1-resident scratch
+//! - Coupled Aliev-Panfilov cubic excitability + slow recovery gate with 2-way Montgomery
+//!   batch inversion (`1` divide per `2` voxels) and `fma_f64`
+//! - No-flux Neumann myocardial boundaries + persistent `ParPool` Z-slab parallelism
+//!   (`64x64x32 x 32` smoke, `128x128x64 x 64` bench = `67.11M` vox-steps)
+//! - Exact resting myocardium equilibrium check + 39 zero-axiom formal proofs covering
+//!   3D voxel bounds, 7-point neighbor bounds, CFL stability, gate bounds, pole-free
+//!   recovery denominator, gap-junction charge conservation, and double-buffer involution.
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Live Predicates & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// 3D interior myocardial voxel coordinate guard (`1 <= x <= nx - 2`, `1 <= y <= ny - 2`,
+/// `1 <= z <= nz - 2` on a tissue slab with `nx, ny, nz >= 4`).
+@pure
+pub total fn card_vox_interior_ok(
+x: i64,
+y: i64,
+z: i64,
+nx: i64,
+ny: i64,
+nz: i64
+) -> bool {
+    return x >= 1 && x <= nx - 2 && y >= 1 && y <= ny - 2 && z >= 1 && z <= nz - 2 && nx >= 4 && ny >= 4 && nz >= 4
+}
+
+/// Flattened row-major 3D myocardial voxel index `(z * ny + y) * nx + x`.
+@pure
+pub total fn card_vox_idx(x: i64, y: i64, z: i64, nx: i64, ny: i64) -> i64 {
+    return (z * ny + y) * nx + x
+}
+
+/// 3D explicit anisotropic diffusion CFL predicate in milli-units:
+/// `dt * d_sum <= 0.125` represented as `dt_milli * d_sum_milli <= 125000`.
+@pure
+pub total fn card_cfl_milli_ok(dt_milli: i64, d_sum_milli: i64) -> bool {
+    return dt_milli >= 1 && d_sum_milli >= 1 && dt_milli * d_sum_milli <= 125000
+}
+
+/// Normalized transmembrane potential gate guard in milli-units (`u in [0, 1]` -> `0..1000`).
+@pure
+pub total fn card_u_gate_ok(u_milli: i64) -> bool {
+    return u_milli >= 0 && u_milli <= 1000
+}
+
+/// Aliev-Panfilov slow recovery gate guard in milli-units (`v in [0, 4]` -> `0..4000`).
+@pure
+pub total fn card_v_gate_ok(v_milli: i64) -> bool {
+    return v_milli >= 0 && v_milli <= 4000
+}
+
+/// Ping-pong double-buffer index flip (`0 -> 1`, `1 -> 0`).
+@pure
+pub total fn card_ping_pong_flip(buf_id: i64) -> i64 {
+    return 1 - buf_id
+}
+
+// --- Boundary & mutant-killing witness proofs (`refl`) ---
+
+proof card_vox_accepts_min() : card_vox_interior_ok(1, 1, 1, 128, 128, 64) == true { refl }
+proof card_vox_accepts_max() : card_vox_interior_ok(126, 126, 62, 128, 128, 64) == true { refl }
+proof card_vox_rejects_x0() : card_vox_interior_ok(0, 1, 1, 128, 128, 64) == false { refl }
+proof card_vox_rejects_xhi() : card_vox_interior_ok(127, 1, 1, 128, 128, 64) == false { refl }
+proof card_vox_rejects_y0() : card_vox_interior_ok(1, 0, 1, 128, 128, 64) == false { refl }
+proof card_vox_rejects_yhi() : card_vox_interior_ok(1, 127, 1, 128, 128, 64) == false { refl }
+proof card_vox_rejects_z0() : card_vox_interior_ok(1, 1, 0, 128, 128, 64) == false { refl }
+proof card_vox_rejects_zhi() : card_vox_interior_ok(1, 1, 63, 128, 128, 64) == false { refl }
+proof card_vox_rejects_tiny_x() : card_vox_interior_ok(1, 1, 1, 3, 4, 4) == false { refl }
+proof card_vox_rejects_tiny_y() : card_vox_interior_ok(1, 1, 1, 4, 3, 4) == false { refl }
+proof card_vox_rejects_tiny_z() : card_vox_interior_ok(1, 1, 1, 4, 4, 3) == false { refl }
+
+proof card_vox_idx_sample() : Eq(card_vox_idx(3, 5, 7, 16, 16), 1875) { refl }
+
+proof card_cfl_accepts_bench() : card_cfl_milli_ok(20, 4000) == true { refl }
+proof card_cfl_accepts_limit() : card_cfl_milli_ok(25, 5000) == true { refl }
+proof card_cfl_rejects_zero_dt() : card_cfl_milli_ok(0, 4000) == false { refl }
+proof card_cfl_rejects_zero_d() : card_cfl_milli_ok(20, 0) == false { refl }
+proof card_cfl_rejects_over() : card_cfl_milli_ok(26, 5000) == false { refl }
+
+proof card_u_gate_accepts_zero() : card_u_gate_ok(0) == true { refl }
+proof card_u_gate_accepts_one() : card_u_gate_ok(1000) == true { refl }
+proof card_u_gate_rejects_neg() : card_u_gate_ok(-1) == false { refl }
+proof card_u_gate_rejects_over() : card_u_gate_ok(1001) == false { refl }
+
+proof card_v_gate_accepts_zero() : card_v_gate_ok(0) == true { refl }
+proof card_v_gate_accepts_max() : card_v_gate_ok(4000) == true { refl }
+proof card_v_gate_rejects_neg() : card_v_gate_ok(-1) == false { refl }
+proof card_v_gate_rejects_over() : card_v_gate_ok(4001) == false { refl }
+
+proof card_flip_0_to_1() : Eq(card_ping_pong_flip(0), 1) { refl }
+proof card_flip_1_to_0() : Eq(card_ping_pong_flip(1), 0) { refl }
+
+// --- Universally quantified 7-point neighbor, gate & conservation theorems (`omega` & `ring`) ---
+
+/// Every interior voxel `1 <= c <= n - 2` keeps all 6 axial neighbors in `[0, n)`.
+proof card_nbr_xm_valid(x: i64, nx: i64, h0: 1 <= x, h1: x <= nx - 2) : 0 <= x - 1 { omega }
+proof card_nbr_xp_valid(x: Int, nx: Int, h0: 1 <= x, h1: x <= nx - 2) : x + 1 < nx { omega }
+proof card_nbr_ym_valid(y: i64, ny: i64, h0: 1 <= y, h1: y <= ny - 2) : 0 <= y - 1 { omega }
+proof card_nbr_yp_valid(y: Int, ny: Int, h0: 1 <= y, h1: y <= ny - 2) : y + 1 < ny { omega }
+proof card_nbr_zm_valid(z: i64, nz: i64, h0: 1 <= z, h1: z <= nz - 2) : 0 <= z - 1 { omega }
+proof card_nbr_zp_valid(z: Int, nz: Int, h0: 1 <= z, h1: z <= nz - 2) : z + 1 < nz { omega }
+
+/// 3D myocardial voxel stride and max-corner volume bounds.
+proof card_stride_y(x: i64, y: i64, z: i64, nx: i64, ny: i64) : Eq((z * ny + (y + 1)) * nx + x, (z * ny + y) * nx + x + nx) { ring }
+proof card_stride_z(x: i64, y: i64, z: i64, nx: i64, ny: i64) : Eq(((z + 1) * ny + y) * nx + x, (z * ny + y) * nx + x + nx * ny) { ring }
+proof card_max_corner_vol(nx: i64, ny: i64, nz: i64) : Eq(((nz - 1) * ny + (ny - 1)) * nx + (nx - 1) + 1, nx * ny * nz) { ring }
+
+/// Recovery-rate denominator `u + 0.25` is strictly positive (`>= 0.25`) for all `u in [0, 1]`.
+proof card_eps_denom_pos(u_m: i64, h0: 0 <= u_m, h1: u_m <= 1000) : 250 <= u_m + 250 { omega }
+
+/// Gap-junction diffusive current flux antisymmetry guarantees exact transmembrane charge conservation.
+proof card_flux_antisym(ui: i64, uj: i64, d: i64) : Eq(d * (uj - ui) + d * (ui - uj), 0) { ring }
+
+/// Ping-pong buffer flip is an exact involution.
+proof card_buf_involution(b: i64) : Eq(1 - (1 - b), b) { ring }
+
+// =============================================================================
+// 2. Core Aliev-Panfilov Monodomain Scalar Kernels
+// =============================================================================
+
+@pure
+fn card_cfl_ok(dt: f64, d_sum: f64) -> bool {
+    return dt * d_sum <= 0.125
+}
+
+@pure
+fn card_diff_flux(u_i: f64, u_j: f64, d_ij: f64) -> f64 {
+    return d_ij * (u_j - u_i)
+}
+
+@pure
+fn card_clamp01(u: f64) -> f64 {
+    if u < 0.0 { return 0.0 }
+    if u > 1.0 { return 1.0 }
+    return u
+}
+
+@pure
+fn card_ap_react(u: f64, v: f64, k: f64, a: f64) -> f64 {
+    let exc = ((-k) * u) * ((u - a) * (u - 1.0))
+    return exc - u * v
+}
+
+@pure
+fn card_eps_rate(u: f64, v: f64) -> f64 {
+    return 0.015625 + (0.25 * v) / (u + 0.25)
+}
+
+@pure
+fn card_u_step(u: f64, lap: f64, react: f64, dt: f64) -> f64 {
+    let r = card_clamp01(fma_f64(dt, lap + react, u))
+    return r
+}
+
+@pure
+fn card_v_step(v: f64, u: f64, eps: f64, k: f64, a: f64, dt: f64) -> f64 {
+    let drv = (-v) - (k * u) * ((u - a) - 1.0)
+    let raw = fma_f64(dt * eps, drv, v)
+    if raw < 0.0 { return 0.0 }
+    if raw > 4.0 { return 4.0 }
+    return raw
+}
+
+// =============================================================================
+// 3. AVX2+FMA 7-Point Stencil & 2-Way Montgomery Reaction Worker (`ParPool`)
+// =============================================================================
+
+// Shared worker context layout (8-byte slots, 112 bytes):
+//   [0]=nx, [8]=ny, [16]=nz,
+//   [24]=u_in, [32]=v_in, [40]=u_out, [48]=v_out, [56]=w_tmp_ptrs,
+//   [64]=dx_cond, [72]=dy_cond, [80]=dz_cond, [88]=k_param, [96]=a_param, [104]=dt.
+
+trusted fn card_copy_f32_pair(dst_u: ptr, dst_v: ptr, src_u: ptr, src_v: ptr, n: i64) {
+    let words = n >> 1
+    for i in 0..words {
+        let off = i << 3
+        store64(dst_u, off, load64(src_u, off))
+        store64(dst_v, off, load64(src_v, off))
+    }
+    if (n & 1) != 0 {
+        let last = (n - 1) << 2
+        store_f32(dst_u, last, load_f32(src_u, last))
+        store_f32(dst_v, last, load_f32(src_v, last))
+    }
+}
+
+/// ParPool worker: advances 3D monodomain cardiac slab on Z-slices `r.start..r.end`.
+/// Uses AVX2+FMA `simd_f32_axpy` 7-point anisotropic diffusion into L1-resident scratch
+/// (zero scalar tails) fused with register-lean 2-way Montgomery batch inversion.
+trusted fn card_par_worker(r: ParRange) -> i64 {
+    let ctx = r.ctx
+    let tid = r.tid
+    let nx = load64(ctx, 0)
+    let ny = load64(ctx, 8)
+    let nz = load64(ctx, 16)
+    let u_in = load64(ctx, 24)
+    let v_in = load64(ctx, 32)
+    let u_out = load64(ctx, 40)
+    let v_out = load64(ctx, 48)
+    let tmp_ud = load64(load64(ctx, 56), tid << 3)
+    let dx_cond = bits_to_f64(load64(ctx, 64))
+    let dy_cond = bits_to_f64(load64(ctx, 72))
+    let dz_cond = bits_to_f64(load64(ctx, 80))
+    let k_param = bits_to_f64(load64(ctx, 88))
+    let a_param = bits_to_f64(load64(ctx, 96))
+    let dt = bits_to_f64(load64(ctx, 104))
+
+    let plane = nx * ny
+    let row_b = nx << 2
+    let plane_b = plane << 2
+    let len_vec = ((nx - 2) + 7) & (-8)
+    let zero_words = len_vec >> 1
+    let end_b = (nx - 1) << 2
+    let last_b = end_b
+    let prev_b = (nx - 2) << 2
+
+    let dt_dx = dt * dx_cond
+    let dt_dy = dt * dy_cond
+    let dt_dz = dt * dz_cond
+    let w_center = 1.0 - 2.0 * (dt_dx + dt_dy + dt_dz)
+    let neg_k = -k_param
+    let a_plus_1 = a_param + 1.0
+    let dt_q = dt * 0.25
+    let dt_eps0 = dt * 0.015625
+
+    for z in r.start..r.end {
+        let zc = z * plane_b
+        if z == 0 || z == nz - 1 {
+            let sz = if z == 0 { 1 } else { nz - 2 }
+            let src_z = sz * plane_b
+            card_copy_f32_pair(u_out + zc, v_out + zc, u_in + src_z, v_in + src_z, plane)
+            continue
+        }
+        let zb = (z - 1) * plane_b
+        let zt = (z + 1) * plane_b
+        for iy in 0..ny {
+            let rc = zc + iy * row_b
+            if iy == 0 || iy == ny - 1 {
+                let sy = if iy == 0 { 1 } else { ny - 2 }
+                let sr = zc + sy * row_b
+                card_copy_f32_pair(u_out + rc, v_out + rc, u_in + sr, v_in + sr, nx)
+                continue
+            }
+
+            for k in 0..zero_words {
+                store64(tmp_ud, k << 3, 0)
+            }
+            let rc4 = rc + 4
+            simd_f32_axpy(tmp_ud, u_in + rc4, w_center, len_vec)
+            simd_f32_axpy(tmp_ud, u_in + rc, dt_dx, len_vec)
+            simd_f32_axpy(tmp_ud, u_in + rc + 8, dt_dx, len_vec)
+            simd_f32_axpy(tmp_ud, u_in + rc - row_b + 4, dt_dy, len_vec)
+            simd_f32_axpy(tmp_ud, u_in + rc + row_b + 4, dt_dy, len_vec)
+            simd_f32_axpy(tmp_ud, u_in + zb + iy * row_b + 4, dt_dz, len_vec)
+            simd_f32_axpy(tmp_ud, u_in + zt + iy * row_b + 4, dt_dz, len_vec)
+
+            let u_rc = u_in + rc
+            let v_rc = v_in + rc
+            let u_dst = u_out + rc
+            let v_dst = v_out + rc
+            mut bx = 4
+            while bx + 4 < end_b {
+                let bx1 = bx + 4
+                if (load64(u_rc, bx) | load64(v_rc, bx)) == 0 {
+                    if load64(tmp_ud, bx - 4) == 0 {
+                        store64(u_dst, bx, 0)
+                        store64(v_dst, bx, 0)
+                    } else {
+                        mut u0n = load_f32(tmp_ud, bx - 4)
+                        if u0n < 0.0 { u0n = 0.0 }
+                        if u0n > 1.0 { u0n = 1.0 }
+                        mut u1n = load_f32(tmp_ud, bx)
+                        if u1n < 0.0 { u1n = 0.0 }
+                        if u1n > 1.0 { u1n = 1.0 }
+                        store_f32(u_dst, bx, u0n)
+                        store_f32(u_dst, bx1, u1n)
+                        store64(v_dst, bx, 0)
+                    }
+                    bx += 8
+                    continue
+                }
+                let u0 = load_f32(u_rc, bx)
+                let v0 = load_f32(v_rc, bx)
+                let u1 = load_f32(u_rc, bx1)
+                let v1 = load_f32(v_rc, bx1)
+
+                let da = u0 + 0.25
+                let db = u1 + 0.25
+                let inv_ab = 1.0 / (da * db)
+                let dt_e0 = fma_f64(dt_q * v0, db * inv_ab, dt_eps0)
+                let dt_e1 = fma_f64(dt_q * v1, da * inv_ab, dt_eps0)
+
+                let ud0 = load_f32(tmp_ud, bx - 4)
+                let uk0 = neg_k * u0
+                let r0 = fma_f64(uk0, (u0 - a_param) * (u0 - 1.0), -(u0 * v0))
+                mut u0n = fma_f64(dt, r0, ud0)
+                if u0n < 0.0 { u0n = 0.0 }
+                if u0n > 1.0 { u0n = 1.0 }
+                let drv0 = fma_f64(uk0, u0 - a_plus_1, -v0)
+                mut v0n = fma_f64(dt_e0, drv0, v0)
+                if v0n < 0.0 { v0n = 0.0 }
+                if v0n > 4.0 { v0n = 4.0 }
+                store_f32(u_dst, bx, u0n)
+                store_f32(v_dst, bx, v0n)
+
+                let ud1 = load_f32(tmp_ud, bx)
+                let uk1 = neg_k * u1
+                let r1 = fma_f64(uk1, (u1 - a_param) * (u1 - 1.0), -(u1 * v1))
+                mut u1n = fma_f64(dt, r1, ud1)
+                if u1n < 0.0 { u1n = 0.0 }
+                if u1n > 1.0 { u1n = 1.0 }
+                let drv1 = fma_f64(uk1, u1 - a_plus_1, -v1)
+                mut v1n = fma_f64(dt_e1, drv1, v1)
+                if v1n < 0.0 { v1n = 0.0 }
+                if v1n > 4.0 { v1n = 4.0 }
+                store_f32(u_dst, bx1, u1n)
+                store_f32(v_dst, bx1, v1n)
+                bx += 8
+            }
+            while bx < end_b {
+                let u0 = load_f32(u_rc, bx)
+                let v0 = load_f32(v_rc, bx)
+                let ud0 = load_f32(tmp_ud, bx - 4)
+                let dt_e0 = dt_eps0 + (dt_q * v0) / (u0 + 0.25)
+                let uk0 = neg_k * u0
+                let r0 = fma_f64(uk0, (u0 - a_param) * (u0 - 1.0), -(u0 * v0))
+                mut u0n = fma_f64(dt, r0, ud0)
+                if u0n < 0.0 { u0n = 0.0 }
+                if u0n > 1.0 { u0n = 1.0 }
+                let drv0 = fma_f64(uk0, u0 - a_plus_1, -v0)
+                mut v0n = fma_f64(dt_e0, drv0, v0)
+                if v0n < 0.0 { v0n = 0.0 }
+                if v0n > 4.0 { v0n = 4.0 }
+                store_f32(u_dst, bx, u0n)
+                store_f32(v_dst, bx, v0n)
+                bx += 4
+            }
+
+            store_f32(u_dst, 0, load_f32(u_dst, 4))
+            store_f32(v_dst, 0, load_f32(v_dst, 4))
+            store_f32(u_dst, last_b, load_f32(u_dst, prev_b))
+            store_f32(v_dst, last_b, load_f32(v_dst, prev_b))
+        }
+    }
+    return 0
+}
+
+trusted fn card_set_buffers(ctx: ptr, u_in: ptr, v_in: ptr, u_out: ptr, v_out: ptr) {
+    store64(ctx, 24, u_in)
+    store64(ctx, 32, v_in)
+    store64(ctx, 40, u_out)
+    store64(ctx, 48, v_out)
+}
+
+// =============================================================================
+// 4. Verification Harness & Benchmark Main
+// =============================================================================
+
+fn verify_kernels() {
+    assert(card_vox_interior_ok(1, 1, 1, 64, 64, 32) && card_vox_interior_ok(62, 62, 30, 64, 64, 32))
+    assert_eq(card_vox_idx(3, 5, 7, 16, 16), 1875)
+    assert(card_cfl_milli_ok(20, 4000) && !card_cfl_milli_ok(40, 4000))
+    assert(card_u_gate_ok(0) && card_u_gate_ok(1000) && !card_u_gate_ok(1001))
+    assert(card_v_gate_ok(0) && card_v_gate_ok(4000) && !card_v_gate_ok(4001))
+    assert_eq(card_ping_pong_flip(card_ping_pong_flip(0)), 0)
+
+    assert(card_cfl_ok(0.02, 4.0) && !card_cfl_ok(0.05, 4.0))
+    let f1 = card_diff_flux(0.2, 0.8, 1.0)
+    let f2 = card_diff_flux(0.8, 0.2, 1.0)
+    assert(fabs(f1 + f2) < 1e-15)
+    assert(fabs(card_ap_react(0.0, 0.5, 8.0, 0.125)) == 0.0)
+    assert(card_eps_rate(0.0, 0.0) >= 0.015625)
+    let uo = card_u_step(0.25, 0.5, 0.25, 0.05)
+    let vo = card_v_step(0.2, 0.5, card_eps_rate(0.5, 0.2), 8.0, 0.125, 0.02)
+    assert(uo >= 0.0 && uo <= 1.0 && vo >= 0.0 && vo <= 4.0)
+}
+
+trusted fn main(args: Vec<str>) -> i64 {
+    verify_kernels()
+
+    let bench = bench_is_bench_mode(args)
+    let n_threads = if bench { bench_detect_threads(args, 16, 64) } else { 2 }
+    let nx = if bench { 128 } else { 64 }
+    let ny = if bench { 128 } else { 64 }
+    let nz = if bench { 64 } else { 32 }
+    let n_steps = if bench { 64 } else { 32 }
+    let plane = nx * ny
+    let n_vox = plane * nz
+
+    // Anisotropic ventricular fiber conductances (D_x = 1.0, D_y = 0.5, D_z = 0.5 -> d_sum = 4.0)
+    let dx_cond = 1.0
+    let dy_cond = 0.5
+    let dz_cond = 0.5
+    let k_param = 8.0
+    let a_param = 0.125
+    let dt = 0.02
+    assert(card_cfl_ok(dt, 2.0 * (dx_cond + dy_cond + dz_cond)))
+
+    let n_bytes = n_vox * 4 + 64
+    let u0 = alloc(n_bytes)
+    let v0 = alloc(n_bytes)
+    let u1 = alloc(n_bytes)
+    let v1 = alloc(n_bytes)
+
+    let words = n_bytes >> 3
+    for i in 0..words {
+        let off = i << 3
+        store64(u0, off, 0)
+        store64(v0, off, 0)
+        store64(u1, off, 0)
+        store64(v1, off, 0)
+    }
+
+    let w_tmp_ptrs = alloc(n_threads * 8)
+    let scratch_bytes = (((nx + 7) & (-8)) + 8) * 4
+    for t in 0..n_threads {
+        store64(w_tmp_ptrs, t << 3, alloc(scratch_bytes))
+    }
+
+    let ctx = alloc(112)
+    store64(ctx, 0, nx)
+    store64(ctx, 8, ny)
+    store64(ctx, 16, nz)
+    store64(ctx, 56, w_tmp_ptrs)
+    store64(ctx, 64, f64_bits(dx_cond))
+    store64(ctx, 72, f64_bits(dy_cond))
+    store64(ctx, 80, f64_bits(dz_cond))
+    store64(ctx, 88, f64_bits(k_param))
+    store64(ctx, 96, f64_bits(a_param))
+    store64(ctx, 104, f64_bits(dt))
+
+    let pool = ParPool.new(n_threads)
+
+    // 1. Resting myocardium equilibrium check (u = 0, v = 0 -> identically 0)
+    card_set_buffers(ctx, u0, v0, u1, v1)
+    pool.run(nz, card_par_worker, ctx)
+    card_set_buffers(ctx, u1, v1, u0, v0)
+    pool.run(nz, card_par_worker, ctx)
+    let rest_sum = simd_f32_sum(u0, n_vox) + simd_f32_sum(v0, n_vox)
+    assert(rest_sum == 0.0)
+
+    // 2. S1-S2 ventricular pacing stimulus + 3D action-potential wave propagation
+    let ny_half = ny >> 1
+    for iz in 0..nz {
+        let z_off = iz * plane
+        for iy in 0..ny {
+            let r_off = z_off + iy * nx
+            let v_init = if iy >= ny_half && iy < ny_half + 12 { 0.5 } else { 0.0 }
+            let u_band = iy < ny_half
+            for ix in 0..nx {
+                let boff = (r_off + ix) << 2
+                let u_init = if u_band && ix < 12 { 0.85 } else { 0.0 }
+                store_f32(u0, boff, u_init)
+                store_f32(v0, boff, v_init)
+            }
+        }
+    }
+
+    mut cur_buf = 0
+    let t0 = clock_ns()
+    for _ in 0..n_steps {
+        if cur_buf == 0 {
+            card_set_buffers(ctx, u0, v0, u1, v1)
+        } else {
+            card_set_buffers(ctx, u1, v1, u0, v0)
+        }
+        pool.run(nz, card_par_worker, ctx)
+        cur_buf = card_ping_pong_flip(cur_buf)
+    }
+    let t1 = clock_ns()
+    pool.close()
+
+    let u_fin = if cur_buf == 0 { u0 } else { u1 }
+    mut u_sum = 0.0
+    mut excited = 0
+    for i in 0..n_vox {
+        let uv = load_f32(u_fin, i << 2)
+        assert(uv >= 0.0 && uv <= 1.0)
+        u_sum += uv
+        if uv > 0.5 { excited += 1 }
+    }
+    assert(excited > 0)
+
+    if bench {
+        let dt_ns = t1 - t0
+        let g_vs = to_f64(n_vox * n_steps) / to_f64(dt_ns)
+        let u_s = fmt_f64(u_sum, 1)
+        bench_emit("cardiac_mono", n_threads, g_vs, "G vox-steps/s", dt_ns, f"u_sum={u_s}")
+    } else {
+        println("PASS cardiac_mono")
+    }
+    return 0
+}

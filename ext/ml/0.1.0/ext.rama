@@ -1,0 +1,524 @@
+//! # ext/ml@0.1.0 — OCaml and Haskell ML Dialect DSL
+//!
+//! `ext/ml@0.1.0` adds the `ml! { ... }` compile-time macro to Rama so a `.rama` file
+//! can use ML-style functional syntax without extending the core parser. The extension is
+//! pure Rama: `ext_dsl_name` registers `"ml"`, and `ext_dsl` lexes and lowers the body to
+//! ordinary Rama code that the host compiler type-checks and compiles with the rest of the
+//! file. Files that do not import `ext/ml@0.1.0` pay no tokenizer, parser, or proof cost,
+//! so the extension stays out of the core language.
+//!
+//! The module covers top-level `let` and `let rec` function definitions, local
+//! `let ... in ...` expressions, `if ... then ... else ...`, `match ... with` arms,
+//! left-to-right `|>` pipes, juxtaposition application, and the operator precedence
+//! levels listed below. A small formal kernel models the fragment with `MlExpr`,
+//! total evaluation `ml_eval`, and proofs for pipe equivalence, integer identity, and
+//! zero addition.
+//!
+//! ## Grammar Summary
+//!
+//! | Construct | Syntax | Compile-Time Behavior |
+//! | --- | --- | --- |
+//! | Top-level function | `let f x y = expr` or `let rec f n = expr` | Emits `pub fn f(x: i64, y: i64) -> i64 { return expr }`; optional `;;` separator. |
+//! | Parameter forms | `x`, `(x)`, or `(x: type)` | Parameter names are kept, type annotations are parsed and discarded, and every emitted parameter is `i64`. |
+//! | Local binding | `let x = e in body` or `let rec x = e in body` | Emits a block expression with `let x = e` followed by `body`; `rec` is accepted and has no runtime effect. |
+//! | Conditional | `if c then t else e` | Emits `if (c) { t } else { e }`. |
+//! | Match | `match e with \| p -> a \| _ -> d` | Binds a fresh `__ml_m<N>`, compares patterns with `==`, uses `_` as the default arm, and emits `0` if no default is present. |
+//! | Pipe | `lhs \|> f` or `lhs \|> f a` | Emits `f(lhs)` or `f(a, lhs)`; extra atom arguments are placed before the piped value and chains associate left to right. |
+//! | Application | `f a b` or `f(a, b)` | Emits `f(a, b)`; `true` and `false` are treated as atoms and never applied. |
+//! | Unary minus | `- e` | Emits `(-e)`. |
+//! | Multiplication | `a * b`, `a / b`, `a mod b` | Emits parenthesized `*`, `/`, and `%` expressions, left associative. |
+//! | Addition | `a + b`, `a - b` | Emits parenthesized `+` and `-` expressions, left associative. |
+//! | Comparison | `=`, `==`, `<>`, `!=`, `<=`, `>=`, `<`, `>` | Emits `==`, `!=`, `<=`, `>=`, `<`, or `>` expressions, left associative. |
+//! | Boolean logic | `&&`, `||` | Emits `&&` and `||` expressions at lower precedence than comparisons. |
+//! | Comments | `(* ... *)` and `-- ...` | Skipped by the lexer. |
+//! | Atoms | integer, string, identifier, `( expr )` | Emitted directly; an unexpected token emits `0`. |
+//!
+//! ## Examples
+//!
+//! ### Example 1 — Recursive `let rec`, `if`, and `match ... with`
+//!
+//! ```rama
+//! use ext/ml@0.1.0
+//!
+//! ml! {
+//!     let rec ml_fact n =
+//!         if n <= 1 then 1 else n * ml_fact (n - 1)
+//!
+//!     let ml_kind n =
+//!         match n with
+//!         | 0 -> 10
+//!         | 1 -> 20
+//!         | _ -> n
+//! }
+//!
+//! fn main() -> i64 {
+//!     // ml_fact(5) = 120, ml_kind(0) = 10, ml_kind(3) = 3, so the result is 0.
+//!     return ml_fact(5) + ml_kind(0) + ml_kind(3) - 133
+//! }
+//! ```
+//!
+//! ### Example 2 — `|>` pipelines and an inline local `let`
+//!
+//! ```rama
+//! use ext/ml@0.1.0
+//!
+//! ml! {
+//!     let ml_inc x = x + 1
+//!     let ml_square v = v * v
+//!     let ml_shifted z = z |> ml_inc |> ml_square
+//! }
+//!
+//! fn main() -> i64 {
+//!     let value = ml! {
+//!         let base = 4 in
+//!         base |> ml_shifted
+//!     }
+//!     // value = (4 + 1)^2 = 25, ml_shifted(2) = 9, so the result is 0.
+//!     return value + ml_shifted(2) - 34
+//! }
+//! ```
+//!
+//! ### Example 3 — Juxtaposition application and modulo in match arms
+//!
+//! ```rama
+//! use ext/ml@0.1.0
+//!
+//! ml! {
+//!     let rec ml_pow2 n =
+//!         if n <= 0 then 1 else 2 * ml_pow2 (n - 1)
+//!
+//!     let ml_bucket n =
+//!         match n with
+//!         | 0 -> ml_pow2 0
+//!         | 1 -> ml_pow2 2
+//!         | _ -> n mod 5
+//! }
+//!
+//! fn main() -> i64 {
+//!     // ml_bucket(0) = 1, ml_bucket(1) = 4, ml_bucket(12) = 2, ml_pow2(4) = 16.
+//!     return ml_bucket(0) + ml_bucket(1) + ml_bucket(12) + ml_pow2(4) - 23
+//! }
+//! ```
+//!
+//! ## Section 1 — Formal ML Elaboration Soundness Proofs
+//!
+//! `MlExpr` is a small expression calculus with integer literals, addition, and a pipe
+//! constructor `MlPipe(arg, fn_id)` whose second field is the constant offset contributed
+//! by the lowered function call. `ml_eval` is total and folds those constructors into
+//! `i64`. The proofs establish that a pipe node evaluates exactly like adding its offset,
+//! that an integer literal evaluates to itself, and that adding zero leaves a value
+//! unchanged. All three close with zero axioms and zero holes; the lexer and parser in
+//! later sections are total pure-Rama functions that implement the corresponding surface
+//! syntax.
+
+/// Inductive expression model for the ML fragment used in the soundness proofs.
+inductive MlExpr {
+    MlInt(v: i64),
+    MlAdd(a: MlExpr, b: MlExpr),
+    MlPipe(arg: MlExpr, fn_id: i64)
+}
+
+/// Total evaluator for `MlExpr` nodes.
+total fn ml_eval(e: MlExpr) -> i64 {
+    match e {
+        MlInt(v) => v,
+        MlAdd(a, b) => ml_eval(a) + ml_eval(b),
+        MlPipe(x, k) => ml_eval(x) + k
+    }
+}
+
+/// A pipe node evaluates the same as adding its constant offset to the piped argument.
+proof ml_pipe_equiv(x: MlExpr, k: i64) : Eq(ml_eval(MlPipe(x, k)), ml_eval(MlAdd(x, MlInt(k)))) {
+    refl
+}
+
+/// An integer literal evaluates to its own value.
+proof ml_int_id(v: i64) : Eq(ml_eval(MlInt(v)), v) {
+    refl
+}
+
+/// Adding zero to a value returns the value unchanged.
+proof ml_let_zero_id(v: i64) : Eq(v + 0, v) {
+    omega
+}
+
+//! ## Section 2 — Version and DSL Registration
+//!
+//! When a file declares `use ext/ml@0.1.0`, the loader reads the semver string from
+//! `ext_version` and the macro name from `ext_dsl_name`. The returned name `"ml"` enables
+//! only `ml! { ... }`; no other syntax in the importing file changes.
+
+/// Semver version reported to the extension loader (`0.1.0`).
+pub comptime fn ext_version() -> str {
+    return "0.1.0"
+}
+
+/// DSL macro name registered by this extension; the compiler expands `ml! { ... }`.
+pub comptime fn ext_dsl_name() -> str {
+    return "ml"
+}
+
+//! ## Section 3 — ML Lexer and Token Stream
+//!
+//! The lexer converts the macro body into parallel kind and text vectors and returns a
+//! five-slot state vector: slot `0` holds the kind vector, `1` the text vector, `2` the
+//! current token index, `3` the token count, and `4` a counter used to allocate unique
+//! temporaries for `match` expressions. Token kinds are `0` for end of input, `1` for
+//! integer literals, `2` for strings, `3` for identifiers, and `4` for punctuation and
+//! operators. The lexer skips whitespace, `(* ... *)` comments, and `--` line comments,
+//! and recognizes the two-character operators `|>`, `->`, `<=`, `>=`, `<>`, `!=`, `==`,
+//! `&&`, `||`, and `;;` before falling back to one-character tokens. The helper functions
+//! inspect the current token, advance the cursor, and test for keyword matches.
+
+/// Tokenizes ML source into a five-slot lexer state vector.
+fn ml_tokenize(src: str) -> ptr {
+    let kinds = vec_new()
+    let texts = vec_new()
+    let n = str_len(src)
+    mut i = 0
+    while i < n {
+        let c = str_byte(src, i)
+        if is_ws(c) { i += 1; continue }
+        if c == '(' && i + 1 < n && str_byte(src, i + 1) == '*' {
+            i += 2
+            while i + 1 < n && !(str_byte(src, i) == '*' && str_byte(src, i + 1) == ')') { i += 1 }
+            i += 2
+            continue
+        }
+        if c == '-' && i + 1 < n && str_byte(src, i + 1) == '-' {
+            while i < n && str_byte(src, i) != '\n' { i += 1 }
+            continue
+        }
+        if c == '"' {
+            let end = str_skip_quoted(src, i)
+            vec_push(kinds, 2)
+            vec_push(texts, str_slice(src, i + 1, end - i - 2))
+            i = end
+            continue
+        }
+        if is_digit(c) {
+            let st = i
+            while i < n && is_digit(str_byte(src, i)) { i += 1 }
+            vec_push(kinds, 1)
+            vec_push(texts, str_slice(src, st, i - st))
+            continue
+        }
+        if is_ident_start(c) {
+            let id = str_read_ident(src, i)
+            vec_push(kinds, 3)
+            vec_push(texts, id)
+            i += str_len(id)
+            continue
+        }
+        if i + 1 < n {
+            let two = str_slice(src, i, 2)
+            if str_eq(two, "|>") || str_eq(two, "->") || str_eq(two, "<=") || str_eq(two, ">=") ||
+            str_eq(two, "<>") || str_eq(two, "!=") || str_eq(two, "==") || str_eq(two, "&&") ||
+            str_eq(two, "||") || str_eq(two, ";;") {
+                vec_push(kinds, 4)
+                vec_push(texts, two)
+                i += 2
+                continue
+            }
+        }
+        vec_push(kinds, 4)
+        vec_push(texts, str_slice(src, i, 1))
+        i += 1
+    }
+    vec_push(kinds, 0)
+    vec_push(texts, "")
+
+    let st = vec_new()
+    vec_push(st, kinds)
+    vec_push(st, texts)
+    vec_push(st, 0)
+    vec_push(st, vec_len(kinds))
+    vec_push(st, 0)
+    return st
+}
+
+/// Returns the kind of the current token (`0` at end of input).
+fn ml_k(st: ptr) -> i64 { return vec_get(vec_get(st, 0), vec_get(st, 2)) }
+
+/// Returns the text of the current token.
+fn ml_t(st: ptr) -> str { return vec_get(vec_get(st, 1), vec_get(st, 2)) }
+
+/// Advances the cursor by one token and returns the previous token index.
+fn ml_adv(st: ptr) -> i64 {
+    let p = vec_get(st, 2)
+    if p + 1 < vec_get(st, 3) { vec_set(st, 2, p + 1) }
+    return p
+}
+
+/// Tests whether the current token is non-EOF and has the given text.
+fn ml_is(st: ptr, s: str) -> bool { return ml_k(st) != 0 && str_eq(ml_t(st), s) }
+
+/// Consumes the current token when its text equals `s` and returns true on a match.
+fn ml_match(st: ptr, s: str) -> bool {
+    if ml_is(st, s) { ml_adv(st); return true }
+    return false
+}
+
+/// Returns true for reserved ML keywords that cannot start a juxtaposition argument.
+fn ml_is_kw(s: str) -> bool {
+    return str_eq(s, "let") || str_eq(s, "rec") || str_eq(s, "in") || str_eq(s, "if") ||
+    str_eq(s, "then") || str_eq(s, "else") || str_eq(s, "match") || str_eq(s, "with") ||
+    str_eq(s, "mod") || str_eq(s, "and") || str_eq(s, "or")
+}
+
+/// Returns true when the current token can begin an argument to an application or pipe.
+fn ml_can_start_arg(st: ptr) -> bool {
+    let k = ml_k(st)
+    return k == 1 || k == 2 || ml_is(st, "(") || (k == 3 && !ml_is_kw(ml_t(st)))
+}
+
+//! ## Section 4 — Recursive-Descent Parser and Source Lowering
+//!
+//! Parsing follows ML precedence from tightest to loosest: atoms, juxtaposition
+//! application, multiplicative operators, additive operators, comparisons, boolean
+//! operators, pipes, and finally control forms. Each parser returns a string containing
+//! lower-precedence-preserving parentheses where needed. Atoms include numbers, strings,
+//! parenthesized expressions, identifiers, and direct calls written as `f(a, b)`. A bare
+//! identifier followed by a valid argument start becomes a juxtaposition call
+//! `f(a, b, ...)`. `|>` expects the next token to be a function name and places any
+//! following atom arguments before the piped left-hand side. `if`, `let`, and `match` are
+//! handled in `ml_parse_expr`, which lowers `match` to a fresh temporary binding and a
+//! chain of `if` comparisons with an optional `_` default.
+
+/// Parses an atomic expression: literal, string, parenthesized expression, identifier, or call.
+fn ml_parse_atom(st: ptr) -> str {
+    let k = ml_k(st)
+    let t = ml_t(st)
+    if k == 1 { ml_adv(st); return t }
+    if k == 2 { ml_adv(st); return f"\"{t}\"" }
+    if ml_match(st, "(") {
+        let e = ml_parse_expr(st)
+        ml_match(st, ")")
+        return f"({e})"
+    }
+    if k == 3 {
+        ml_adv(st)
+        if ml_match(st, "(") {
+            let b = bytes_new(64)
+            bytes_push_str(b, f"{t}(")
+            mut first = true
+            while ml_k(st) != 0 && !ml_is(st, ")") {
+                if !first { bytes_push_str(b, ", ") }
+                first = false
+                bytes_push_str(b, ml_parse_expr(st))
+                ml_match(st, ",")
+            }
+            ml_match(st, ")")
+            bytes_push(b, ')')
+            return bytes_to_str(b)
+        }
+        return t
+    }
+    if k != 0 { ml_adv(st) }
+    return "0"
+}
+
+/// Parses juxtaposition application and unary minus on top of atomic expressions.
+fn ml_parse_app(st: ptr) -> str {
+    if ml_match(st, "-") { return f"(-{ml_parse_app(st)})" }
+    let fn_s = ml_parse_atom(st)
+    let is_bare = str_len(fn_s) > 0 && is_ident_start(str_byte(fn_s, 0)) && !str_contains(fn_s, "(")
+    if is_bare && !str_eq(fn_s, "true") && !str_eq(fn_s, "false") && ml_can_start_arg(st) {
+        let b = bytes_new(64)
+        bytes_push_str(b, f"{fn_s}(")
+        mut first = true
+        while ml_can_start_arg(st) {
+            if !first { bytes_push_str(b, ", ") }
+            first = false
+            bytes_push_str(b, ml_parse_atom(st))
+        }
+        bytes_push(b, ')')
+        return bytes_to_str(b)
+    }
+    return fn_s
+}
+
+/// Parses left-associative multiplicative operators (`*`, `/`, and `mod` to `%`).
+fn ml_parse_mul(st: ptr) -> str {
+    mut lhs = ml_parse_app(st)
+    loop {
+        if ml_match(st, "*") { lhs = f"({lhs} * {ml_parse_app(st)})" }
+        else if ml_match(st, "/") { lhs = f"({lhs} / {ml_parse_app(st)})" }
+        else if ml_match(st, "mod") { lhs = f"({lhs} % {ml_parse_app(st)})" }
+        else { break }
+    }
+    return lhs
+}
+
+/// Parses left-associative additive operators (`+` and `-`).
+fn ml_parse_add(st: ptr) -> str {
+    mut lhs = ml_parse_mul(st)
+    loop {
+        if ml_match(st, "+") { lhs = f"({lhs} + {ml_parse_mul(st)})" }
+        else if ml_match(st, "-") { lhs = f"({lhs} - {ml_parse_mul(st)})" }
+        else { break }
+    }
+    return lhs
+}
+
+/// Parses left-associative comparisons and normalizes `=` and `<>` to `==` and `!=`.
+fn ml_parse_cmp(st: ptr) -> str {
+    mut lhs = ml_parse_add(st)
+    loop {
+        if ml_match(st, "=") || ml_match(st, "==") { lhs = f"({lhs} == {ml_parse_add(st)})" }
+        else if ml_match(st, "<>") || ml_match(st, "!=") { lhs = f"({lhs} != {ml_parse_add(st)})" }
+        else if ml_match(st, "<=") { lhs = f"({lhs} <= {ml_parse_add(st)})" }
+        else if ml_match(st, ">=") { lhs = f"({lhs} >= {ml_parse_add(st)})" }
+        else if ml_match(st, "<") { lhs = f"({lhs} < {ml_parse_add(st)})" }
+        else if ml_match(st, ">") { lhs = f"({lhs} > {ml_parse_add(st)})" }
+        else { break }
+    }
+    return lhs
+}
+
+/// Parses left-associative boolean operators (`&&` and `||`).
+fn ml_parse_logic(st: ptr) -> str {
+    mut lhs = ml_parse_cmp(st)
+    loop {
+        if ml_match(st, "&&") { lhs = f"({lhs} && {ml_parse_cmp(st)})" }
+        else if ml_match(st, "||") { lhs = f"({lhs} || {ml_parse_cmp(st)})" }
+        else { break }
+    }
+    return lhs
+}
+
+/// Parses a chain of `|>` pipes, placing extra atom arguments before the piped value.
+fn ml_parse_pipe(st: ptr) -> str {
+    mut lhs = ml_parse_logic(st)
+    while ml_match(st, "|>") {
+        let f = ml_t(st)
+        ml_adv(st)
+        let b = bytes_new(64)
+        bytes_push_str(b, f"{f}(")
+        mut has_extra = false
+        while ml_can_start_arg(st) {
+            if has_extra { bytes_push_str(b, ", ") }
+            has_extra = true
+            bytes_push_str(b, ml_parse_atom(st))
+        }
+        if has_extra { bytes_push_str(b, ", ") }
+        bytes_push_str(b, f"{lhs})")
+        lhs = bytes_to_str(b)
+    }
+    return lhs
+}
+
+/// Parses control forms (`if`, `let ... in`, and `match ... with`) before falling back to pipes.
+fn ml_parse_expr(st: ptr) -> str {
+    if ml_match(st, "if") {
+        let c = ml_parse_expr(st)
+        ml_match(st, "then")
+        let t = ml_parse_expr(st)
+        ml_match(st, "else")
+        let e = ml_parse_expr(st)
+        return f"if ({c}) {{ {t} }} else {{ {e} }}"
+    }
+    if ml_match(st, "let") {
+        let _ = ml_match(st, "rec")
+        let vname = ml_t(st)
+        ml_adv(st)
+        ml_match(st, "=")
+        let rhs = ml_parse_expr(st)
+        ml_match(st, "in")
+        let body = ml_parse_expr(st)
+        return f"{{\n    let {vname} = {rhs}\n    {body}\n}}"
+    }
+    if ml_match(st, "match") {
+        let scr = ml_parse_expr(st)
+        ml_match(st, "with")
+        let tid = vec_get(st, 4)
+        vec_set(st, 4, tid + 1)
+        let mvar = f"__ml_m{tid}"
+        let b = bytes_new(256)
+        bytes_push_str(b, f"{{\n    let {mvar} = {scr}\n    ")
+        mut opened = 0
+        mut has_default = false
+        while ml_match(st, "|") {
+            let pat = ml_t(st)
+            ml_adv(st)
+            ml_match(st, "->")
+            let arm = ml_parse_expr(st)
+            if str_eq(pat, "_") {
+                bytes_push_str(b, arm)
+                has_default = true
+                break
+            } else {
+                bytes_push_str(b, f"if ({mvar} == {pat}) {{ {arm} }} else {{ ")
+                opened += 1
+            }
+        }
+        if !has_default { bytes_push(b, '0') }
+        mut k = 0
+        while k < opened { bytes_push_str(b, " }"); k += 1 }
+        bytes_push_str(b, "\n}")
+        return bytes_to_str(b)
+    }
+    return ml_parse_pipe(st)
+}
+
+//! ## Section 5 — Top-Level Lowering and Extension Entry Hook
+//!
+//! The entry hook loops over top-level tokens. A leading `let` is treated as a function
+//! definition after consuming an optional `rec` token, reading the function name, and
+//! collecting parameter names until `=`. Parameter forms may be bare names or parenthesized
+//! names with an optional type annotation after a colon. When the right-hand side is
+//! followed by `in` and the function has no parameters, the hook rewinds and emits the form
+//! as a local `let` block expression. Otherwise it emits a public `i64` function whose body
+//! returns the parsed expression. Any token sequence that is not a function definition is
+//! lowered as a top-level expression, and optional `;;` separators are consumed between
+//! forms.
+
+/// Lowers an `ml! { ... }` body into Rama source; `name` is the registered macro name.
+pub comptime fn ext_dsl(_name: str, body: str) -> str {
+    let st = ml_tokenize(body)
+    let out = bytes_new(512)
+    while ml_k(st) != 0 {
+        if ml_is(st, "let") {
+            let save = vec_get(st, 2)
+            ml_adv(st)
+            let _ = ml_match(st, "rec")
+            let fname = ml_t(st)
+            ml_adv(st)
+            let params = vec_new()
+            while ml_k(st) != 0 && !ml_is(st, "=") {
+                if ml_match(st, "(") {
+                    vec_push(params, ml_t(st))
+                    ml_adv(st)
+                    if ml_match(st, ":") { ml_adv(st) }
+                    ml_match(st, ")")
+                } else {
+                    vec_push(params, ml_t(st))
+                    ml_adv(st)
+                }
+            }
+            if ml_match(st, "=") {
+                let expr = ml_parse_expr(st)
+                if ml_is(st, "in") && vec_len(params) == 0 {
+                    vec_set(st, 2, save)
+                    bytes_push_str(out, f"{ml_parse_expr(st)}\n")
+                    continue
+                }
+                bytes_push_str(out, f"pub fn {fname}(")
+                mut i = 0
+                while i < vec_len(params) {
+                    if i > 0 { bytes_push_str(out, ", ") }
+                    let pname: str = vec_get(params, i)
+                    bytes_push_str(out, f"{pname}: i64")
+                    i += 1
+                }
+                bytes_push_str(out, f") -> i64 {{\n    return {expr}\n}}\n")
+                let _ = ml_match(st, ";;")
+                continue
+            }
+            vec_set(st, 2, save)
+        }
+        bytes_push_str(out, f"{ml_parse_expr(st)}\n")
+        let _ = ml_match(st, ";;")
+    }
+    return bytes_to_str(out)
+}

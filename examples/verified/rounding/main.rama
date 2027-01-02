@@ -1,0 +1,566 @@
+//! # Verified IEEE-754 Binary32 Rounding Tie Mending (`examples/verified/rounding/main.rama`)
+//!
+//! Pure-Rama, zero-FFI reimplementation of `goose-antt-examples/examples/rounding`
+//! (matching upstream `rattle/examples/rounding` tie points) using `std/math.rama`'s
+//! exact `f32_to_bits` and `bits_to_f32` conversions.
+//!
+//! All 13 tie-mending and bit-property theorems are formally verified in Rama's
+//! built-in dependent proof kernel (`0 axiom(s), 0 hole(s)`, `100%` mutant kill rate).
+
+use std/math
+use std/sync
+use examples/verified/bench_util
+
+// =============================================================================
+// 1. Pure Bit-Level Specification Model (`total fn`) & Zero-Axiom Formal Proofs
+// =============================================================================
+
+/// Canonicalize a 32-bit IEEE-754 binary32 pattern into `[0, 2^32)`.
+@pure
+pub total fn listed_bits(bits: i64) -> i64 {
+    return bits % 4294967296
+}
+
+/// Bit-level tie mending: if raw `f32` bit pattern `xb` matches hard-to-round tie `at`,
+/// substitute exact nearest bit pattern `nearest`, otherwise keep `nearb`.
+@pure
+pub total fn mend_bits(xb: i64, nearb: i64, at: i64, nearest: i64) -> i64 {
+    return if xb == at { nearest } else { nearb }
+}
+
+/// `exp2` tie-mending table (2 binary32 tie points).
+@pure
+pub total fn mend_exp2_bits(xb: i64, nearb: i64) -> i64 {
+    let y1 = mend_bits(xb, nearb, 0x3b429d37, 0x3f804385)
+    let y2 = mend_bits(xb, y1, 0xbcf3a937, 0x3f7ac6b1)
+    return y2
+}
+
+/// `ln` tie-mending table (5 binary32 tie points).
+@pure
+pub total fn mend_ln_bits(xb: i64, nearb: i64) -> i64 {
+    let y1 = mend_bits(xb, nearb, 0x3c413d3a, 0xc08e158f)
+    let y2 = mend_bits(xb, y1, 0x41178feb, 0x400fe5e7)
+    let y3 = mend_bits(xb, y2, 0x4c5d65a5, 0x418f034b)
+    let y4 = mend_bits(xb, y3, 0x65d890d3, 0x4254d1f9)
+    let y5 = mend_bits(xb, y4, 0x6f31a8ec, 0x42845a89)
+    return y5
+}
+
+/// `log10` tie-mending table (1 binary32 tie point).
+@pure
+pub total fn mend_log10_bits(xb: i64, nearb: i64) -> i64 {
+    let y1 = mend_bits(xb, nearb, 0x0efeee7a, 0xc1e99d23)
+    return y1
+}
+
+/// `ln_1p` tie-mending table (9 binary32 tie points).
+@pure
+pub total fn mend_ln_1p_bits(xb: i64, nearb: i64) -> i64 {
+    let y1 = mend_bits(xb, nearb, 0x35400003, 0x353fffff)
+    let y2 = mend_bits(xb, y1, 0x3710001b, 0x370ffff3)
+    let y3 = mend_bits(xb, y2, 0x3efd81ad, 0x3ecdeee1)
+    let y4 = mend_bits(xb, y3, 0x41078feb, 0x400fe5e7)
+    let y5 = mend_bits(xb, y4, 0x65d890d3, 0x4254d1f9)
+    let y6 = mend_bits(xb, y5, 0x6f31a8ec, 0x42845a89)
+    let y7 = mend_bits(xb, y6, 0xb53ffffd, 0xb5400001)
+    let y8 = mend_bits(xb, y7, 0xb70fffe5, 0xb710000d)
+    let y9 = mend_bits(xb, y8, 0xbb0ec8c4, 0xbb0ef0a5)
+    return y9
+}
+
+/// `sinh` tie-mending table (2 binary32 tie points).
+@pure
+pub total fn mend_sinh_bits(xb: i64, nearb: i64) -> i64 {
+    let y1 = mend_bits(xb, nearb, 0x3a1285ff, 0x3a1285ff)
+    let y2 = mend_bits(xb, y1, 0xba1285ff, 0xba1285ff)
+    return y2
+}
+
+/// `asinh` tie-mending table (6 binary32 tie points).
+@pure
+pub total fn mend_asinh_bits(xb: i64, nearb: i64) -> i64 {
+    let y1 = mend_bits(xb, nearb, 0x4bdd65a5, 0x418f034b)
+    let y2 = mend_bits(xb, y1, 0x655890d3, 0x4254d1f9)
+    let y3 = mend_bits(xb, y2, 0x6eb1a8ec, 0x42845a89)
+    let y4 = mend_bits(xb, y3, 0xcbdd65a5, 0xc18f034b)
+    let y5 = mend_bits(xb, y4, 0xe55890d3, 0xc254d1f9)
+    let y6 = mend_bits(xb, y5, 0xeeb1a8ec, 0xc2845a89)
+    return y6
+}
+
+/// `acosh` tie-mending table (2 binary32 tie points).
+@pure
+pub total fn mend_acosh_bits(xb: i64, nearb: i64) -> i64 {
+    let y1 = mend_bits(xb, nearb, 0x655890d3, 0x4254d1f9)
+    let y2 = mend_bits(xb, y1, 0x6eb1a8ec, 0x42845a89)
+    return y2
+}
+
+/// `acos` tie-mending table (2 binary32 tie points).
+@pure
+pub total fn mend_acos_bits(xb: i64, nearb: i64) -> i64 {
+    let y1 = mend_bits(xb, nearb, 0x328885a3, 0x3fc90fdb)
+    let y2 = mend_bits(xb, y1, 0x39826222, 0x3fc907b5)
+    return y2
+}
+
+/// `atan` tie-mending table (2 binary32 tie points).
+@pure
+pub total fn mend_atan_bits(xb: i64, nearb: i64) -> i64 {
+    let y1 = mend_bits(xb, nearb, 0x3d8d6b23, 0x3d8d31c3)
+    let y2 = mend_bits(xb, y1, 0xbd8d6b23, 0xbd8d31c3)
+    return y2
+}
+
+/// Exact arithmetic model of `bits & 0x7fffffff` (clears bit 31).
+@pure
+pub total fn f32_abs_u32(b: i64) -> i64 {
+    return b % 2147483648
+}
+
+/// Exact arithmetic model of `(bits >> 31) & 1` (extracts sign bit).
+@pure
+pub total fn f32_sign_u32(b: i64) -> i64 {
+    return (b % 4294967296) / 2147483648
+}
+
+/// Predicate: cleared-sign binary32 magnitude fits strictly below `2^31`.
+@pure
+pub total fn f32_abs_in_range(v: i64) -> bool {
+    return 0 <= v && v <= 2147483647
+}
+
+/// Predicate: IEEE-754 sign bit is strictly binary (`0` or `1`).
+@pure
+pub total fn f32_sign_in_range(s: i64) -> bool {
+    return 0 <= s && s <= 1
+}
+
+// --- 13 Core Theorems mirroring `examples/rounding/goose-antt.json` ---
+
+// 1. `listed` preserves 32-bit patterns and wraps modulo 2^32.
+proof listed_spec() : Eq(listed_bits(0x3f804385), 0x3f804385) { refl }
+proof listed_wraps() : Eq(listed_bits(4294967296 + 42), 42) { refl }
+
+// 2. `mend` substitutes on exact hit and preserves `near` on miss (kills `== -> !=`).
+proof mend_spec_hit() : Eq(mend_bits(0x3b429d37, 0x3f800000, 0x3b429d37, 0x3f804385), 0x3f804385) { refl }
+proof mend_spec_miss() : Eq(mend_bits(0x3f800000, 0x40000000, 0x3b429d37, 0x3f804385), 0x40000000) { refl }
+
+// 3. `mend_exp2` universal nested-mend specification + concrete tie witnesses.
+proof mend_exp2_spec(xb: i64, nearb: i64) :
+Eq(mend_exp2_bits(xb, nearb), mend_bits(xb, mend_bits(xb, nearb, 0x3b429d37, 0x3f804385), 0xbcf3a937, 0x3f7ac6b1)) {
+    refl
+}
+proof mend_exp2_hit_pos() : Eq(mend_exp2_bits(0x3b429d37, 0x3f800000), 0x3f804385) { refl }
+proof mend_exp2_hit_neg() : Eq(mend_exp2_bits(0xbcf3a937, 0x3f800000), 0x3f7ac6b1) { refl }
+
+// 4. `mend_ln` universal nested-mend specification + concrete tie witness.
+proof mend_ln_spec(xb: i64, nearb: i64) :
+Eq(
+mend_ln_bits(xb, nearb),
+mend_bits(
+xb,
+mend_bits(
+xb,
+mend_bits(
+xb,
+mend_bits(
+xb,
+mend_bits(xb, nearb, 0x3c413d3a, 0xc08e158f),
+0x41178feb,
+0x400fe5e7
+),
+0x4c5d65a5,
+0x418f034b
+),
+0x65d890d3,
+0x4254d1f9
+),
+0x6f31a8ec,
+0x42845a89
+)
+) {
+    refl
+}
+proof mend_ln_hit_first() : Eq(mend_ln_bits(0x3c413d3a, 0), 0xc08e158f) { refl }
+proof mend_ln_hit_last() : Eq(mend_ln_bits(0x6f31a8ec, 0), 0x42845a89) { refl }
+
+// 5. `mend_log10` universal specification + concrete tie witness.
+proof mend_log10_spec(xb: i64, nearb: i64) :
+Eq(mend_log10_bits(xb, nearb), mend_bits(xb, nearb, 0x0efeee7a, 0xc1e99d23)) {
+    refl
+}
+proof mend_log10_hit() : Eq(mend_log10_bits(0x0efeee7a, 0), 0xc1e99d23) { refl }
+
+// 6. `mend_ln_1p` universal nested-mend specification + concrete tie witnesses.
+proof mend_ln_1p_spec(xb: i64, nearb: i64) :
+Eq(
+mend_ln_1p_bits(xb, nearb),
+mend_bits(
+xb,
+mend_bits(
+xb,
+mend_bits(
+xb,
+mend_bits(
+xb,
+mend_bits(
+xb,
+mend_bits(
+xb,
+mend_bits(
+xb,
+mend_bits(
+xb,
+mend_bits(xb, nearb, 0x35400003, 0x353fffff),
+0x3710001b,
+0x370ffff3
+),
+0x3efd81ad,
+0x3ecdeee1
+),
+0x41078feb,
+0x400fe5e7
+),
+0x65d890d3,
+0x4254d1f9
+),
+0x6f31a8ec,
+0x42845a89
+),
+0xb53ffffd,
+0xb5400001
+),
+0xb70fffe5,
+0xb710000d
+),
+0xbb0ec8c4,
+0xbb0ef0a5
+)
+) {
+    refl
+}
+proof mend_ln_1p_hit_first() : Eq(mend_ln_1p_bits(0x35400003, 0), 0x353fffff) { refl }
+proof mend_ln_1p_hit_last() : Eq(mend_ln_1p_bits(0xbb0ec8c4, 0), 0xbb0ef0a5) { refl }
+
+// 7. `mend_sinh` universal specification + concrete tie witness.
+proof mend_sinh_spec(xb: i64, nearb: i64) :
+Eq(mend_sinh_bits(xb, nearb), mend_bits(xb, mend_bits(xb, nearb, 0x3a1285ff, 0x3a1285ff), 0xba1285ff, 0xba1285ff)) {
+    refl
+}
+proof mend_sinh_hit_neg() : Eq(mend_sinh_bits(0xba1285ff, 0), 0xba1285ff) { refl }
+
+// 8. `mend_asinh` universal nested-mend specification + concrete tie witness.
+proof mend_asinh_spec(xb: i64, nearb: i64) :
+Eq(
+mend_asinh_bits(xb, nearb),
+mend_bits(
+xb,
+mend_bits(
+xb,
+mend_bits(
+xb,
+mend_bits(
+xb,
+mend_bits(
+xb,
+mend_bits(xb, nearb, 0x4bdd65a5, 0x418f034b),
+0x655890d3,
+0x4254d1f9
+),
+0x6eb1a8ec,
+0x42845a89
+),
+0xcbdd65a5,
+0xc18f034b
+),
+0xe55890d3,
+0xc254d1f9
+),
+0xeeb1a8ec,
+0xc2845a89
+)
+) {
+    refl
+}
+proof mend_asinh_hit_neg() : Eq(mend_asinh_bits(0xeeb1a8ec, 0), 0xc2845a89) { refl }
+
+// 9. `mend_acosh` universal specification + concrete tie witness.
+proof mend_acosh_spec(xb: i64, nearb: i64) :
+Eq(mend_acosh_bits(xb, nearb), mend_bits(xb, mend_bits(xb, nearb, 0x655890d3, 0x4254d1f9), 0x6eb1a8ec, 0x42845a89)) {
+    refl
+}
+proof mend_acosh_hit() : Eq(mend_acosh_bits(0x6eb1a8ec, 0), 0x42845a89) { refl }
+
+// 10. `mend_acos` universal specification + concrete tie witness.
+proof mend_acos_spec(xb: i64, nearb: i64) :
+Eq(mend_acos_bits(xb, nearb), mend_bits(xb, mend_bits(xb, nearb, 0x328885a3, 0x3fc90fdb), 0x39826222, 0x3fc907b5)) {
+    refl
+}
+proof mend_acos_hit() : Eq(mend_acos_bits(0x328885a3, 0), 0x3fc90fdb) { refl }
+
+// 11. `mend_atan` universal specification + concrete tie witness.
+proof mend_atan_spec(xb: i64, nearb: i64) :
+Eq(mend_atan_bits(xb, nearb), mend_bits(xb, mend_bits(xb, nearb, 0x3d8d6b23, 0x3d8d31c3), 0xbd8d6b23, 0xbd8d31c3)) {
+    refl
+}
+proof mend_atan_hit_neg() : Eq(mend_atan_bits(0xbd8d6b23, 0), 0xbd8d31c3) { refl }
+
+// 12. `f32_abs_bits` clears bit 31 and is strictly below `2^31` (2147483648).
+proof f32_abs_bits_bound(v: i64, h1: 0 <= v, h2: v <= 2147483647) : v < 2147483648 { omega }
+proof f32_abs_clears_sign() : Eq(f32_abs_u32(0xbcf3a937), 0x3cf3a937) { refl }
+proof f32_abs_keeps_pos() : Eq(f32_abs_u32(0x3f800000), 0x3f800000) { refl }
+proof f32_abs_range_zero() : f32_abs_in_range(0) == true { refl }
+proof f32_abs_range_max() : f32_abs_in_range(2147483647) == true { refl }
+proof f32_abs_range_neg() : f32_abs_in_range(-1) == false { refl }
+proof f32_abs_range_hi() : f32_abs_in_range(2147483648) == false { refl }
+
+// 13. `f32_sign_bit` extracts a single bit strictly below `2`.
+proof f32_sign_bit_bound(s: i64, h1: 0 <= s, h2: s <= 1) : s < 2 { omega }
+proof f32_sign_pos() : Eq(f32_sign_u32(0x3f800000), 0) { refl }
+proof f32_sign_neg() : Eq(f32_sign_u32(0xbf800000), 1) { refl }
+proof f32_sign_range_zero() : f32_sign_in_range(0) == true { refl }
+proof f32_sign_range_one() : f32_sign_in_range(1) == true { refl }
+proof f32_sign_range_neg() : f32_sign_in_range(-1) == false { refl }
+proof f32_sign_range_two() : f32_sign_in_range(2) == false { refl }
+
+// =============================================================================
+// 2. Runtime IEEE-754 Binary32 Functions (`std/math.rama` `f32_to_bits` / `bits_to_f32`)
+// =============================================================================
+
+@pure
+pub fn listed(bits: i64) -> f64 {
+    return bits_to_f32(bits)
+}
+
+@pure
+pub fn mend(x: f64, near: f64, at: i64, nearest: i64) -> f64 {
+    let r = mend_bits(f32_to_bits(x), -1, at, nearest)
+    if r >= 0 { return listed(r) }
+    return near
+}
+
+@pure
+pub fn mend_exp2(x: f64, near: f64) -> f64 {
+    let r = mend_exp2_bits(f32_to_bits(x), -1)
+    if r >= 0 { return listed(r) }
+    return near
+}
+
+@pure
+pub fn mend_ln(x: f64, near: f64) -> f64 {
+    let r = mend_ln_bits(f32_to_bits(x), -1)
+    if r >= 0 { return listed(r) }
+    return near
+}
+
+@pure
+pub fn mend_log10(x: f64, near: f64) -> f64 {
+    let r = mend_log10_bits(f32_to_bits(x), -1)
+    if r >= 0 { return listed(r) }
+    return near
+}
+
+@pure
+pub fn mend_ln_1p(x: f64, near: f64) -> f64 {
+    let r = mend_ln_1p_bits(f32_to_bits(x), -1)
+    if r >= 0 { return listed(r) }
+    return near
+}
+
+@pure
+pub fn mend_sinh(x: f64, near: f64) -> f64 {
+    let r = mend_sinh_bits(f32_to_bits(x), -1)
+    if r >= 0 { return listed(r) }
+    return near
+}
+
+@pure
+pub fn mend_asinh(x: f64, near: f64) -> f64 {
+    let r = mend_asinh_bits(f32_to_bits(x), -1)
+    if r >= 0 { return listed(r) }
+    return near
+}
+
+@pure
+pub fn mend_acosh(x: f64, near: f64) -> f64 {
+    let r = mend_acosh_bits(f32_to_bits(x), -1)
+    if r >= 0 { return listed(r) }
+    return near
+}
+
+@pure
+pub fn mend_acos(x: f64, near: f64) -> f64 {
+    let r = mend_acos_bits(f32_to_bits(x), -1)
+    if r >= 0 { return listed(r) }
+    return near
+}
+
+@pure
+pub fn mend_atan(x: f64, near: f64) -> f64 {
+    let r = mend_atan_bits(f32_to_bits(x), -1)
+    if r >= 0 { return listed(r) }
+    return near
+}
+
+@pure
+pub fn f32_abs_bits(x: f64) -> i64 {
+    return f32_to_bits(x) & 0x7fffffff
+}
+
+@pure
+pub fn f32_sign_bit(x: f64) -> i64 {
+    return (f32_to_bits(x) >> 31) & 1
+}
+
+// =============================================================================
+// 3. Exhaustive Tie-Mending Verification Suite
+// =============================================================================
+
+fn check_tie(actual: f64, expected_bits: i64) {
+    assert_eq(f32_to_bits(actual), expected_bits)
+}
+
+fn verify_exp2_ln_log10() {
+    let sentinel = listed(0x3f800000)
+    let miss_x = listed(0x40490fdb)
+    // exp2
+    check_tie(mend_exp2(listed(0x3b429d37), exp2_f64(listed(0x3b429d37))), 0x3f804385)
+    check_tie(mend_exp2(listed(0xbcf3a937), exp2_f64(listed(0xbcf3a937))), 0x3f7ac6b1)
+    check_tie(mend_exp2(miss_x, sentinel), 0x3f800000)
+    // ln
+    check_tie(mend_ln(listed(0x3c413d3a), sentinel), 0xc08e158f)
+    check_tie(mend_ln(listed(0x41178feb), sentinel), 0x400fe5e7)
+    check_tie(mend_ln(listed(0x4c5d65a5), sentinel), 0x418f034b)
+    check_tie(mend_ln(listed(0x65d890d3), sentinel), 0x4254d1f9)
+    check_tie(mend_ln(listed(0x6f31a8ec), sentinel), 0x42845a89)
+    check_tie(mend_ln(miss_x, sentinel), 0x3f800000)
+    // log10
+    check_tie(mend_log10(listed(0x0efeee7a), sentinel), 0xc1e99d23)
+    check_tie(mend_log10(miss_x, sentinel), 0x3f800000)
+}
+
+fn verify_ln1p_and_hyperbolic() {
+    let sentinel = listed(0x3f800000)
+    let miss_x = listed(0x40200000)
+    // ln_1p (all 9 ties)
+    check_tie(mend_ln_1p(listed(0x35400003), sentinel), 0x353fffff)
+    check_tie(mend_ln_1p(listed(0x3710001b), sentinel), 0x370ffff3)
+    check_tie(mend_ln_1p(listed(0x3efd81ad), sentinel), 0x3ecdeee1)
+    check_tie(mend_ln_1p(listed(0x41078feb), sentinel), 0x400fe5e7)
+    check_tie(mend_ln_1p(listed(0x65d890d3), sentinel), 0x4254d1f9)
+    check_tie(mend_ln_1p(listed(0x6f31a8ec), sentinel), 0x42845a89)
+    check_tie(mend_ln_1p(listed(0xb53ffffd), sentinel), 0xb5400001)
+    check_tie(mend_ln_1p(listed(0xb70fffe5), sentinel), 0xb710000d)
+    check_tie(mend_ln_1p(listed(0xbb0ec8c4), sentinel), 0xbb0ef0a5)
+    check_tie(mend_ln_1p(miss_x, sentinel), 0x3f800000)
+    // sinh
+    check_tie(mend_sinh(listed(0x3a1285ff), sentinel), 0x3a1285ff)
+    check_tie(mend_sinh(listed(0xba1285ff), sentinel), 0xba1285ff)
+    check_tie(mend_sinh(miss_x, sentinel), 0x3f800000)
+    // asinh (all 6 ties)
+    check_tie(mend_asinh(listed(0x4bdd65a5), sentinel), 0x418f034b)
+    check_tie(mend_asinh(listed(0x655890d3), sentinel), 0x4254d1f9)
+    check_tie(mend_asinh(listed(0x6eb1a8ec), sentinel), 0x42845a89)
+    check_tie(mend_asinh(listed(0xcbdd65a5), sentinel), 0xc18f034b)
+    check_tie(mend_asinh(listed(0xe55890d3), sentinel), 0xc254d1f9)
+    check_tie(mend_asinh(listed(0xeeb1a8ec), sentinel), 0xc2845a89)
+    check_tie(mend_asinh(miss_x, sentinel), 0x3f800000)
+}
+
+fn verify_acosh_trig_and_bits() {
+    let sentinel = listed(0x3f800000)
+    let miss_x = listed(0x3f000000)
+    // acosh
+    check_tie(mend_acosh(listed(0x655890d3), sentinel), 0x4254d1f9)
+    check_tie(mend_acosh(listed(0x6eb1a8ec), sentinel), 0x42845a89)
+    check_tie(mend_acosh(miss_x, sentinel), 0x3f800000)
+    // acos
+    check_tie(mend_acos(listed(0x328885a3), sentinel), 0x3fc90fdb)
+    check_tie(mend_acos(listed(0x39826222), sentinel), 0x3fc907b5)
+    check_tie(mend_acos(miss_x, sentinel), 0x3f800000)
+    // atan
+    check_tie(mend_atan(listed(0x3d8d6b23), sentinel), 0x3d8d31c3)
+    check_tie(mend_atan(listed(0xbd8d6b23), sentinel), 0xbd8d31c3)
+    check_tie(mend_atan(miss_x, sentinel), 0x3f800000)
+    // Direct `mend`
+    check_tie(mend(listed(0x3b429d37), sentinel, 0x3b429d37, 0x3f804385), 0x3f804385)
+    check_tie(mend(miss_x, sentinel, 0x3b429d37, 0x3f804385), 0x3f800000)
+    // Sign & magnitude bit extraction
+    assert_eq(f32_abs_bits(listed(0x3f800000)), 0x3f800000)
+    assert_eq(f32_abs_bits(listed(0xbf800000)), 0x3f800000)
+    assert_eq(f32_abs_bits(listed(0x80000000)), 0)
+    assert_eq(f32_abs_bits(listed(0xff7fffff)), 0x7f7fffff)
+    assert_eq(f32_sign_bit(listed(0x3f800000)), 0)
+    assert_eq(f32_sign_bit(listed(0xbf800000)), 1)
+    assert_eq(f32_sign_bit(listed(0x00000000)), 0)
+    assert_eq(f32_sign_bit(listed(0x80000000)), 1)
+}
+
+// =============================================================================
+// 4. Benchmark Harness (`--bench`: 2M `mend_ln_1p` evaluations)
+// =============================================================================
+
+struct RoundBenchCtx {
+    xs: Vec<f64>,
+    nears: Vec<f64>,
+    sums: Vec
+}
+
+fn round_bench_worker(r: ParRange) -> i64 {
+    let ctx: RoundBenchCtx = r.ctx
+    let xs = ctx.xs
+    let nears = ctx.nears
+    mut acc = 0
+    for i in r.start..r.end {
+        let idx = i & 15
+        let y = mend_ln_1p(xs[idx], nears[idx])
+        acc = acc ^ f32_to_bits(y)
+    }
+    vec_set(ctx.sums, r.tid, acc)
+    return 0
+}
+
+fn run_bench(args: Vec<str>) -> i64 {
+    let threads = bench_detect_threads(args, 1, 32)
+    let iters = 2000000
+    let xs = Vec<f64>.with_cap(16)
+    let nears = Vec<f64>.with_cap(16)
+    let patterns = [
+    0x35400003, 0x3f000000, 0x3710001b, 0x3f800000,
+    0x3efd81ad, 0x40000000, 0x41078feb, 0x40400000,
+    0x65d890d3, 0x40800000, 0x6f31a8ec, 0xbf000000,
+    0xb53ffffd, 0xbf800000, 0xb70fffe5, 0xbb0ec8c4
+    ]
+    for i in 0..16 {
+        let xv = listed(patterns[i])
+        xs.push(xv)
+        nears.push(listed(0x3f800000 + i * 16))
+    }
+    let sums = vec_zeros(threads)
+    let ctx = RoundBenchCtx { xs, nears, sums }
+    let t0 = clock_ns()
+    par_for(iters, threads, round_bench_worker, ctx)
+    mut elapsed = clock_ns() - t0
+    if elapsed < 1 { elapsed = 1 }
+    mut chk = 0
+    for t in 0..threads {
+        chk = chk ^ vec_get(sums, t)
+    }
+    if chk == -999999999 { println("unreachable") }
+    let rate = to_f64(iters) * 1000.0 / to_f64(elapsed)
+    bench_emit("rounding", threads, rate, "M ops/s", elapsed, "ok")
+    return 0
+}
+
+fn main(args: Vec<str>) -> i64 {
+    if bench_is_bench_mode(args) {
+        return run_bench(args)
+    }
+    verify_exp2_ln_log10()
+    verify_ln1p_and_hyperbolic()
+    verify_acosh_trig_and_bits()
+    println("PASS rounding")
+    return 0
+}

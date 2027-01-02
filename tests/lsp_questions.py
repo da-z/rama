@@ -334,9 +334,9 @@ fn main() { println(page("x")) }
 
 DATA = """use ext/json@0.1.0 as json
 
+@json.Data
 struct Hut { name: str }
 
-impl json.Data for Hut
 
 fn main() { println(json.write(Hut { name: "a" })) }
 """
@@ -356,9 +356,9 @@ fn to_text(n: i64) -> str = f"{n} EUR"
 
 fn from_text(text: str) -> i64 = text.replace(" EUR", "").to_int()
 
+@json.Data
 struct Hut { @data.Name("title") name: str, @data.Convert(to_text, from_text) price: i64 }
 
-impl json.Data for Hut
 
 fn main() {
     println(json.write(Hut { name: "a", price: 3 }))
@@ -373,7 +373,7 @@ RENAMES = [(TREE, mark, "fresh", "") for mark in ["Leaf(n|) if", "t: Tree, n|", 
     (MIX, "fn ta|x(n: i64) -> i64 = n * 3", "high", "`high` in line 27 of main.rama would mix up"), (MIX, "let h| =", "high", "`high` in line 27"), (MIX, "let hi|gh", "double", "already a `double` in line 19"),
     (TREE, "let pa|th", "n", "`n` in line 26 of main.rama"), (TREE, "let n| = n", "list", "`list` in line 28"), (TREE, "b: Box) -> Vec<i64> = [b|.n", "say", "already a `say`"),
     (QUERY, "let cou|nt", "fresh", ""), (QUERY, "struct Hut { pri|ce", "fresh", ""), (OUTLINE, "ti|tle: str", "fresh", "line 4 of main.rama"),
-    (DATA, "struct Hut { na|me", "fresh", "line 5 of main.rama"), (NOTED, "title\") na|me", "fresh", ""), (NOTED, "fn to_te|xt", "fresh", ""), (NOTED, "to_text, from_te|xt)", "fresh", ""), (NOTED, "struct Hu|t", "Fresh", ""), (NOTED, "from_text) pr|ice", "fresh", "line 9 of main.rama"), (LIBRARY, "fn hy|pot", "fresh", "a library (line 2 of main.rama)")
+    (DATA, "struct Hut { na|me", "fresh", "line 3 of main.rama"), (NOTED, "title\") na|me", "fresh", ""), (NOTED, "fn to_te|xt", "fresh", ""), (NOTED, "to_text, from_te|xt)", "fresh", ""), (NOTED, "struct Hu|t", "Fresh", ""), (NOTED, "from_text) pr|ice", "fresh", "line 7 of main.rama"), (LIBRARY, "fn hy|pot", "fresh", "a library (line 2 of main.rama)")
 ] + [(INN, mark, new, "") for mark, new in [("m.Hu|t", "Fresh"), ("na|me: \"x\"", "fresh"), ("m.Sun|ny", "Fresh"), ("m.cheap|er", "fresh"), ("h).pri|ce", "fresh"), ("m.thri|ce", "fresh")]]
 
 
@@ -387,7 +387,7 @@ def rename(s, files, mark, new, reason, folder):
     text = files["main.rama"]
     place = text.index(mark.replace("|", "")) + mark.index("|")
     got = s.ask("textDocument/rename", {"textDocument": {"uri": s.uri("main.rama")}, "position": s.pos(text, place), "newName": new}, error=reason != "")
-    if reason != "": assert reason in got, (mark, got); return
+    if reason != "": assert reason in got, (mark, reason, got); return
     after = {name: s.apply(got["changes"].get(s.uri(name), []), text) for name, text in files.items()}
     assert after != files, mark
     for name, text in after.items():

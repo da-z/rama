@@ -15,7 +15,42 @@ fn note_find(a: S1Ast, mi: i64, note: S1Note) -> (i64, i64) {
             if nd_kind(a, nd) == ND1_STRUCT && nd_sym(a, nd) == note.name && note_is_annotation(a, m, note.name) { return (nd, m) }
         }
     }
+    let data = note_data(a, mi, note.prefix)
+    if data < 0 { return (0, -1) }
+    for m in note_used(a, data) {
+        for nd in s1_module(a, m).items { if note_is_std(a, m) && nd_kind(a, nd) == ND1_STRUCT && nd_sym(a, nd) == note.name { return (nd, m) } }
+    }
     return (0, -1)
+}
+
+fn note_used(a: S1Ast, m: i64) -> Vec<i64> {
+    let out: Vec<i64> = []
+    for u in s1_module(a, m).uses { let e: S1Use = u; out.push(e.target) }
+    return out
+}
+
+// The module `std/data` when the extension `prefix` is a format for it, such as `json`, or -1. Its annotations then have the
+// name of the format too: `@json.Name` is `@data.Name`.
+fn note_data(a: S1Ast, mi: i64, prefix: i64) -> i64 {
+    let (seen, name) = (Vec<i64>.with_cap(8), s1_sym_str(a.pool, prefix))
+    note_reach(a, mi, seen)
+    for m in seen {
+        if name == "data" && s1_module(a, m).path.ends_with("std/data.rama") { return m }
+        if note_extension(a, m) != name { continue }
+        for t in note_used(a, m) { if s1_module(a, t).path.ends_with("std/data.rama") { return t } }
+    }
+    return -1
+}
+
+// `@json.Data` before a struct or enum: the `impl` that `stage1/derive` completes
+trusted fn note_impl(a: S1Ast, note: S1Note, data: i64) -> i64 {
+    let nd = s1_nd_new(a, ND1_IMPL, note.line)
+    nd_set_sym(a, nd, s1_intern(a.pool, "__ext.Data"))
+    nd_set_sym2(a, nd, nd_sym(a, note.on))
+    nd_set_op(a, nd, IMPL1_NO_BODY)
+    a.mods.prefixed = 1
+    a.mods.generated.push(S1Generated { from: nd, to: nd + 1, ext: data, has_prefix: true })
+    return nd
 }
 
 // The extension that module `m` belongs to, such as `sql` for `ext/sql/0.1.0/core.rama`, and `data` for
@@ -54,29 +89,50 @@ fn note_has(list: Vec<i64>, x: i64) -> bool {
 }
 
 // The annotations that module `m` offers, for messages
-fn note_offers(a: S1Ast, m: i64) -> str {
+fn note_offers(a: S1Ast, m: i64, prefix: i64) -> str {
     let seen: Vec<i64> = []
     let out: Vec<u8> = []
     note_reach(a, m, seen)
+    let is_format = note_data(a, m, prefix) >= 0
+    if is_format { out.append(f"`@{s1_sym_str(a.pool, prefix)}.Data`") }
     for k in seen {
         for nd in s1_module(a, k).items {
             if nd_kind(a, nd) != ND1_IMPL || s1_sym_str(a.pool, nd_sym(a, nd)) != "Annotation" { continue }
             if out.len() > 0 { out.append(", ") }
-            out.append(f"`@{note_extension(a, k)}.{s1_sym_str(a.pool, nd_sym2(a, nd))}`")
+            let owner = if is_format && note_is_std(a, k) { s1_sym_str(a.pool, prefix) } else { note_extension(a, k) }
+            out.append(f"`@{owner}.{s1_sym_str(a.pool, nd_sym2(a, nd))}`")
         }
     }
     return out.to_str()
 }
 
-/// Checks that every annotation in module `mi` exists and gets the values that it takes.
-pub fn s1_check_notes(a: S1Ast, mi: i64) {
+/// Checks that every annotation in module `mi` exists and gets the values that it takes. Returns the `impl`s that some stand for.
+pub trusted fn s1_check_notes(a: S1Ast, mi: i64) -> Vec<i64> {
+    let (impls, left) = (Vec<i64>.with_cap(4), Vec<S1Note>.with_cap(a.notes.len()))
+    for n in a.notes {
+        let note: S1Note = n
+        let on = nd_kind(a, note.on)
+        let is_here = note.on >= s1_module(a, mi).from && note.on < s1_module(a, mi).to
+        let data = if is_here && s1_sym_str(a.pool, note.name) == "Data" { note_data(a, mi, note.prefix) } else { -1 }
+        if data < 0 { left.push(note); continue }
+        if on != ND1_STRUCT && on != ND1_ENUM { s1_err(a, note.line, "annotation_place", f"`@{note_name(a, note)}` stands before a struct or an enum"); continue }
+        if note.args.len() > 0 { s1_err(a, note.line, "annotation_value", f"`@{note_name(a, note)}` takes no values"); continue }
+        impls.push(note_impl(a, note, data))
+    }
+    a.notes = left
+    note_check_all(a, mi)
+    return impls
+}
+
+fn note_check_all(a: S1Ast, mi: i64) {
     for i in 0..a.notes.len() {
         let note: S1Note = a.notes[i]
         if note.on < s1_module(a, mi).from || note.on >= s1_module(a, mi).to { continue }
         let (decl, home) = note_find(a, mi, note)
         let name = note_name(a, note)
+        if decl != 0 && note_is_std(a, home) { note.prefix = s1_intern(a.pool, "data") }
         if decl == 0 {
-            let offers = note_offers(a, mi)
+            let offers = note_offers(a, mi, note.prefix)
             s1_err(a, note.line, "unknown_annotation", if offers == "" { f"there is no annotation `@{name}`: this file uses no extension that has one" } else { f"there is no annotation `@{name}`; the extensions of this file have {offers}" })
             continue
         }

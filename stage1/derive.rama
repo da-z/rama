@@ -1,4 +1,5 @@
-//! Writes the body of `impl Data for Hut`, which has none in the source.
+//! Writes the `impl Data for Hut` that `@json.Data` before `struct Hut` stands for, and the body of `impl Data for m.Hut`
+//! for a type of another module, which has none in the source.
 //!
 //! `proto Data` of `std/data` describes how a type becomes data, such as JSON, and back. For a struct or an enum, its
 //! fields say everything that is needed: each is written and read under its own name, and one with a default value may
@@ -32,7 +33,7 @@ fn derive_unread(a: S1Ast, decl: i64, done: Vec<i64>) {
     while i < nd_klen(a, decl) {
         for n in derive_notes(a, if i < 0 { decl } else { nd_kid(a, decl, i) }) {
             let note: S1Note = n
-            s1_err(a, note.line, "annotation", f"`@data.{s1_sym_str(a.pool, note.name)}` needs the line `impl Data for {s1_sym_str(a.pool, nd_sym(a, decl))}`, without `{{ .. }}`")
+            s1_err(a, note.line, "annotation", f"`@data.{s1_sym_str(a.pool, note.name)}` needs `@data.Data`, or that of the format, such as `@json.Data`, before `{s1_sym_str(a.pool, nd_sym(a, decl))}`")
             return
         }
         i += 1
@@ -43,7 +44,8 @@ trusted fn derive_impl(a: S1Ast, nd: i64, auto: Vec<i64>) {
     nd_set_op(a, nd, 0)
     let (proto_name, type_name) = (s1_sym_str(a.pool, nd_sym(a, nd)), s1_sym_str(a.pool, nd_sym2(a, nd)))
     let from = derive_module(a, nd)
-    let (_proto, home) = derive_find(a, from, proto_name)
+    let is_note = proto_name == "__ext.Data" // it was `@json.Data`
+    let (_proto, home) = if is_note { (0, derive_data_module(a)) } else { derive_find(a, from, proto_name) }
     if home < 0 || !s1_module(a, home).path.ends_with("std/data.rama") {
         s1_err(a, nd_line(a, nd), "missing_body", f"`impl {proto_name} for {type_name}` needs its functions in `{{ .. }}`: only those of `Data` in `std/data` follow from the fields")
         return
@@ -51,6 +53,11 @@ trusted fn derive_impl(a: S1Ast, nd: i64, auto: Vec<i64>) {
     let (decl, decl_home) = derive_find(a, from, type_name)
     if decl == 0 || nd_kind(a, decl) == ND1_PROTO || nd_kind(a, decl) == ND1_FN {
         s1_err(a, nd_line(a, nd), "missing_body", f"`impl {proto_name} for {type_name}` needs its functions in `{{ .. }}`: `{type_name}` is neither a struct nor an enum")
+        return
+    }
+    if !is_note && decl_home == from {
+        let short = if proto_name == "Data" { "data.Data" } else { proto_name }
+        s1_err(a, nd_line(a, nd), "missing_body", f"write `@{short}` before the declaration of `{type_name}` instead: then the functions follow from it. `impl {proto_name} for {type_name} {{ .. }}` is for your own functions")
         return
     }
     let own_name = s1_sym_str(a.pool, nd_sym(a, decl))
@@ -79,6 +86,11 @@ fn derive_kids(a: S1Ast, nd: i64) -> Vec<i64> {
 trusted fn derive_set_line(a: S1Ast, nd: i64, line: i64) { store64(nd_ptr(a, nd), 24, line) }
 
 // The module that has the item
+fn derive_data_module(a: S1Ast) -> i64 {
+    for m in 0..a.mods.list.len() { if s1_module(a, m).path.ends_with("std/data.rama") { return m } }
+    return -1
+}
+
 fn derive_module(a: S1Ast, item: i64) -> i64 {
     for m in 0..a.mods.list.len() {
         for nd in s1_module(a, m).items { if nd == item { return m } }
@@ -255,7 +267,7 @@ fn derive_inner_keys(d: Derive, nd: i64, ty: str, what: str) -> Vec<str> {
     mut is_auto = false
     for x in d.auto { if x == decl { is_auto = true } }
     if decl == 0 || nd_kind(a, decl) != ND1_STRUCT { derive_fail(a, nd, f"`{what}` needs a struct, and `{ty}` is none"); return [] }
-    if !is_auto { derive_fail(a, nd, f"`{what}` needs the fields of `{ty}`: write `impl Data for {ty}` without `{{ .. }}`"); return [] }
+    if !is_auto { derive_fail(a, nd, f"`{what}` needs the fields of `{ty}`: write `@json.Data` before its declaration"); return [] }
     let seen: Vec<i64> = []
     let keys = derive_all_keys(a, at, decl, seen)
     for x in seen { if x == d.decl { derive_fail(a, nd, f"`{ty}` contains `{s1_sym_str(a.pool, nd_sym(a, x))}` itself, so its fields would never end") } }

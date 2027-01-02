@@ -2391,8 +2391,12 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
                         }
                     } else {
                         let bty = s1_base_ty(a.pool, lhs_s)
-                        let mg = str_concat3(s1_sym_str(a.pool, bty), "__", s1_sym_str(a.pool, m_s))
-                        let ms = s1_intern(a.pool, mg)
+                        mut mg = str_concat3(s1_sym_str(a.pool, bty), "__", s1_sym_str(a.pool, m_s))
+                        mut ms = s1_intern(a.pool, mg)
+                        if s1_sema_find_fn(s, ms) < 0 && bty != lhs_s { // `impl Data for Vec<u8>`
+                            mg = f"{s1_sym_str(a.pool, lhs_s)}__{s1_sym_str(a.pool, m_s)}"
+                            ms = s1_intern(a.pool, mg)
+                        }
                         if s1_sema_find_fn(s, ms) >= 0 {
                             nd_set_sym(a, nd, ms)
                             nd_set_op(a, nd, 2)
@@ -3447,7 +3451,7 @@ fn s1_elem_name(t: str) -> str {
 fn s1_item_ty(pool: S1Pool, list: i64) -> i64 = s1_intern(pool, s1_elem_name(s1_sym_str(pool, list)))
 
 // The types in `Tuple<A,B>`: none for all other types
-fn s1_tuple_types(pool: S1Pool, ty: i64) -> Vec<i64> {
+pub fn s1_tuple_types(pool: S1Pool, ty: i64) -> Vec<i64> {
     let t = if ty != 0 { s1_sym_str(pool, ty) } else { "" }
     return if t.starts_with("Tuple<") { s1_split_csv_syms(pool, s1_intern(pool, t[6..t.len() - 1])) } else { [] }
 }
@@ -4273,7 +4277,7 @@ fn s1_alt_for(s: S1Sema, want: i64, have: i64) -> i64 {
     return 0
 }
 
-fn s1_ident_nd(a: S1Ast, sm: i64, ln: i64) -> i64 {
+pub fn s1_ident_nd(a: S1Ast, sm: i64, ln: i64) -> i64 {
     let nd = s1_nd_new(a, ND1_IDENT, ln)
     nd_set_sym(a, nd, sm)
     return nd
@@ -4285,13 +4289,13 @@ trusted fn s1_text_nd(a: S1Ast, text: str, ln: i64) -> i64 {
     return nd
 }
 
-fn s1_int_nd(a: S1Ast, v: i64, ln: i64) -> i64 {
+pub fn s1_int_nd(a: S1Ast, v: i64, ln: i64) -> i64 {
     let nd = s1_nd_new(a, ND1_INT, ln)
     nd_set_ival(a, nd, v)
     return nd
 }
 
-trusted fn s1_call_nd(a: S1Ast, name: str, args: Vec<i64>, ln: i64) -> i64 {
+pub trusted fn s1_call_nd(a: S1Ast, name: str, args: Vec<i64>, ln: i64) -> i64 {
     let nd = s1_nd_new(a, ND1_CALL, ln)
     nd_set_sym(a, nd, s1_intern(a.pool, name))
     nd_set_flags(a, nd, CALL1_FLAG_TRY)
@@ -4299,13 +4303,13 @@ trusted fn s1_call_nd(a: S1Ast, name: str, args: Vec<i64>, ln: i64) -> i64 {
     return nd
 }
 
-fn s1_stmt_nd(a: S1Ast, value: i64, ln: i64) -> i64 {
+pub fn s1_stmt_nd(a: S1Ast, value: i64, ln: i64) -> i64 {
     let nd = s1_nd_new(a, ND1_EXPR_STMT, ln)
     nd_set_a(a, nd, value)
     return nd
 }
 
-fn s1_let_nd(a: S1Ast, sm: i64, ty: i64, value: i64, ln: i64) -> i64 {
+pub fn s1_let_nd(a: S1Ast, sm: i64, ty: i64, value: i64, ln: i64) -> i64 {
     let nd = s1_nd_new(a, ND1_LET, ln)
     nd_set_sym(a, nd, sm)
     nd_set_sym2(a, nd, ty)
@@ -4329,7 +4333,7 @@ fn s1_binop_nd(a: S1Ast, op: i64, x: i64, y: i64, ln: i64) -> i64 {
 }
 
 // Makes `nd` a block of two statements; the value of `second` is the value of the block.
-trusted fn s1_become_block(a: S1Ast, nd: i64, first: i64, second: i64) {
+pub trusted fn s1_become_block(a: S1Ast, nd: i64, first: i64, second: i64) {
     let np = nd_ptr(a, nd)
     let ln = nd_line(a, nd)
     for i in 0..12 { store64(np, i * 8, 0) }
@@ -5050,9 +5054,14 @@ trusted fn s1_has_impl(s: S1Sema, ty: i64, proto_sym: i64) -> bool {
         if nd_kind(a, it) != ND1_IMPL || nd_sym(a, it) != proto_sym { continue }
         if nd_sym2(a, it) == ty || nd_sym2(a, it) == base { return true }
         if (nd_flags(a, it) & FN1_FLAG_GENERIC) == 0 || s1_base_ty(a.pool, nd_sym2(a, it)) != base { continue }
-        let elem = s1_vec_elem_ty(a.pool, ty) // `impl<T: Show> Show for Vec<T>` asks for the same of `T`
-        mut fits = elem != 0
-        for b in a.mods.bounds { if b.fnd == it && !s1_has_impl(s, elem, b.proto_sym) { fits = false } }
+        // `impl<T: Show> Show for Vec<T>` asks for the same of `T`
+        let (names, elem) = (s1_type_args(a.pool, nd_sym2(a, it)), s1_vec_elem_ty(a.pool, ty))
+        let types = if elem != 0 { [elem] } else { s1_type_args(a.pool, ty) }
+        mut fits = types.len() > 0 && types.len() == names.len()
+        for b in a.mods.bounds {
+            if b.fnd != it || !fits { continue }
+            for i in 0..names.len() { if names[i] == b.param && !s1_has_impl(s, types[i], b.proto_sym) { fits = false } }
+        }
         if fits { return true }
     }
     return false
@@ -5141,8 +5150,29 @@ fn s1_fold_is_a(s: S1Sema, nd: i64) -> i64 {
     return if l >= 0 && r >= 0 { s1_known_bool(a, nd, r == 1) } else { -1 }
 }
 
-// `impl P for T` must define exactly the functions that `proto P` lists. `pre` is `T__`.
-fn s1_check_impl(a: S1Ast, items: Vec<i64>, nd: i64, pre: str) {
+// Adds the function `from` of a `proto`, which has a body there, to `impl P for T`.
+trusted fn s1_take_default(a: S1Ast, nd: i64, from: i64) {
+    let m = s1_clone_ast_subst(a, from, [s1_intern(a.pool, "Self")], [nd_sym2(a, nd)])
+    let (is_generic, has_own) = ((nd_flags(a, nd) & FN1_FLAG_GENERIC) != 0, (nd_flags(a, from) & FN1_FLAG_GENERIC) != 0)
+    nd_set_flags(a, m, nd_flags(a, m) | FN1_FLAG_METHOD | FN1_FLAG_PUB | (if is_generic { FN1_FLAG_GENERIC } else { 0 }))
+    if is_generic {
+        let names = s1_sym_str(a.pool, nd_sym2(a, nd)) // `Box<T>`
+        let own = if has_own { f",{s1_sym_str(a.pool, nd_c(a, from))}" } else { "" }
+        let params = names[names.find("<") + 1..names.len() - 1]
+        nd_set_c(a, m, s1_intern(a.pool, f"{params}{own}"))
+    } else if !has_own { nd_set_c(a, m, nd_sym2(a, nd)) }
+    for i in 0..a.mods.bounds.len() {
+        let b: S1Bound = a.mods.bounds[i]
+        if b.fnd == from || b.fnd == nd { a.mods.bounds.push(S1Bound { fnd: m, param: b.param, proto_sym: b.proto_sym }) }
+    }
+    let all: Vec<i64> = []
+    for i in 0..nd_klen(a, nd) { all.push(nd_kid(a, nd, i)) }
+    all.push(m)
+    nd_set_kids(a, nd, all)
+}
+
+// `impl P for T` must define the functions that `proto P` lists, without those that have a body there. `pre` is `T__`.
+trusted fn s1_check_impl(a: S1Ast, items: Vec<i64>, nd: i64, pre: str) {
     let (proto_name, type_name) = (s1_sym_str(a.pool, nd_sym(a, nd)), s1_sym_str(a.pool, nd_sym2(a, nd)))
     let decl = s1_proto_node(a, items, nd_sym(a, nd))
     if decl == 0 { s1_err(a, nd_line(a, nd), "unknown_proto", f"`{proto_name}` is not a `proto`"); return }
@@ -5164,6 +5194,7 @@ fn s1_check_impl(a: S1Ast, items: Vec<i64>, nd: i64, pre: str) {
         }
     }
     for j in 0..found.len() {
+        if found[j] == 0 && nd_a(a, nd_kid(a, decl, j)) != 0 { s1_take_default(a, nd, nd_kid(a, decl, j)); continue }
         if found[j] == 0 {
             let want = s1_clone_ast_subst(a, nd_kid(a, decl, j), [s1_intern(a.pool, "Self")], [nd_sym2(a, nd)])
             s1_err(a, nd_line(a, nd), "missing_method", f"`{type_name}` lacks `{s1_fn_head(a, want, s1_sym_str(a.pool, nd_sym(a, want)))}`, which `{proto_name}` asks for")
@@ -5209,7 +5240,7 @@ trusted fn s1_check_data_call(s: S1Sema, nd: i64) {
     if s1_sym_str(a.pool, nd_sym(a, nd)) != "to_data" || s1_proto_node(a, s.items, s1_intern(a.pool, "Data")) == 0 { return }
     let ty = s1_value_ty(s, nd_a(a, nd))
     if ty == 0 { s1_err(a, nd_line(a, nd), "unknown_type", "the type of a value that becomes data is not known here: store it with `let x: T = ..` first") }
-    else { s1_err(a, nd_line(a, nd), "missing_impl", f"a value becomes data here, and `{s1_sym_str(a.pool, ty)}` has no `impl Data`") }
+    else { s1_err(a, nd_line(a, nd), "missing_impl", f"a value becomes data here, and `{s1_sym_str(a.pool, ty)}` has no `impl Data`; write `@json.Data` before its declaration, or the `impl` with your own functions") }
 }
 
 fn s1_is_number_name(ty: str) -> bool {

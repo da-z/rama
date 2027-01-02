@@ -1,0 +1,14 @@
+use ext/json@0.1.0 as json
+
+@json.Data
+struct Small { a: u8, b: i8, c: u16, d: i16, e: u32, f: i32, g: Vec<u8>, h: u8 = 7 }
+
+fn main() {
+    let s = Small { a: 255, b: -128, c: 65535, d: -32768, e: 4294967295, f: -2147483648, g: [1, 2, 255] }
+    let text = json.write(s)
+    println(text)
+    match json.read<Small>(text) { Small as x => println(f"{x.a} {x.b} {x.c} {x.d} {x.e} {x.f} {x.g[2]} {x.h}"), json.DataError as e => println(e.message()) }
+    for bad in [text.replace(":255", ":256"), text.replace("-128", "-129"), text.replace("[1,2,255]", "[1,300]"), text.replace("4294967295", "4294967296"), text.replace("-32768", "1.5")] {
+        match json.read<Small>(bad) { Small as x => println(f"{x.a}?"), json.DataError as e => println(e.message()) }
+    }
+}

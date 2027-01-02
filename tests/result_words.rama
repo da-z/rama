@@ -1,0 +1,77 @@
+// Groups and values with several types, as results, in variables, and as a whole
+
+struct Missing
+struct Hut { name: str, price: i64 }
+struct Bad { code: i64 }
+impl Error for Bad { fn message(self) -> str = f"bad {self.code}" }
+
+fn get(n: i64) -> Hut | Missing {
+    if n > 0 { return Hut { name: "a", price: n } }
+    return Missing
+}
+
+fn best(n: i64) -> Hut | Missing {
+    mut b: Hut | Missing = Missing
+    for i in 0..n {
+        let h = get(i % 7)
+        if h is_a Missing { continue }
+        if b is_a Hut { if b.price >= h.price { continue } }
+        b = h
+    }
+    return b
+}
+
+fn half(x: f64) -> f64 | str | Bad = if x < 0.0 { Bad { code: 3 } } else if x == 0.0 { "zero" } else { x / 2.0 }
+
+fn pairs(n: i64) -> (f64, str, i64) {
+    mut p = (1.5, "a", 1)
+    for i in 0..n { let (x, y, z) = p; p = (x * 2.0, f"{y}{i}", z + 1) }
+    return p
+}
+
+fn both(x: f64) -> f64 | Bad {
+    let a = half(x)?
+    let n: f64 = match a { f64 => a, str => 9.0 }
+    let c = if x > 5.0 { half(1.0) } else { half(-1.0) }
+    return match c { f64 as y => y + n, str => 0.0, Bad as e => e }
+}
+
+fn clear(mut h: Hut | Missing) -> bool { h = Missing; return true }
+
+fn bump(mut x: i64) -> i64 { x = x + 1; return x }
+fn in_order() -> (i64, i64) { mut x = 1; return (x, bump(mut x)) }
+fn three() -> (i64, i64, i64) { mut x = 1; return (7, bump(mut x), x) }
+fn fib(n: i64) -> (i64, i64) { if n == 0 { return (0, 1) }; let (p, q) = fib(n - 1); return (q, p + q) }
+fn safe_half(n: i64) -> i64 | Bad = if n < 0 { Bad { code: n } } else { n / 2 }
+
+fn sum(n: i64) -> i64 | Bad {
+    mut s = 0
+    for i in 0..n {
+        let (a, _b) = (i, i)
+        let (_x, y) = swap(a, 1)
+        s += safe_half(y)?
+    }
+    return s
+}
+
+fn swap(a: i64, b: i64) -> (i64, i64) = (b, a)
+
+fn main() {
+    let b = best(20)
+    println(match b { Hut => f"{b.name} {b.price}", Missing => "none" })
+    let (x, s, n) = pairs(4)
+    println(f"{x} {s} {n}")
+    for v in [6.0, 2.0, 0.0, -1.0] { println(match both(v) { f64 as y => f"{y}", Bad as e => e.message() }) }
+    mut a = get(1)
+    println(f"{clear(mut a)} {a is_a Missing}")
+    let all: Vec<Hut | Missing> = [get(1), get(0), best(3)]
+    for h in all { println(if h is_a Hut { f"{h.price}" } else { "-" }) }
+    let f = get
+    let z = f(5)
+    println(if z is_a Hut { f"{z.price}" } else { "-" })
+    let (x, y) = in_order()
+    let (p, q, r) = three()
+    let (u, v) = fib(20)
+    println(f"{x} {y} {p} {q} {r} {u} {v}")
+    println(match sum(50000000) { i64 as n => f"{n}", Bad as e => e.message() })
+}

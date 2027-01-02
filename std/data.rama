@@ -1,8 +1,9 @@
 //! One description of a type for every format.
 //!
-//! A type with `impl Data` turns into a `Value` and back. Formats such as JSON only know `Value`, so they work with
-//! every such type, and a type works with every format. Add `@data` annotations from `std/data/annotations` to shape
-//! how fields and variants appear in every format.
+//! A type with `@json.Data` (or `impl Data`) turns into a `Value` and back. Formats such as JSON only know `Value`, so
+//! they work with every such type, and a type works with every format. Built-in implementations cover `str`, `bool`,
+//! `i64`, `f64`, `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, `Value`, `Vec<T>`, and `Vec<u8>`. Add `@data.` or
+//! format-prefixed annotations (such as `@json.Name`) from `std/data/annotations` to shape fields and variants.
 
 use std/data/annotations as notes
 use std/float
@@ -65,6 +66,41 @@ impl Data for i64 {
     }
 }
 
+fn whole_between(v: Value, least: i64, most: i64) -> i64 | DataError {
+    let n = i64.from_data(v)?
+    return if n < least || n > most { wrong(f"a whole number from {least} to {most}", v) } else { n }
+}
+
+impl Data for u8 {
+    fn to_data(self) -> Value = Number(f"{self}")
+    fn from_data(v: Value) -> u8 | DataError = whole_between(v, 0, 255)?
+}
+
+impl Data for i8 {
+    fn to_data(self) -> Value = Number(f"{self}")
+    fn from_data(v: Value) -> i8 | DataError = whole_between(v, -128, 127)?
+}
+
+impl Data for u16 {
+    fn to_data(self) -> Value = Number(f"{self}")
+    fn from_data(v: Value) -> u16 | DataError = whole_between(v, 0, 65535)?
+}
+
+impl Data for i16 {
+    fn to_data(self) -> Value = Number(f"{self}")
+    fn from_data(v: Value) -> i16 | DataError = whole_between(v, -32768, 32767)?
+}
+
+impl Data for u32 {
+    fn to_data(self) -> Value = Number(f"{self}")
+    fn from_data(v: Value) -> u32 | DataError = whole_between(v, 0, 4294967295)?
+}
+
+impl Data for i32 {
+    fn to_data(self) -> Value = Number(f"{self}")
+    fn from_data(v: Value) -> i32 | DataError = whole_between(v, -2147483648, 2147483647)?
+}
+
 impl Data for f64 {
     fn to_data(self) -> Value {
         let text = f64_to_str(self)
@@ -103,6 +139,25 @@ impl<T: Data> Data for Vec<T> {
             let item = T.from_data(items[i])
             if item is_a DataError { return item.inside(f"[{i}]") }
             out.push(item)
+        }
+        return out
+    }
+}
+
+/// A list of numbers, as for every other list
+impl Data for Vec<u8> {
+    fn to_data(self) -> Value {
+        let out = Vec<Value>.with_cap(self.len())
+        for b in self { out.push(Number(f"{b}")) }
+        return List(out)
+    }
+    fn from_data(v: Value) -> Vec<u8> | DataError {
+        let items = match v { List(l) => l, _ => { return wrong("a list", v) } }
+        let out = Vec<u8>.with_cap(items.len())
+        for i in 0..items.len() {
+            let b = whole_between(items[i], 0, 255)
+            if b is_a DataError { return b.inside(f"[{i}]") }
+            out.push(b)
         }
         return out
     }

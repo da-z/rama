@@ -1,7 +1,8 @@
 //! # ext/json@0.1.0: JSON for your own types
 //!
-//! A type with `impl json.Data` is written as JSON with `json.write(hut)` and read with `json.read<Hut>(text)`.
-//! For everything else there are `json!`, which builds JSON with values from your program, and `jq!`, which looks into it.
+//! A type with `@json.Data` (or `impl json.Data`) is written as JSON with `json.write(hut)` and read with
+//! `json.read<Hut>(text)`. For everything else there are `json!`, which builds JSON with values from your program, and
+//! `jq!`, which looks into it.
 //!
 //! | You write | You get |
 //! | --- | --- |
@@ -17,42 +18,46 @@
 //!
 //! ## Annotations for data
 //!
-//! A type with `impl json.Data for T` (without a body) can carry `@data` annotations from `std/data` on the struct,
-//! enum, fields, or variants. They apply to every format, not only JSON, and need no extra `use` line beside
-//! `ext/json`. Even without an annotation, a field such as `guide: str | Missing` (with your own `struct Missing`) is
-//! written as `null`, and `null` or a missing field reads back as `Missing`. On `stars: i64 | Missing = 3`, `null`
-//! still reads as `Missing` and only an absent field gets `3` (without `Missing`, both `null` and an absent field get
-//! the default).
+//! Put `@json.Data` above a struct or enum so the compiler writes `json.write` and `json.read` for it (for a type from
+//! another module, write `impl json.Data for m.Hut` without a body). Such a type can carry annotations on the struct,
+//! enum, fields, or variants using either the `@json.` prefix or `@data.` from `std/data`. Both mean the same, apply to
+//! every format, and need no extra `use` line beside `ext/json`. Small number types (`u8`, `i8`, `u16`, `i16`, `u32`,
+//! `i32`, and `Vec<u8>`) work as data too, reporting out-of-range values with their place (such as
+//! `g[1]: expected a whole number from 0 to 255, found 300`). Even without an annotation, a field such as
+//! `guide: str | Missing` (with your own `struct Missing`) is written as `null`, and `null` or a missing field reads
+//! back as `Missing`. On `stars: i64 | Missing = 3`, `null` still reads as `Missing` and only an absent field gets `3`
+//! (without `Missing`, both `null` and an absent field get the default).
 //!
 //! | Annotation | On | Effect |
 //! | --- | --- | --- |
-//! | `@data.Name("PRICE_EUR")` | field, variant | Sets its name in the data |
-//! | `@data.Names("camelCase")` | struct, enum | Sets the style of all names; `@data.Name` wins |
-//! | `@data.Alias("title")` | field, variant | Reading also accepts this name |
-//! | `@data.OmitEmpty` | field, struct | Omits empty values when writing, and reads missing ones as empty |
-//! | `@data.Skip` | field | Neither written nor read; reading gives the default or empty value |
-//! | `@data.Flatten` | field | Places the fields of that struct directly in the outer record |
-//! | `@data.Convert(to_s, from_s)` | field | Converts on write and read; a read error becomes a `json.DataError` |
-//! | `@data.Strict` | struct | Reading refuses unknown names |
-//! | `@data.Tag("type")` | enum | Tags variants in the record; `@data.Tag("type", "value")` wraps any values |
+//! | `@json.Name("PRICE_EUR")` | field, variant | Sets its name in the data |
+//! | `@json.Names("camelCase")` | struct, enum | Sets the style of all names; `@json.Name` wins |
+//! | `@json.Alias("title")` | field, variant | Reading also accepts this name |
+//! | `@json.OmitEmpty` | field, struct | Omits empty values when writing, and reads missing ones as empty |
+//! | `@json.Skip` | field | Neither written nor read; reading gives the default or empty value |
+//! | `@json.Flatten` | field | Places the fields of that struct directly in the outer record |
+//! | `@json.Convert(to_s, from_s)` | field | Converts on write and read; a read error becomes a `json.DataError` |
+//! | `@json.Strict` | struct | Reading refuses unknown names |
+//! | `@json.Tag("type")` | enum | Tags variants in the record; `@json.Tag("type", "value")` wraps any values |
 //!
-//! `@data.Names` accepts `camelCase`, `PascalCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, and `kebab-case`. For
-//! `@data.OmitEmpty`, empty means `""`, `0`, `0.0`, `false`, `[]`, `Missing`, or the default value of the field when it
+//! `@json.Names` accepts `camelCase`, `PascalCase`, `snake_case`, `SCREAMING_SNAKE_CASE`, and `kebab-case`. For
+//! `@json.OmitEmpty`, empty means `""`, `0`, `0.0`, `false`, `[]`, `Missing`, or the default value of the field when it
 //! has one; on a struct it covers every field that can be empty.
 //!
-//! `@data.Convert(to_eur, from_eur)` takes two functions (also from other files, such as `money.to_eur`). The first
+//! `@json.Convert(to_eur, from_eur)` takes two functions (also from other files, such as `money.to_eur`). The first
 //! returns any type with `Data`, and the second may return an error (such as `-> i64 | PriceError`), which becomes a
 //! `json.DataError` naming the field. Both functions may take and return `i64 | Missing` themselves; otherwise
 //! `Missing` stays `null` and never reaches them.
 //!
-//! `@data.Tag("type")` writes `Circle(c)` as `{"type":"Circle","r":1.5}` for variants with no value or one struct.
-//! `@data.Tag("type", "value")` writes `Moved(1, 2)` as `{"type":"Moved","value":[1,2]}` and works for any variant
-//! values. Both `@data.Flatten` and `@data.Tag("type")` need structs that have their own `impl json.Data for ..`
-//! without a body, and a flattened field with a default value gets it when none of its names appear in the data.
+//! `@json.Tag("type")` writes `Circle(c)` as `{"type":"Circle","r":1.5}` for variants with no value or one struct.
+//! `@json.Tag("type", "value")` writes `Moved(1, 2)` as `{"type":"Moved","value":[1,2]}` and works for any variant
+//! values. Both `@json.Flatten` and `@json.Tag("type")` need structs marked with `@json.Data` (or a bodyless
+//! `impl json.Data for m.Place` from another module), and a flattened field with a default value gets it when none of
+//! its names appear in the data.
 //!
 //! Mistakes stop the build with their line number: two fields with the same data name, an annotation in a place where
-//! it has no meaning, converters whose types do not fit, `@data.Skip` on a field without an empty value, or an
-//! annotation on a type without `impl json.Data for ..`.
+//! it has no meaning, converters whose types do not fit, `@json.Skip` on a field without an empty value, or an
+//! annotation on a type without `@json.Data`.
 //!
 //! ```rama
 //! use ext/json@0.1.0 as json
@@ -68,19 +73,19 @@
 //!     return text.replace(".", "").to_int()
 //! }
 //!
-//! struct Place { lat: f64, @data.Name("long") lon: f64 }
-//! impl json.Data for Place
+//! @json.Data
+//! struct Place { lat: f64, @json.Name("long") lon: f64 }
 //!
-//! @data.Names("camelCase")
+//! @json.Data
+//! @json.Names("camelCase")
 //! struct Hut {
-//!     @data.Alias("title") hut_name: str,
-//!     @data.Name("PRICE_EUR") @data.Convert(to_eur, from_eur) price: i64,
-//!     @data.OmitEmpty tags: Vec<str>,
-//!     @data.Skip password: str,
-//!     @data.Flatten place: Place,
+//!     @json.Alias("title") hut_name: str,
+//!     @json.Name("PRICE_EUR") @json.Convert(to_eur, from_eur) price: i64,
+//!     @json.OmitEmpty tags: Vec<str>,
+//!     @json.Skip password: str,
+//!     @json.Flatten place: Place,
 //!     guide: str | Missing
 //! }
-//! impl json.Data for Hut
 //!
 //! test "a hut with annotations" {
 //!     let hut = Hut {
@@ -106,9 +111,8 @@
 //! ```rama
 //! use ext/json@0.1.0 as json
 //!
+//! @json.Data
 //! struct Hut { id: i64 = 0, name: str, price: f64, tags: Vec<str> = [] }
-//!
-//! impl json.Data for Hut
 //!
 //! test "a hut and back" {
 //!     let hut = json.read<Hut>(r#"{"name": "Reed", "price": 28}"#) else { assert(false); return }
@@ -121,9 +125,8 @@
 //! ```rama
 //! use ext/json@0.1.0 as json
 //!
+//! @json.Data
 //! struct Hut { name: str, price: f64 }
-//!
-//! impl json.Data for Hut
 //!
 //! fn overview(huts: Vec<Hut>, limit: f64) -> str {
 //!     return json.write(json! {

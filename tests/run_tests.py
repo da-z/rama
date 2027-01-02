@@ -2559,10 +2559,13 @@ DATA_AND_JSON = r"""use ext/json@0.1.0 as json
 use std/clock
 use std/float
 
+@json.Data
 enum Heating { Cold, Stove(i64), Gas(str, f64) }
 
+@json.Data
 struct Owner { name: str, phone: str = "" }
 
+@json.Data
 struct Hut {
     id: i64
     name: str
@@ -2572,9 +2575,6 @@ struct Hut {
     heating: Heating = Cold
 }
 
-impl json.Data for Owner
-impl json.Data for Heating
-impl json.Data for Hut
 
 proto Show {
     fn show(self) -> str
@@ -2659,9 +2659,9 @@ test "the result of a function of a proto" {
     with Clock = MockClock { assert_eq(json.write(half_time()), r#"{"t":4,"late":false}"#) }
 }
 
+@json.Data
 struct Nothing
 
-impl json.Data for Nothing
 
 test "names that are values" {
     assert_eq(json.write(json! { "a": Cold, "b": [Cold, Stove(2)], "c": Nothing }), r#"{"a":"Cold","b":["Cold",{"Stove":2}],"c":{}}"#)
@@ -2733,8 +2733,9 @@ fn main(args: Vec<str>) {
 DATA_MISTAKES = [
     ("struct Hut { a: i64 }\nfn main() { let h = Hut { a: 1 }; println(json.write(h)) }", "missing_impl", "`Hut` has none"),
     ("struct Hut { a: i64 }\nfn main() { let h = Hut { a: 1 }; println(json.write(json! { \"h\": h })) }", "missing_impl", "`Hut` has no `impl Data`"),
-    ("struct Owner { a: i64 }\nstruct Hut { o: Owner }\nimpl json.Data for Hut\nfn main() { }", "missing_impl", "`Owner` has none"),
+    ("struct Owner { a: i64 }\n@json.Data\nstruct Hut { o: Owner }\nfn main() { }", "missing_impl", "`Owner` has none"),
     ("proto Q { fn q(self) -> i64 }\nstruct Hut { a: i64 }\nimpl Q for Hut\nfn main() { }", "missing_body", "only those of `Data`"),
+    ("struct Hut { a: i64 }\nimpl json.Data for Hut\nfn main() { }", "missing_body", "write `@json.Data` before the declaration of `Hut`"),
     ("impl json.Data for Hot\nfn main() { }", "missing_body", "neither a struct nor an enum"),
     ("struct S { a: i64 }\nimpl<T> S { fn f(self) { } }\nfn main() { }", "generic_impl", "is for a type with `<T>`, such as `Vec<T>`"),
     ("fn main() { println(json.write(json! { a: 1 })) }", "", ""),
@@ -2747,10 +2748,10 @@ DATA_MISTAKES = [
 DATA_HOME = """use ext/json@0.1.0 as json
 
 const LIMIT = 7
+@json.Data
 pub enum Color { Red, Green(i64) }
+@json.Data
 struct Inner { n: i64 = LIMIT }
-impl json.Data for Inner
-impl json.Data for Color
 pub enum Shade { Dark, Of(Vec<Color>) }
 pub struct Paint { limit: i64 = LIMIT, color: Color = Red, shades: Vec<Shade> = [], inner: Inner = Inner { } }
 """
@@ -3613,6 +3614,75 @@ fn main() {
 '''
 
 
+RESULT_WORDS_WANT = """a 6
+24.0 a0123 5
+3.5
+bad 3
+bad 3
+bad 3
+true false
+1
+-
+2
+5
+1 2 7 2 1 6765 10946
+624999975000000
+"""
+SMALL_WANT = """{"a":255,"b":-128,"c":65535,"d":-32768,"e":4294967295,"f":-2147483648,"g":[1,2,255],"h":7}
+255 -128 65535 -32768 4294967295 -2147483648 255 7
+a: expected a whole number from 0 to 255, found 256
+b: expected a whole number from -128 to 127, found -129
+g[1]: expected a whole number from 0 to 255, found 300
+e: expected a whole number from 0 to 4294967295, found 4294967296
+d: expected a whole number, found 1.5
+"""
+BODIES_TOP = """proto P {
+    fn a(self) -> i64
+    fn b(self) -> i64 = self.a()
+}
+struct H { x: i64 }
+struct Box<T> { item: T }
+impl P for H { fn a(self) -> i64 = 1 }
+impl<T: P> P for Box<T> { fn a(self) -> i64 = self.item.a() }
+fn f<T: P>(x: T) -> i64 = x.b()
+"""
+BODIES_MISTAKES = [
+    (BODIES_TOP + "fn main() { println(f\"{f(Box { item: 3 })}\") }", "missing_impl", "`Box<i64>` has none"),
+    (BODIES_TOP.replace("= self.a()\n", "= self.nowhere()\n") + "fn main() { println(f\"{f(H { x: 1 })}\") }", "undefined_fn", "`H` has no method `nowhere`"),
+    (BODIES_TOP.replace("fn b(self) -> i64", "fn b(self) -> str") + "fn main() { println(H { x: 1 }.b()) }", "type_mismatch", "the result is `str`, not `i64`"),
+    (BODIES_TOP + "struct K { x: i64 }\nimpl P for K { fn b(self) -> i64 = 1 }\nfn main() { }", "missing_method", "a"),
+]
+
+
+def run_result_words_tests(s1_bin):
+    """Results with several parts need no memory, and functions in a `proto` can have a body."""
+    env = dict(os.environ, RAMA_HOME=RAMA_DIR)
+    with tempfile.TemporaryDirectory() as tmp:
+        exe, bodies = os.path.join(tmp, "words"), os.path.join(tmp, "bodies")
+        shutil.copytree(os.path.join(RAMA_DIR, "tests", "proto_bodies"), bodies)
+        for opt in ("-O0", "-O2"):
+            r = run([s1_bin, "build", opt, "--allow-unformatted", os.path.join(RAMA_DIR, "tests", "result_words.rama"), "-o", exe], env=env)
+            assert r.returncode == 0, r.stdout + r.stderr
+            with open(os.path.join(tmp, "out"), "w+") as out:
+                p = subprocess.Popen([exe], stdin=subprocess.DEVNULL, stdout=out)
+                used = os.wait4(p.pid, 0)
+                p.returncode = used[1]
+                out.seek(0)
+                text = out.read()
+            assert used[1] == 0 and text == RESULT_WORDS_WANT, f"{opt}: {used[1]} {text}"
+            assert used[2].ru_maxrss < 512 * 1024, f"{opt}: 50 million results left {used[2].ru_maxrss // 1024} MB"
+            for name, want in (("main", "120 120 EUR 5 EUR 120 EUR 120 120 EUR 1\n0 true false true true\n"), ("small", SMALL_WANT)):
+                r = run([s1_bin, "run", opt, "--allow-unformatted", os.path.join(bodies, name + ".rama")], env=env)
+                assert r.returncode == 0 and r.stdout == want, f"{opt} {name}: {r.stdout}{r.stderr}"
+        for code, name, part in BODIES_MISTAKES:
+            bad = os.path.join(tmp, "bad.rama")
+            with open(bad, "w") as f: f.write(code + "\n")
+            r = run([s1_bin, "check", "--allow-unformatted", bad], env=env)
+            text = r.stdout + r.stderr
+            assert r.returncode == 1 and f"error[{name}]" in text and part in text, f"{code}: {text}"
+    ok(f"results with several parts stay out of memory; functions with a body in a `proto`, small numbers as data, and {len(BODIES_MISTAKES)} mistakes")
+
+
 def run_mut_fact_tests(s1_bin):
     """The type of a `mut` variable is known until something changes the variable."""
     with tempfile.TemporaryDirectory() as tmp:
@@ -4411,6 +4481,7 @@ use money as m
 
 struct Missing
 
+@json.Data
 @data.Names("camelCase")
 struct Hut {
     id: i64,
@@ -4426,29 +4497,28 @@ struct Hut {
     @data.OmitEmpty area: Place = Place { lat: 1.0, lon: 2.0 },
     @data.OmitEmpty @data.Convert(m.to_text, m.from_text) fee: i64 | Missing
 }
-impl json.Data for Hut
 
+@json.Data
 struct Place { lat: f64, @data.Name("long") lon: f64 }
-impl json.Data for Place
 
+@json.Data
 @data.Tag("type") @data.Names("snake_case")
 enum Shape { Nothing, Circle(Round), @data.Name("box") BigBox(Size) }
-impl json.Data for Shape
+@json.Data
 struct Round { r: f64 }
-impl json.Data for Round
+@json.Data
 @data.Strict struct Size { w: i64, h: i64 }
-impl json.Data for Size
 
+@json.Data
 @data.Tag("kind", "value")
 enum Event { Left, Came(str), Moved(i64, i64) }
-impl json.Data for Event
 
+@json.Data
 @data.Names("SCREAMING_SNAKE_CASE")
 enum State { Open, @data.Alias("SHUT") ClosedForWinter, Other(i64) }
-impl json.Data for State
 
+@json.Data
 @data.OmitEmpty struct Small { a: str, b: i64, c: Vec<i64>, d: f64, e: bool, s: State }
-impl json.Data for Small
 
 fn hut(text: str) {
     let h = json.read<Hut>(text)
@@ -4530,17 +4600,17 @@ const v = 7
 const __r = 8
 struct Missing
 impl json.Data for m.Hut
-struct H { x: i64 | Missing = 3, @data.OmitEmpty y: i64 | Missing = 4, z: i64 = v, @data.Alias("old") k: i64 | Missing = 5 }
-impl json.Data for H
+@json.Data
+struct H { x: i64 | Missing = 3, @data.OmitEmpty y: i64 | Missing = 4, z: i64 = v, @json.Alias("old") k: i64 | Missing = 5 }
+@json.Data
 struct K { @data.Convert(m.w, m.r) a: i64, @data.Convert(ww, rr) b: i64 | Missing, @data.Convert(ww, rr) c: i64 | Missing = 6 }
 fn ww(x: i64 | Missing) -> str = if x is_a Missing { "-" } else { f"{x}" }
 fn rr(x: str) -> i64 | Missing { if x == "-" { return Missing }; return x.to_int() }
-impl json.Data for K
-struct P { lat: i64 } impl json.Data for P
+@json.Data struct P { lat: i64 }
+@json.Data
 struct F { a: i64, pub @data.Flatten p: P = P { lat: 9 } }
-impl json.Data for F
-@data.Tag("type", "value") enum E { Any(json.Value), Left }
-impl json.Data for E
+@json.Data
+@json.Tag("type", "value") enum E { Any(json.Value), Left }
 fn show(v: i64 | Missing) -> str = if v is_a Missing { "-" } else { f"{v}" }
 fn h(text: str) { let h = json.read<H>(text); if h is_a H { println(f"{show(h.x)} {show(h.y)} {h.z} {show(h.k)}") } else { println(h.message()) } }
 fn k(text: str) { let h = json.read<K>(text); if h is_a K { println(f"{h.a} {show(h.b)} {show(h.c)} {json.write(h)}") } else { println(h.message()) } }
@@ -4570,8 +4640,8 @@ pub fn w(x: i64) -> Vec<d.D> = [d.D { n: x }]
 pub fn r(x: Vec<d.D>) -> PriceError | i64 { if x.len() != 1 { return PriceError { text: "len" } }; return x[0].n }
 """,
     "d.rama": r"""use ext/json@0.1.0 as json
+@json.Data
 pub struct D { n: i64 }
-impl json.Data for D
 """}
 
 DATA_NOTES_MORE_WANT = r"""{"x":"3"}
@@ -4590,68 +4660,70 @@ a: bad len
 Left: this takes no value
 """
 
-DATA_NOTES_HEAD = 'struct Missing\nstruct Place { lat: f64 }\nimpl json.Data for Place\n'
+DATA_NOTES_HEAD = 'struct Missing\n@json.Data\nstruct Place { lat: f64 }\n'
 
 DATA_NOTES_MISTAKES = [
-    ('struct Hut { @data.Alias("") id: i64 }\nimpl json.Data for Hut',
+    ('@json.Data\nstruct Hut { @data.Alias("") id: i64 }\n',
      'is empty'),
-    ('struct In { @data.Alias("title") name: str }\nimpl json.Data for In\nstruct Hut { title: str, @data.Flatten i: In }\nimpl json.Data for Hut',
+    ('@json.Data\nstruct In { @data.Alias("title") name: str }\n@json.Data\nstruct Hut { title: str, @data.Flatten i: In }\n',
      '`title` is the name of two fields or variants'),
-    ('struct In { @data.Flatten p: Place }\nimpl json.Data for In\nstruct Hut { lat: i64, @data.Flatten i: In }\nimpl json.Data for Hut',
+    ('@json.Data\nstruct In { @data.Flatten p: Place }\n@json.Data\nstruct Hut { lat: i64, @data.Flatten i: In }\n',
      '`lat` is the name of two fields or variants'),
-    ('struct In { @data.Flatten p: Place }\nimpl json.Data for In\n@data.Tag("lat") enum E { One(In), Two }\nimpl json.Data for E',
+    ('@json.Data\nstruct In { @data.Flatten p: Place }\n@json.Data\n@data.Tag("lat") enum E { One(In), Two }\n',
      '`In` has a field `lat`, which is also the name of the tag'),
-    ('struct P { lat: i64 }\nimpl json.Data for P { fn to_data(self) -> json.Value = json.Null; fn from_data(v: json.Value) -> P | json.DataError = P { lat: 1 } }\nstruct Hut { @data.Flatten p: P }\nimpl json.Data for Hut',
-     'write `impl Data for P` without `{ .. }`'),
-    ('struct Hut { @data.Flatten p: Place | Missing }\nimpl json.Data for Hut',
+    ('struct P { lat: i64 }\nimpl json.Data for P { fn to_data(self) -> json.Value = json.Null; fn from_data(v: json.Value) -> P | json.DataError = P { lat: 1 } }\n@json.Data\nstruct Hut { @data.Flatten p: P }\n',
+     'write `@json.Data` before its declaration'),
+    ('@json.Nam("x") struct A { a: i64 }', 'have `@json.Data`, `@json.Name`, '),
+    ('@json.Data(3) struct B { a: i64 }', '`@json.Data` takes no values'),
+    ('struct C { @json.Data a: i64 }', 'stands before a struct or an enum'),
+    ('struct D { @json.Name("b") a: i64 }', 'needs `@data.Data`, or that of the format, such as `@json.Data`, before `D`'),
+    ('@json.Data\nstruct Hut { @data.Flatten p: Place | Missing }\n',
      '`Place | Missing` is none'),
-    ('struct Hut { x: i64, @data.Flatten h: Hut }\nimpl json.Data for Hut',
+    ('@json.Data\nstruct Hut { x: i64, @data.Flatten h: Hut }\n',
      '`Hut` contains `Hut` itself'),
-    ('fn a(x: str) -> str = x\nfn b(x: str) -> i64 = 1\nstruct Hut { @data.Convert(a, b) id: i64 }\nimpl json.Data for Hut',
+    ('fn a(x: str) -> str = x\nfn b(x: str) -> i64 = 1\n@json.Data\nstruct Hut { @data.Convert(a, b) id: i64 }\n',
      '`a` takes `str`, and `id` is `i64`'),
-    ('fn a(x: i64) -> str = ""\nfn b(x: str) -> f64 = 1.0\nstruct Hut { @data.Convert(a, b) id: i64 }\nimpl json.Data for Hut',
+    ('fn a(x: i64) -> str = ""\nfn b(x: str) -> f64 = 1.0\n@json.Data\nstruct Hut { @data.Convert(a, b) id: i64 }\n',
      '`b` returns `f64`, and `id` is `i64`'),
-    ('@data.Name("x") struct Hut { id: i64 }\nimpl json.Data for Hut',
+    ('@json.Data\n@data.Name("x") struct Hut { id: i64 }\n',
      '`@data.Name` cannot stand before a struct'),
     ('struct Hut { @data.Name("x") id: i64 }',
-     '`@data.Name` needs the line `impl Data for Hut`'),
+     '`@data.Name` needs `@data.Data`, or that of the format, such as `@json.Data`, before `Hut`'),
     ('struct Hut { @data.Name("x") id: i64 }\nimpl json.Data for Hut { fn to_data(self) -> json.Value = json.Null; fn from_data(v: json.Value) -> Hut | json.DataError = Hut { id: 1 } }',
-     '`@data.Name` needs the line `impl Data for Hut`'),
-    ('struct Hut { @json.Name("x") id: i64 }\nimpl json.Data for Hut',
-     'there is no annotation `@json.Name`; the extensions of this file have `@data.Name`'),
-    ('struct Hut { @data.Name("x") id: i64, x: i64 }\nimpl json.Data for Hut',
+     '`@data.Name` needs `@data.Data`, or that of the format, such as `@json.Data`, before `Hut`'),
+    ('@json.Data\nstruct Hut { @data.Name("x") id: i64, x: i64 }\n',
      '`x` is the name of two fields or variants'),
-    ('struct Hut { @data.Name("") id: i64 }\nimpl json.Data for Hut',
+    ('@json.Data\nstruct Hut { @data.Name("") id: i64 }\n',
      'is empty'),
-    ('struct Hut { @data.Alias("x") id: i64, x: i64 }\nimpl json.Data for Hut',
+    ('@json.Data\nstruct Hut { @data.Alias("x") id: i64, x: i64 }\n',
      '`x` is the name of two fields or variants'),
-    ('struct Hut { lat: i64, @data.Flatten p: Place }\nimpl json.Data for Hut',
+    ('@json.Data\nstruct Hut { lat: i64, @data.Flatten p: Place }\n',
      '`lat` is the name of two fields or variants'),
-    ('struct Hut { @data.Flatten p: i64 }\nimpl json.Data for Hut',
+    ('@json.Data\nstruct Hut { @data.Flatten p: i64 }\n',
      '`@data.Flatten` needs a struct, and `i64` is none'),
-    ('@data.Strict struct Hut { @data.Flatten p: Place }\nimpl json.Data for Hut',
+    ('@json.Data\n@data.Strict struct Hut { @data.Flatten p: Place }\n',
      'does not go together with `@data.Strict`'),
-    ('struct Hut { @data.Skip p: Place }\nimpl json.Data for Hut',
+    ('@json.Data\nstruct Hut { @data.Skip p: Place }\n',
      '`p` is `Place`, which has no empty value: give the field a default value'),
-    ('struct Hut { @data.Skip @data.Name("x") p: i64 }\nimpl json.Data for Hut',
+    ('@json.Data\nstruct Hut { @data.Skip @data.Name("x") p: i64 }\n',
      '`@data.Name` cannot stand before a field with `@data.Skip`'),
-    ('@data.Names("CamelCase") struct Hut { id: i64 }\nimpl json.Data for Hut',
+    ('@json.Data\n@data.Names("CamelCase") struct Hut { id: i64 }\n',
      'not `CamelCase`'),
-    ('fn a(x: i64) -> str = "a"\nfn b(x: i64) -> i64 = x\nstruct Hut { @data.Convert(a, b) id: i64 }\nimpl json.Data for Hut',
+    ('fn a(x: i64) -> str = "a"\nfn b(x: i64) -> i64 = x\n@json.Data\nstruct Hut { @data.Convert(a, b) id: i64 }\n',
      '`a` returns `str`, and `b` takes `i64`'),
-    ('fn a(x: i64) -> str = "a"\nstruct Hut { @data.Convert(a, b) id: i64 }\nimpl json.Data for Hut',
+    ('fn a(x: i64) -> str = "a"\n@json.Data\nstruct Hut { @data.Convert(a, b) id: i64 }\n',
      'there is no function `b` for `@data.Convert`'),
-    ('fn a(x: i64, y: i64) -> str = "a"\nfn b(x: str) -> i64 = 1\nstruct Hut { @data.Convert(a, b) id: i64 }\nimpl json.Data for Hut',
+    ('fn a(x: i64, y: i64) -> str = "a"\nfn b(x: str) -> i64 = 1\n@json.Data\nstruct Hut { @data.Convert(a, b) id: i64 }\n',
      '`a` converts a field, so it takes one value and returns one'),
-    ('struct Hut { @data.Convert("a", "b") id: i64 }\nimpl json.Data for Hut',
+    ('@json.Data\nstruct Hut { @data.Convert("a", "b") id: i64 }\n',
      'is `Function`, not `str`'),
-    ('@data.Tag("type") enum Shape { Dot(i64) }\nimpl json.Data for Shape',
+    ('@json.Data\n@data.Tag("type") enum Shape { Dot(i64) }\n',
      '`@data.Tag` needs a struct, and `i64` is none'),
-    ('@data.Tag("lat") enum Shape { Dot(Place) }\nimpl json.Data for Shape',
+    ('@json.Data\n@data.Tag("lat") enum Shape { Dot(Place) }\n',
      '`Place` has a field `lat`, which is also the name of the tag'),
-    ('@data.Tag("a", "a") enum Shape { Dot(Place) }\nimpl json.Data for Shape',
+    ('@json.Data\n@data.Tag("a", "a") enum Shape { Dot(Place) }\n',
      'and another one for its values'),
-    ('enum Shape { @data.Skip Dot }\nimpl json.Data for Shape',
+    ('@json.Data\nenum Shape { @data.Skip Dot }\n',
      '`@data.Skip` cannot stand before a variant'),
 ]
 
@@ -4717,7 +4789,7 @@ def run_data_annotation_tests(s1_bin, td):
         with open(os.path.join(folder, name), "w") as f: f.write(text)
     r = run([s1_bin, "run", "--allow-unformatted", os.path.join(folder, "more.rama")], env=env, timeout=30)
     assert r.returncode == 0 and r.stdout == DATA_NOTES_MORE_WANT, r.stdout + r.stderr
-    with open(os.path.join(folder, "doc.rama"), "w") as f: f.write('use ext/json@0.1.0 as json\n\n/// A hut\n@data.Names("camelCase") pub struct Hut { id: i64 }\n\nimpl json.Data for Hut\n')
+    with open(os.path.join(folder, "doc.rama"), "w") as f: f.write('use ext/json@0.1.0 as json\n\n/// A hut\n@json.Data\n@data.Names("camelCase") pub struct Hut { id: i64 }\n\n')
     r = run([s1_bin, "doc", os.path.join(folder, "doc.rama")], env=env, timeout=30)
     assert "struct Hut" in r.stdout and "A hut" in r.stdout, r.stdout + r.stderr
     for body, part in DATA_NOTES_MISTAKES:
@@ -4852,6 +4924,10 @@ def run_safety_tests(s1_bin):
     ran, bad = check_floats(s1_bin, 60, 1)
     assert not bad and ran == 60, f"fractions: seed {bad[0][0]}: {bad[0][2]}\n{bad[0][1]}"
     ok("60 random programs with fractions, calls of C, and vectors print the same at -O0 and -O2")
+    from fuzz_results import check as check_results
+    ran, bad = check_results(s1_bin, 60, 1)
+    assert not bad and ran == 60, f"results: seed {bad[0][0]}: {bad[0][2]}\n{bad[0][1]}"
+    ok("60 random programs with groups and values of several types print the same as in Python")
     from fuzz_safety import check as check_random
     counts = collections.Counter(codes=collections.Counter())
     with tempfile.TemporaryDirectory() as folder:
@@ -7618,6 +7694,7 @@ def main():
         run_every_value_tests(s1_bin)
         run_no_value_tests(s1_bin)
         run_mut_fact_tests(s1_bin)
+        run_result_words_tests(s1_bin)
         run_case_split_tests(s1_bin)
         run_name_tests(s1_bin)
         run_readme_tests(s1_bin)

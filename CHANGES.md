@@ -2,6 +2,17 @@
 
 Rama is an alpha project: every version can change the language. Updates count up the last number: 0.1.1, 0.1.2, and so on. Each version below lists what is new and, under "Upgrade", what to change in your code. `rama --version` prints the version you have.
 
+## 0.1.19
+
+- **`@json.Data` replaces `impl json.Data for Hut` without a body:** put `@json.Data` above a struct or enum to make it readable and writable with `json.write` and `json.read`. Annotations for names and fields can now use the format prefix too, such as `@json.Name("price_eur")`, `@json.Names("camelCase")`, and `@json.OmitEmpty`; they mean the same as `@data.Name` and the other `@data` annotations, which still work. Writing `impl json.Data for Hut` without a body is now an error (`missing_body`) whose message suggests `@json.Data`, except for a type from another module (`impl json.Data for m.Hut`), which stays valid because a file cannot annotate a type it does not define. For full control, write `impl json.Data for Hut { fn to_data(..) .. fn from_data(..) .. }`.
+- **Small number types as data:** `u8`, `i8`, `u16`, `i16`, `u32`, `i32`, and `Vec<u8>` now implement `Data`. A number outside its range fails with its place, such as `g[1]: expected a whole number from 0 to 255, found 300`.
+- **Default function bodies in a `proto`:** a function in a `proto` can now have a body, which an `impl` inherits unless it writes its own. This works for methods, functions without `self` (`fn free() -> Self = Self.of(0)`), generic functions, and generic types (`impl<T: Priced> Priced for Box<T>`). A mistake inside a default body is reported at that body.
+- **Multi-value and union results stay in registers:** functions returning `(a, b)` or `Hut | NotFound` now return them in registers instead of taking 16 bytes of heap memory per call until the thread ends. In 200 million calls in a loop, memory dropped from 3 GB to 11 MB and time dropped from 850 ms to 280 ms.
+
+### Upgrade
+
+- Replace `impl json.Data for Hut` (without a body) with `@json.Data` above the struct or enum. Keep the short `impl json.Data for m.Hut` only for types from another module.
+
 ## 0.1.18
 
 - **Windows on x86-64 (`--target x86_64-windows` / `windows`):** `rama build` on any system now writes a standalone `.exe` with no linker, C library, or Visual Studio (Hello world is 5,632 bytes). On Windows, `rama build` targets Windows by default with `.exe` names (`a.exe`, or `build/NAME.exe` in a project), and `--target x86_64-linux` builds for Linux. The compiler itself runs on Windows and compiles itself in about 0.27 s, byte-for-byte identical to the Linux build. Every release of the site hosts `https://da-z.github.io/rama/rama.exe`, and `std/os/windows.rama` holds what differs from `std/os/system.rama`. Programs need Windows 10 version 1809, Server 2019, or later; tested on Windows Server 2019 (version 1809) and in Wine 11. macOS comes next.

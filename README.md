@@ -16,10 +16,10 @@ Read [spec/rama_spec.rama](spec/rama_spec.rama) for the language specification, 
 ```rama
 use ext/json@0.1.0 as json
 
+@json.Data
 struct Hut { name: str, price: i64 }
 struct Missing
 
-impl json.Data for Hut
 
 // The result says that there may be no hut.
 fn cheapest(huts: Vec<Hut>) -> Hut | Missing {

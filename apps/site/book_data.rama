@@ -408,7 +408,7 @@ Run tests with `rama test file.rama`.
 
 This also works in half-written code, and for the Rama code inside `html!`, `xml!`, `json!`, and `sql!` blocks.
 
-Before renaming a symbol, the server compiles every file that can see it, before and after the change. If the new name would change what the program does, or if the server cannot be sure, it refuses and names the line. Names used in `haml!` and `pug!` blocks, and fields that `impl json.Data` writes into data, are refused; a field with `@data.Name` can still be renamed because its name in the data stays.
+Before renaming a symbol, the server compiles every file that can see it, before and after the change. If the new name would change what the program does, or if the server cannot be sure, it refuses and names the line. Names used in `haml!` and `pug!` blocks, and fields that `@json.Data` writes into data, are refused; a field with `@json.Name` (or `@data.Name`) can still be renamed because its name in the data stays.
 
 The folder `editors/` in the repository has the files for these editors. `rama` must be in your `PATH`.
 
@@ -1395,6 +1395,30 @@ The compiler checks that an `impl` defines exactly the functions of its `proto`,
 
 `T: Show` says that `twice` only takes types with an `impl Show`. A call such as `twice(1.5)` is an error that names the missing `impl`. `T: Show + Size` asks for both.
 
+## Default bodies in a `proto`
+
+A function in a `proto` can have a body. An `impl` takes that body unless it writes its own:
+
+```rama
+proto Priced {
+    fn price(self) -> i64
+
+    fn label(self) -> str = f"{self.price()} EUR"
+}
+
+struct Hut { night: i64 }
+
+impl Priced for Hut {
+    fn price(self) -> i64 = self.night
+}
+
+test "default proto body" {
+    assert_eq(Hut { night: 35 }.label(), "35 EUR")
+}
+```
+
+This also works for functions without `self` (`fn free() -> Self = Self.of(0)`), for generic functions, and for generic types (`impl<T: Priced> Priced for Box<T>`). A mistake inside a default body is reported where that body is.
+
 ## One `impl` for every list
 
 `impl<T: Show> Show for Vec<T>` covers lists of every type that has `Show`, and lists of such lists:
@@ -1421,17 +1445,16 @@ In a `proto`, `Self` stands for the type that implements it, as in `fn from_data
 
 ## Types as data
 
-`std/data` has one such `proto`, `Data`, which turns a type into data and back. Every format, such as JSON, works with it. The compiler writes the functions for a struct or an enum, so the `impl` needs no body:
+`std/data` has one such `proto`, `Data`, which turns a type into data and back. Every format, such as JSON, works with it. Put `@json.Data` above a struct or an enum, and the compiler writes both functions for you (use `impl json.Data for m.Hut` without a body only for a type from another module):
 
 ```rama
 use ext/json@0.1.0 as json
 
+@json.Data
 enum Heating { Cold, Stove(i64) }
 
+@json.Data
 struct Hut { name: str, price: f64, heating: Heating = Cold }
-
-impl json.Data for Heating
-impl json.Data for Hut
 
 test "a hut as JSON" {
     assert_eq(json.write([Hut { name: "Reed", price: 28.0 }]), r#"[{"name":"Reed","price":28.0,"heating":"Cold"}]"#)
@@ -1442,24 +1465,23 @@ test "a hut as JSON" {
 }
 ```
 
-A field with a default value may be missing in the JSON, and a field such as `guide: str | Missing` (with your own `struct Missing`) is written as `null` and reads `null` or a missing field as `Missing`.
+Small integer types (`u8`, `i8`, `u16`, `i16`, `u32`, `i32`, and `Vec<u8>`) work as data too, reporting out-of-range values with their place. A field with a default value may be missing in the JSON, and a field such as `guide: str | Missing` (with your own `struct Missing`) is written as `null` and reads `null` or a missing field as `Missing`.
 
-When the data uses other names or rules than your type, add `@data` annotations from `std/data` to the struct, enum, fields, or variants. They apply to every format and need no extra `use` line beside `ext/json`:
+When the data uses other names or rules than your type, add annotations to the struct, enum, fields, or variants using either `@json.` or `@data.` from `std/data`. Both mean the same, apply to every format, and need no extra `use` line beside `ext/json`:
 
 ```rama
 use ext/json@0.1.0 as json
 
 struct Missing
 
-@data.Names("camelCase")
+@json.Data
+@json.Names("camelCase")
 struct Hut {
     hut_name: str,
-    @data.OmitEmpty tags: Vec<str>,
-    @data.Skip password: str,
+    @json.OmitEmpty tags: Vec<str>,
+    @json.Skip password: str,
     guide: str | Missing
 }
-
-impl json.Data for Hut
 
 test "annotated hut" {
     let hut = Hut { hut_name: "Reed", tags: [], password: "secret", guide: Missing }
@@ -1467,7 +1489,7 @@ test "annotated hut" {
 }
 ```
 
-[`ext/json@0.1.0`](/extensions/json) lists all `@data` annotations, including `@data.Name`, `@data.Alias`, `@data.Flatten`, `@data.Convert`, `@data.Strict`, and `@data.Tag`. Write `to_data` and `from_data` yourself only when those are not enough.
+[`ext/json@0.1.0`](/extensions/json) lists all data annotations, including `@json.Name`, `@json.Alias`, `@json.Flatten`, `@json.Convert`, `@json.Strict`, and `@json.Tag`. Write `impl json.Data for Hut { fn to_data(..) .. fn from_data(..) .. }` yourself only when those are not enough.
 
 ## Asking for a type
 

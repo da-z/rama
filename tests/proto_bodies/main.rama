@@ -1,0 +1,32 @@
+use shop as shop
+
+struct Hut { n: i64 }
+
+struct Box<T> { item: T }
+
+impl shop.Priced for Hut {
+    fn price(self) -> i64 = self.n
+    fn of(n: i64) -> Hut = Hut { n }
+}
+
+impl shop.Priced for i64 {
+    fn price(self) -> i64 = self
+    fn of(n: i64) -> i64 = n
+    fn total(self) -> i64 = self
+}
+
+impl<T: shop.Priced> shop.Priced for Box<T> {
+    fn price(self) -> i64 = self.item.price() * 2
+    fn of(n: i64) -> Box<T> = Box { item: T.of(n) }
+}
+
+fn show<T: shop.Priced>(x: T) -> str = x.label("EUR")
+
+fn with_tax(_n: i64) -> i64 = 1
+
+fn main() {
+    let h = Hut { n: 100 }
+    let b = Box { item: Hut { n: 50 } }
+    println(f"{h.total()} {h.label("EUR")} {show(5)} {show(h)} {b.total()} {show(b)} {with_tax(3)}")
+    println(f"{Hut.free().n} {h.is_as(b)} {h.is_as(7)} {7.is_as(7)} {b.is_as(h)}")
+}

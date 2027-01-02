@@ -64,6 +64,8 @@ const IR1_IDX_LD8 = 51
 const IR1_IDX_ST8 = 52
 const IR1_LOAD_PART = 53 // 1, 2, or 4 bytes at a + imm; the size is in aux
 const IR1_STORE_PART = 54
+const IR1_WORD_GET = 55 // a word of a result, in the context of the thread at imm
+const IR1_WORD_SET = 56
 
 fn ir1_idx_load(index_op: i64) -> i64 = match index_op { 2 => IR1_IDX_LD8, 4 => IR1_IDX_LD32, _ => IR1_IDX_LD64 }
 fn ir1_idx_store(index_op: i64) -> i64 = match index_op { 2 => IR1_IDX_ST8, 4 => IR1_IDX_ST32, _ => IR1_IDX_ST64 }
@@ -425,7 +427,7 @@ trusted fn ir1_node_eligible(g: S1Cg, nd: i64) -> bool {
             i += 1
         }
         let nm = s1_sym_str(ast.pool, sm)
-        if str_eq(nm, "load64") && na == 2 { return true }
+        if str_eq(nm, "load64") && na == 2 || nm == "__word_get" || nm == "__word_set" { return true }
         if str_eq(nm, "store64") && na == 3 { return true }
         if (na == 2 && ir1_part_size(nm, false) != 0) || (na == 3 && ir1_part_size(nm, true) != 0) { return true }
         if (str_eq(nm, "ds_alloc") || str_eq(nm, "alloc")) && na == 1 {
@@ -1012,6 +1014,16 @@ trusted fn ir1_lower_expr_at(ir: S1Ir, nd: i64) -> i64 {
         let na = if kl > st_i { kl - st_i } else { 0 }
         let sm = nd_sym(ast, nd)
         let nm = s1_sym_str(ast.pool, sm)
+        if nm == "__word_get" {
+            let d = ir1_new_vreg(ir)
+            ir1_emit(ir, IR1_WORD_GET, d, -1, -1, -1, cg1_word_place(nd_ival(ast, nd_kid(ast, nd, 0))), 0)
+            return d
+        }
+        if nm == "__word_set" {
+            let v = ir1_lower_expr(ir, nd_kid(ast, nd, 1))
+            ir1_emit(ir, IR1_WORD_SET, -1, v, -1, -1, cg1_word_place(nd_ival(ast, nd_kid(ast, nd, 0))), 0)
+            return v
+        }
         if str_eq(nm, "load64") && na == 2 {
             let off_nd = nd_kid(ast, nd, st_i + 1)
             if cg1_eval_const_g(g, off_nd, 0, g.const_box) != 0 {
@@ -2213,7 +2225,7 @@ trusted fn ir1_try_shrinkwrap(ir: S1Ir, cb: ptr, nparams: i64, tre_acc_v: i64) -
             op == IR1_MUL || op == IR1_MUL_IMM || op == IR1_SHL || op == IR1_SHR ||
             op == IR1_NEG || op == IR1_NOT || op == IR1_CMP_SET || op == IR1_STR_LIT ||
             op == IR1_IDX_ST32 || op == IR1_IDX_ST64 || op == IR1_IDX_ST8 || op == IR1_LOAD_PART || op == IR1_STORE_PART ||
-            op == IR1_IDX_CHK || op == IR1_RANGE_CHK {
+            op == IR1_IDX_CHK || op == IR1_RANGE_CHK || op == IR1_WORD_GET || op == IR1_WORD_SET {
                 sw_ok = 0; break
             }
             if op == IR1_JCC || op == IR1_JCC_IMM || op == IR1_JZ || op == IR1_JNZ {
@@ -2931,6 +2943,13 @@ pub trusted fn cg1_try_compile_fn_ir(g: S1Cg, fnd: i64) -> i64 {
             let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
             let rb = ir1_load_v(ir, cb, ir1_b(ir, i), R_RCX)
             x1_store64(cb, ra, ir1_imm(ir, i), rb)
+        } else if op == IR1_WORD_GET {
+            let dst = ir1_dst(ir, i)
+            let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { R_RAX }
+            x1_load64(cb, dr, R_R15, ir1_imm(ir, i))
+            if load64(ir.v_reg, dst * 8) < 0 { x1_store64(cb, R_RBP, load64(ir.v_spill, dst * 8), dr) }
+        } else if op == IR1_WORD_SET {
+            x1_store64(cb, R_R15, ir1_imm(ir, i), ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX))
         } else if op == IR1_LOAD_PART {
             let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
             let dst = ir1_dst(ir, i)

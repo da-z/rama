@@ -1,0 +1,461 @@
+//! Functions with a group such as `(str, i64)` or with several types such as `str | IoError` as their result give it back in
+//! registers, not in new memory.
+//!
+//! The checker writes both as a block of memory: `{ let box = alloc(16); store64(box, 0, x); store64(box, 8, y); box }`, and the
+//! parts are read with `load64(box, 8)`. Here every function with such a result gets a second form `f'`, which returns the first
+//! part and leaves the others in the words of the thread (`__word_set`). A variable with the result of a call, of which only the
+//! parts are used, becomes one variable for each part, and so does one that gets such a value in another way. The old form calls the new one and fills the memory. It stays for calls
+//! whose result is stored as a whole, and for functions as values.
+
+use stage1/modules
+use stage1/parse
+use stage1/sema
+
+const MOST_WORDS = 5 // the first one, and those that the context of a thread has room for
+
+// What becomes of the value of a node. Any larger number says that it is wanted as so many words: the first one as the value,
+// and the others in the words of the thread.
+const WORDS_UNUSED = 0
+const WORDS_USED = 1
+
+struct Words {
+    a: S1Ast,
+    counts: Vec<i64>, // by symbol: the number of words of this function, or 0
+    forms: Vec<i64>, // by symbol: that of the new form
+    load: i64,
+    names: Vec<i64>, // the variables around, the last ones first
+    parts: Vec<i64>, // for each: the `let` with its parts, or 0 for any other variable
+    sizes: Vec<i64>, // for each: the number of parts
+    n_result: i64, // the words that the current function gives back, or 0
+    asked: i64 // the words of the variable that `words_whole` looks for
+}
+
+/// Changes all functions in `items`, after the last check of the program.
+pub trusted fn s1_words(a: S1Ast, items: Vec<i64>) {
+    let n = items.len()
+    let w = Words { a, counts: [], forms: [], load: s1_intern(a.pool, "load64"), names: [], parts: [], sizes: [], n_result: 0, asked: 0 }
+    let found: Vec<i64> = []
+    for i in 0..n {
+        let nd = items[i]
+        let words = if nd_kind(a, nd) == ND1_FN { words_of(a, nd) } else { 0 }
+        if words == 0 { continue }
+        let form = s1_intern(a.pool, f"{s1_sym_str(a.pool, nd_sym(a, nd))}'")
+        while w.counts.len() <= form { w.counts.push(0); w.forms.push(0) }
+        if w.counts[nd_sym(a, nd)] != 0 { continue }
+        w.counts[nd_sym(a, nd)] = words
+        w.forms[nd_sym(a, nd)] = form
+        found.push(nd)
+    }
+    for i in 0..n {
+        let nd = items[i]
+        let k = nd_kind(a, nd)
+        if k != ND1_FN && k != ND1_TEST && k != ND1_FUZZ { continue }
+        if k == ND1_FN && (nd_flags(a, nd) & (FN1_FLAG_GENERIC | FN1_FLAG_EXTERN | FN1_FLAG_GPU | FN1_FLAG_SIMD)) != 0 { continue }
+        words_open(a, nd_a(a, nd))
+        w.names.clear()
+        w.parts.clear()
+        w.sizes.clear()
+        for p in 0..nd_klen(a, nd) { words_name(w, nd_sym(a, nd_kid(a, nd, p)), 0, 0) }
+        w.n_result = if k == ND1_FN { words_count(w, nd_sym(a, nd)) } else { 0 }
+        words_walk(w, nd_a(a, nd), if w.n_result > 0 { w.n_result } else if k == ND1_FN && nd_sym2(a, nd) != 0 { WORDS_USED } else { WORDS_UNUSED })
+    }
+    for nd in found { items.push(words_split_fn(w, nd)) }
+}
+
+// How many words the function `nd` can give back, or 0 when it keeps its result in memory
+trusted fn words_of(a: S1Ast, nd: i64) -> i64 {
+    let others = FN1_FLAG_GENERIC | FN1_FLAG_EXTERN | FN1_FLAG_AXIOM | FN1_FLAG_GPU | FN1_FLAG_SIMD | FN1_FLAG_COMPTIME
+    let ty = nd_sym2(a, nd)
+    if nd_a(a, nd) == 0 || ty == 0 || (nd_flags(a, nd) & others) != 0 { return 0 }
+    let n = if s1_is_alts(a.pool, ty) { 2 } else { s1_tuple_types(a.pool, ty).len() }
+    // What `defer` does at the end could call other functions, which use the same words.
+    // `ensures` looks at the result as a whole.
+    return if n < 2 || n > MOST_WORDS || nd_b(a, nd) != 0 || words_has(a, nd_a(a, nd), ND1_DEFER) { 0 } else { n }
+}
+
+// `let (a, b) = ..` is a block whose names are known after it. Here its steps move into the block around it.
+trusted fn words_open(a: S1Ast, nd: i64) {
+    if nd == 0 { return }
+    let n = nd_klen(a, nd)
+    mut has_open = false
+    for i in 0..n {
+        let kid = nd_kid(a, nd, i)
+        words_open(a, kid)
+        if kid != 0 && nd_kind(a, kid) == ND1_BLOCK && nd_op(a, kid) == 1 { has_open = true }
+    }
+    for part in [nd_a(a, nd), nd_b(a, nd), nd_c(a, nd)] { words_open(a, part) }
+    if !has_open || nd_kind(a, nd) != ND1_BLOCK { return }
+    let steps = Vec<i64>.with_cap(n + 4)
+    for i in 0..n {
+        let kid = nd_kid(a, nd, i)
+        if nd_kind(a, kid) == ND1_BLOCK && nd_op(a, kid) == 1 { for j in 0..nd_klen(a, kid) { steps.push(nd_kid(a, kid, j)) } } else { steps.push(kid) }
+    }
+    nd_set_kids(a, nd, steps)
+}
+
+fn words_has(a: S1Ast, nd: i64, kind: i64) -> bool {
+    if nd == 0 { return false }
+    if nd_kind(a, nd) == kind { return true }
+    for i in 0..nd_klen(a, nd) { if words_has(a, nd_kid(a, nd, i), kind) { return true } }
+    return words_has(a, nd_a(a, nd), kind) || words_has(a, nd_b(a, nd), kind) || words_has(a, nd_c(a, nd), kind)
+}
+
+fn words_count(w: Words, sm: i64) -> i64 = if sm < w.counts.len() { w.counts[sm] } else { 0 }
+
+fn words_name(w: Words, sm: i64, parts: i64, size: i64) {
+    w.names.push(sm)
+    w.parts.push(parts)
+    w.sizes.push(size)
+}
+
+// The entry of the variable `sm`, or -1
+fn words_find(w: Words, sm: i64) -> i64 {
+    mut i = w.names.len() - 1
+    while i >= 0 && w.names[i] != sm { i -= 1 }
+    return i
+}
+
+fn words_forget(w: Words, n: i64) { while w.names.len() > n { w.names.pop(); w.parts.pop(); w.sizes.pop() } }
+
+// The `let` whose parts the variable `sm` has, or 0
+fn words_parts(w: Words, sm: i64) -> i64 {
+    let i = words_find(w, sm)
+    return if i < 0 { 0 } else { w.parts[i] }
+}
+
+fn words_size(w: Words, sm: i64) -> i64 = w.sizes[words_find(w, sm)]
+
+fn words_part_name(w: Words, from: i64, i: i64) -> i64 = s1_intern(w.a.pool, f"__word_{from}_{i}")
+
+// The number of words when `nd` calls a function of `counts`, or 0
+fn words_call(w: Words, nd: i64) -> i64 {
+    let op = if nd != 0 && nd_kind(w.a, nd) == ND1_CALL { nd_op(w.a, nd) } else { -1 }
+    if op != 0 && op != 2 { return 0 }
+    return if words_find(w, nd_sym(w.a, nd)) >= 0 { 0 } else { words_count(w, nd_sym(w.a, nd)) } // a variable can have the name of a function
+}
+
+// Is `nd` a block of memory that is filled and given on? Its parts are then the third argument of each `store64`.
+fn words_is_box(w: Words, nd: i64) -> bool {
+    let a = w.a
+    if nd == 0 || nd_kind(a, nd) != ND1_BLOCK || nd_klen(a, nd) < 3 || nd_kind(a, nd_kid(a, nd, 0)) != ND1_LET { return false }
+    let name = s1_sym_str(a.pool, nd_sym(a, nd_kid(a, nd, 0)))
+    return name.starts_with("__alt_") || name.starts_with("__tp_")
+}
+
+// Does `nd` ask for the part of a variable, as in `load64(r, 8)`? Returns the variable or 0.
+fn words_read(w: Words, nd: i64) -> i64 {
+    let a = w.a
+    if nd_kind(a, nd) != ND1_CALL || nd_sym(a, nd) != w.load || nd_op(a, nd) != 0 || nd_klen(a, nd) != 2 { return 0 }
+    return if nd_kind(a, nd_kid(a, nd, 0)) == ND1_IDENT && nd_kind(a, nd_kid(a, nd, 1)) == ND1_INT { nd_sym(a, nd_kid(a, nd, 0)) } else { 0 }
+}
+
+// The variable whose value `nd` is, also in the block `{ x }` that the checker writes for a variable with fewer types, or 0
+fn words_same(a: S1Ast, nd: i64) -> i64 {
+    mut at = nd
+    while at != 0 && nd_kind(a, at) == ND1_BLOCK && nd_klen(a, at) == 1 && nd_kind(a, nd_kid(a, at, 0)) == ND1_EXPR_STMT { at = nd_a(a, nd_kid(a, at, 0)) }
+    return if at != 0 && nd_kind(a, at) == ND1_IDENT { nd_sym(a, at) } else { 0 }
+}
+
+// Is the variable `sm` in the statements `from..` of `block` needed as a whole?
+fn words_whole_after(w: Words, block: i64, from: i64, sm: i64, mode: i64) -> bool {
+    let (a, n) = (w.a, nd_klen(w.a, block))
+    for i in from..n {
+        let step = nd_kid(a, block, i)
+        if nd_kind(a, step) == ND1_LET {
+            let (value, name) = (nd_a(a, step), nd_sym(a, step))
+            if words_same(a, value) == sm && (nd_flags(a, step) & 1) == 0 {
+                if words_whole_after(w, block, i + 1, name, mode) { return true } // another name for the same value
+            } else if words_whole(w, value, sm, WORDS_USED) { return true }
+            if name == sm { return false }
+            continue
+        }
+        if words_whole(w, step, sm, if i == n - 1 { mode } else { WORDS_UNUSED }) { return true }
+    }
+    return false
+}
+
+fn words_whole(w: Words, nd: i64, sm: i64, mode: i64) -> bool {
+    if nd == 0 { return false }
+    let (a, k) = (w.a, nd_kind(w.a, nd))
+    if k == ND1_IDENT { return nd_sym(a, nd) == sm && mode != w.asked }
+    if words_read(w, nd) == sm { return false }
+    if k == ND1_LAMBDA || k == ND1_QUOTE { return words_named(a, nd, sm) }
+    if k == ND1_BLOCK { return if words_is_box(w, nd) { words_any(w, nd, sm) } else { words_whole_after(w, nd, 0, sm, mode) } }
+    if k == ND1_EXPR_STMT || k == ND1_REGION { return words_whole(w, nd_a(a, nd), sm, mode) }
+    if k == ND1_RETURN { return words_whole(w, nd_a(a, nd), sm, if w.n_result > 0 { w.n_result } else { WORDS_USED }) }
+    if k == ND1_ASSIGN && nd_op(a, nd) == TK_ASSIGN && nd_kind(a, nd_a(a, nd)) == ND1_IDENT { return words_whole(w, nd_b(a, nd), sm, WORDS_USED) }
+    if k == ND1_IF { return words_whole(w, nd_a(a, nd), sm, WORDS_USED) || words_whole(w, nd_b(a, nd), sm, mode) || words_whole(w, nd_c(a, nd), sm, mode) }
+    if k == ND1_FOR && nd_sym(a, nd) == sm { return true }
+    if k == ND1_MATCH {
+        for i in 0..nd_klen(a, nd) {
+            let arm = nd_kid(a, nd, i)
+            if words_named(a, arm, sm) && words_binds(a, arm, sm) { return true }
+            if words_whole(w, nd_b(a, arm), sm, WORDS_USED) || words_whole(w, nd_a(a, arm), sm, mode) { return true }
+        }
+        return words_whole(w, nd_a(a, nd), sm, WORDS_USED)
+    }
+    return words_any(w, nd, sm)
+}
+
+fn words_any(w: Words, nd: i64, sm: i64) -> bool {
+    let a = w.a
+    for i in 0..nd_klen(a, nd) { if words_whole(w, nd_kid(a, nd, i), sm, WORDS_USED) { return true } }
+    return words_whole(w, nd_a(a, nd), sm, WORDS_USED) || words_whole(w, nd_b(a, nd), sm, WORDS_USED) || words_whole(w, nd_c(a, nd), sm, WORDS_USED)
+}
+
+// Does the name `sm` stand anywhere in `nd`?
+fn words_named(a: S1Ast, nd: i64, sm: i64) -> bool {
+    if nd == 0 { return false }
+    if nd_sym(a, nd) == sm { return true }
+    for i in 0..nd_klen(a, nd) { if words_named(a, nd_kid(a, nd, i), sm) { return true } }
+    return words_named(a, nd_a(a, nd), sm) || words_named(a, nd_b(a, nd), sm) || words_named(a, nd_c(a, nd), sm)
+}
+
+// Does the pattern of this arm of a `match` use the name `sm`?
+fn words_binds(a: S1Ast, arm: i64, sm: i64) -> bool {
+    mut pat = arm
+    while pat != 0 {
+        if nd_sym(a, pat) == sm { return true }
+        for i in 0..nd_klen(a, pat) { if words_named(a, nd_kid(a, pat, i), sm) { return true } }
+        pat = nd_c(a, pat)
+    }
+    return false
+}
+
+fn words_get_nd(w: Words, i: i64, ln: i64) -> i64 = s1_call_nd(w.a, "__word_get", [s1_int_nd(w.a, i, ln)], ln)
+
+fn words_set_nd(w: Words, i: i64, value: i64, ln: i64) -> i64 = s1_stmt_nd(w.a, s1_call_nd(w.a, "__word_set", [s1_int_nd(w.a, i, ln), value], ln), ln)
+
+fn words_walk(w: Words, nd: i64, mode: i64) {
+    if nd == 0 { return }
+    let (a, k) = (w.a, nd_kind(w.a, nd))
+    if k == ND1_LAMBDA || k == ND1_QUOTE { return }
+    if words_is_box(w, nd) { words_walk_box(w, nd, mode); return }
+    if k == ND1_BLOCK { words_walk_block(w, nd, mode); return }
+    if k == ND1_EXPR_STMT || k == ND1_REGION { words_walk(w, nd_a(a, nd), mode); return }
+    if k == ND1_RETURN { words_walk(w, nd_a(a, nd), if w.n_result > 0 { w.n_result } else { WORDS_USED }); return }
+    if k == ND1_ASSIGN && nd_op(a, nd) == TK_ASSIGN && nd_kind(a, nd_a(a, nd)) == ND1_IDENT && words_parts(w, nd_sym(a, nd_a(a, nd))) != 0 { words_change(w, nd); return }
+    if k == ND1_IF {
+        words_walk(w, nd_a(a, nd), WORDS_USED)
+        words_walk(w, nd_b(a, nd), mode)
+        words_walk(w, nd_c(a, nd), mode)
+        return
+    }
+    let around = w.names.len()
+    if k == ND1_MATCH {
+        words_walk(w, nd_a(a, nd), WORDS_USED)
+        for i in 0..nd_klen(a, nd) {
+            let arm = nd_kid(a, nd, i)
+            mut pat = arm
+            while pat != 0 {
+                words_bind(w, pat)
+                pat = nd_c(a, pat)
+            }
+            words_walk(w, nd_b(a, arm), WORDS_USED)
+            words_walk(w, nd_a(a, arm), mode)
+            words_forget(w, around)
+        }
+        return
+    }
+    if k == ND1_WHILE || k == ND1_FOR || k == ND1_LOOP {
+        let body = if k == ND1_LOOP { nd_a(a, nd) } else if k == ND1_WHILE { nd_b(a, nd) } else { nd_c(a, nd) }
+        for part in [nd_a(a, nd), nd_b(a, nd)] { if part != body { words_walk(w, part, WORDS_USED) } }
+        if k == ND1_FOR { words_name(w, nd_sym(a, nd), 0, 0) }
+        words_walk(w, body, WORDS_UNUSED)
+        words_forget(w, around)
+        return
+    }
+    let read = words_read(w, nd)
+    let parts = if read != 0 { words_parts(w, read) } else { 0 }
+    if parts != 0 {
+        let i = nd_ival(a, nd_kid(a, nd, 1)) / 8
+        words_become(a, nd, s1_ident_nd(a, words_part_name(w, parts, i), nd_line(a, nd)))
+    } else if k == ND1_IDENT && words_parts(w, nd_sym(a, nd)) != 0 { words_give_parts(w, nd, mode); return }
+    else {
+        for i in 0..nd_klen(a, nd) { words_walk(w, nd_kid(a, nd, i), WORDS_USED) }
+        for part in [nd_a(a, nd), nd_b(a, nd), nd_c(a, nd)] { words_walk(w, part, WORDS_USED) }
+        let n = words_call(w, nd)
+        if n > 0 && (mode == WORDS_UNUSED || mode == n) { nd_set_sym(a, nd, w.forms[nd_sym(a, nd)]); return }
+    }
+    if mode > WORDS_USED && k != ND1_BREAK && k != ND1_CONTINUE && k != ND1_LET && k != ND1_ASSIGN { words_give_whole(w, nd, mode) }
+}
+
+// The names that a pattern defines
+fn words_bind(w: Words, pat: i64) {
+    for i in 0..nd_klen(w.a, pat) {
+        let one = nd_kid(w.a, pat, i)
+        words_name(w, nd_sym(w.a, one), 0, 0)
+        words_bind(w, one)
+    }
+}
+
+fn words_become(a: S1Ast, nd: i64, other: i64) { nd_copy(a, nd, other) }
+
+trusted fn words_block(a: S1Ast, nd: i64, steps: Vec<i64>) {
+    s1_become_block(a, nd, 0, 0)
+    nd_set_kids(a, nd, steps)
+}
+
+// `return r`, where `r` is in parts
+fn words_give_parts(w: Words, nd: i64, n: i64) {
+    let (a, ln) = (w.a, nd_line(w.a, nd))
+    let parts = words_parts(w, nd_sym(a, nd))
+    let steps: Vec<i64> = []
+    for i in 1..n { steps.push(words_set_nd(w, i - 1, s1_ident_nd(a, words_part_name(w, parts, i), ln), ln)) }
+    steps.push(s1_stmt_nd(a, s1_ident_nd(a, words_part_name(w, parts, 0), ln), ln))
+    words_block(a, nd, steps)
+}
+
+// The result is in memory already, such as that of a function in a variable.
+fn words_give_whole(w: Words, nd: i64, n: i64) {
+    let (a, ln) = (w.a, nd_line(w.a, nd))
+    let value = s1_nd_new(a, ND1_INT, ln)
+    nd_copy(a, value, nd)
+    let box = s1_intern(a.pool, f"__whole_{value}")
+    let steps = [s1_let_nd(a, box, 0, value, ln)]
+    for i in 1..n { steps.push(words_set_nd(w, i - 1, words_load_nd(w, box, i, ln), ln)) }
+    steps.push(s1_stmt_nd(a, words_load_nd(w, box, 0, ln), ln))
+    words_block(a, nd, steps)
+}
+
+fn words_load_nd(w: Words, box: i64, i: i64, ln: i64) -> i64 = s1_call_nd(w.a, "load64", [s1_ident_nd(w.a, box, ln), s1_int_nd(w.a, i * 8, ln)], ln)
+
+// A call for another value cannot change a constant.
+fn words_is_constant(a: S1Ast, nd: i64) -> bool {
+    let k = nd_kind(a, nd)
+    return k == ND1_INT || k == ND1_STR || k == ND1_BOOL
+}
+
+// Nothing happens while such a value is read.
+fn words_is_simple(w: Words, nd: i64) -> bool = words_is_constant(w.a, nd) || nd_kind(w.a, nd) == ND1_IDENT || words_read(w, nd) != 0
+
+// The parts of a new group or a value with its type
+fn words_walk_box(w: Words, nd: i64, mode: i64) {
+    let (a, ln, n) = (w.a, nd_line(w.a, nd), nd_klen(w.a, nd) - 2)
+    let values: Vec<i64> = []
+    for i in 0..n {
+        let value = nd_kid(a, nd_a(a, nd_kid(a, nd, i + 1)), 2)
+        words_walk(w, value, WORDS_USED)
+        values.push(value)
+    }
+    if mode == WORDS_USED || mode == WORDS_UNUSED { return }
+    if mode != n { words_give_whole(w, nd, mode); return }
+    // In order, unless it makes no difference: only names and constants, or constants around the value that is found first.
+    mut is_simple = true
+    mut is_alone = true
+    for i in 0..n {
+        if !words_is_simple(w, values[i]) { is_simple = false }
+        if i != 1 && !words_is_constant(a, values[i]) { is_alone = false }
+    }
+    let steps: Vec<i64> = []
+    if !is_simple && !is_alone {
+        for i in 0..n {
+            let name = s1_intern(a.pool, f"__part_{nd}_{i}")
+            steps.push(s1_let_nd(a, name, 0, values[i], ln))
+            values[i] = s1_ident_nd(a, name, ln)
+        }
+    }
+    for i in 1..n { steps.push(words_set_nd(w, i - 1, values[i], ln)) }
+    steps.push(s1_stmt_nd(a, values[0], ln))
+    words_block(a, nd, steps)
+}
+
+trusted fn words_walk_block(w: Words, nd: i64, mode: i64) {
+    let (a, n, around) = (w.a, nd_klen(w.a, nd), w.names.len())
+    let steps: Vec<i64> = []
+    mut has_changed = false
+    for i in 0..n {
+        let step = nd_kid(a, nd, i)
+        if nd_kind(a, step) != ND1_LET {
+            words_walk(w, step, if i == n - 1 { mode } else { WORDS_UNUSED })
+            steps.push(step)
+            continue
+        }
+        let (value, name, is_fixed) = (nd_a(a, step), nd_sym(a, step), (nd_flags(a, step) & 1) == 0)
+        let from = words_same(a, value)
+        let same = if is_fixed && from != 0 { words_parts(w, from) } else { 0 }
+        if same != 0 {
+            words_name(w, name, same, words_size(w, from))
+            has_changed = true
+            continue
+        }
+        let count = words_in_let(w, step)
+        w.asked = count
+        if count == 0 || words_whole_after(w, nd, i + 1, name, mode) {
+            words_walk(w, value, WORDS_USED)
+            words_name(w, name, 0, 0)
+            steps.push(step)
+            continue
+        }
+        words_walk(w, value, count)
+        for part in 0..count {
+            let ln = nd_line(a, step)
+            let one = s1_let_nd(a, words_part_name(w, step, part), if is_fixed { 0 } else { s1_intern(a.pool, "i64") }, if part == 0 { value } else { words_get_nd(w, part - 1, ln) }, ln)
+            nd_set_flags(a, one, nd_flags(a, step) & 1)
+            steps.push(one)
+        }
+        words_name(w, name, step, count)
+        has_changed = true
+    }
+    words_forget(w, around)
+    if has_changed { nd_set_kids(a, nd, steps) }
+}
+
+// The number of words of the variable that the `let` in `nd` defines, or 0 when it should stay as it is
+fn words_in_let(w: Words, nd: i64) -> i64 {
+    let (a, value, ty) = (w.a, nd_a(w.a, nd), nd_sym2(w.a, nd))
+    if value == 0 { return 0 }
+    let n = words_call(w, value)
+    if n > 0 { return n }
+    let count = if ty == 0 { 0 } else if s1_is_alts(a.pool, ty) { 2 } else { s1_tuple_types(a.pool, ty).len() }
+    if count < 2 || count > MOST_WORDS { return 0 }
+    // A fixed name for something that is in memory already gains nothing.
+    let k = nd_kind(a, value)
+    return if (nd_flags(a, nd) & 1) != 0 || k == ND1_IF || k == ND1_MATCH || k == ND1_BLOCK { count } else { 0 }
+}
+
+// `r = value`, where `r` is in parts
+fn words_change(w: Words, nd: i64) {
+    let (a, ln) = (w.a, nd_line(w.a, nd))
+    let (name, value) = (nd_sym(a, nd_a(a, nd)), nd_b(a, nd))
+    let (parts, count) = (words_parts(w, name), words_size(w, name))
+    let steps: Vec<i64> = []
+    words_walk(w, value, count)
+    for i in 0..count {
+        let set = s1_nd_new(a, ND1_ASSIGN, ln)
+        nd_set_op(a, set, TK_ASSIGN)
+        nd_set_a(a, set, s1_ident_nd(a, words_part_name(w, parts, i), ln))
+        nd_set_b(a, set, if i == 0 { value } else { words_get_nd(w, i - 1, ln) })
+        steps.push(set)
+    }
+    words_block(a, nd, steps)
+}
+
+// `f` becomes `f'`, and a new `f` calls it and puts its words into memory.
+fn words_split_fn(w: Words, nd: i64) -> i64 {
+    let (a, ln, n) = (w.a, nd_line(w.a, nd), words_count(w, nd_sym(w.a, nd)))
+    let form = s1_nd_new(a, ND1_FN, ln)
+    nd_copy(a, form, nd)
+    nd_set_sym(a, form, w.forms[nd_sym(a, nd)])
+    let args: Vec<i64> = []
+    for i in 0..nd_klen(a, nd) { args.push(s1_ident_nd(a, nd_sym(a, nd_kid(a, nd, i)), ln)) }
+    let box = s1_intern(a.pool, f"__tp_{form}")
+    let first = s1_intern(a.pool, f"__first_{form}")
+    let steps = [s1_let_nd(a, first, 0, s1_call_nd(a, s1_sym_str(a.pool, nd_sym(a, form)), args, ln), ln)]
+    let rest: Vec<i64> = []
+    for i in 1..n { // the allocator leaves the words as they are
+        rest.push(words_get_nd(w, i - 1, ln))
+    }
+    steps.push(s1_let_nd(a, box, 0, s1_call_nd(a, "alloc", [s1_int_nd(a, n * 8, ln)], ln), ln))
+    for i in 0..n {
+        let value = if i == 0 { s1_ident_nd(a, first, ln) } else { rest[i - 1] }
+        steps.push(s1_stmt_nd(a, s1_call_nd(a, "store64", [s1_ident_nd(a, box, ln), s1_int_nd(a, i * 8, ln), value], ln), ln))
+    }
+    let back = s1_nd_new(a, ND1_RETURN, ln)
+    nd_set_a(a, back, s1_ident_nd(a, box, ln))
+    steps.push(back)
+    let body = s1_nd_new(a, ND1_BLOCK, ln)
+    words_block(a, body, steps)
+    nd_set_a(a, nd, body)
+    return form
+}

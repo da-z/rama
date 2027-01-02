@@ -325,9 +325,8 @@ The finished program is `examples/tutorials/web_service/main.rama`.
 use apps/web/web as web
 use ext/json@0.1.0 as json
 
+@json.Data
 struct Hut { id: i64 = 0, name: str, area: str, price: f64 }
-
-impl json.Data for Hut // a hut can become JSON, and JSON a hut
 
 fn first_huts() -> Vec<Hut> {
     return [
@@ -338,7 +337,7 @@ fn first_huts() -> Vec<Hut> {
 }
 ```
 
-The line `impl json.Data for Hut` is all that JSON needs. Every field is written and read under its own name. `id` has a default value, so it may be missing in a request.
+The `@json.Data` annotation above `Hut` is all that JSON needs. Every field is written and read under its own name. `id` has a default value, so it may be missing in a request.
 
 ## Answer requests
 
@@ -476,14 +475,12 @@ CREATE TABLE hut (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL NOT NUL
 `apps/web/workers.rama` exposes a D1 database with `workers.d1("DB")`, matching the binding name in `wrangler.toml`. It speaks the SQLite dialect (`use ext/sqlite@0.1.0`), so `sql!(db) { .. }` checks tables, columns, and types at compile time:
 
 ```rama
+@json.Data
 @sql.Table
 struct Hut { id: i64, name: str, price: f64 }
 
-impl json.Data for Hut
-
+@json.Data
 struct NewHut { name: str, price: f64 }
-
-impl json.Data for NewHut
 ```
 
 A `sql!` block with several statements changes everything or nothing. Whole numbers beyond `9,007,199,254,740,991` (or below `-9,007,199,254,740,991`) are refused because D1 would change them.
@@ -549,14 +546,12 @@ use ext/sqlite@0.1.0
 use apps/web/web as web
 use apps/web/workers as workers
 
+@json.Data
 @sql.Table
 struct Hut { id: i64, name: str, price: f64 }
 
-impl json.Data for Hut
-
+@json.Data
 struct NewHut { name: str, price: f64 }
-
-impl json.Data for NewHut
 
 fn count_visit(visits: workers.Kv) -> i64 | workers.WorkersError {
     let before = visits.get("all")

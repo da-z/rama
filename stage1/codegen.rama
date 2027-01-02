@@ -19,6 +19,7 @@ use stage1/sema
 use stage1/systems
 use stage1/vector
 use stage1/windows
+use stage1/words
 
 const R_RAX = 0
 const R_RCX = 1
@@ -942,6 +943,9 @@ pub trusted fn cg1_find_srv_slot(g: S1Cg, srv: i64, meth: i64) -> i64 {
     }
     return 0 - 1
 }
+
+// Where the context of a thread keeps the words 1 to 4 of a result (see `stage1/words`)
+pub fn cg1_word_place(i: i64) -> i64 = match i { 0 => 56, 1 => 64, 2 => 72, _ => 88 }
 
 const ARENA_RESERVE = 68719476736 // addresses reserved at a time; only touched pages use memory
 const BSS_BYTES = 131072 // the program's own variables
@@ -3034,6 +3038,12 @@ trusted fn cg1_try_builtin(g: S1Cg, nd: i64) -> i64 {
             cg1_expr(g, nd_kid(a, nd, 0))
             x1_load64(cb, R_RCX, R_R15, 80)
             e4(cb, 0x48, 0x8B, 0x84, 0xC1); eu32(cb, 128)
+            return 1
+        }
+        if bid == 68 { x1_load64(cb, R_RAX, R_R15, cg1_word_place(nd_ival(a, nd_kid(a, nd, 0)))); return 1 }
+        if bid == 69 {
+            cg1_expr(g, nd_kid(a, nd, 1))
+            x1_store64(cb, R_R15, cg1_word_place(nd_ival(a, nd_kid(a, nd, 0))), R_RAX)
             return 1
         }
         if bid == 13 && na == 2 {
@@ -5344,6 +5354,7 @@ pub trusted fn s1_cg_new(ast: S1Ast, items: ptr, opt_lvl: i64, is_inc: i64) -> S
     cg1_reg_bi(g, "simd_f32_dot", 61); cg1_reg_bi(g, "simd_f32_axpy", 62)
     cg1_reg_bi(g, "simd_f32_sum", 63); cg1_reg_bi(g, "gpu_code", 64)
     cg1_reg_bi(g, "probe", 65); cg1_reg_bi(g, "wait_change", 66); cg1_reg_bi(g, "#embed", 67)
+    cg1_reg_bi(g, "__word_get", 68); cg1_reg_bi(g, "__word_set", 69)
 
     // Collect metadata
     mut i = 0
@@ -5399,6 +5410,7 @@ pub trusted fn s1_cg_new(ast: S1Ast, items: ptr, opt_lvl: i64, is_inc: i64) -> S
 }
 
 pub trusted fn s1_codegen_elf_inc(ast: S1Ast, items: ptr, out_path: str, opt_lvl: i64, is_inc: i64, show_stats: i64) -> i64 {
+    s1_words(ast, items)
     let g = s1_cg_new(ast, items, opt_lvl, is_inc)
     if ast.is_static && g.on_linux && vec_len(g.ext_fns) > 0 && !cg1_link_c(g) { return 0 }
 

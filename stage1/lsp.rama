@@ -989,7 +989,7 @@ pub trusted fn lsp_check(docs: Vec<Doc>, path: str, text: str, asks: i64, lists:
     }
     ast.here.only_heads = false
     m.items = mine
-    s1_check_notes(ast, mi)
+    for nd in s1_check_notes(ast, mi) { mine.push(nd) }
     if (is_asking || ast.had_err == 0) && runs_ext { mine = s1_ext_process_all(reg, ast, mi, mine, text) }
     m.items = mine
     for nd in mine { items.push(nd) }
@@ -1987,7 +1987,10 @@ fn lsp_writes_names(ask: Ask, code: Checked, f: Found) -> str {
     let (a, derived) = (code.ast, code.ast.mods.derived)
     for i in 0..derived.len() / 2 {
         let nd = derived[2 * i]
-        if lsp_home(ask, code, nd_sym2(a, nd)) == f.home && !s1_has_data_name(a, nd_sym2(a, nd), f.name) { return f"`{f.name}` is also a name in the data that `impl {s1_sym_str(a.pool, nd_sym(a, nd))}` writes in {lsp_line_at(ask, ask.path, code, nd_line(a, nd))}" }
+        if lsp_home(ask, code, nd_sym2(a, nd)) == f.home && !s1_has_data_name(a, nd_sym2(a, nd), f.name) {
+            let place = lsp_line_at(ask, ask.path, code, nd_line(a, nd))
+            return f"`{f.name}` is also its name in the data, which follows from {place}; `@data.Name` before it keeps that one"
+        }
     }
     return ""
 }

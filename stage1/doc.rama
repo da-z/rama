@@ -6,6 +6,7 @@
 //! including tables and code blocks to HTML, and serves documentation over HTTP
 //! via direct Linux TCP syscalls (`rama doc --serve [--port 8080]`).
 
+use std/os/system
 use stage1/ext
 
 fn s1_html_escape(s: str) -> str {
@@ -336,8 +337,7 @@ trusted fn s1_write_all_fd(fd: i64, s: str) -> i64 {
     let n = str_len(s)
     mut done = 0
     while done < n {
-        // sendto(fd, buf, len, MSG_NOSIGNAL=0x4000, NULL, 0) prevents SIGPIPE on client disconnect
-        let w = syscall6(44, fd, s + done, n - done, 16384, 0, 0)
+        let w = os_send(fd, s + done, n - done)
         if w <= 0 { break }
         done += w
     }
@@ -356,32 +356,21 @@ trusted fn s1_doc_serve(port: i64) -> i64 {
         eprintln("rama doc --serve: port must be in 1..65535")
         return 2
     }
-    let sfd = syscall3(41, 2, 1, 0)
+    let sfd = os_socket(true)
     if sfd < 0 { eprintln("rama doc --serve: socket() failed"); return 1 }
     let one = alloc(8)
     store32(one, 0, 1)
-    syscall5(54, sfd, 1, 2, one, 4)
+    os_socket_set(sfd, OS_REUSE_ADDRESS, one, 4)
 
-    // struct sockaddr_in (16 bytes): AF_INET=2, htons(port), 127.0.0.1 (0x0100007f)
-    let addr = alloc(16)
-    store64(addr, 0, 0)
-    store64(addr, 8, 0)
-    store8(addr, 0, 2)
-    store8(addr, 1, 0)
-    store8(addr, 2, (port >> 8) & 255)
-    store8(addr, 3, port & 255)
-    store8(addr, 4, 127)
-    store8(addr, 5, 0)
-    store8(addr, 6, 0)
-    store8(addr, 7, 1)
-
-    if syscall3(49, sfd, addr, 16) != 0 {
-        syscall1(3, sfd)
+    let addr = alloc(OS_ADDRESS_BYTES)
+    os_address(addr, 0x7F000001, port) // 127.0.0.1
+    if os_bind(sfd, addr) != 0 {
+        os_close(sfd)
         eprintln(f"rama doc --serve: bind(127.0.0.1:{port}) failed")
         return 1
     }
-    if syscall2(50, sfd, 16) != 0 {
-        syscall1(3, sfd)
+    if os_listen(sfd, 16) != 0 {
+        os_close(sfd)
         eprintln("rama doc --serve: listen() failed")
         return 1
     }
@@ -393,15 +382,14 @@ trusted fn s1_doc_serve(port: i64) -> i64 {
     store64(tv, 8, 0)
 
     loop {
-        let cfd = syscall3(43, sfd, 0, 0)
+        let cfd = os_accept(sfd, true)
         if cfd < 0 {
-            if cfd == -4 { continue }
+            if cfd == OS_INTERRUPTED { continue }
             break
         }
-        // 3s SO_RCVTIMEO (20) and SO_SNDTIMEO (21) on SOL_SOCKET (1)
-        syscall5(54, cfd, 1, 20, tv, 16)
-        syscall5(54, cfd, 1, 21, tv, 16)
-        let nr = syscall3(0, cfd, req_buf, 4095)
+        os_socket_set(cfd, OS_READ_TIME, tv, 16)
+        os_socket_set(cfd, OS_SEND_TIME, tv, 16)
+        let nr = os_read(cfd, req_buf, 4095)
         if nr > 0 {
             store8(req_buf, nr, 0)
             let req = str_slice(req_buf, 0, nr)
@@ -443,9 +431,9 @@ trusted fn s1_doc_serve(port: i64) -> i64 {
                 }
             }
         }
-        syscall1(3, cfd)
+        os_close(cfd)
     }
-    syscall1(3, sfd)
+    os_close(sfd)
     return 0
 }
 

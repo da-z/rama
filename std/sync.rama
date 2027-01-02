@@ -1,30 +1,20 @@
-// =============================================================================
-// Rama Standard Concurrency Library (`std/sync.rama`)
-// Zero-libc Linux x86-64 OS threads (`clone` + `futex` + hardware atomics):
-//   - Crystal-style `Task.spawn(fn_ptr, arg)` + bounded MPMC `Channel`
-//   - Structured concurrency `with Scope.new() as s { s.spawn(fn_ptr, arg) }`
-//   - `Mutex` and `AtomicInt`
-// =============================================================================
+//! Tasks that run at the same time, and what they share: `Task.spawn(work, argument)`, `Channel`,
+//! `with Scope.new() as s { s.spawn(work, argument) }`, `Mutex`, and `AtomicInt`.
 
-const SYNC_SYS_MMAP = 9
-const SYNC_SYS_MUNMAP = 11
-const SYNC_SYS_FUTEX = 202
-const SYNC_FUTEX_WAIT_PRIV = 128
-const SYNC_FUTEX_WAKE_PRIV = 129
-const SYNC_PROT_RW = 3
-const SYNC_MAP_PRIV_ANON = 34
+use std/os/system
+
 const SYNC_STACK_BYTES = 65536
 
 pub trusted fn sync_mmap(bytes: i64) -> ptr {
-    return syscall6(SYNC_SYS_MMAP, 0, bytes, SYNC_PROT_RW, SYNC_MAP_PRIV_ANON, -1, 0)
+    return os_take(bytes)
 }
 
 pub trusted fn sync_munmap(p: ptr, bytes: i64) -> i64 {
-    return syscall2(SYNC_SYS_MUNMAP, p, bytes)
+    return os_give_back(p, bytes)
 }
 
 pub trusted fn sync_futex_wait(addr: ptr, expected: i64) {
-    syscall6(SYNC_SYS_FUTEX, addr, SYNC_FUTEX_WAIT_PRIV, expected, 0, 0, 0)
+    os_wait_while(addr, expected)
 }
 
 /// Waits a short time for another thread, or the GPU, to change the number at `p + off` from `old`, and returns the number.
@@ -33,14 +23,14 @@ pub trusted fn sync_futex_wait(addr: ptr, expected: i64) {
 pub trusted fn sync_wait_change(p: ptr, off: i64, old: i64) -> i64 = #wait_change(p + off, old)
 
 pub trusted fn sync_futex_wake(addr: ptr, count: i64) {
-    syscall6(SYNC_SYS_FUTEX, addr, SYNC_FUTEX_WAKE_PRIV, count, 0, 0, 0)
+    os_wake(addr, count)
 }
 
 // Waits until the thread started on this stack has exited, so that its stack can be unmapped.
 // `rt_spawn` keeps a flag in the last 8 bytes, which the kernel clears (and wakes) at thread exit.
 trusted fn sync_thread_wait(stack_top: ptr) {
     let alive = stack_top - 8
-    while atomic_load(alive, 0) != 0 { syscall6(SYNC_SYS_FUTEX, alive, 0, 1, 0, 0, 0) }
+    while atomic_load(alive, 0) != 0 { os_wait_task(alive, 1) }
 }
 
 pub struct AtomicInt {

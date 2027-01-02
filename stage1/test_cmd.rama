@@ -4,6 +4,7 @@
 // table tests, and deterministic boundary-first binary-search-shrinking `fuzz`.
 // =============================================================================
 
+use std/os/system
 use stage1/codegen
 use stage1/compiler
 use stage1/lint
@@ -31,7 +32,7 @@ fn s1_test_emit_fprobe(sb: ptr, idx: i64, fnm: str, ptys: ptr) -> i64 {
         bytes_push_str(sb, f"p{p}: {ts}, ")
         p += 1
     }
-    bytes_push_str(sb, "quiet: i64) -> i64 {\n    let pid = syscall0(57)\n    if pid == 0 {\n")
+    bytes_push_str(sb, "quiet: i64) -> i64 {\n    let pid = os_copy()\n    if pid == 0 {\n")
     bytes_push_str(sb, "        __rama_test_reset_mocks()\n        if quiet != 0 { __rama_test_silence_stderr() }\n        ")
     bytes_push_str(sb, f"{fnm}(")
     p = 0
@@ -40,13 +41,13 @@ fn s1_test_emit_fprobe(sb: ptr, idx: i64, fnm: str, ptys: ptr) -> i64 {
         bytes_push_str(sb, f"p{p}")
         p += 1
     }
-    bytes_push_str(sb, ")\n        syscall1(231, 0)\n    }\n    return __rama_test_wait_status(pid)\n}\n")
+    bytes_push_str(sb, ")\n        os_exit(0)\n    }\n    return __rama_test_wait_status(pid)\n}\n")
     return 0
 }
 
 fn s1_test_emit_unit_block(sb: ptr, fnm: str) -> i64 {
-    bytes_push_str(sb, "            let pid = syscall0(57)\n            if pid == 0 {\n")
-    bytes_push_str(sb, f"                __rama_test_reset_mocks()\n                {fnm}()\n                syscall1(231, 0)\n            }}\n")
+    bytes_push_str(sb, "            let pid = os_copy()\n            if pid == 0 {\n")
+    bytes_push_str(sb, f"                __rama_test_reset_mocks()\n                {fnm}()\n                os_exit(0)\n            }}\n")
     bytes_push_str(sb, "            let ws = __rama_test_wait_status(pid)\n            if ws == 0 {\n                passed += 1\n")
     bytes_push_str(sb, "                if is_json == 0 { println(f\"  [PASS] {tname}\") }\n")
     bytes_push_str(sb, "                else { if jcnt > 0 { bytes_push_str(jbuf, \",\") }; bytes_push_str(jbuf, \"{\\\"name\\\":\\\"\"); bytes_push_str(jbuf, __rama_json_escape(tname)); bytes_push_str(jbuf, \"\\\",\\\"status\\\":\\\"pass\\\"}\"); jcnt += 1 }\n")
@@ -98,7 +99,7 @@ fn s1_test_emit_shrink_param(sb: ptr, idx: i64, p: i64, pt: i64, np: i64) -> i64
 
 trusted fn s1_test_emit_fuzz_block(sb: ptr, idx: i64, fnm: str, ptys: ptr, input_path: str) -> i64 {
     let np = vec_len(ptys)
-    bytes_push_str(sb, "            store64(shm, 0, 0)\n            let pid = syscall0(57)\n            if pid == 0 {\n")
+    bytes_push_str(sb, "            store64(shm, 0, 0)\n            let pid = os_copy()\n            if pid == 0 {\n")
     bytes_push_str(sb, "                __rama_test_silence_stderr()\n")
     bytes_push_str(sb, "                mut fk = 0\n                while fk < fruns {\n")
     bytes_push_str(sb, "                    store64(shm, 0, fk)\n                    __rama_test_reset_mocks()\n")
@@ -117,7 +118,7 @@ trusted fn s1_test_emit_fuzz_block(sb: ptr, idx: i64, fnm: str, ptys: ptr, input
         bytes_push_str(sb, f"a{p}")
         p += 1
     }
-    bytes_push_str(sb, ")\n                    fk += 1\n                }\n                syscall1(231, 0)\n            }\n")
+    bytes_push_str(sb, ")\n                    fk += 1\n                }\n                os_exit(0)\n            }\n")
     bytes_push_str(sb, "            let ws = __rama_test_wait_status(pid)\n            if ws == 0 {\n                passed += 1\n")
     bytes_push_str(sb, "                if is_json == 0 { println(f\"  [PASS] fuzz \\\"{tname}\\\" ({fruns} runs, seed={seed})\") }\n")
     bytes_push_str(sb, "                else { if jcnt > 0 { bytes_push_str(jbuf, \",\") }; bytes_push_str(jbuf, \"{\\\"name\\\":\\\"\"); bytes_push_str(jbuf, __rama_json_escape(tname)); bytes_push_str(jbuf, \"\\\",\\\"kind\\\":\\\"fuzz\\\",\\\"status\\\":\\\"pass\\\",\\\"runs\\\":\"); bytes_push_str(jbuf, int_to_str(fruns)); bytes_push_str(jbuf, \",\\\"seed\\\":\"); bytes_push_str(jbuf, int_to_str(seed)); bytes_push_str(jbuf, \"}\"); jcnt += 1 }\n")
@@ -406,7 +407,7 @@ trusted fn s1_run_single_test_file(path: str, flt: str, seed: i64, fruns: i64, i
     let pstats = alloc(24)
     s1_proof_run(ast, items, strict, pstats)
     if ast.had_err != 0 { return 1 }
-    let pid_s = int_to_str(syscall0(39))
+    let pid_s = int_to_str(os_process_id())
     let tmp_bin = str_concat3("/tmp", f"/rama_s1_test_{pid_s}_", str_concat(int_to_str(clock_ns() & 1048575), ".bin"))
     if s1_codegen_elf(ast, items, tmp_bin, opt_lvl) == 0 { return 1 }
     chmod_exec(tmp_bin)

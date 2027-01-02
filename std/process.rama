@@ -35,33 +35,17 @@ pub trusted fn run(path: str, args: Vec<str>, most: i64) -> Finished {
     if path.is_empty() { return Finished { code: 127, printed } }
     let words = [path]
     for arg in args { words.push(arg) }
-    let environment: Vec<u8> = read_file("/proc/self/environ")
     let settings: Vec<str> = []
-    mut start = 0
-    for i in 0..environment.len() {
-        if environment[i] != 0 { continue }
-        settings.push(environment[start..i].to_str())
-        start = i + 1
-    }
+    while os_setting(settings.len()) != 0 { settings.push(os_setting(settings.len())) }
     let (argv, envp, pipe) = (pointers(words), pointers(settings), #alloc(8))
-    if #syscall2(293, pipe, 0x80000) != 0 { return Finished { code: 127, printed } } // pipe2, O_CLOEXEC
+    if os_pipe(pipe) != 0 { return Finished { code: 127, printed } }
     let (from, to) = (#load32(pipe, 0), #load32(pipe, 4))
-    let nothing = #syscall3(2, "/dev/null", 0x80000, 0)
-    // vfork: this task waits until the new process runs the program, and nothing is copied, however much memory there is.
-    // Until then both use the same stack, so the new process must not change a variable.
-    let pid = #syscall0(58)
-    if pid == 0 {
-        #syscall2(33, nothing, 0)
-        #syscall2(33, to, 1)
-        #syscall3(436, 3, 0xffffffff, 4) // close_range: the program gets no other open file
-        #syscall3(59, path, argv, envp)
-        #syscall1(231, 127)
-    }
+    let nothing = os_open(OS_NOTHING, OS_READ, 0)
+    let pid = os_start(path, argv, envp, nothing, to, 2, false)
     sys_close(to)
     sys_close(nothing)
     if pid < 0 { sys_close(from); return Finished { code: 127, printed } }
-    while sys_fd_read_into(from, printed, 65536) > 0 { if printed.len() > most { #syscall2(62, pid, 9); break } }
+    while sys_fd_read_into(from, printed, 65536) > 0 { if printed.len() > most { os_signal(pid, 9); break } }
     sys_close(from)
-    let status = sys_waitpid_status(pid)
-    return Finished { code: if (status & 127) != 0 { 128 + (status & 127) } else { (status >> 8) & 255 }, printed }
+    return Finished { code: sys_wait(pid), printed }
 }

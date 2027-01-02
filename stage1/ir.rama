@@ -337,6 +337,21 @@ fn ir1_is_ext_or_var(g: S1Cg, sm: i64) -> bool {
     return false
 }
 
+// The number of the system call `nd`, as in `syscall3(1, ..)`, when it is known here. Otherwise, or for a call whose answer
+// comes on another stack, -1
+trusted fn ir1_system_number(g: S1Cg, nd: i64) -> i64 {
+    let (nm, na) = (s1_sym_str(g.ast.pool, nd_sym(g.ast, nd)), nd_klen(g.ast, nd))
+    if nd_op(g.ast, nd) != 0 || na < 1 || na > 7 || nm.len() != 8 || !nm.starts_with("syscall") || nm[7] != '0' + na - 1 { return -1 }
+    if cg1_eval_const_g(g, nd_kid(g.ast, nd, 0), 0, g.const_box) == 0 { return -1 }
+    let number = load64(g.const_box, 0)
+    return if number < 0 || number > 65535 || number == 15 || number == 56 || number == 58 || number == 435 { -1 } else { number }
+}
+
+trusted fn ir1_all_eligible(g: S1Cg, nd: i64, from: i64) -> bool {
+    for i in from..nd_klen(g.ast, nd) { if !ir1_node_eligible(g, nd_kid(g.ast, nd, i)) { return false } }
+    return true
+}
+
 trusted fn ir1_node_eligible(g: S1Cg, nd: i64) -> bool {
     if nd == 0 { return true }
     let ast = g.ast
@@ -402,6 +417,7 @@ trusted fn ir1_node_eligible(g: S1Cg, nd: i64) -> bool {
         let st_i = if cop == 2 { 1 } else { 0 }
         let kl = nd_klen(ast, nd)
         let na = if kl > st_i { kl - st_i } else { 0 }
+        if ir1_system_number(g, nd) >= 0 { return ir1_all_eligible(g, nd, 1) }
         if na > 6 { return false }
         mut i = st_i
         while i < kl {
@@ -1167,11 +1183,13 @@ trusted fn ir1_lower_expr_at(ir: S1Ir, nd: i64) -> i64 {
         let cid = ir.n_calls
         ir.n_calls = cid + 1
         let coff = cid * 64
-        store64(ir.calls, coff, sm)
-        store64(ir.calls, coff + 8, na)
+        let number = ir1_system_number(g, nd)
+        let (first, count) = if number >= 0 { (1, na - 1) } else { (st_i, na) }
+        store64(ir.calls, coff, if number >= 0 { -1 - number } else { sm }) // a system call has its number there
+        store64(ir.calls, coff + 8, count)
         mut i = 0
-        while i < na {
-            store64(ir.calls, coff + 16 + i * 8, ir1_lower_expr(ir, nd_kid(ast, nd, st_i + i)))
+        while i < count {
+            store64(ir.calls, coff + 16 + i * 8, ir1_lower_expr(ir, nd_kid(ast, nd, first + i)))
             i += 1
         }
         let d = ir1_new_vreg(ir)
@@ -1180,6 +1198,29 @@ trusted fn ir1_lower_expr_at(ir: S1Ir, nd: i64) -> i64 {
     }
     ir.overflow = 1
     return 0
+}
+
+// Brings the values of a call, listed at `from` in `ir.calls`, to their registers. A value moves once nobody needs what is
+// in its register; only values that change places in a circle go over the stack.
+trusted fn ir1_move_args(ir: S1Ir, cb: ptr, from: i64, n: i64) {
+    mut left = (1 << n) - 1
+    while left != 0 {
+        let before = left
+        for k in 0..n {
+            if ((left >> k) & 1) == 0 { continue }
+            let v = load64(ir.calls, from + k * 8)
+            mut is_free = true
+            for j in 0..n { if j != k && ((left >> j) & 1) != 0 && load64(ir.v_reg, load64(ir.calls, from + j * 8) * 8) == arg_reg(k) { is_free = false } }
+            if !is_free { continue }
+            let at = load64(ir.v_reg, v * 8)
+            if at < 0 { x1_load64(cb, arg_reg(k), R_RBP, load64(ir.v_spill, v * 8)) } else if at != arg_reg(k) { x1_mov_rr(cb, arg_reg(k), at) }
+            left -= 1 << k
+        }
+        if left != before { continue }
+        for k in 0..n { if ((left >> k) & 1) != 0 { x1_push(cb, load64(ir.v_reg, load64(ir.calls, from + k * 8) * 8)) } }
+        for k in 0..n { let j = n - 1 - k; if ((left >> j) & 1) != 0 { x1_pop(cb, arg_reg(j)) } }
+        return
+    }
 }
 
 trusted fn ir1_lower_stmt(ir: S1Ir, nd: i64) {
@@ -2998,37 +3039,16 @@ pub trusted fn cg1_try_compile_fn_ir(g: S1Cg, fnd: i64) -> i64 {
             let coff = ir1_imm(ir, i) * 64
             let tsym = load64(ir.calls, coff)
             let na = load64(ir.calls, coff + 8)
-            mut conflict = 0
-            mut k = 0
-            while k < na {
-                let sr = load64(ir.v_reg, load64(ir.calls, coff + 16 + k * 8) * 8)
-                if sr >= 0 {
-                    mut j = 0
-                    while j < k { if sr == arg_reg(j) { conflict = 1; break }; j += 1 }
-                }
-                k += 1
-            }
-            if conflict != 0 {
-                k = 0
-                while k < na { x1_push(cb, ir1_load_v(ir, cb, load64(ir.calls, coff + 16 + k * 8), R_RAX)); k += 1 }
-                k = na - 1
-                while k >= 0 { x1_pop(cb, arg_reg(k)); k -= 1 }
+            ir1_move_args(ir, cb, coff + 16, na)
+            if tsym < 0 {
+                if na > 3 { x1_mov_rr(cb, R_R10, R_RCX) } // the system takes its fourth value there
+                x1_mov_ri(cb, R_RAX, -1 - tsym)
+                e2(cb, 0x0F, 0x05)
             } else {
-                k = 0
-                while k < na {
-                    let av = load64(ir.calls, coff + 16 + k * 8)
-                    let sr = load64(ir.v_reg, av * 8)
-                    if sr >= 0 {
-                        if sr != arg_reg(k) { x1_mov_rr(cb, arg_reg(k), sr) }
-                    } else {
-                        x1_load64(cb, arg_reg(k), R_RBP, load64(ir.v_spill, av * 8))
-                    }
-                    k += 1
-                }
+                let pos = x1_call(cb)
+                vec_push(g.call_pos, pos)
+                vec_push(g.call_sym, tsym)
             }
-            let pos = x1_call(cb)
-            vec_push(g.call_pos, pos)
-            vec_push(g.call_sym, tsym)
             ir1_store_v(ir, cb, ir1_dst(ir, i), R_RAX)
         } else if op == IR1_DS_ALLOC_C || op == IR1_ALLOC_C {
             ir1_emit_ds_or_alloc(g, cb, op == IR1_DS_ALLOC_C, ir1_imm(ir, i), frameless)

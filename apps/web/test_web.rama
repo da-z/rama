@@ -24,11 +24,11 @@ fn bytes_to_hex(b: Vec<u8>) -> str {
 // 1. Radix Trie Router
 // =============================================================================
 
-trusted fn symlink(target: str, path: str) -> i64 = syscall2(88, target, path)
+trusted fn symlink(target: str, path: str) -> i64 = os_make_link(target, path)
 
-trusted fn remove_dir(path: str) -> i64 = syscall1(84, path)
+trusted fn remove_dir(path: str) -> i64 = os_remove_folder(path)
 
-trusted fn fork() -> i64 = syscall0(57)
+trusted fn fork() -> i64 = os_copy()
 
 test "radix trie static, lcp split, params, wildcards, methods" {
     let rt = web.Router.new()
@@ -574,7 +574,7 @@ test "live loopback epoll http11 server with jwt, 405, and smuggling 400" with C
     assert(str_find(r4, 0, r#"{"sub":"bob","exp":3000}"#) >= 0)
 
     // Reap server child cleanly
-    let status = sys_waitpid_status(pid)
+    let status = sys_wait(pid)
     sys_close(server.socket)
     assert_eq(status, 0)
 }

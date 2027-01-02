@@ -6,6 +6,7 @@
 //! - Explicit action dispatch with integer IDs and zero unsafe code
 //! - CLI: `--test`, `--serve [--port N]`, `--snap <svg>`, `--snap-ppm <ppm>`, `--tree <json>`, `--scene <name>`
 
+use std/os/system
 use apps/rune/rune
 
 // Action IDs (explicit state-machine events)
@@ -467,19 +468,15 @@ trusted fn studio_serve(port: i64) -> i64 {
     println(f"Rama-Rune Studio listening on http://127.0.0.1:{port}/")
 
     let req_buf = alloc(4096)
-    let tv = alloc(16)
-    store64(tv, 0, 3)
-    store64(tv, 8, 0)
     loop {
-        let cfd = syscall3(43, sfd, 0, 0)
+        let cfd = os_accept(sfd, true)
         if cfd < 0 {
-            if cfd == -4 { continue }
+            if cfd == OS_INTERRUPTED { continue }
             break
         }
-        syscall5(54, cfd, 1, 20, tv, 16)
-        syscall5(54, cfd, 1, 21, tv, 16)
-        mut nr = syscall3(0, cfd, req_buf, 4095)
-        while nr == -4 { nr = syscall3(0, cfd, req_buf, 4095) }
+        sys_tcp_set_timeout(cfd, 3)
+        mut nr = os_read(cfd, req_buf, 4095)
+        while nr == OS_INTERRUPTED { nr = os_read(cfd, req_buf, 4095) }
         if nr > 0 {
             store8(req_buf, nr, 0)
             let req = str_slice(req_buf, 0, nr)
@@ -487,9 +484,9 @@ trusted fn studio_serve(port: i64) -> i64 {
             let rline = str_trim(str_slice(req, 0, if eol >= 0 { eol } else { str_len(req) }))
             studio_handle_http(cfd, rline, s, rt)
         }
-        syscall1(3, cfd)
+        sys_close(cfd)
     }
-    syscall1(3, sfd)
+    sys_close(sfd)
     return 0
 }
 

@@ -7,6 +7,7 @@
 //! When two modules define the same name, each definition gets its own name, such as `json.escape`, and every
 //! reference is changed to match. Names that do not clash stay as they are, so this changes no other program.
 
+use std/os/system
 use stage1/compiler
 use stage1/derive
 use stage1/ext
@@ -118,9 +119,9 @@ pub fn s1_modules_new() -> S1Modules = S1Modules {
 
 // The same file has the same identity, however its path is written.
 trusted fn s1_file_identity(path: str) -> str {
-    let st = alloc(160)
-    if syscall2(4, path, st) != 0 { return path }
-    return f"{load64(st, 0)}:{load64(st, 8)}"
+    let st = alloc(OS_LOOK_BYTES)
+    if os_look(path, st) != 0 { return path }
+    return f"{load64(st, OS_LOOK_DEVICE)}:{load64(st, OS_LOOK_NUMBER)}"
 }
 
 // The number of the module in this file. It is not loaded yet if this is the first use.
@@ -413,6 +414,7 @@ fn nm_enter_file(r: S1Names, mi: i64) {
     r.far = Vec.zeros(n)
     let skip = nm_prefix_only(r, mi)
     nm_mark_reach(r, mi, skip, r.near)
+    if mi == r.prelude { for u in s1_module(r.ast, mi).uses { r.near[u.target] = 1 } }
     for g in 0..n {
         let shown: Vec = r.reach[g]
         if shown[mi] == 0 { continue }
@@ -1039,6 +1041,14 @@ fn nm_new(a: S1Ast) -> S1Names {
     return r
 }
 
+// Does a name that the prelude uses have to change? Its own names never do.
+fn nm_prelude_moves(r: S1Names) -> bool {
+    for u in s1_module(r.ast, r.prelude).uses {
+        for d in r.defs { if d.mi == u.target && d.name != d.sm { return true } }
+    }
+    return false
+}
+
 // Runs once, after all files are loaded and before the semantic checks.
 pub fn s1_modules_resolve(a: S1Ast, items: ptr) {
     if a.pool.has_floats { s1_load_floats(a, items) }
@@ -1069,7 +1079,7 @@ pub fn s1_modules_resolve(a: S1Ast, items: ptr) {
         nm_kids(r, a.mods.derived[2 * i])
     }
     for m in 0..n {
-        if m == r.prelude { continue }
+        if m == r.prelude && !nm_prelude_moves(r) { continue }
         nm_enter_file(r, m)
         for nd in s1_module(a, m).items { if live[nd] != 0 { nm_walk(r, nd) } }
     }

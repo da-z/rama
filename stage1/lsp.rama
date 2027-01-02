@@ -4,6 +4,7 @@
 //! (`fork`), which reads, checks, and answers, and then ends. So its memory goes back at once, and code that stops the
 //! compiler does not stop the server.
 
+use std/os/system
 use std/source
 use stage1/compiler
 use stage1/ext
@@ -21,8 +22,8 @@ trusted fn lsp_write_all(s: str) -> i64 {
     let n = str_len(s)
     mut done = 0
     while done < n {
-        let w = syscall3(1, 1, s + done, n - done)
-        if w == -4 { continue }
+        let w = os_write(1, s + done, n - done)
+        if w == OS_INTERRUPTED { continue }
         if w <= 0 { break }
         done += w
     }
@@ -45,11 +46,11 @@ impl Room {
         if bytes < self.size && (self.size < 1 << 20 || bytes > self.size / 4) { return }
         self.close()
         self.size = (bytes + 65536) & -4096
-        self.at = #syscall6(9, 0, self.size, 3, 0x22, -1, 0) // MAP_PRIVATE and MAP_ANONYMOUS
+        self.at = os_take(self.size)
     }
 
     pub trusted fn close(self) {
-        if self.size > 0 { #syscall2(11, self.at, self.size) }
+        if self.size > 0 { os_give_back(self.at, self.size) }
         self.size = 0
         self.n = 0
     }
@@ -94,8 +95,8 @@ impl Room {
 trusted fn lsp_read(to: ptr, at: i64, n: i64) -> i64 {
     mut got = 0
     while got < n {
-        let r = #syscall3(0, 0, to + at + got, n - got)
-        if r == -4 { continue }
+        let r = os_read(0, to + at + got, n - got)
+        if r == OS_INTERRUPTED { continue }
         if r <= 0 { break }
         got += r
     }
@@ -333,7 +334,7 @@ struct LspState {
     is_wide: bool,
     shutdown: bool,
     turn: i64,
-    ask: ptr, // what the system gets for a lock and when it waits
+    scratch: ptr, // room for questions to the system, `OS_TURN_BYTES`
     jobs: Vec<Job>,
     shared: ptr, // memory that all processes see
     spare: Room,
@@ -2151,43 +2152,39 @@ const IS_OLD = -32801 // the text has changed
 const HAS_FAILED = -32803
 
 // Only one process writes at a time: the one with the lock.
-trusted fn lsp_take_turn(st: LspState) { while #syscall3(72, st.turn, 7, st.ask) == -4 { } } // F_SETLKW
+trusted fn lsp_take_turn(st: LspState) { while os_take_turn(st.turn, st.scratch) == OS_INTERRUPTED { } }
 
-trusted fn lsp_end_turn(st: LspState) { #syscall3(72, st.turn, 6, st.ask + 32) } // F_SETLK
+trusted fn lsp_end_turn(st: LspState) { os_end_turn(st.turn, st.scratch) }
 
 // A copy of this process. The system ends it with this one, after 10 seconds of work, or when it wants more than 6 GB.
 trusted fn lsp_fork() -> i64 {
-    let pid = #syscall0(57)
-    if pid == 0 { #syscall5(157, 1, 9, 0, 0, 0); lsp_limit(0, 10); lsp_limit(2, 6 << 30) } // PR_SET_PDEATHSIG, RLIMIT_CPU, and RLIMIT_DATA, which leaves out reserved addresses
+    let pid = os_copy()
+    if pid == 0 {
+        let scratch = #alloc(16)
+        os_end_with_parent()
+        os_limit(OS_MOST_WORK, 10, scratch)
+        os_limit(OS_MOST_MEMORY, 6 << 30, scratch)
+    }
     return pid
 }
 
-trusted fn lsp_limit(what: i64, most: i64) {
-    let limit = #alloc(16)
-    #store64(limit, 0, most)
-    #store64(limit, 8, most)
-    #syscall2(160, what, limit)
-}
-
-trusted fn lsp_exit() { #syscall1(231, 0) }
+trusted fn lsp_exit() { os_exit(0) }
 
 // Waits until the process ends.
-trusted fn lsp_wait(pid: i64) { while #syscall4(61, pid, 0, 0, 0) == -4 { } }
-
-trusted fn lsp_has_ended(pid: i64) -> bool = #syscall4(61, pid, 0, 1, 0) == pid
+trusted fn lsp_wait(st: LspState, pid: i64) { os_wait(pid, st.scratch) }
 
 // Ends a process that is not writing.
 trusted fn lsp_stop(st: LspState, pid: i64) {
     lsp_take_turn(st)
-    #syscall2(62, pid, 9)
-    lsp_wait(pid)
+    os_signal(pid, 9)
+    lsp_wait(st, pid)
     lsp_end_turn(st)
 }
 
 // Sends an answer from a process of its own, so that no memory stays behind in this one.
 fn lsp_say(st: LspState, id: str, code: i64, text: str) {
     let pid = lsp_fork()
-    if pid > 0 { lsp_wait(pid); return }
+    if pid > 0 { lsp_wait(st, pid); return }
     lsp_send(st, lsp_reply(id, code, text))
     if pid == 0 { lsp_exit() }
 }
@@ -2219,7 +2216,7 @@ fn lsp_collect_checks(st: LspState) -> bool {
     mut is_busy = false
     for d in st.docs {
         let doc: Doc = d
-        if doc.check != 0 && lsp_has_ended(doc.check) { doc.check = 0 }
+        if doc.check != 0 && os_has_ended(doc.check) { doc.check = 0 }
         if doc.check != 0 { is_busy = true }
     }
     return is_busy
@@ -2241,7 +2238,7 @@ trusted fn lsp_ask(st: LspState, method: str, id: str, j: Json, params: i64) {
     #store8(st.shared, SLOTS, 0)
     let pid = lsp_fork()
     if pid == 0 { lsp_answer_and_end(st, method, id, SLOTS, j, params) }
-    if pid > 0 { lsp_wait(pid) }
+    if pid > 0 { lsp_wait(st, pid) }
     if #load8(st.shared, SLOTS) != 0 { return }
     if method == "textDocument/rename" { lsp_say(st, id, HAS_FAILED, "the compiler did not get through the project with the new name") } else { lsp_say(st, id, 0, "null") }
 }
@@ -2271,7 +2268,7 @@ trusted fn lsp_end_jobs(st: LspState, path: str, id: str) -> bool {
     for slot in 0..st.jobs.len() {
         let job = lsp_job(st, slot)
         if job.pid == 0 { continue }
-        let is_over = lsp_has_ended(job.pid)
+        let is_over = os_has_ended(job.pid)
         if !is_over && (path == "" || job.path.text() != path) && (id == "" || job.id.text() != id) { is_busy = true; continue }
         if !is_over { lsp_stop(st, job.pid) }
         job.pid = 0
@@ -2287,7 +2284,7 @@ trusted fn lsp_wait_for_message(st: LspState) {
         let has_checks = lsp_collect_checks(st)
         let has_jobs = lsp_end_jobs(st, "", "")
         if !has_checks && !has_jobs { return }
-        if #syscall3(7, st.ask + 64, 1, 50) != 0 { return } // poll
+        if os_can_read(0, 50, st.scratch) != 0 { return }
     }
 }
 
@@ -2322,14 +2319,8 @@ fn lsp_change(st: LspState, doc: Doc, j: Json, changes: i64) {
 }
 
 trusted fn lsp_new_state() -> LspState {
-    let ask = #alloc(72) // two times what F_SETLK takes, to lock and to unlock, and what poll takes
-    for i in 0..9 { #store64(ask, i * 8, 0) }
-    #store16(ask, 0, 1)
-    #store16(ask, 32, 2)
-    #store32(ask, 68, 1)
-    let shared = #syscall6(9, 0, 4096, 3, 0x21, -1, 0) // MAP_SHARED and MAP_ANONYMOUS
     return LspState {
-        docs: [], is_wide: true, shutdown: false, turn: #syscall2(319, "turn", 1), ask, jobs: [], shared, // memfd_create
+        docs: [], is_wide: true, shutdown: false, turn: os_memory_file(), scratch: #alloc(OS_TURN_BYTES), jobs: [], shared: os_take_shared(4096),
         spare: Room.new(), old: Code1 { s: "", n: 0 }, method: Room.new(), id: Room.new(), uri: Room.new()
     }
 }

@@ -147,6 +147,8 @@
 //! and recover state via deterministic depot replay is proved directly in this file and
 //! audited by `tools/rama_core.rama`.
 
+use std/os/system
+
 /// Inductive sequence modeling a finite dataflow stream or append-only depot log.
 inductive FlowList {
     FLNil,
@@ -468,21 +470,21 @@ pub trusted fn fl_par_trampoline(slot: ptr) -> i64 {
 
 /// Thread-safe per-worker `mmap`-backed buffer push for parallel `foldcat(expr)`.
 /// `meta` layout (cache-line padded 64B per worker): `[0] data_ptr, [8] len, [16] cap`.
-/// Uses ONLY kernel `mmap`/`munmap` syscalls — zero shared bump-allocator access from threads.
+/// Takes memory from the system, since tasks must not share the memory of lists.
 pub trusted fn fl_pbuf_push(meta: ptr, v: i64) -> i64 {
     mut dp: ptr = load64(meta, 0)
     let ln = load64(meta, 8)
     let cp = load64(meta, 16)
     if ln >= cp {
         let nc = if cp == 0 { 512 } else { cp * 2 }
-        let nd: ptr = syscall6(9, 0, nc * 8, 3, 34, -1, 0)
+        let nd: ptr = os_take(nc * 8)
         mut i = 0
         while i < ln {
             store64(nd, i * 8, load64(dp, i * 8))
             i += 1
         }
         if dp != 0 && cp > 0 {
-            syscall2(11, dp, cp * 8)
+            os_give_back(dp, cp * 8)
         }
         dp = nd
         store64(meta, 0, dp)
@@ -494,7 +496,7 @@ pub trusted fn fl_pbuf_push(meta: ptr, v: i64) -> i64 {
 }
 
 /// Concatenate per-worker `foldcat` buffers in exact partition order `0..nt` into a Rama `Vec`,
-/// then `munmap` every temporary worker buffer cleanly on the parent thread.
+/// then give back every buffer.
 pub trusted fn fl_pbuf_concat_free(meta_arr: ptr, nt: i64) -> ptr {
     let res = vec_new()
     mut t = 0
@@ -509,7 +511,7 @@ pub trusted fn fl_pbuf_concat_free(meta_arr: ptr, nt: i64) -> ptr {
             i += 1
         }
         if dp != 0 && cp > 0 {
-            syscall2(11, dp, cp * 8)
+            os_give_back(dp, cp * 8)
         }
         store64(meta, 0, 0)
         store64(meta, 8, 0)
@@ -538,7 +540,7 @@ pub trusted fn fl_par_run_chunked(n: i64, nt_in: i64, chunk_in: i64, worker_fn: 
     if nt > max_chunks { nt = max_chunks }
     if nt > n { nt = n }
     if nt < 1 { nt = 1 }
-    let slots = syscall6(9, 0, 4096, 3, 34, -1, 0)
+    let slots = os_take(4096)
     let base = n / nt
     let rem = n % nt
     mut cur = 0
@@ -559,7 +561,7 @@ pub trusted fn fl_par_run_chunked(n: i64, nt_in: i64, chunk_in: i64, worker_fn: 
     t = 1
     while t < nt {
         let sl = slots + t * 64
-        let stk = syscall6(9, 0, 65536, 3, 34, -1, 0)
+        let stk = os_take(65536)
         store64(sl, 48, stk)
         rt_spawn(fl_par_trampoline, sl, stk + 65536)
         t += 1
@@ -570,11 +572,11 @@ pub trusted fn fl_par_run_chunked(n: i64, nt_in: i64, chunk_in: i64, worker_fn: 
         let sl = slots + t * 64
         let stk = load64(sl, 48)
         // `rt_spawn` keeps a flag in the last 8 bytes, which the kernel clears once the thread has exited
-        while atomic_load(stk + 65528, 0) != 0 { syscall6(202, stk + 65528, 0, 1, 0, 0, 0) }
-        syscall2(11, stk, 65536)
+        while atomic_load(stk + 65528, 0) != 0 { os_wait_task(stk + 65528, 1) }
+        os_give_back(stk, 65536)
         t += 1
     }
-    syscall2(11, slots, 4096)
+    os_give_back(slots, 4096)
     return nt
 }
 

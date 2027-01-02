@@ -1,0 +1,371 @@
+//! What Rama asks of the operating system: this file for Linux on x86-64. Every other system has a file with the same
+//! functions, and the compiler takes the one of the target. Nothing else in Rama calls the system.
+//!
+//! Rules for all of them:
+//! - A mistake is a negative number, and it is the same number on every system: the one that Linux uses.
+//! - No function takes memory. Where the system fills in something, the caller gives the place, `out`.
+//! - Texts end with a zero byte.
+
+// How `os_open` opens a file. Add them up.
+pub const OS_READ = 0
+pub const OS_WRITE = 1
+pub const OS_READ_WRITE = 2
+pub const OS_CREATE = 64
+pub const OS_NEW = 128 // fails when the file is there already
+pub const OS_EMPTY = 512
+pub const OS_APPEND = 1024
+pub const OS_NO_WAIT = 2048
+pub const OS_FOLDER = 65536 // fails when it is no folder
+pub const OS_NO_LINK = 131072
+pub const OS_PRIVATE = 524288 // programs started later do not get it
+
+/// The current folder, for `os_open_in`
+pub const OS_HERE = -100
+
+// Mistakes that programs ask about
+pub const OS_MISSING = -2
+pub const OS_INTERRUPTED = -4
+pub const OS_TRY_AGAIN = -11
+pub const OS_NO_PERMISSION = -13
+pub const OS_EXISTS = -17
+pub const OS_BAD_VALUE = -22
+
+// --- Files ---
+
+pub trusted fn os_open(path: str, how: i64, mode: i64) -> i64 = #syscall3(2, path, how, mode)
+
+/// Opens `path` seen from the open folder `folder`
+pub trusted fn os_open_in(folder: i64, path: str, how: i64, mode: i64) -> i64 = #syscall4(257, folder, path, how, mode)
+
+pub trusted fn os_read(file: i64, to: ptr, most: i64) -> i64 = #syscall3(0, file, to, most)
+
+pub trusted fn os_write(file: i64, from: ptr, n: i64) -> i64 = #syscall3(1, file, from, n)
+
+pub trusted fn os_write_at(file: i64, from: ptr, n: i64, at: i64) -> i64 = #syscall4(18, file, from, n, at)
+
+pub trusted fn os_close(file: i64) -> i64 = #syscall1(3, file)
+
+/// Goes to byte `at`, counted from the start (`from` 0), from here (1), or from the end (2)
+pub trusted fn os_seek(file: i64, at: i64, from: i64) -> i64 = #syscall3(8, file, at, from)
+
+/// Sets the size of an open file
+pub trusted fn os_resize(file: i64, size: i64) -> i64 = #syscall2(77, file, size)
+
+/// Waits until everything written is on the disk
+pub trusted fn os_flush(file: i64) -> i64 = #syscall1(74, file)
+
+/// Lets one process at a time have the file; waits for it, or with `wait` false returns `OS_TRY_AGAIN`
+pub trusted fn os_lock(file: i64, wait: bool) -> i64 = #syscall2(73, file, if wait { 2 } else { 6 })
+
+// What `os_look` fills in, as 64-bit numbers at these bytes of `out`
+pub const OS_LOOK_BYTES = 256 // size of `out`
+pub const OS_LOOK_MODE = 0
+pub const OS_LOOK_SIZE = 8
+pub const OS_LOOK_CHANGED = 16 // seconds since 1970, and the nanoseconds after them in the next 8 bytes
+pub const OS_LOOK_TOUCHED = 32 // the same for content, name, and permissions
+pub const OS_LOOK_DEVICE = 48
+pub const OS_LOOK_NUMBER = 56 // of the file on its device
+pub const OS_LOOK_USER = 64
+pub const OS_LOOK_GROUP = 72
+
+// Kind of a file, in the bits `OS_KIND` of its mode
+pub const OS_KIND = 61440
+pub const OS_KIND_FOLDER = 16384
+pub const OS_KIND_FILE = 32768
+pub const OS_KIND_LINK = 40960
+
+const OS_LOOK_SYSTEM = 80 // here starts what the system itself writes
+
+trusted fn os_look_done(out: ptr, result: i64) -> i64 {
+    if result != 0 { return result }
+    let st = out + OS_LOOK_SYSTEM
+    #store64(out, OS_LOOK_MODE, #load32(st, 24))
+    #store64(out, OS_LOOK_SIZE, #load64(st, 48))
+    #store64(out, OS_LOOK_CHANGED, #load64(st, 88))
+    #store64(out, OS_LOOK_CHANGED + 8, #load64(st, 96))
+    #store64(out, OS_LOOK_TOUCHED, #load64(st, 104))
+    #store64(out, OS_LOOK_TOUCHED + 8, #load64(st, 112))
+    #store64(out, OS_LOOK_DEVICE, #load64(st, 0))
+    #store64(out, OS_LOOK_NUMBER, #load64(st, 8))
+    #store64(out, OS_LOOK_USER, #load32(st, 28))
+    #store64(out, OS_LOOK_GROUP, #load32(st, 32))
+    return 0
+}
+
+pub trusted fn os_look(path: str, out: ptr) -> i64 = os_look_done(out, #syscall2(4, path, out + OS_LOOK_SYSTEM))
+
+/// Looks at a link itself instead of the file it leads to
+pub trusted fn os_look_link(path: str, out: ptr) -> i64 = os_look_done(out, #syscall2(6, path, out + OS_LOOK_SYSTEM))
+
+pub trusted fn os_look_open(file: i64, out: ptr) -> i64 = os_look_done(out, #syscall2(5, file, out + OS_LOOK_SYSTEM))
+
+pub trusted fn os_make_folder(path: str, mode: i64) -> i64 = #syscall2(83, path, mode)
+
+pub trusted fn os_remove(path: str) -> i64 = #syscall1(87, path)
+
+pub trusted fn os_remove_folder(path: str) -> i64 = #syscall1(84, path)
+
+/// Gives a file a new name; a file that had this name is gone, and there is no moment with none of both
+pub trusted fn os_rename(from: str, to: str) -> i64 = #syscall2(82, from, to)
+
+pub trusted fn os_permit(path: str, mode: i64) -> i64 = #syscall2(90, path, mode)
+
+pub trusted fn os_make_link(to: str, path: str) -> i64 = #syscall2(88, to, path)
+
+/// Where a link leads to, without a zero byte at the end. Returns the length.
+pub trusted fn os_read_link(path: str, out: ptr, most: i64) -> i64 = #syscall3(89, path, out, most)
+
+/// Fills `out` with the next names in an open folder. Returns the bytes used, and 0 after the last one.
+pub trusted fn os_names(folder: i64, out: ptr, most: i64) -> i64 = #syscall3(217, folder, out, most)
+
+/// The name at byte `at` of what `os_names` has filled in
+pub trusted fn os_name(out: ptr, at: i64) -> str = out + at + 19
+
+/// Where the name after the one at byte `at` starts
+pub trusted fn os_name_after(out: ptr, at: i64) -> i64 = at + #load16(out, at + 16)
+
+/// The path of the open file or folder `file` from `/`, without links and without a zero byte at the end. Returns the length.
+pub trusted fn os_path_of(file: i64, out: ptr, most: i64) -> i64 = #syscall3(89, f"/proc/self/fd/{file}", out, most)
+
+/// Opens a file or folder only to ask for its path; that needs no permission to read it
+pub const OS_ONLY_PATH = 2097152
+
+// --- This process ---
+
+/// Setting `i` of the environment, such as `HOME=/home/ann`, or 0 after the last one. The system puts them behind the
+/// words of the command line.
+pub trusted fn os_setting(i: i64) -> ptr = #argv(#argc() + 1 + i)
+
+/// Ends the program with all its tasks
+pub trusted fn os_exit(code: i64) -> i64 = #syscall1(231, code)
+
+pub trusted fn os_process_id() -> i64 = #syscall0(39)
+
+pub trusted fn os_user_id() -> i64 = #syscall0(102)
+
+/// The current folder, with a zero byte at the end. Returns the length with this byte.
+pub trusted fn os_folder(out: ptr, most: i64) -> i64 = #syscall2(79, out, most)
+
+pub trusted fn os_go_to(path: str) -> i64 = #syscall1(80, path)
+
+/// The file of the running program, without a zero byte at the end. Returns the length.
+pub trusted fn os_program(out: ptr, most: i64) -> i64 = #syscall3(89, "/proc/self/exe", out, most)
+
+// --- Other processes ---
+
+/// A file that is always empty and forgets what is written to it
+pub const OS_NOTHING = "/dev/null"
+
+/// From now on, nobody sees what this process writes to the file `number`, such as 2 for errors.
+pub trusted fn os_silence(number: i64) -> i64 {
+    let nothing = os_open(OS_NOTHING, OS_WRITE, 0)
+    if nothing < 0 { return nothing }
+    #syscall2(33, nothing, number)
+    return os_close(nothing)
+}
+
+/// A copy of this process, which goes on from here too. The copy gets 0, and this process the number of the copy.
+pub trusted fn os_copy() -> i64 = #syscall0(57)
+
+/// Starts the program in the file `path`. `argv` and `envp` are lists of texts that end with 0. The new program gets the files
+/// `input`, `printed`, and `errors` as its first three. The other open files are closed in it, unless `keep_files`. Returns its
+/// number.
+pub trusted fn os_start(path: str, argv: ptr, envp: ptr, input: i64, printed: i64, errors: i64, keep_files: bool) -> i64 {
+    // vfork: this task waits until the new process runs the program, and nothing is copied, however much memory there is.
+    // Until then both use the same stack, so the new process must not change a variable.
+    let pid = #syscall0(58)
+    if pid == 0 {
+        #syscall2(33, input, 0)
+        #syscall2(33, printed, 1)
+        #syscall2(33, errors, 2)
+        if !keep_files { #syscall3(436, 3, 0xffffffff, 4) } // close_range
+        #syscall3(59, path, argv, envp)
+        #syscall1(231, 127)
+    }
+    return pid
+}
+
+/// Has the process `pid` ended? Then the system forgets its number.
+pub trusted fn os_has_ended(pid: i64) -> bool = #syscall4(61, pid, 0, 1, 0) == pid
+
+/// Waits for the end of the process `pid`. Returns its exit code, or 128 and the signal that stopped it.
+/// `out` has 8 bytes, which then hold that signal, or 0.
+pub trusted fn os_wait(pid: i64, out: ptr) -> i64 {
+    loop {
+        let done = #syscall4(61, pid, out, 0, 0)
+        if done == OS_INTERRUPTED { continue }
+        if done < 0 { return done }
+        let status = #load32(out, 0)
+        let signal = status & 127
+        #store64(out, 0, signal)
+        return if signal != 0 { 128 + signal } else { (status >> 8) & 255 }
+    }
+    return 0
+}
+
+/// Sends a signal; 9 stops the process at once, 0 only asks whether it is there
+pub trusted fn os_signal(pid: i64, signal: i64) -> i64 = #syscall2(62, pid, signal)
+
+/// From now on, this process ends when the one that started it does.
+pub trusted fn os_end_with_parent() -> i64 = #syscall5(157, 1, 9, 0, 0, 0)
+
+pub const OS_MOST_WORK = 0 // seconds of processor time
+pub const OS_MOST_MEMORY = 2 // bytes, without those that are only reserved
+
+/// Ends this process when it takes more than `most`. `scratch` has 16 bytes.
+pub trusted fn os_limit(what: i64, most: i64, scratch: ptr) -> i64 {
+    #store64(scratch, 0, most)
+    #store64(scratch, 8, most)
+    return #syscall2(160, what, scratch)
+}
+
+/// Two files: what is written to the second, at byte 4 of `out`, can be read from the first
+pub trusted fn os_pipe(out: ptr) -> i64 = #syscall2(293, out, OS_PRIVATE)
+
+/// A file without a name that exists only in memory
+pub trusted fn os_memory_file() -> i64 = #syscall2(319, "rama", 1)
+
+pub const OS_TURN_BYTES = 32
+
+/// Waits until no other process has a turn with this file. A turn lasts until `os_end_turn` or the end of the process, and
+/// processes started with `os_copy` have turns of their own, other than with `os_lock`. `scratch` has `OS_TURN_BYTES`.
+pub trusted fn os_take_turn(file: i64, scratch: ptr) -> i64 = os_turn(file, 7, 1, scratch)
+
+pub trusted fn os_end_turn(file: i64, scratch: ptr) -> i64 = os_turn(file, 6, 2, scratch)
+
+trusted fn os_turn(file: i64, how: i64, kind: i64, scratch: ptr) -> i64 {
+    #store64(scratch, 0, kind)
+    for i in 1..4 { #store64(scratch, i * 8, 0) }
+    return #syscall3(72, file, how, scratch)
+}
+
+/// Waits up to `ms` milliseconds until the file can be read, and returns 0 when it cannot. `scratch` has 8 bytes.
+pub trusted fn os_can_read(file: i64, ms: i64, scratch: ptr) -> i64 {
+    #store32(scratch, 0, file)
+    #store32(scratch, 4, 1)
+    return #syscall3(7, scratch, 1, ms)
+}
+
+// --- Time ---
+
+pub const OS_CLOCK_DATE = 0 // since 1970
+pub const OS_CLOCK_STEADY = 1 // never goes back
+
+/// Fills in seconds and nanoseconds, two 64-bit numbers
+pub trusted fn os_clock(clock: i64, out: ptr) -> i64 = #syscall2(228, clock, out)
+
+/// Waits for the seconds and nanoseconds in `time`. When it is interrupted, `time` is what is left.
+pub trusted fn os_sleep(time: ptr) -> i64 = #syscall2(35, time, time)
+
+// --- Memory, and waiting for other tasks ---
+
+/// New memory, all zero, in whole pages. A negative number when there is none.
+pub trusted fn os_take(bytes: i64) -> ptr = #syscall6(9, 0, bytes, 3, 0x22, -1, 0)
+
+/// The same, but processes started with `os_copy` share it
+pub trusted fn os_take_shared(bytes: i64) -> ptr = #syscall6(9, 0, bytes, 3, 0x21, -1, 0)
+
+/// The content of an open file as memory. With `writes`, changes go into the file.
+pub trusted fn os_map(file: i64, bytes: i64, writes: bool) -> ptr = #syscall6(9, 0, bytes, if writes { 3 } else { 1 }, if writes { 1 } else { 2 }, file, 0)
+
+pub trusted fn os_give_back(memory: ptr, bytes: i64) -> i64 = #syscall2(11, memory, bytes)
+
+/// From now on this memory can run as machine code, and not change
+pub trusted fn os_make_code(memory: ptr, bytes: i64) -> i64 = #syscall3(10, memory, bytes, 5)
+
+/// Sleeps while the 32-bit number at `at` is `value`, until `os_wake`. It may also return early.
+pub trusted fn os_wait_while(at: ptr, value: i64) -> i64 = #syscall6(202, at, 128, value, 0, 0, 0)
+
+/// The same for a number that the system itself sets to 0 when a task ends
+pub trusted fn os_wait_task(at: ptr, value: i64) -> i64 = #syscall6(202, at, 0, value, 0, 0, 0)
+
+pub trusted fn os_wake(at: ptr, tasks: i64) -> i64 = #syscall6(202, at, 129, tasks, 0, 0, 0)
+
+/// Fills in `n` random bytes, good enough for keys
+pub trusted fn os_random(out: ptr, n: i64) -> i64 = #syscall3(318, out, n, 0)
+
+// --- Network ---
+
+// Settings of a socket, for `os_socket_set`
+pub const OS_REUSE_ADDRESS = 65538
+pub const OS_REUSE_PORT = 65551
+pub const OS_KEEP_ALIVE = 65545
+pub const OS_READ_TIME = 65556 // seconds and microseconds
+pub const OS_SEND_TIME = 65557
+pub const OS_SEND_AT_ONCE = 393217
+
+/// A TCP socket for IPv4, for this program only
+pub trusted fn os_socket(wait: bool) -> i64 = #syscall3(41, 2, 1 | OS_PRIVATE | (if wait { 0 } else { OS_NO_WAIT }), 0)
+
+pub const OS_ADDRESS_BYTES = 16
+
+/// Writes the address of `port` at the IPv4 number `ip`, whose highest byte is the first of `127.0.0.1`
+pub trusted fn os_address(out: ptr, ip: i64, port: i64) {
+    #store64(out, 8, 0)
+    #store16(out, 0, 2)
+    #store8(out, 2, port >> 8)
+    #store8(out, 3, port)
+    for i in 0..4 { #store8(out, 4 + i, ip >> (24 - i * 8)) }
+}
+
+/// The port in an address
+pub trusted fn os_address_port(address: ptr) -> i64 = (#load8(address, 2) << 8) | #load8(address, 3)
+
+pub trusted fn os_bind(socket: i64, address: ptr) -> i64 = #syscall3(49, socket, address, OS_ADDRESS_BYTES)
+
+pub trusted fn os_listen(socket: i64, waiting: i64) -> i64 = #syscall2(50, socket, waiting)
+
+/// The next connection of a listening socket. With `wait` false, reading from it never waits.
+pub trusted fn os_accept(socket: i64, wait: bool) -> i64 = #syscall4(288, socket, 0, 0, OS_PRIVATE | (if wait { 0 } else { OS_NO_WAIT }))
+
+pub trusted fn os_connect(socket: i64, address: ptr) -> i64 = #syscall3(42, socket, address, OS_ADDRESS_BYTES)
+
+/// The own address of a socket. `out` has 24 bytes.
+pub trusted fn os_socket_address(socket: i64, out: ptr) -> i64 {
+    #store32(out, 16, OS_ADDRESS_BYTES)
+    return #syscall3(51, socket, out, out + 16)
+}
+
+pub trusted fn os_socket_set(socket: i64, setting: i64, value: ptr, bytes: i64) -> i64 = #syscall5(54, socket, setting >> 16, setting & 65535, value, bytes)
+
+/// Sends bytes; when the other side is gone, that is a mistake and not the end of this program
+pub trusted fn os_send(socket: i64, from: ptr, n: i64) -> i64 = #syscall6(44, socket, from, n, 0x4000, 0, 0)
+
+/// Looks at waiting bytes without taking them, and never waits
+pub trusted fn os_peek(socket: i64, to: ptr, most: i64) -> i64 = #syscall6(45, socket, to, most, 0x42, 0, 0)
+
+/// Two connected sockets, as 32-bit numbers in `out`. Reading from the first never waits.
+pub trusted fn os_socket_pair(out: ptr) -> i64 {
+    let bad = #syscall4(53, 1, 1 | OS_PRIVATE, 0, out)
+    return if bad < 0 { bad } else { #syscall3(72, #load32(out, 0), 4, OS_NO_WAIT) }
+}
+
+// --- Waiting for many files at once ---
+
+pub const OS_CAN_READ = 1
+pub const OS_CAN_WRITE = 4
+pub const OS_FAILED = 8
+pub const OS_HUNG_UP = 16
+
+pub const OS_WATCH_ADD = 1
+pub const OS_WATCH_REMOVE = 2
+pub const OS_WATCH_CHANGE = 3
+
+pub trusted fn os_watcher() -> i64 = #syscall1(291, OS_PRIVATE)
+
+/// Starts, changes, or ends the watch of `file` for the `events`. `scratch` has 64 bytes.
+pub trusted fn os_watch(watcher: i64, what: i64, file: i64, events: i64, scratch: ptr) -> i64 {
+    #store32(scratch, 0, events)
+    #store64(scratch, 4, file)
+    return #syscall4(233, watcher, what, file, scratch)
+}
+
+/// Room that `os_watch_wait` needs for each event
+pub const OS_EVENT_BYTES = 12
+
+/// Waits for events, at most `ms` milliseconds, or with -1 without end. Returns their number.
+pub trusted fn os_watch_wait(watcher: i64, out: ptr, most: i64, ms: i64) -> i64 = #syscall4(232, watcher, out, most, ms)
+
+pub trusted fn os_event_file(out: ptr, i: i64) -> i64 = #load64(out, i * OS_EVENT_BYTES + 4)
+
+pub trusted fn os_event_kind(out: ptr, i: i64) -> i64 = #load32(out, i * OS_EVENT_BYTES)

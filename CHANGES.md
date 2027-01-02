@@ -2,6 +2,29 @@
 
 Rama is an alpha project: every version can change the language. Updates count up the last number: 0.1.1, 0.1.2, and so on. Each version below lists what is new and, under "Upgrade", what to change in your code. `rama --version` prints the version you have.
 
+## 0.1.13
+
+- **One file for the operating system (`std/os/system.rama`):** everything Rama asks of the operating system now lives in `std/os/system.rama` and nowhere else, including `os_read`, `os_write`, `os_open`, `os_take` for memory, `os_start` for programs, `os_wait_while` and `os_wake`, sockets, and `os_watcher`. Errors are the same negative numbers on every system, such as `OS_MISSING` and `OS_TRY_AGAIN`. Programs started with `exec_status`, `exec_capture`, and `exec_capture_rc` no longer get the other open files of the program that starts them. This is groundwork for FreeBSD, Windows, and macOS, where each system will get a file with the same functions; Rama still builds for Linux x86-64 only. Programs normally use `std/prelude`, `std/sys`, `std/process`, `std/sync`, and the other standard modules rather than calling `std/os/system` directly.
+- **Smaller programs:** Hello world is now 1,824 bytes, down from 2,008 bytes. A system call with a fixed number now puts its values straight into registers, and a function is written into the program only when code that is itself written calls it.
+
+### Upgrade
+
+If your code uses `std/sys`, update the renamed constants, functions, and struct:
+
+| Old name | New name |
+| --- | --- |
+| `SYS_AT_FDCWD` | `OS_HERE` |
+| `SYS_O_NONBLOCK` | `OS_NO_WAIT` |
+| `SYS_O_DIRECTORY` | `OS_FOLDER` |
+| `SYS_O_NOFOLLOW` | `OS_NO_LINK` |
+| `SYS_O_CLOEXEC` | `OS_PRIVATE` |
+| `SYS_EPOLL_ADD`, `SYS_EPOLL_DEL`, `SYS_EPOLL_MOD` | `OS_WATCH_ADD`, `OS_WATCH_REMOVE`, `OS_WATCH_CHANGE` |
+| `SYS_EPOLLIN`, `SYS_EPOLLOUT`, `SYS_EPOLLERR`, `SYS_EPOLLHUP` | `OS_CAN_READ`, `OS_CAN_WRITE`, `OS_FAILED`, `OS_HUNG_UP` |
+| `SYS_EINTR`, `SYS_EAGAIN` | `OS_INTERRUPTED`, `OS_TRY_AGAIN` |
+| `sys_epoll_create`, `sys_epoll_ctl`, `sys_epoll_wait` | `sys_watcher`, `sys_watch`, `sys_watch_wait` |
+| `SysEpollEvent` | `SysEvent` |
+| `sys_waitpid_status` | `sys_wait` (returns the exit code, or 128 plus the signal that stopped the program, instead of the raw status) |
+
 ## 0.1.12
 
 - **GPU programs run on older NVIDIA GPUs:** the same program works from the A100 and the RTX 30 series up to the newest models. `Gpu.load` removes the few instructions that an older GPU does not have. Without matrix products it also runs on the RTX 20 series. So far this is tested only on an RTX 5080 acting as an older card by setting `RAMA_GPU_GENERATION=86`. `gpu.generation` tells a program which generation it runs on.

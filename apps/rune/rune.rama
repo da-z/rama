@@ -11,6 +11,7 @@
 //! - Headless inspection (`rt_dump_tree_json`), SVG screenshot (`rt_render_svg`),
 //!   and zero-dependency CPU SDF pixel rasterizer (`rt_render_ppm`, inspired by `rune-cpu-boot`).
 
+use std/sys
 use ext/html@0.1.0
 
 // =============================================================================
@@ -1909,50 +1910,24 @@ pub fn rune_query_int(qs: str, kname: str, def_v: i64) -> i64 {
     return def_v
 }
 
-/// Write a full string to socket `fd` with `MSG_NOSIGNAL` (prevents `SIGPIPE` on client disconnect).
-pub trusted fn rune_http_write_all(fd: i64, s: str) -> i64 {
-    let n = str_len(s)
-    mut done = 0
-    while done < n {
-        let w = syscall6(44, fd, s + done, n - done, 16384, 0, 0)
-        if w == -4 { continue }
-        if w <= 0 { break }
-        done += w
-    }
-    return done
-}
-
 /// Send an HTTP/1.1 response with `Cache-Control: no-store` and optional extra headers.
 pub fn rune_http_send(cfd: i64, status: str, ctype: str, extra_hdr: str, body: str, send_body: bool) -> i64 {
     let hdr = f"HTTP/1.1 {status}\r\nContent-Type: {ctype}\r\nContent-Length: {str_len(body)}\r\nCache-Control: no-store\r\n{extra_hdr}Connection: close\r\n\r\n"
-    rune_http_write_all(cfd, hdr)
-    if send_body { rune_http_write_all(cfd, body) }
+    sys_send_all_str(cfd, hdr)
+    if send_body { sys_send_all_str(cfd, body) }
     return 0
 }
 
 /// Bind and listen on loopback `127.0.0.1:<port>` with `SO_REUSEADDR`. Returns socket fd or `-1`.
 pub trusted fn rune_http_listen(port: i64) -> i64 {
     if port < 1 || port > 65535 { return -1 }
-    let sfd = syscall3(41, 2, 1, 0)
+    let sfd = os_socket(true)
     if sfd < 0 { return -1 }
-    let one = alloc(8)
-    store32(one, 0, 1)
-    syscall5(54, sfd, 1, 2, one, 4)
-
-    let addr = alloc(16)
-    store64(addr, 0, 0)
-    store64(addr, 8, 0)
-    store8(addr, 0, 2)
-    store8(addr, 1, 0)
-    store8(addr, 2, (port >> 8) & 255)
-    store8(addr, 3, port & 255)
-    store8(addr, 4, 127)
-    store8(addr, 5, 0)
-    store8(addr, 6, 0)
-    store8(addr, 7, 1)
-
-    if syscall3(49, sfd, addr, 16) != 0 { syscall1(3, sfd); return -1 }
-    if syscall2(50, sfd, 32) != 0 { syscall1(3, sfd); return -1 }
+    let (one, address) = (alloc(8), alloc(OS_ADDRESS_BYTES))
+    store64(one, 0, 1)
+    os_socket_set(sfd, OS_REUSE_ADDRESS, one, 4)
+    os_address(address, 0x7F000001, port) // 127.0.0.1
+    if os_bind(sfd, address) != 0 || os_listen(sfd, 32) != 0 { sys_close(sfd); return -1 }
     return sfd
 }
 
@@ -2182,8 +2157,8 @@ pub trusted fn rune_write_bytes_stdout(buf: ptr) -> i64 {
     let n = bytes_len(buf)
     mut done = 0
     while done < n {
-        let w = syscall3(1, 1, p + done, n - done)
-        if w == -4 { continue }
+        let w = os_write(1, p + done, n - done)
+        if w == OS_INTERRUPTED { continue }
         if w <= 0 { return -1 }
         done += w
     }
@@ -2208,8 +2183,8 @@ pub trusted fn rune_read_stdin_line() -> str {
     bytes_push(ch, 0)
     let chp = bytes_ptr(ch)
     loop {
-        let r = syscall3(0, 0, chp, 1)
-        if r == -4 { continue }
+        let r = os_read(0, chp, 1)
+        if r == OS_INTERRUPTED { continue }
         if r <= 0 {
             if bytes_len(out) == 0 { return "" }
             break

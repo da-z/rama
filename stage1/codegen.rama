@@ -4,6 +4,7 @@
 // =============================================================================
 
 use std/deflate
+use std/os/system
 use stage1/cache
 use stage1/compiler
 use stage1/ext
@@ -4430,63 +4431,12 @@ trusted fn emit1_datalog(g: S1Cg, items: ptr) -> i64 {
     return 0
 }
 
-fn cg1_dce_mark(g: S1Cg, sm: i64, used: ptr, q: ptr) -> i64 {
-    if sm == 0 { return 0 }
+// Puts the function `sm` on the list of those to write, when it is not there yet.
+fn cg1_need_fn(g: S1Cg, sm: i64, todo: Vec<i64>, seen: Vec<i64>) {
     let id = cg1_find_fn(g, sm)
-    if id >= 0 && vec_get(used, id) == 0 {
-        vec_set(used, id, 1)
-        vec_push(q, id)
-    }
-    return 0
-}
-
-fn cg1_dce_walk(g: S1Cg, nd: i64, used: ptr, q: ptr) -> i64 {
-    if nd == 0 { return 0 }
-    let a = g.ast
-    let k = nd_kind(a, nd)
-    let sm = nd_sym(a, nd)
-    if sm != 0 { cg1_dce_mark(g, sm, used, q) }
-    if k == ND1_CALL && sm != 0 {
-        let cn = s1_sym_str(a.pool, sm)
-        if str_eq(cn, "assert") || str_eq(cn, "assert_eq") {
-            cg1_dce_mark(g, s1_intern(a.pool, "__rama_assert_fail"), used, q)
-            cg1_dce_mark(g, g.sym_str_eq, used, q)
-            cg1_dce_mark(g, s1_intern(a.pool, "str_cmp"), used, q)
-        }
-    } else if k == ND1_INDEX && (nd_flags(a, nd) & 1) == 0 {
-        cg1_dce_mark(g, s1_intern(a.pool, "__rama_index_fail"), used, q)
-    } else if k == ND1_CONTRACT {
-        cg1_dce_mark(g, s1_intern(a.pool, "__rama_contract_fail"), used, q)
-    } else if k == ND1_MATCH {
-        cg1_dce_mark(g, g.sym_str_eq, used, q)
-    } else if k == ND1_PROVIDE {
-        mut ki = 0
-        while ki < nd_klen(a, nd) {
-            let bnd = nd_kid(a, nd, ki)
-            let imp = nd_sym2(a, bnd)
-            if imp != 0 {
-                let pre = str_concat(s1_sym_str(a.pool, imp), "__")
-                mut fi = 0
-                while fi < vec_len(g.fn_syms) {
-                    let fsm = vec_get(g.fn_syms, fi)
-                    if str_starts_with(s1_sym_str(a.pool, fsm), pre) {
-                        cg1_dce_mark(g, fsm, used, q)
-                    }
-                    fi += 1
-                }
-            }
-            ki += 1
-        }
-    }
-    cg1_dce_walk(g, nd_a(a, nd), used, q)
-    cg1_dce_walk(g, nd_b(a, nd), used, q)
-    cg1_dce_walk(g, nd_c(a, nd), used, q)
-    mut i = 0
-    while i < nd_klen(a, nd) {
-        cg1_dce_walk(g, nd_kid(a, nd, i), used, q)
-        i += 1
-    }
-    return 0
+    if id < 0 || seen[id] != 0 { return }
+    seen[id] = 1
+    todo.push(id)
 }
 
 const FAIL_LIST = 0 // an index outside of a list; the second register points to the list
@@ -4961,21 +4911,21 @@ trusted fn cg1_try_inc_patch(g: S1Cg, cache: S1Cache, layout_hash: i64, opt_lvl:
         vec_push(slot_lens, clen)
         di += 1
     }
-    let fd = syscall3(2, out_path, 2, 0) // O_RDWR
+    let fd = os_open(out_path, OS_READ_WRITE, 0)
     if fd < 0 { return 0 }
     di = 0
     while di < vec_len(dirty) {
         let fi = vec_get(dirty, di)
         let fbuf = vec_get(slots, di)
         if s1_pwrite_slice(fd, bytes_ptr(fbuf), bytes_len(fbuf), cache.text_file_off + vec_get(slot_offs, di)) == 0 {
-            syscall1(3, fd)
+            os_close(fd)
             return 0
         }
         vec_set(cache.fn_bh, fi, vec_get(new_bh, fi))
         vec_set(cache.fn_len, fi, vec_get(slot_lens, di))
         di += 1
     }
-    syscall1(3, fd)
+    os_close(fd)
     if s1_cache_save(cache_path, cache) == 0 {
         s1_unlink_file(cache_path)
         return 0
@@ -5312,21 +5262,6 @@ pub trusted fn s1_codegen_elf_inc(ast: S1Ast, items: ptr, out_path: str, opt_lvl
     // 3. Emit reachable user functions (0-multiplicity proofs and dead prelude fns erased!)
     let main_id = cg1_find_fn(g, s1_intern(ast.pool, "main"))
     if main_id < 0 { s1_err(ast, 1, "missing_main", "no main function"); return 0 }
-    let fn_used = vec_new()
-    mut ui = 0
-    while ui < vec_len(g.fn_nodes) { vec_push(fn_used, if is_inc != 0 { 1 } else { 0 }); ui += 1 }
-    if is_inc == 0 {
-        let dq = vec_new()
-        vec_set(fn_used, main_id, 1)
-        vec_push(dq, main_id)
-        if call_end != 0 { cg1_dce_mark(g, s1_intern(ast.pool, "gpu_trace_end"), fn_used, dq) }
-        mut qh = 0
-        while qh < vec_len(dq) {
-            let dfi = vec_get(dq, qh)
-            qh += 1
-            cg1_dce_walk(g, vec_get(g.fn_nodes, dfi), fn_used, dq)
-        }
-    }
     if ast.marks.on {
         for i in 0..vec_len(g.fn_nodes) {
             let fnd = vec_get(g.fn_nodes, i)
@@ -5338,15 +5273,20 @@ pub trusted fn s1_codegen_elf_inc(ast: S1Ast, items: ptr, out_path: str, opt_lvl
     for i in 0..vec_len(g.fn_nodes) { // also reports errors in kernels that nothing launches
         if (nd_flags(ast, vec_get(g.fn_nodes, i)) & FN1_FLAG_GPU) != 0 { cg1_gpu_code(g); break }
     }
-    let fn_lens = vec_new()
-    let fn_caps = vec_new()
-    mut fi = 0
-    while fi < vec_len(g.fn_nodes) {
-        if vec_get(fn_used, fi) == 0 {
-            vec_push(fn_lens, 0); vec_push(fn_caps, 0)
-            fi += 1
-            continue
-        }
+    let (fn_lens, fn_caps) = (Vec.zeros(vec_len(g.fn_nodes)), Vec.zeros(vec_len(g.fn_nodes)))
+    let (todo, seen) = (Vec<i64>.with_cap(64), Vec.zeros(vec_len(g.fn_nodes)))
+    if is_inc != 0 { for i in 0..vec_len(g.fn_nodes) { todo.push(i) } } else {
+        cg1_need_fn(g, s1_intern(ast.pool, "main"), todo, seen)
+        if call_end != 0 { cg1_need_fn(g, s1_intern(ast.pool, "gpu_trace_end"), todo, seen) }
+    }
+    mut (next, n_calls, n_addrs) = (0, 0, 0)
+    loop {
+        // What the code so far calls or keeps the address of. A function that was expanded everywhere never comes up.
+        while is_inc == 0 && n_calls < vec_len(g.call_sym) { cg1_need_fn(g, vec_get(g.call_sym, n_calls), todo, seen); n_calls += 1 }
+        while is_inc == 0 && n_addrs < vec_len(g.fnaddr_sym) { cg1_need_fn(g, vec_get(g.fnaddr_sym, n_addrs), todo, seen); n_addrs += 1 }
+        if next == todo.len() { break }
+        let fi = todo[next]
+        next += 1
         let fnd = vec_get(g.fn_nodes, fi)
         let fstart = bytes_len(cb)
         vec_set(g.fn_offs, fi, fstart)
@@ -5360,10 +5300,9 @@ pub trusted fn s1_codegen_elf_inc(ast: S1Ast, items: ptr, out_path: str, opt_lvl
             mut pad = flen
             while pad < fcap { bytes_push(cb, 0x90); pad += 1 }
         }
-        vec_push(fn_lens, flen)
-        vec_push(fn_caps, fcap)
+        vec_set(fn_lens, fi, flen)
+        vec_set(fn_caps, fi, fcap)
         if ast.marks.on { ast.marks.function(s1_sym_str(ast.pool, vec_get(g.fn_syms, fi)), fstart, flen, nd_line(ast, fnd)) }
-        fi += 1
     }
     if ast.had_err != 0 { return 0 }
 

@@ -4661,6 +4661,57 @@ DATA_NOTES_MISTAKES = [
 ]
 
 
+# Names of a program do not reach into the prelude, `rama run` passes open files on, and exit codes are no signals.
+def run_system_call_tests(rama):
+    with tempfile.TemporaryDirectory() as td:
+        def put(name, text):
+            path = os.path.join(td, name)
+            with open(path, "w") as f: f.write(text)
+            return path
+        names = put("names.rama", """const OS_READ = 77
+fn os_open(a: i64) -> i64 = a + 1
+fn os_exit(a: i64) -> i64 = a + 2
+fn os_write(a: i64) -> i64 = a + 3
+fn main() {
+    println(f"{os_open(1)} {os_exit(1)} {os_write(1)} {OS_READ} {file_exists("/tmp")}")
+}
+""")
+        r = subprocess.run([rama, "run", names], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        assert r.stdout == "2 3 4 77 true\n", r.stdout + r.stderr
+        shown = put("shown.rama", "fn main(args: Vec<str>) { print(bytes_to_str(read_file(args[0]))) }\n")
+        a, b = os.pipe()
+        os.write(b, b"through a pipe"); os.close(b)
+        r = subprocess.run([rama, "run", shown, "--", f"/dev/fd/{a}"], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, pass_fds=[a])
+        os.close(a)
+        assert r.stdout == "through a pipe", r.stdout + r.stderr
+        ends = put("ends.rama", 'use std/os/system\n\ntest "one" { exit_proc(130) }\ntest "two" { stop() }\ntrusted fn stop() { os_signal(getpid(), 9) }\n')
+        r = subprocess.run([rama, "test", ends], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
+        assert "one (exit 130)" in r.stdout and "two (signal 9)" in r.stdout, r.stdout + r.stderr
+        put("old", "x")
+        os.utime(os.path.join(td, "old"), ns=(0, -2750000000))
+        rgit = os.path.join(td, "rgit")
+        r = subprocess.run([rama, "build", os.path.join(RAMA_DIR, "apps/git/main.rama"), "-o", rgit], capture_output=True, text=True, timeout=120, stdin=subprocess.DEVNULL)
+        assert r.returncode == 0, r.stderr
+        for words in (["init"], ["add", "old"]): subprocess.run([rgit, *words], capture_output=True, timeout=60, stdin=subprocess.DEVNULL, cwd=td)
+        with open(os.path.join(td, ".git", "index"), "rb") as f: entry = f.read()[12:]
+        assert struct.unpack(">II", entry[8:16]) == (4294967293, 250000000), entry[:16]
+
+
+def run_system_tests():
+    """Only `std/os/` talks to the operating system itself, so that another system needs only another file there."""
+    allowed = {"stage1/perf.rama", "stage1/perf_gpu.rama", "tests/test_intrinsics.rama"}  # the profiler exists on Linux only
+    found = []
+    for base in ["std", "ext", "apps", "stage1", "examples", "benchmarks", "tests"]:
+        for folder, _, names in os.walk(os.path.join(RAMA_DIR, base)):
+            for name in names:
+                path = os.path.relpath(os.path.join(folder, name), RAMA_DIR)
+                if not name.endswith(".rama") or path.startswith("std/os/") or path in allowed or path == "apps/site/book_data.rama": continue
+                for i, line in enumerate(open(os.path.join(RAMA_DIR, path), encoding="utf-8")):
+                    if re.search(r"\bsyscall[0-6]\(", line.split("//")[0]): found.append(f"{path}:{i + 1}")
+    assert not found, "these lines call the system without `std/os/system`: " + ", ".join(found)
+    ok("system calls stand only in std/os/")
+
+
 def run_data_annotation_tests(s1_bin, td):
     """`@data.Name`, `@data.OmitEmpty`, and the others: written, read back, and refused where they mean nothing."""
     folder = os.path.join(td, "data_notes"); os.makedirs(folder, exist_ok=True)
@@ -7206,6 +7257,8 @@ def main():
         run_fraction_tests(s1_bin, td)
         run_process_tests(s1_bin)
         run_condition_tests(s1_bin)
+        run_system_tests()
+        run_system_call_tests(s1_bin)
         run_noheap_tests(s1_bin)
         run_ml_tests(s1_bin)
         run_every_value_tests(s1_bin)

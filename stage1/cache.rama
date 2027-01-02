@@ -4,6 +4,7 @@
 // + Linux `pwrite64` in-place ELF64 function-slot patching.
 // =============================================================================
 
+use std/os/system
 use stage1/lex
 use stage1/parse
 
@@ -130,15 +131,15 @@ struct S1Cache {
 }
 
 pub trusted fn s1_file_size(path: str) -> i64 {
-    let fd = syscall3(2, path, 0, 0)
+    let fd = os_open(path, OS_READ, 0)
     if fd < 0 { return 0 - 1 }
-    let sz = syscall3(8, fd, 0, 2)
-    syscall1(3, fd)
+    let sz = os_seek(fd, 0, 2)
+    os_close(fd)
     return sz
 }
 
 pub trusted fn s1_unlink_file(path: str) -> i64 {
-    return syscall1(87, path)
+    return os_remove(path)
 }
 
 fn s1_cache_empty() -> S1Cache {
@@ -293,7 +294,7 @@ pub trusted fn s1_cache_save(path: str, c: S1Cache) -> i64 {
         s1_unlink_file(tmp_path)
         return 0
     }
-    if syscall2(82, tmp_path, path) != 0 {
+    if os_rename(tmp_path, path) != 0 {
         s1_unlink_file(tmp_path)
         return 0
     }
@@ -317,7 +318,7 @@ pub trusted fn s1_cache_find_str_off(c: S1Cache, sh: i64) -> i64 {
 pub trusted fn s1_pwrite_slice(fd: i64, data: ptr, len: i64, file_off: i64) -> i64 {
     mut done = 0
     while done < len {
-        let w = syscall4(18, fd, data + done, len - done, file_off + done)
+        let w = os_write_at(fd, data + done, len - done, file_off + done)
         if w == 0 - 4 { continue }
         if w <= 0 { return 0 }
         done += w

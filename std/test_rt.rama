@@ -4,17 +4,15 @@
 //! Provides deterministic boundary-first fuzz generators, xorshift64* PRNG,
 //! fork-isolated execution, shared-memory crash iteration tracking, and shrinking helpers.
 
+use std/os/system
+
 pub trusted fn __rama_test_shm_new() -> ptr {
-    // mmap(NULL, 4096, PROT_READ|PROT_WRITE=3, MAP_SHARED|MAP_ANONYMOUS=33, -1, 0)
-    let p = syscall6(9, 0, 4096, 3, 33, 0 - 1, 0)
-    if p <= 0 { return 0 }
-    return p
+    let p = os_take_shared(4096)
+    return if p <= 0 { 0 } else { p }
 }
 
 pub trusted fn __rama_test_shm_free(p: ptr) -> i64 {
-    if p != 0 {
-        syscall2(11, p, 4096) // SYS_munmap
-    }
+    if p != 0 { os_give_back(p, 4096) }
     return 0
 }
 
@@ -24,39 +22,28 @@ pub trusted fn __rama_test_reset_mocks() -> i64 {
 }
 
 pub trusted fn __rama_test_silence_stderr() -> i64 {
-    let dn = syscall3(2, "/dev/null", 2, 0)
-    if dn >= 0 {
-        syscall2(33, dn, 2)
-        syscall1(3, dn)
-    }
+    os_silence(2)
     return 0
 }
 
+/// The exit code of the process, 128 and the signal that stopped it, or 254
 pub trusted fn __rama_test_wait_status(pid: i64) -> i64 {
-    if pid <= 0 { return 254 << 8 }
+    if pid <= 0 { return 254 }
     if ds_mark() == 0 { ds_alloc(0) }
     let m = ds_mark()
-    let st = ds_alloc(8)
-    store64(st, 0, 0)
-    mut r = 0
-    loop {
-        r = syscall4(61, pid, st, 0, 0) // SYS_wait4
-        if r == 0 - 4 { continue } // -EINTR
-        break
-    }
-    let res = if r < 0 { 254 << 8 } else { load32(st, 0) }
+    let how = ds_alloc(8)
+    let code = os_wait(pid, how)
+    let signal = load64(how, 0)
     ds_reset(m)
-    return res
+    return if code < 0 { 254 } else if signal != 0 { 256 + signal } else { code } // no exit code is above 255
 }
 
-pub fn __rama_test_status_label(ws: i64) -> str {
-    let sig = ws & 127
-    if sig != 0 { return f"signal {sig}" }
-    let code = (ws >> 8) & 255
+pub fn __rama_test_status_label(code: i64) -> str {
     if code == 101 { return "requires violation (exit 101)" }
     if code == 102 { return "ensures violation (exit 102)" }
     if code == 103 { return "assert failed (exit 103)" }
     if code == 254 { return "fork/wait failed" }
+    if code > 256 { return f"signal {code - 256}" }
     return f"exit {code}"
 }
 

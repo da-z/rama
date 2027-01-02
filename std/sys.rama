@@ -1,48 +1,9 @@
-//! # Rama Linux x86-64 System Call & OS Struct Wrappers (`std/sys.rama`)
-//!
-//! Isolates raw Linux syscall numbers, `struct stat`, `sockaddr_in`, `epoll_event`,
-//! `timespec`, and `timeval` memory layouts inside `std/` so application code never
-//! needs raw `#load*`/`#store*` calls.
+//! Files, processes, and the network with the types of Rama: lists, texts, and structs instead of addresses. What the system
+//! itself does is in `std/os/system.rama`, whose `OS_` names are the settings here.
 
-// Linux x86-64 syscall numbers
-const SYS_NR_READ = 0
-const SYS_NR_CLOSE = 3
-const SYS_NR_FSTAT = 5
-const SYS_NR_SOCKET = 41
-const SYS_NR_CONNECT = 42
-const SYS_NR_SENDTO = 44
-const SYS_NR_BIND = 49
-const SYS_NR_LISTEN = 50
-const SYS_NR_GETSOCKNAME = 51
-const SYS_NR_SETSOCKOPT = 54
-const SYS_NR_WAIT4 = 61
-const SYS_NR_GETCWD = 79
-const SYS_NR_CHDIR = 80
-const SYS_NR_READLINK = 89
-const SYS_NR_CLOCK_GETTIME = 228
-const SYS_NR_EPOLL_WAIT = 232
-const SYS_NR_EPOLL_CTL = 233
-const SYS_NR_OPENAT = 257
-const SYS_NR_ACCEPT4 = 288
-const SYS_NR_EPOLL_CREATE1 = 291
+use std/os/system
 
-// Public Linux file/socket/epoll constants
-pub const SYS_AT_FDCWD = -100
-pub const SYS_O_NONBLOCK = 2_048
-pub const SYS_O_DIRECTORY = 65_536
-pub const SYS_O_NOFOLLOW = 131_072
-pub const SYS_O_CLOEXEC = 524_288
-pub const SYS_EPOLL_ADD = 1
-pub const SYS_EPOLL_DEL = 2
-pub const SYS_EPOLL_MOD = 3
-pub const SYS_EPOLLIN = 1
-pub const SYS_EPOLLOUT = 4
-pub const SYS_EPOLLERR = 8
-pub const SYS_EPOLLHUP = 16
-pub const SYS_EINTR = -4
-pub const SYS_EAGAIN = -11
-
-// --- File & Process Wrappers ---
+// --- Files and processes ---
 
 pub struct SysStat {
     ok: bool,
@@ -51,65 +12,62 @@ pub struct SysStat {
 }
 
 pub trusted fn sys_openat(dir_fd: i64, path: str, flags: i64) -> i64 {
-    return #syscall4(SYS_NR_OPENAT, dir_fd, path, flags, 0)
+    return os_open_in(dir_fd, path, flags, 0)
 }
 
 /// Changes the current directory. Returns `0`, or a negative error code.
 pub trusted fn sys_chdir(path: str) -> i64 {
-    return #syscall1(SYS_NR_CHDIR, path)
+    return os_go_to(path)
 }
 
 /// Returns the absolute path of the current directory, or `""` on failure.
 pub trusted fn sys_getcwd() -> str {
     let buf = #alloc(4097)
-    let n = #syscall2(SYS_NR_GETCWD, buf, 4096) // length includes the trailing NUL
+    let n = os_folder(buf, 4096) // length with the zero byte
     return if n <= 0 { "" } else { str_slice(buf, 0, n - 1) }
 }
 
 /// Returns the directory that contains the running program, or `""` on failure.
 pub trusted fn sys_exe_dir() -> str {
     let buf = #alloc(4097)
-    mut n = #syscall3(SYS_NR_READLINK, "/proc/self/exe", buf, 4096)
+    mut n = os_program(buf, 4096)
     while n > 1 && #load8(buf, n - 1) != '/' { n -= 1 }
     return if n <= 1 { "" } else { str_slice(buf, 0, n - 1) }
 }
 
 pub trusted fn sys_close(fd: i64) -> i64 {
-    return #syscall1(SYS_NR_CLOSE, fd)
+    return os_close(fd)
 }
 
 pub trusted fn sys_fstat(fd: i64) -> SysStat {
-    let st = #alloc(160)
-    if #syscall2(SYS_NR_FSTAT, fd, st) < 0 {
-        return SysStat { ok: false, mode: 0, size: 0 }
-    }
-    // Linux x86-64 struct stat: st_mode @ 24 (u32), st_size @ 48 (i64)
-    return SysStat { ok: true, mode: #load32(st, 24), size: #load64(st, 48) }
+    let st = #alloc(OS_LOOK_BYTES)
+    if os_look_open(fd, st) < 0 { return SysStat { ok: false, mode: 0, size: 0 } }
+    return SysStat { ok: true, mode: #load64(st, OS_LOOK_MODE), size: #load64(st, OS_LOOK_SIZE) }
 }
 
 @pure
 pub fn sys_is_reg(mode: i64) -> bool {
-    return (mode & 61_440) == 32_768
+    return (mode & OS_KIND) == OS_KIND_FILE
 }
 
 /// Whether the other end of a socket is still open. Waiting data is not touched.
 pub trusted fn sys_peer_open(fd: i64) -> bool {
     region {
         let b = #ds_alloc(8)
-        return #syscall6(45, fd, b, 1, 0x42, 0, 0) != 0 // recvfrom with MSG_PEEK | MSG_DONTWAIT
+        return os_peek(fd, b, 1) != 0
     }
 }
 
 /// Reads up to `max_n` bytes from `fd` directly into `out`.
-/// Returns bytes read (> 0), `0` on EOF, or negative `-errno` (e.g. `SYS_EAGAIN`).
+/// Returns bytes read (> 0), `0` on EOF, or negative `-errno` (such as `OS_TRY_AGAIN`).
 pub trusted fn sys_fd_read_into(fd: i64, out: Vec<u8>, max_n: i64) -> i64 {
     if max_n <= 0 { return 0 }
     bytes_ensure(out, max_n)
     let cur = out.len
     let dst = out.data + cur
     loop {
-        let nr = #syscall3(SYS_NR_READ, fd, dst, max_n)
-        if nr == SYS_EINTR { continue }
+        let nr = os_read(fd, dst, max_n)
+        if nr == OS_INTERRUPTED { continue }
         if nr > 0 { out.len = cur + nr }
         return nr
     }
@@ -122,8 +80,8 @@ pub trusted fn sys_send_slice(fd: i64, buf: Vec<u8>, off: i64, n: i64) -> i64 {
     let rem = buf.len - off
     let cnt = if n > rem { rem } else { n }
     loop {
-        let nw = #syscall6(SYS_NR_SENDTO, fd, buf.data + off, cnt, 16_384, 0, 0)
-        if nw == SYS_EINTR { continue }
+        let nw = os_send(fd, buf.data + off, cnt)
+        if nw == OS_INTERRUPTED { continue }
         return nw
     }
     return 0
@@ -145,8 +103,8 @@ pub trusted fn sys_send_all_str(fd: i64, s: str) -> bool {
     let n = s.len()
     mut off = 0
     while off < n {
-        let nw = #syscall6(SYS_NR_SENDTO, fd, s + off, n - off, 16_384, 0, 0)
-        if nw == SYS_EINTR { continue }
+        let nw = os_send(fd, s + off, n - off)
+        if nw == OS_INTERRUPTED { continue }
         if nw <= 0 { return false }
         off += nw
     }
@@ -156,10 +114,12 @@ pub trusted fn sys_send_all_str(fd: i64, s: str) -> bool {
 /// Returns `n` random bytes from the system, good enough for keys, or fewer after a failure.
 pub trusted fn sys_random(n: i64) -> Vec<u8> {
     let out = Vec<u8>.with_cap(n)
-    let fd = sys_openat(SYS_AT_FDCWD, "/dev/urandom", SYS_O_CLOEXEC)
-    if fd < 0 { return out }
-    while out.len() < n && sys_fd_read_into(fd, out, n - out.len()) > 0 { }
-    sys_close(fd)
+    while out.len < n {
+        let some = os_random(out.data + out.len, n - out.len)
+        if some == OS_INTERRUPTED { continue }
+        if some <= 0 { break }
+        out.len = out.len + some
+    }
     return out
 }
 
@@ -167,109 +127,82 @@ pub trusted fn sys_random(n: i64) -> Vec<u8> {
 pub trusted fn sys_clock_monotonic_ns() -> i64 {
     region {
         let ts = #ds_alloc(16)
-        #syscall2(SYS_NR_CLOCK_GETTIME, 1, ts)
+        os_clock(OS_CLOCK_STEADY, ts)
         return #load64(ts, 0) * 1_000_000_000 + #load64(ts, 8)
     }
 }
 
-/// Waits for child `pid` (retrying `EINTR`) and returns its raw `wait4` status integer,
-/// or negative `-errno` if `wait4` fails.
-pub trusted fn sys_waitpid_status(pid: i64) -> i64 {
-    let st = #alloc(8)
-    #store32(st, 0, 0)
-    loop {
-        let wr = #syscall4(SYS_NR_WAIT4, pid, st, 0, 0)
-        if wr == SYS_EINTR { continue }
-        if wr < 0 { return wr }
-        break
+/// Waits for the end of the process `pid`. Returns its exit code, or 128 and the signal that stopped it.
+pub trusted fn sys_wait(pid: i64) -> i64 {
+    region { return os_wait(pid, #ds_alloc(8)) }
+}
+
+// --- Network ---
+
+trusted fn sys_make_address(a: i64, b: i64, c: i64, d: i64, port: i64) -> ptr {
+    let address = #alloc(OS_ADDRESS_BYTES)
+    os_address(address, (a << 24) | (b << 16) | (c << 8) | d, port)
+    return address
+}
+
+// Sets a setting of a socket that is a 32-bit number to 1.
+trusted fn sys_switch_on(fd: i64, setting: i64) -> i64 {
+    region {
+        let one = #ds_alloc(8)
+        #store64(one, 0, 1)
+        return os_socket_set(fd, setting, one, 4)
     }
-    return #load32(st, 0)
 }
 
-// --- TCP & Epoll Wrappers ---
-
-trusted fn sys_make_sockaddr_in(a: i64, b: i64, c: i64, d: i64, port: i64) -> ptr {
-    let addr = #alloc(16)
-    #store64(addr, 0, 0)
-    #store64(addr, 8, 0)
-    #store16(addr, 0, 2) // AF_INET
-    #store8(addr, 2, (port >> 8) & 255)
-    #store8(addr, 3, port & 255)
-    #store8(addr, 4, a & 255)
-    #store8(addr, 5, b & 255)
-    #store8(addr, 6, c & 255)
-    #store8(addr, 7, d & 255)
-    return addr
-}
-
-pub trusted fn sys_tcp_set_nodelay(fd: i64) -> i64 {
-    let one = #alloc(4)
-    #store32(one, 0, 1)
-    return #syscall5(SYS_NR_SETSOCKOPT, fd, 6, 1, one, 4) // IPPROTO_TCP, TCP_NODELAY
-}
+pub fn sys_tcp_set_nodelay(fd: i64) -> i64 = sys_switch_on(fd, OS_SEND_AT_ONCE)
 
 /// Sets how many seconds reading and writing on `fd` may wait; 0 waits without end.
 pub trusted fn sys_tcp_set_timeout(fd: i64, seconds: i64) -> i64 {
-    let tv = #alloc(16)
-    #store64(tv, 0, seconds)
-    #store64(tv, 8, 0)
-    #syscall5(SYS_NR_SETSOCKOPT, fd, 1, 20, tv, 16) // SO_RCVTIMEO
-    return #syscall5(SYS_NR_SETSOCKOPT, fd, 1, 21, tv, 16) // SO_SNDTIMEO
+    region {
+        let tv = #ds_alloc(16)
+        #store64(tv, 0, seconds)
+        #store64(tv, 8, 0)
+        os_socket_set(fd, OS_READ_TIME, tv, 16)
+        return os_socket_set(fd, OS_SEND_TIME, tv, 16)
+    }
 }
 
 /// Lets the system notice when the other side of an idle connection is gone.
-pub trusted fn sys_tcp_set_keepalive(fd: i64) -> i64 {
-    let one = #alloc(4)
-    #store32(one, 0, 1)
-    return #syscall5(SYS_NR_SETSOCKOPT, fd, 1, 9, one, 4) // SO_KEEPALIVE
-}
+pub fn sys_tcp_set_keepalive(fd: i64) -> i64 = sys_switch_on(fd, OS_KEEP_ALIVE)
 
-/// Creates a non-blocking, close-on-exec IPv4 listening socket bound to `a.b.c.d:port`.
+/// A socket that listens at the IPv4 address `a.b.c.d:port` and never waits, or -1
 pub trusted fn sys_tcp_listen(a: i64, b: i64, c: i64, d: i64, port: i64, backlog: i64, reuse_port: bool) -> i64 {
-    let sfd = #syscall3(SYS_NR_SOCKET, 2, 1 | 2_048 | 524_288, 0) // AF_INET, SOCK_STREAM|NONBLOCK|CLOEXEC
+    let sfd = os_socket(false)
     if sfd < 0 { return -1 }
-    let one = #alloc(4)
-    #store32(one, 0, 1)
-    if #syscall5(SYS_NR_SETSOCKOPT, sfd, 1, 2, one, 4) < 0 { // SO_REUSEADDR
+    if sys_switch_on(sfd, OS_REUSE_ADDRESS) < 0 {
         sys_close(sfd)
         return -1
     }
-    if reuse_port {
-        #syscall5(SYS_NR_SETSOCKOPT, sfd, 1, 15, one, 4) // SO_REUSEPORT (best-effort)
-    }
-    let addr = sys_make_sockaddr_in(a, b, c, d, port)
-    if #syscall3(SYS_NR_BIND, sfd, addr, 16) < 0 {
-        sys_close(sfd)
-        return -1
-    }
-    if #syscall2(SYS_NR_LISTEN, sfd, backlog) < 0 {
+    if reuse_port { sys_switch_on(sfd, OS_REUSE_PORT) } // fine without it
+    if os_bind(sfd, sys_make_address(a, b, c, d, port)) < 0 || os_listen(sfd, backlog) < 0 {
         sys_close(sfd)
         return -1
     }
     return sfd
 }
 
-/// Queries the actual ephemeral port bound to `sfd` via `getsockname`.
+/// The port that the system has given to `sfd`
 pub trusted fn sys_tcp_bound_port(sfd: i64) -> i64 {
-    let addr = #alloc(16)
-    let alen = #alloc(4)
-    #store32(alen, 0, 16)
-    if #syscall3(SYS_NR_GETSOCKNAME, sfd, addr, alen) < 0 { return -1 }
-    return (#load8(addr, 2) << 8) | #load8(addr, 3)
+    region {
+        let address = #ds_alloc(24)
+        return if os_socket_address(sfd, address) < 0 { -1 } else { os_address_port(address) }
+    }
 }
 
-/// Non-blocking `accept4(SOCK_NONBLOCK | SOCK_CLOEXEC)`.
-pub trusted fn sys_tcp_accept_nb(sfd: i64) -> i64 {
-    return #syscall4(SYS_NR_ACCEPT4, sfd, 0, 0, 2_048 | 524_288)
-}
+/// The next connection of a listening socket, or a negative number. Never waits.
+pub trusted fn sys_tcp_accept_nb(sfd: i64) -> i64 = os_accept(sfd, false)
 
-/// Blocking loopback/IPv4 TCP connect with `SO_RCVTIMEO` and `SO_SNDTIMEO`.
+/// Connects to an IPv4 address. Connecting, reading, and writing wait at most `timeout_sec` seconds each.
 pub trusted fn sys_tcp_connect(a: i64, b: i64, c: i64, d: i64, port: i64, timeout_sec: i64) -> i64 {
-    let cfd = #syscall3(SYS_NR_SOCKET, 2, 1 | 524_288, 0) // AF_INET, SOCK_STREAM|CLOEXEC
+    let cfd = os_socket(true)
     if cfd < 0 { return -1 }
     sys_tcp_set_timeout(cfd, timeout_sec)
-    let addr = sys_make_sockaddr_in(a, b, c, d, port)
-    if #syscall3(SYS_NR_CONNECT, cfd, addr, 16) < 0 {
+    if os_connect(cfd, sys_make_address(a, b, c, d, port)) < 0 {
         sys_close(cfd)
         return -1
     }
@@ -280,52 +213,34 @@ pub trusted fn sys_tcp_connect(a: i64, b: i64, c: i64, d: i64, port: i64, timeou
 /// negative when the system has no more file descriptors.
 pub trusted fn sys_socket_pair() -> (i64, i64) {
     region {
-        let fds = #ds_alloc(8)
-        let err = #syscall4(53, 1, 524_289, 0, fds) // AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC
-        if err < 0 { return (err, err) }
-        let (first, second) = (#load32(fds, 0), #load32(fds, 4))
-        #syscall3(72, first, 4, 2_048) // F_SETFL, O_NONBLOCK
-        return (first, second)
+        let pair = #ds_alloc(8)
+        let bad = os_socket_pair(pair)
+        return if bad < 0 { (bad, bad) } else { (#load32(pair, 0), #load32(pair, 4)) }
     }
 }
 
 /// Seconds since the start of 1970 (UTC)
-pub trusted fn sys_unix_seconds() -> i64 = #syscall1(201, 0)
+pub fn sys_unix_seconds() -> i64 = unix_time_sec()
 
-pub struct SysEpollEvent {
-    events: i64,
-    fd: i64
+/// What can happen to a file that is watched: `OS_CAN_READ`, `OS_CAN_WRITE`, `OS_FAILED`, `OS_HUNG_UP`
+pub struct SysEvent { events: i64, fd: i64 }
+
+/// Watches many files at once
+pub trusted fn sys_watcher() -> i64 = os_watcher()
+
+/// Starts (`OS_WATCH_ADD`), changes, or ends the watch of `fd`.
+pub trusted fn sys_watch(watcher: i64, what: i64, fd: i64, events: i64) -> i64 {
+    region { return os_watch(watcher, what, fd, events, #ds_alloc(64)) }
 }
 
-pub trusted fn sys_epoll_create() -> i64 {
-    return #syscall1(SYS_NR_EPOLL_CREATE1, 524_288) // EPOLL_CLOEXEC
-}
-
-pub trusted fn sys_epoll_ctl(epfd: i64, op: i64, fd: i64, ev_mask: i64) -> i64 {
-    // Linux x86-64 packed struct epoll_event: u32 events @ 0, u64 data @ 4 (12 bytes)
-    region {
-        let ev = #ds_alloc(16)
-        #store32(ev, 0, ev_mask)
-        #store64(ev, 4, fd)
-        return #syscall4(SYS_NR_EPOLL_CTL, epfd, op, fd, ev)
-    }
-}
-
-/// Waits on `epfd` and populates `out_events` (a `Vec` of `SysEpollEvent` up to `max_ev`).
-/// Returns the number of ready events (`>= 0`) or negative `-errno`.
-pub trusted fn sys_epoll_wait(epfd: i64, raw_buf: Vec<u8>, max_ev: i64, timeout_ms: i64, out_events: Vec) -> i64 {
-    out_events.clear()
-    if max_ev <= 0 || max_ev > 65_536 { return -22 } // -EINVAL
-    raw_buf.len = 0
-    bytes_ensure(raw_buf, max_ev * 12)
-    let n = #syscall4(SYS_NR_EPOLL_WAIT, epfd, raw_buf.data, max_ev, timeout_ms)
-    if n <= 0 { return n }
-    let p = raw_buf.data
-    for i in 0..n {
-        out_events.push(SysEpollEvent {
-            events: #load32(p, i * 12),
-            fd: #load64(p, i * 12 + 4)
-        })
-    }
+/// Waits at most `ms` milliseconds for something to happen, and fills `out` with at most `most` events.
+/// Returns their number, or a negative number. `raw` is only room for the answer.
+pub trusted fn sys_watch_wait(watcher: i64, raw: Vec<u8>, most: i64, ms: i64, out: Vec<SysEvent>) -> i64 {
+    out.clear()
+    if most <= 0 || most > 65_536 { return OS_BAD_VALUE }
+    raw.len = 0
+    bytes_ensure(raw, most * OS_EVENT_BYTES)
+    let n = os_watch_wait(watcher, raw.data, most, ms)
+    for i in 0..n { out.push(SysEvent { events: os_event_kind(raw.data, i), fd: os_event_file(raw.data, i) }) }
     return n
 }

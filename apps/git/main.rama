@@ -1,3 +1,5 @@
+use std/os/system
+
 // =============================================================================
 // Rama-Git: Verified, Zero-Dependency Git Implementation Written in Pure Rama
 // Compiled by Rama's self-hosted compiler (ramac2) to a standalone static ELF64.
@@ -361,7 +363,7 @@ fn is_behind_link(path: str) -> bool {
 
 trusted fn is_link(path: str) -> bool {
     let target = Vec<u8>.with_cap(8)
-    return #syscall3(89, path, target.ptr(), 8) >= 0 // readlink
+    return os_read_link(path, target.ptr(), 8) >= 0
 }
 
 fn git_resolve_head() -> str {
@@ -419,24 +421,24 @@ trusted fn read_be32(p: ptr, off: i64) -> i64 {
 }
 
 trusted fn stat_entry(path: str, sha_hex: str) -> IdxEntry {
-    let st = alloc(160)
-    syscall2(4, path, st)
-    let raw_mode = load32(st, 24)
+    let st = alloc(OS_LOOK_BYTES)
+    os_look(path, st)
+    let raw_mode = load64(st, OS_LOOK_MODE)
     let is_exec = (raw_mode & 64) != 0
     let git_mode = if is_exec { 0x81ED } else { 0x81A4 } // 0100755 vs 0100644
     return IdxEntry {
         path,
         sha_hex,
         mode: git_mode,
-        size: load64(st, 48),
-        mtime_s: load64(st, 88),
-        mtime_ns: load64(st, 96),
-        ctime_s: load64(st, 104),
-        ctime_ns: load64(st, 112),
-        dev: load64(st, 0) & 4294967295,
-        ino: load64(st, 8) & 4294967295,
-        uid: load32(st, 28),
-        gid: load32(st, 32)
+        size: load64(st, OS_LOOK_SIZE),
+        mtime_s: load64(st, OS_LOOK_CHANGED),
+        mtime_ns: load64(st, OS_LOOK_CHANGED + 8),
+        ctime_s: load64(st, OS_LOOK_TOUCHED),
+        ctime_ns: load64(st, OS_LOOK_TOUCHED + 8),
+        dev: load64(st, OS_LOOK_DEVICE) & 4294967295,
+        ino: load64(st, OS_LOOK_NUMBER) & 4294967295,
+        uid: load64(st, OS_LOOK_USER),
+        gid: load64(st, OS_LOOK_GROUP)
     }
 }
 
@@ -806,7 +808,7 @@ trusted fn cmd_cat_file(args: Vec<str>) -> i64 {
                 print(hdr); print("\t"); println(hex)
             }
         } else {
-            syscall3(1, 1, bytes_ptr(pay), bytes_len(pay))
+            os_write(1, bytes_ptr(pay), bytes_len(pay))
         }
         return 0
     }
@@ -878,7 +880,7 @@ trusted fn cmd_rm(args: Vec<str>) -> i64 {
             di += 1
         }
         if !drop { vec_push(kept, e) }
-        else if !cached && file_exists(e.path) { syscall1(87, e.path) }
+        else if !cached && file_exists(e.path) { os_remove(e.path) }
         ei += 1
     }
     git_write_index(kept)
@@ -1287,7 +1289,7 @@ trusted fn cmd_checkout(args: Vec<str>) -> i64 {
             if str_eq(ne.path, oe.path) { keep = 1; break }
             ni += 1
         }
-        if keep == 0 { syscall1(87, oe.path) } // SYS_unlink
+        if keep == 0 { os_remove(oe.path) }
         oi += 1
     }
     git_write_index(entries)

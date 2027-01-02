@@ -1,9 +1,9 @@
 ---
 name: rama
-description: Idiomatic Rama programming language reference (0.1.12), compiler CLI and targets, memory safety and effects, standard library modules, OpenCode oc-2 web UI shell, AVX2+FMA SIMD and Blackwell f32 PTX builtins, 51-package verified scientific suite, versioned extensions, dependent proofs, and testing workflow. Use whenever writing, reviewing, proving, testing, or formatting `.rama` files.
+description: Idiomatic Rama programming language reference (0.1.13), compiler CLI and targets, memory safety and effects, standard library modules, OpenCode oc-2 web UI shell, AVX2+FMA SIMD and Blackwell f32 PTX builtins, 51-package verified scientific suite, versioned extensions, dependent proofs, and testing workflow. Use whenever writing, reviewing, proving, testing, or formatting `.rama` files.
 ---
 
-# Rama language skill (0.1.12)
+# Rama language skill (0.1.13)
 
 Rama is a minimal-core, self-hosting, memory-safe, formally verified systems and scientific programming language. It compiles directly to native machine code without an external assembler, linker, or C compiler in the build loop. Keep this skill updated in lockstep whenever syntax, compiler flags, targets, standard library modules, or extensions change.
 
@@ -183,7 +183,8 @@ Import standard modules with `use std/name` (`std/prelude.rama` loads automatica
 | `std/float.rama` | `f64_read(text) -> f64 \| NotANumber`, exact. `f"{x}"` writes the shortest exact text of an `f64` (`0.1`, `5.0`, `1e+300`), `f"{x:.2}"` two digits after the point, and `text.to_float()` reads a number from the start of a text. Loaded without `use` |
 | `std/clock.rama` | `Clock` proto with `SystemClock` and deterministic `MockClock` |
 | `std/cli.rama` | Command-line flag parsing, `.env` loading, and `Result`-based validation |
-| `std/sys.rama` / `std/test_rt.rama` | Low-level Linux syscall wrappers (`sys_close`, etc.) and `rama test` runtime |
+| `std/os/system.rama` | All operating system calls in one file (`os_read`, `os_write`, `os_open`, `os_take`, `os_start`, `os_wait_while`/`os_wake`, sockets, `os_watcher`, and `OS_*` constants and errors); `#syscallN` lives only here |
+| `std/sys.rama` / `std/test_rt.rama` | Files, processes, sockets, and watchers with Rama types (`sys_close`, `sys_wait`, `sys_watcher`, `sys_watch`, `sys_watch_wait`, `SysEvent`, `OS_*` constants) and `rama test` runtime |
 | `apps/web/ui_shell.rama` | Shared OpenCode `oc-2`-inspired web UI shell (dark/light tokens, 0.5px micro-elevation, resizable left rail, 44px header, theme-adaptive `RAMA` wordmark, 6 layout proofs) |
 | `apps/web/chart.rama` | Presentation-layer inline SVG bar chart renderer (`chart_bar_svg`) decoupled from `std/df.rama` |
 

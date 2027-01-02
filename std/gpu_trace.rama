@@ -4,6 +4,7 @@
 //! shares with the profiler, which empties them while the program runs.
 
 use std/clock
+use std/os/system
 
 extern "libcupti.so" {
     fn cuptiActivityRegisterCallbacks(give: ptr, take: ptr) -> i64
@@ -40,7 +41,7 @@ trusted fn put_code(to: ptr, hex: str, memory: ptr) {
 trusted fn shared_memory() -> ptr {
     let fd = env_get("RAMA_GPU_TRACE")
     if fd == "" { return 0 }
-    let m = #syscall6(9, 0, GPU_TRACE_HEAD + GPU_TRACE_BUFFERS * GPU_TRACE_BYTES, 3, 1, str_to_int(fd), 0)
+    let m = os_map(str_to_int(fd), GPU_TRACE_HEAD + GPU_TRACE_BUFFERS * GPU_TRACE_BYTES, true)
     return if m < 0 && m > -4096 { 0 } else { m }
 }
 
@@ -48,10 +49,10 @@ trusted fn shared_memory() -> ptr {
 pub trusted fn gpu_trace_start() {
     let m = shared_memory()
     if m == 0 || #load64(m, 8) != 0 { return }
-    let code = #syscall6(9, 0, 4096, 3, 0x22, -1, 0)
+    let code = os_take(4096)
     put_code(code, GIVE, m)
     put_code(code + 128, TAKE, m)
-    #syscall3(10, code, 4096, 5) // from now on it can run, and not change
+    os_make_code(code, 4096) // from now on it can run, and not change
     cuptiGetVersion(m + 24)
     cuptiActivityRegisterCallbacks(code, code + 128)
     cuptiActivityEnableHWTrace(1) // newer GPUs note the times by themselves, which slows kernels down much less

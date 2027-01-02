@@ -126,7 +126,7 @@ fn net_conn_done(c: Conn) -> bool = c.close_after && c.out_buf == 0 && c.source 
 
 fn net_end_stream(epfd: i64, c: Conn) {
     if c.source < 0 { return }
-    if !c.paused { sys_epoll_ctl(epfd, SYS_EPOLL_DEL, c.source, 0) }
+    if !c.paused { sys_watch(epfd, OS_WATCH_REMOVE, c.source, 0) }
     sys_close(c.source)
     c.source = -1
     c.paused = false
@@ -137,7 +137,7 @@ fn net_forward(epfd: i64, c: Conn, cfg: Config) -> i64 {
     if c.out_buf != 0 || c.source < 0 { return 1 }
     let piece = Vec<u8>.with_cap(4_096)
     let n = sys_fd_read_into(c.source, piece, 16_384)
-    if n == SYS_EAGAIN || n == SYS_EINTR { return 1 }
+    if n == OS_TRY_AGAIN || n == OS_INTERRUPTED { return 1 }
     if n <= 0 {
         net_end_stream(epfd, c)
         net_set_deadline(c, cfg)
@@ -147,7 +147,7 @@ fn net_forward(epfd: i64, c: Conn, cfg: Config) -> i64 {
     c.out_pos = 0
     let fl = net_conn_flush(epfd, c)
     if fl == 0 {
-        sys_epoll_ctl(epfd, SYS_EPOLL_DEL, c.source, 0)
+        sys_watch(epfd, OS_WATCH_REMOVE, c.source, 0)
         c.paused = true
     }
     net_set_deadline(c, cfg)
@@ -163,7 +163,7 @@ fn net_set_deadline(c: Conn, cfg: Config) {
 fn net_conn_close_at(epfd: i64, conns: Vec, idx: i64) -> i64 {
     let c: Conn = conns[idx]
     net_end_stream(epfd, c)
-    sys_epoll_ctl(epfd, SYS_EPOLL_DEL, c.fd, 0)
+    sys_watch(epfd, OS_WATCH_REMOVE, c.fd, 0)
     sys_close(c.fd)
     let last = conns.len() - 1
     if idx < last { conns[idx] = conns[last] }
@@ -177,8 +177,8 @@ fn net_conn_flush(epfd: i64, c: Conn) -> i64 {
     let tot = c.out_buf.len()
     while c.out_pos < tot {
         let nw = sys_send_slice(c.fd, c.out_buf, c.out_pos, tot - c.out_pos)
-        if nw == SYS_EAGAIN {
-            sys_epoll_ctl(epfd, SYS_EPOLL_MOD, c.fd, SYS_EPOLLIN | SYS_EPOLLOUT)
+        if nw == OS_TRY_AGAIN {
+            sys_watch(epfd, OS_WATCH_CHANGE, c.fd, OS_CAN_READ | OS_CAN_WRITE)
             return 0
         }
         if nw <= 0 { return -1 }
@@ -186,7 +186,7 @@ fn net_conn_flush(epfd: i64, c: Conn) -> i64 {
     }
     c.out_buf = 0
     c.out_pos = 0
-    sys_epoll_ctl(epfd, SYS_EPOLL_MOD, c.fd, SYS_EPOLLIN)
+    sys_watch(epfd, OS_WATCH_CHANGE, c.fd, OS_CAN_READ)
     return 1
 }
 
@@ -194,7 +194,7 @@ fn net_conn_flush(epfd: i64, c: Conn) -> i64 {
 fn net_resume(epfd: i64, c: Conn) {
     if c.source < 0 || !c.paused { return }
     c.paused = false
-    sys_epoll_ctl(epfd, SYS_EPOLL_ADD, c.source, SYS_EPOLLIN)
+    sys_watch(epfd, OS_WATCH_ADD, c.source, OS_CAN_READ)
 }
 
 /// Processes complete buffered request(s) on `c` in O(1) parse passes per request.
@@ -266,9 +266,9 @@ pub fn serve<T: HttpHandler>(server: Server, app: T) -> i64 {
 }
 
 fn net_loop<T: HttpHandler>(app: T, sfd: i64, cfg: Config) -> i64 {
-    let epfd = sys_epoll_create()
+    let epfd = sys_watcher()
     if epfd < 0 { return epfd }
-    if sys_epoll_ctl(epfd, SYS_EPOLL_ADD, sfd, SYS_EPOLLIN) < 0 {
+    if sys_watch(epfd, OS_WATCH_ADD, sfd, OS_CAN_READ) < 0 {
         sys_close(epfd)
         return -1
     }
@@ -280,22 +280,22 @@ fn net_loop<T: HttpHandler>(app: T, sfd: i64, cfg: Config) -> i64 {
 
     loop {
         if cfg.max_requests > 0 && tot_served >= cfg.max_requests && conns.is_empty() { break }
-        let nfds = sys_epoll_wait(epfd, raw_ev, 64, 250, evs)
-        if nfds == SYS_EINTR { continue }
+        let nfds = sys_watch_wait(epfd, raw_ev, 64, 250, evs)
+        if nfds == OS_INTERRUPTED { continue }
         if nfds < 0 { break }
 
         for i in 0..nfds {
-            let ev: SysEpollEvent = evs[i]
+            let ev: SysEvent = evs[i]
             let ev_m = ev.events
             let fd = ev.fd
             if fd == sfd {
                 loop {
                     if cfg.max_requests > 0 && tot_served >= cfg.max_requests { break }
                     let cfd = sys_tcp_accept_nb(sfd)
-                    if cfd == SYS_EINTR { continue }
+                    if cfd == OS_INTERRUPTED { continue }
                     if cfd < 0 { break }
                     sys_tcp_set_nodelay(cfd)
-                    if sys_epoll_ctl(epfd, SYS_EPOLL_ADD, cfd, SYS_EPOLLIN) < 0 {
+                    if sys_watch(epfd, OS_WATCH_ADD, cfd, OS_CAN_READ) < 0 {
                         sys_close(cfd)
                         continue
                     }
@@ -324,11 +324,11 @@ fn net_loop<T: HttpHandler>(app: T, sfd: i64, cfg: Config) -> i64 {
                     if fl < 0 || d < 0 || net_conn_done(c) { net_conn_close_at(epfd, conns, ci) }
                     continue
                 }
-                if (ev_m & (SYS_EPOLLERR | SYS_EPOLLHUP)) != 0 {
+                if (ev_m & (OS_FAILED | OS_HUNG_UP)) != 0 {
                     net_conn_close_at(epfd, conns, ci)
                     continue
                 }
-                if (ev_m & SYS_EPOLLOUT) != 0 {
+                if (ev_m & OS_CAN_WRITE) != 0 {
                     let fl = net_conn_flush(epfd, c)
                     if fl > 0 {
                         net_resume(epfd, c)
@@ -339,11 +339,11 @@ fn net_loop<T: HttpHandler>(app: T, sfd: i64, cfg: Config) -> i64 {
                         continue
                     }
                 }
-                if (ev_m & SYS_EPOLLIN) != 0 && c.out_buf == 0 {
+                if (ev_m & OS_CAN_READ) != 0 && c.out_buf == 0 {
                     mut closed = false
                     loop {
                         let nr = sys_fd_read_into(c.fd, c.in_buf, 4_096)
-                        if nr == SYS_EAGAIN { break }
+                        if nr == OS_TRY_AGAIN { break }
                         if nr <= 0 { closed = true; break }
                         if c.in_buf.len() > MAX_HEADER_BYTES + cfg.max_body + 64 { break }
                     }

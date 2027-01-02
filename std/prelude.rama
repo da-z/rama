@@ -1,6 +1,6 @@
 //! # Rama Standard Library Prelude
 //!
-//! Zero-libc standard library built directly on Linux x86-64 syscalls. Compiles identically under `ramac0`, `ramac1`, and `ramac2`.
+//! What every program can use without `use`. It needs no C library; what it asks of the system is in `std/os/system.rama`.
 //!
 //! ## Core modules and memory costs
 //!
@@ -11,6 +11,8 @@
 //! | Vectors | `vec_new`, `vec_push`, `vec_get`, `vec_set` | Geometric growth `{ ptr, len, cap }` | O(1) amortized |
 //! | Data stacks | `stack_vec_new`, `ds_mark`, `ds_reset` | Goose-style bump region | O(1) push and O(1) reset |
 //! | Homoiconic GPU | `code_mk`, `code_fold`, `cpu_dispatch`, `gpu_dispatch` | Typed runtime AST `Code` | Single-pass SPIR-V 1.3 |
+
+use std/os/system
 
 /// Returns the byte length of a NUL-terminated UTF-8 string `s`.
 ///
@@ -167,22 +169,22 @@ pub trusted fn str_to_int(s: str) -> i64 {
 
 pub trusted fn print(s: str) -> i64 {
     let n = str_len(s)
-    return syscall3(1, 1, s, n)
+    return os_write(1, s, n)
 }
 
 pub trusted fn println(s: str) -> i64 {
     print(s)
-    return syscall3(1, 1, "\n", 1)
+    return os_write(1, "\n", 1)
 }
 
 pub trusted fn eprint(s: str) -> i64 {
     let n = str_len(s)
-    return syscall3(1, 2, s, n)
+    return os_write(2, s, n)
 }
 
 pub trusted fn eprintln(s: str) -> i64 {
     eprint(s)
-    return syscall3(1, 2, "\n", 1)
+    return os_write(2, "\n", 1)
 }
 
 pub fn print_int(n: i64) -> i64 {
@@ -190,22 +192,22 @@ pub fn print_int(n: i64) -> i64 {
 }
 
 pub trusted fn exit_proc(code: i64) -> i64 {
-    return syscall1(231, code)
+    return os_exit(code)
 }
 
 trusted fn clock_read(clock: i64, unit: i64) -> i64 {
     if #ds_mark() == 0 { #ds_alloc(0) }
     let mark = #ds_mark()
     let time = #ds_alloc(16)
-    #syscall2(228, clock, time)
+    os_clock(clock, time)
     let now = #load64(time, 0) * unit + (if unit > 1 { #load64(time, 8) } else { 0 })
     #ds_reset(mark)
     return now
 }
 
-pub fn clock_ns() -> i64 = clock_read(1, 1000000000)
+pub fn clock_ns() -> i64 = clock_read(OS_CLOCK_STEADY, 1000000000)
 
-pub fn unix_time_sec() -> i64 = clock_read(0, 1)
+pub fn unix_time_sec() -> i64 = clock_read(OS_CLOCK_DATE, 1)
 
 // --- Dynamic Byte Buffer (`Vec<u8>`: { data, len, cap }) ---
 
@@ -516,14 +518,14 @@ pub trusted fn stack_vec_push(v: ptr, x: i64) -> i64 {
     return n
 }
 
-// --- Filesystem Syscalls (Pure Linux x86-64, Zero libc) ---
+// --- Files ---
 
 pub trusted fn read_file(path: str) -> ptr {
-    let fd = syscall3(2, path, 0, 0)
+    let fd = os_open(path, OS_READ, 0)
     if fd < 0 { return 0 }
-    let st = alloc(160)
-    syscall2(5, fd, st)
-    let known = load64(st, 48)
+    let st = alloc(OS_LOOK_BYTES)
+    os_look_open(fd, st)
+    let known = load64(st, OS_LOOK_SIZE)
     mut sz = if known > 0 { known } else { 65536 } // files in /proc report no size
     mut b = bytes_new(sz + 1)
     mut done = 0
@@ -535,28 +537,28 @@ pub trusted fn read_file(path: str) -> ptr {
             b = bigger
             sz = sz * 2
         }
-        let r = syscall3(0, fd, bytes_ptr(b) + done, sz - done)
+        let r = os_read(fd, bytes_ptr(b) + done, sz - done)
         if r <= 0 { break }
         done += r
     }
     store8(bytes_ptr(b), done, 0)
     store64(b, 8, done)
-    syscall1(3, fd)
+    os_close(fd)
     return b
 }
 
 pub trusted fn write_file_mode(path: str, b: ptr, mode: i64) -> i64 {
-    let fd = syscall3(2, path, 577, mode)
+    let fd = os_open(path, OS_WRITE | OS_CREATE | OS_EMPTY, mode)
     if fd < 0 { return fd }
     let n = bytes_len(b)
     let p = bytes_ptr(b)
     mut done = 0
     while done < n {
-        let w = syscall3(1, fd, p + done, n - done)
+        let w = os_write(fd, p + done, n - done)
         if w <= 0 { break }
         done += w
     }
-    syscall1(3, fd)
+    os_close(fd)
     return done
 }
 
@@ -565,27 +567,22 @@ pub fn write_file(path: str, b: ptr) -> i64 {
 }
 
 pub trusted fn file_exists(path: str) -> bool {
-    let st = alloc(160)
-    let r = syscall2(4, path, st)
-    return r == 0
+    let st = alloc(OS_LOOK_BYTES)
+    return os_look(path, st) == 0
 }
 
 pub trusted fn is_dir(path: str) -> bool {
-    let st = alloc(160)
-    let r = syscall2(4, path, st)
-    if r != 0 { return false }
-    let mode = load32(st, 24)
-    return (mode & 61440) == 16384
+    let st = alloc(OS_LOOK_BYTES)
+    return os_look(path, st) == 0 && (load64(st, OS_LOOK_MODE) & OS_KIND) == OS_KIND_FOLDER
 }
 
 pub trusted fn file_size(path: str) -> i64 {
-    let st = alloc(160)
-    if syscall2(4, path, st) != 0 { return -1 }
-    return load64(st, 48)
+    let st = alloc(OS_LOOK_BYTES)
+    return if os_look(path, st) == 0 { load64(st, OS_LOOK_SIZE) } else { -1 }
 }
 
 pub trusted fn mkdir_one(path: str) -> i64 {
-    return syscall2(83, path, 493)
+    return os_make_folder(path, 493)
 }
 
 pub trusted fn mkdir_all(path: str) -> i64 {
@@ -607,33 +604,32 @@ pub trusted fn mkdir_all(path: str) -> i64 {
 }
 
 pub trusted fn remove_file(path: str) -> i64 {
-    return syscall1(87, path)
+    return os_remove(path)
 }
 
 pub trusted fn chmod_exec(path: str) -> i64 {
-    return syscall2(90, path, 493)
+    return os_permit(path, 493)
 }
 
 pub trusted fn list_dir(path: str) -> ptr {
     let res = vec_new()
-    let fd = syscall3(2, path, 65536, 0)
+    let fd = os_open(path, OS_READ | OS_FOLDER, 0)
     if fd < 0 { return res }
     let buf = alloc(32768)
     loop {
-        let nread = syscall3(217, fd, buf, 32768)
+        let nread = os_names(fd, buf, 32768)
         if nread <= 0 { break }
         mut pos = 0
         while pos < nread {
-            let reclen = load8(buf, pos + 16) + (load8(buf, pos + 17) << 8)
-            let name_ptr = buf + pos + 19
+            let name_ptr = os_name(buf, pos)
             if !str_eq(name_ptr, ".") && !str_eq(name_ptr, "..") {
                 let nl = str_len(name_ptr)
                 vec_push(res, str_slice(name_ptr, 0, nl))
             }
-            pos += reclen
+            pos = os_name_after(buf, pos)
         }
     }
-    syscall1(3, fd)
+    os_close(fd)
     return res
 }
 
@@ -1132,77 +1128,53 @@ pub trusted fn map_set(m: ptr, key: str, val: str) -> i64 {
     return n
 }
 
-// --- Direct Linux Syscall Subprocess Helpers (Zero libc) ---
+// --- Other programs ---
 
-/// Executes `bin` with up to 3 arguments via Linux `fork`+`execve`+`wait4` and returns its exit code.
+// The list of texts that a program gets: its name and the arguments that are not empty
+trusted fn exec_words(bin: str, a1: str, a2: str, a3: str) -> ptr {
+    let av = alloc(40)
+    store64(av, 0, bin)
+    mut idx = 1
+    if a1 != 0 && str_len(a1) > 0 { store64(av, idx * 8, a1); idx += 1 }
+    if a2 != 0 && str_len(a2) > 0 { store64(av, idx * 8, a2); idx += 1 }
+    if a3 != 0 && str_len(a3) > 0 { store64(av, idx * 8, a3); idx += 1 }
+    store64(av, idx * 8, 0)
+    return av
+}
+
+/// Runs `bin` with up to 3 arguments and returns its exit code. What it prints is lost.
 pub trusted fn exec_status(bin: str, a1: str, a2: str, a3: str) -> i64 {
-    let pid = syscall0(57)
-    if pid < 0 { return -1 }
-    if pid == 0 {
-        let devnull = syscall3(2, "/dev/null", 2, 0)
-        if devnull >= 0 {
-            syscall2(33, devnull, 1)
-            syscall2(33, devnull, 2)
-            syscall1(3, devnull)
-        }
-        let av = alloc(40)
-        store64(av, 0, bin)
-        mut idx = 1
-        if a1 != 0 && str_len(a1) > 0 { store64(av, idx * 8, a1); idx += 1 }
-        if a2 != 0 && str_len(a2) > 0 { store64(av, idx * 8, a2); idx += 1 }
-        if a3 != 0 && str_len(a3) > 0 { store64(av, idx * 8, a3); idx += 1 }
-        store64(av, idx * 8, 0)
-        let envp = alloc(8)
-        store64(envp, 0, 0)
-        syscall3(59, bin, av, envp)
-        syscall1(231, 127)
-    }
-    let st = alloc(8)
-    syscall4(61, pid, st, 0, 0)
-    let raw_st = load32(st, 0)
-    let sig = raw_st & 127
-    if sig != 0 { return 128 + sig }
-    return (raw_st >> 8) & 255
+    let none = alloc(8)
+    store64(none, 0, 0)
+    let nowhere = os_open("/dev/null", OS_READ_WRITE | OS_PRIVATE, 0)
+    let pid = os_start(bin, exec_words(bin, a1, a2, a3), none, 0, nowhere, nowhere, false)
+    os_close(nowhere)
+    return if pid < 0 { -1 } else { os_wait(pid, none) }
 }
 
-/// Returns current Linux process ID via `SYS_getpid` (39).
+/// The number of this process
 pub trusted fn getpid() -> i64 {
-    return syscall0(39)
+    return os_process_id()
 }
 
-/// Executes `bin` with up to 3 arguments via Linux `pipe`+`fork`+`execve`+`wait4`, and returns what it printed and its exit code: 128 + the signal when it was killed, -1 when it did not start.
+/// Runs `bin` with up to 3 arguments. Returns what it printed and its exit code: 128 + the signal when it was killed, -1 when it did not start.
 pub trusted fn exec_capture_rc(bin: str, a1: str, a2: str, a3: str) -> (str, i64) {
-    let pfd = alloc(16)
-    if syscall1(22, pfd) != 0 { return ("", -1) }
+    let pfd = alloc(8)
+    if os_pipe(pfd) != 0 { return ("", -1) }
     let rfd = load32(pfd, 0)
     let wfd = load32(pfd, 4)
-    let pid = syscall0(57)
+    let none = alloc(8)
+    store64(none, 0, 0)
+    let pid = os_start(bin, exec_words(bin, a1, a2, a3), none, 0, wfd, 2, false)
+    os_close(wfd)
     if pid < 0 {
-        syscall1(3, rfd)
-        syscall1(3, wfd)
+        os_close(rfd)
         return ("", -1)
     }
-    if pid == 0 {
-        syscall2(33, wfd, 1)
-        syscall1(3, rfd)
-        syscall1(3, wfd)
-        let av = alloc(40)
-        store64(av, 0, bin)
-        mut idx = 1
-        if a1 != 0 && str_len(a1) > 0 { store64(av, idx * 8, a1); idx += 1 }
-        if a2 != 0 && str_len(a2) > 0 { store64(av, idx * 8, a2); idx += 1 }
-        if a3 != 0 && str_len(a3) > 0 { store64(av, idx * 8, a3); idx += 1 }
-        store64(av, idx * 8, 0)
-        let envp = alloc(8)
-        store64(envp, 0, 0)
-        syscall3(59, bin, av, envp)
-        syscall1(231, 127)
-    }
-    syscall1(3, wfd)
     let out = bytes_new(1024)
     let buf = alloc(4096)
     loop {
-        let nr = syscall3(0, rfd, buf, 4096)
+        let nr = os_read(rfd, buf, 4096)
         if nr <= 0 { break }
         mut k = 0
         while k < nr {
@@ -1210,56 +1182,26 @@ pub trusted fn exec_capture_rc(bin: str, a1: str, a2: str, a3: str) -> (str, i64
             k += 1
         }
     }
-    syscall1(3, rfd)
-    let st = alloc(8)
-    syscall4(61, pid, st, 0, 0)
-    let raw_st = load32(st, 0)
-    let sig = raw_st & 127
-    let code = if sig != 0 { 128 + sig } else { (raw_st >> 8) & 255 }
-    return (bytes_to_str(out), code)
+    os_close(rfd)
+    return (bytes_to_str(out), os_wait(pid, none))
 }
 
-/// Executes `bin` with up to 3 arguments via Linux `pipe`+`fork`+`execve`+`wait4` and captures stdout.
+/// Runs `bin` with up to 3 arguments and returns what it printed.
 pub fn exec_capture(bin: str, a1: str, a2: str, a3: str) -> str {
     let (out, _code) = exec_capture_rc(bin, a1, a2, a3)
     return out
 }
 
-/// Reads an environment variable directly from `/proc/self/environ` with zero libc.
+/// The setting `key` of the environment, such as `HOME`, or ""
 pub trusted fn env_get(key: str) -> str {
-    let fd = syscall3(2, "/proc/self/environ", 0, 0)
-    if fd < 0 { return "" }
-    let raw = bytes_new(4096)
-    let buf = alloc(4096)
-    loop {
-        let nr = syscall3(0, fd, buf, 4096)
-        if nr <= 0 { break }
-        mut k = 0
-        while k < nr {
-            bytes_push(raw, load8(buf, k))
-            k += 1
-        }
-    }
-    syscall1(3, fd)
-    let p = bytes_ptr(raw)
-    let n = bytes_len(raw)
     let klen = str_len(key)
     mut i = 0
-    while i < n {
-        let st = i
-        while i < n && load8(p, i) != 0 { i += 1 }
-        let elen = i - st
-        if elen > klen && load8(p, st + klen) == '=' {
-            mut matched = true
-            mut j = 0
-            while j < klen {
-                if load8(p, st + j) != str_byte(key, j) { matched = false; break }
-                j += 1
-            }
-            if matched {
-                return str_slice(p, st + klen + 1, elen - klen - 1)
-            }
-        }
+    loop {
+        let setting: str = os_setting(i)
+        if setting == 0 { return "" }
+        mut j = 0
+        while j < klen && load8(setting, j) == load8(key, j) && load8(setting, j) != 0 { j += 1 }
+        if j == klen && load8(setting, j) == '=' { return str_slice(setting, klen + 1, str_len(setting) - klen - 1) }
         i += 1
     }
     return ""
@@ -1280,7 +1222,7 @@ pub trusted fn __rama_assert_fail(file: str, line: i64, op_s: str, lhs: ptr, rhs
         eprint(f" ({msg})")
     }
     eprintln("")
-    syscall1(231, 103)
+    os_exit(103)
     return 0
 }
 
@@ -1301,14 +1243,14 @@ pub trusted fn __rama_index_fail(file: str, line: i64, index: i64, len: i64, kin
         let size = if index < 0 { "" } else { f", which has {len} bytes" }
         eprintln(f"FAIL {file}:{line}: index {index} is outside of the text{size}")
     } else { eprintln(f"FAIL {file}:{line}: index {index} is outside of the list, which has {len} {items}") }
-    syscall1(231, 104)
+    os_exit(104)
 }
 
 /// Ends the program because `requires` (`code` 101) or `ensures` (102) of a function does not hold
 pub trusted fn __rama_contract_fail(file: str, line: i64, name: str, code: i64) {
     let what = if code == 101 { "requires" } else { "ensures" }
     eprintln(f"FAIL {file}:{line}: `{what}` of `{name}` does not hold")
-    syscall1(231, code)
+    os_exit(code)
 }
 
 // --- Idiomatic `str` Methods (Zero New Keywords) ---

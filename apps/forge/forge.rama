@@ -71,8 +71,6 @@ const FORGE_TICKET_CLOSED = 2
 const FORGE_STATE_BSS_SLOT = 60
 const FORGE_MAX_BLOB_BYTES = 16_777_216
 const FORGE_DEFAULT_PORT = 8089
-const FORGE_SYS_RENAME = 82
-const FORGE_SYS_RMDIR = 84
 
 pub struct ForgeBlob {
     pub ok: bool,
@@ -163,7 +161,7 @@ pub trusted fn forge_publish(store_dir: str, pkg_name: str, ver: str, src_bytes:
         remove_file(tmp_path)
         return ""
     }
-    if syscall2(FORGE_SYS_RENAME, tmp_path, blob_path) < 0 {
+    if os_rename(tmp_path, blob_path) < 0 {
         remove_file(tmp_path)
         return ""
     }
@@ -779,7 +777,7 @@ trusted fn forge_self_test() -> i64 {
     // Clean up temporary store directory (both blobs must be gone for rmdir to succeed)
     remove_file(blob_path)
     remove_file(f"{sdir}/{bin_dig}.rama")
-    assert_eq(syscall1(FORGE_SYS_RMDIR, sdir), 0)
+    assert_eq(os_remove_folder(sdir), 0)
 
     println(f"FORGE_OK|{str_slice(dig, 0, 16)}|tamper_blocked")
     return 0

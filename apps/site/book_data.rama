@@ -228,7 +228,7 @@ rama build -O2 hello.rama -o hello
 
 - `fn main()` declares the entry point and implicitly returns exit code `0`. You can also write `fn main() -> i64` and return an explicit status code when needed.
 - `fn main(args: Vec<str>)` gets the words of the command line: with `rama run hello.rama -- Ana`, `args[0]` is `"Ana"`, and `args.len()` is 1.
-- `println(...)` writes a line to standard output via the Linux `write` syscall. Rama links against zero C libraries; the resulting static binary is roughly 5 KiB.
+- `println(...)` writes a line to standard output. Rama links against zero C libraries, and the resulting static binary is 1,824 bytes.
 - String interpolation uses `f"..."` (for example `println(f"count = {n}")`), `f"{price:.2}"` writes two digits after the point, `f"{names.get(0, "nobody")}"` may hold texts of its own, and raw strings use `r#"..."#` or `rf#"..."#`.
 - Strings know the escapes `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\'`, `\x1B` for a byte up to `7F`, and `\u{1F600}` for any character. Any other escape is an error.
 - A character in single quotes is its number: `'A'` is 65 and `'€'` is 8364.
@@ -289,7 +289,7 @@ The file holds a few constants:
 ```rama
 const NAME = "huts"
 const VERSION = "0.1.0"
-const RAMA = "0.1.12"
+const RAMA = "0.1.13"
 ```
 
 | Constant | Meaning |
@@ -2067,7 +2067,7 @@ Reproduce locally with `python3 benchmarks/bench_qsort.py --check`:
 | --- | --- |
 | `stage0/` | Small C compiler that only builds `stage1/` |
 | `stage1/` | Self-hosted pure-Rama compiler, formatter, profiler, LSP, and `rama doc` |
-| `std/` | Zero-libc standard library (`prelude`, `sys`, `encoding`, `math`, `linalg`, `sync`, `stm`, `pds`, `gpu`, `cli`, `clock`) |
+| `std/` | Zero-libc standard library (`prelude`, `os/system`, `sys`, `process`, `encoding`, `math`, `linalg`, `sync`, `stm`, `pds`, `gpu`, `cli`, `clock`) |
 | `ext/` | 15 self-documenting versioned pure-Rama extensions (`flow`, `atelier`, `sql`, `html`, `haml`, `pug`, `xml`, `json`, `clj`, `ml`) |
 | `tools/` | Independent `rama_core.rama` proof rechecker, `spec_fuzz.rama` mutation auditor, and `syntax_gen.rama` editor grammar generator |
 | `spec/` & `spec-self/` | Literate language specification, canonical proofs, and 109-theorem self-hosted QTT metatheory |
@@ -2128,7 +2128,7 @@ The data stack holds temporary data. Prefer a [`region` block](/book/ch03-03-reg
 | Primitive | What it does | In `@safe` code |
 | --- | --- | --- |
 | `#argc()`, `#argv(i)` | The command line as the system gives it, with the name of the program first. `fn main(args: Vec<str>)` is the way for programs | Yes |
-| `#syscall0(number)` to `#syscall6(number, a1, ..., a6)` | Make a Linux system call with 0 to 6 arguments. Errors are negative, such as `-9` for a bad file descriptor | No |
+| `#syscall0(number)` to `#syscall6(number, a1, ..., a6)` | Make a Linux system call with 0 to 6 arguments. These are for `std/os/`; programs should use the functions in `std/os/system.rama` (or higher-level modules like `std/sys` and `std/process`) instead | No |
 | `#bss_get(slot)`, `#bss_set(slot, value)` | Read or write one of 496 global 64-bit slots, numbered from 0 and shared by all threads. Libraries use some of them; for example, the mock clock uses slot 63 | No |
 
 Annotate the type when you need a string, as in `let text: str = #load64(list, 0)`.

@@ -53,7 +53,7 @@ pub trusted fn s1_rama_home() -> str {
     let env_h = env_get("RAMA_HOME")
     if str_len(env_h) > 0 { return env_h }
     let buf = alloc(1024)
-    let len = syscall3(89, "/proc/self/exe", buf, 1023)
+    let len = os_program(buf, 1023)
     if len <= 0 { return "" }
     store8(buf, len, 0)
     mut sl = len - 1
@@ -78,11 +78,11 @@ pub fn s1_is_file(path: str) -> bool = file_exists(path) && !is_dir(path)
 
 // The path of a folder from `/`, without `.`, `..`, and symbolic links
 pub trusted fn s1_absolute_path(dir: str) -> str {
-    let fd = syscall3(2, dir, 2097152, 0) // O_PATH
+    let fd = os_open(dir, OS_ONLY_PATH, 0)
     if fd < 0 { return "/" }
     let buf = alloc(4096)
-    let n = syscall3(89, f"/proc/self/fd/{fd}", buf, 4095)
-    syscall1(3, fd)
+    let n = os_path_of(fd, buf, 4095)
+    os_close(fd)
     return if n > 0 { str_slice(buf, 0, n) } else { "/" }
 }
 
@@ -296,13 +296,13 @@ trusted fn s1_ext_cache_dir() -> str {
     if str_len(hm) > 0 {
         let dir = str_concat(hm, "/.cache/rama/ext")
         mkdir_all(dir)
-        syscall2(90, dir, 448) // chmod 0700
+        os_permit(dir, 448) // only for this user
         return dir
     }
-    let uid = syscall0(102) // SYS_getuid
+    let uid = os_user_id()
     let fallback = str_concat("/tmp/rama-ext-", int_to_str(uid))
     mkdir_all(fallback)
-    syscall2(90, fallback, 448)
+    os_permit(fallback, 448)
     return fallback
 }
 
@@ -493,7 +493,7 @@ pub trusted fn s1_ext_register(reg: S1ExtReg, src_path: str, hint: str, req_ver:
         s1_err(parent_ast, ln, "ext_proof_failed", "pure-Rama extension failed strict proof verification")
         return -1
     }
-    let pid_s = int_to_str(syscall0(39))
+    let pid_s = int_to_str(os_process_id())
     let tmp_bin = str_concat3(bin_path, ".tmp.", pid_s)
     if east.had_err != 0 || s1_codegen_elf(east, eitems, tmp_bin, 2) == 0 {
         remove_file(tmp_bin)
@@ -501,7 +501,7 @@ pub trusted fn s1_ext_register(reg: S1ExtReg, src_path: str, hint: str, req_ver:
         return -1
     }
     chmod_exec(tmp_bin)
-    if syscall2(82, tmp_bin, bin_path) != 0 {
+    if os_rename(tmp_bin, bin_path) != 0 {
         remove_file(tmp_bin)
         s1_err(parent_ast, ln, "ext_cache", "failed to install compiled extension binary")
         return -1
@@ -538,7 +538,7 @@ pub trusted fn s1_ext_register(reg: S1ExtReg, src_path: str, hint: str, req_ver:
     bytes_push_str(mb, f"CHECK={has_chk}\nHAS_DSL={has_dsl}\nHAS_HL={has_hl}\nWANTS_TYPES={if wants_types { 1 } else { 0 }}\nHAS_TYPE={if has_type { 1 } else { 0 }}\nDSL={dn}\nVER={decl_ver}\n")
     let tmp_meta = str_concat3(meta_path, ".tmp.", pid_s)
     write_file(tmp_meta, mb)
-    if syscall2(82, tmp_meta, meta_path) != 0 { remove_file(tmp_meta) }
+    if os_rename(tmp_meta, meta_path) != 0 { remove_file(tmp_meta) }
 
     let idx = vec_len(reg.names)
     vec_push(reg.names, nm)

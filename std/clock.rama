@@ -6,6 +6,8 @@
 //!   `MockClock.advance`, `MockClock.now`, `MockClock.reset`). Under `MockClock`,
 //!   `Clock.sleep_ns(d)` advances virtual time immediately with zero real wait.
 
+use std/os/system
+
 proto Clock {
     fn now_ns() -> i64
     fn sleep_ns(ns: i64) -> i64
@@ -24,20 +26,10 @@ impl Clock for SystemClock {
         if ns <= 0 { return 0 }
         if #ds_mark() == 0 { #ds_alloc(0) }
         let m = #ds_mark()
-        let ts = #ds_alloc(32)
-        #store64(ts, 0, ns / 1000000000)
-        #store64(ts, 8, ns % 1000000000)
-        #store64(ts, 16, 0)
-        #store64(ts, 24, 0)
-        loop {
-            let r = #syscall2(35, ts, ts + 16) // SYS_nanosleep(req, rem)
-            if r == 0 - 4 {
-                #store64(ts, 0, #load64(ts, 16))
-                #store64(ts, 8, #load64(ts, 24))
-                continue
-            }
-            break
-        }
+        let time = #ds_alloc(16)
+        #store64(time, 0, ns / 1000000000)
+        #store64(time, 8, ns % 1000000000)
+        while os_sleep(time) == OS_INTERRUPTED { }
         #ds_reset(m)
         return ns
     }

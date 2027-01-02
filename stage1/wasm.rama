@@ -1,0 +1,1765 @@
+// =============================================================================
+// WebAssembly: turns the checked program into one `.wasm` module
+//
+// - Every value is an `i64`, as on the other targets. A fraction is an `f64` while it is calculated with.
+// - Memory: 1024 unused bytes, the places of the program (`WASM_CTX`), constant texts, then the heap, which grows.
+// - `extern "MODULE" { fn name(..) }` is an import of the module. `std/os/wasi.rama` uses this to reach the system.
+// - A function gets its number when something needs it, so only used functions and imports are in the module.
+// =============================================================================
+
+use stage1/codegen
+use stage1/ext
+use stage1/lex
+use stage1/output
+use stage1/parse
+use stage1/sema
+
+const WASM_CTX = 1024 // [0] number of words on the command line, [8] the words, [128..] `#bss_get`, [2048..] protos
+const WASM_CTX_BYTES = 2048
+const WASM_DS_BYTES = 4096 // the data stack at the start; it moves when it needs more
+
+// Functions that are written here in WebAssembly. They are numbered after those of the program.
+const WH_START = 0
+const WH_ALLOC = 1
+const WH_DS_ALLOC = 2
+const WH_TEXT_AT = 3
+const WH_WHOLE = 4
+const WH_COUNT = 5
+
+// Globals of the module
+const WG_HEAP = 0
+const WG_HEAP_END = 1
+const WG_DS = 2
+const WG_DS_END = 3
+const WG_DS_START = 4
+const WG_COUNT = 5
+
+const W_I32 = 0x7F
+const W_I64 = 0x7E
+const W_F64 = 0x7C
+const W_NOTHING = 0x40
+
+const W_UNREACHABLE = 0x00
+const W_BLOCK = 0x02
+const W_LOOP = 0x03
+const W_IF = 0x04
+const W_ELSE = 0x05
+const W_END = 0x0B
+const W_BR = 0x0C
+const W_BR_IF = 0x0D
+const W_RETURN = 0x0F
+const W_CALL = 0x10
+const W_CALL_INDIRECT = 0x11
+const W_DROP = 0x1A
+const W_GET = 0x20
+const W_SET = 0x21
+const W_TEE = 0x22
+const W_GLOBAL_GET = 0x23
+const W_GLOBAL_SET = 0x24
+const W_LOAD64 = 0x29
+const W_LOAD_F32 = 0x2A
+const W_LOAD_F64 = 0x2B
+const W_LOAD8 = 0x31
+const W_LOAD16 = 0x33
+const W_LOAD32_SIGNED = 0x34
+const W_LOAD32 = 0x35
+const W_STORE64 = 0x37
+const W_STORE_F32 = 0x38
+const W_STORE_F64 = 0x39
+const W_STORE8 = 0x3C
+const W_STORE16 = 0x3D
+const W_STORE32 = 0x3E
+const W_MEMORY_SIZE = 0x3F
+const W_MEMORY_GROW = 0x40
+const W_I32_CONST = 0x41
+const W_I64_CONST = 0x42
+const W_F64_CONST = 0x44
+const W_I32_EQZ = 0x45
+const W_I32_ADD = 0x6A
+const W_I32_SHL = 0x74
+const W_EQZ = 0x50
+const W_EQ = 0x51
+const W_NE = 0x52
+const W_LT = 0x53
+const W_LT_UNSIGNED = 0x54
+const W_GT = 0x55
+const W_GT_UNSIGNED = 0x56
+const W_LE = 0x57
+const W_GE = 0x59
+const W_F64_EQ = 0x61
+const W_F64_NE = 0x62
+const W_F64_LT = 0x63
+const W_F64_GT = 0x64
+const W_F64_LE = 0x65
+const W_F64_GE = 0x66
+const W_CLZ = 0x79
+const W_CTZ = 0x7A
+const W_POPCNT = 0x7B
+const W_ADD = 0x7C
+const W_SUB = 0x7D
+const W_MUL = 0x7E
+const W_DIV = 0x7F
+const W_REM = 0x81
+const W_AND = 0x83
+const W_OR = 0x84
+const W_XOR = 0x85
+const W_SHL = 0x86
+const W_SHR_UNSIGNED = 0x88
+const W_F64_ABS = 0x99
+const W_F64_NEG = 0x9A
+const W_F64_SQRT = 0x9F
+const W_F64_ADD = 0xA0
+const W_F64_SUB = 0xA1
+const W_F64_MUL = 0xA2
+const W_F64_DIV = 0xA3
+const W_WRAP = 0xA7
+const W_EXTEND_SIGNED = 0xAC
+const W_EXTEND = 0xAD
+const W_F32_DEMOTE = 0xB6
+const W_F64_CONVERT = 0xB9
+const W_F64_PROMOTE = 0xBB
+const W_F64_TO_BITS = 0xBD
+const W_BITS_TO_F64 = 0xBF
+
+/// A finished function: its code, and where it calls which function. The numbers of functions are known at the end.
+struct WasmBody { code: Vec<u8>, call_at: Vec<i64>, call_to: Vec<i64>, params: i64, locals: Vec<i64>, type_id: i64 }
+
+struct Wasm {
+    g: S1Cg,
+    a: S1Ast,
+    code: Vec<u8>,
+    call_at: Vec<i64>, // places in `code` where the number of a function belongs
+    call_to: Vec<i64>, // a function of the program or of `WH_..`, or -1 - k for the import `externs[k]`
+    depth: i64, // open blocks
+    kinds: Vec<i64>, // the type of each local: `W_I64`, `W_F64`, or `W_I32`
+    taken: Vec<i64>, // locals in use, the newest last
+    lists: Vec<i64>, // names whose length and first item are in locals during a loop, with those two locals behind each
+    quiet: Vec<i64>, // what is known of each function: 0 nothing, 1 it may change lists, 2 it does not
+    sym_f64: i64,
+    break_to: Vec<i64>, // the depth outside of each open loop
+    next_to: Vec<i64>,
+    cleanups: Vec<i64>, // how many there were at the start of each open loop
+    todo: Vec<i64>, // functions in the order of their numbers
+    place: Vec<i64>, // of each function in `todo`, plus 1
+    externs: Vec<i64>, // used imports: numbers in `g.ext_fns`
+    table: Vec<i64>, // functions that are used as values
+    calls_values: bool,
+    table_place: Vec<i64>,
+    types: Vec<str>, // each as its bytes, one letter per value: `i`, `l`, `d`, and `>` before the result
+    uses_args: bool,
+    texts: i64, // where the constant texts start
+    str_eq: i64
+}
+
+fn wasm_uleb(out: Vec<u8>, n: i64) {
+    mut v = n
+    while v > 127 || v < 0 {
+        out.push((v & 127) | 128)
+        v = v >> 7
+    }
+    out.push(v)
+}
+
+fn wasm_sleb(out: Vec<u8>, n: i64) {
+    mut v = n
+    loop {
+        let low = v & 127
+        v = if v < 0 { (v >> 7) | (-1 << 57) } else { v >> 7 }
+        if (v == 0 && low < 64) || (v == -1 && low >= 64) { out.push(low); return }
+        out.push(low | 128)
+    }
+}
+
+fn wasm_text(out: Vec<u8>, text: str) {
+    wasm_uleb(out, text.len())
+    out.append_bytes(text.to_bytes())
+}
+
+impl Wasm {
+    trusted fn op(self, code: i64) { self.code.push(code) }
+
+    trusted fn op_n(self, code: i64, n: i64) {
+        self.code.push(code)
+        wasm_uleb(self.code, n)
+    }
+
+    trusted fn num(self, n: i64) {
+        self.code.push(W_I64_CONST)
+        wasm_sleb(self.code, n)
+    }
+
+    /// Reads or writes at the address on the stack plus `offset`
+    trusted fn mem(self, code: i64, offset: i64) {
+        self.code.push(code)
+        self.code.push(0)
+        wasm_uleb(self.code, offset)
+    }
+
+    trusted fn open(self, code: i64, result: i64) {
+        self.code.push(code)
+        self.code.push(result)
+        self.depth += 1
+    }
+
+    trusted fn end(self) {
+        self.code.push(W_END)
+        self.depth -= 1
+    }
+
+    /// Jumps out of the block that was opened at `depth`, or back to its start when it is a loop
+    trusted fn jump(self, code: i64, depth: i64) { self.op_n(code, self.depth - depth - 1) }
+
+    trusted fn local(self) -> i64 = self.take(W_I64)
+
+    /// A local of this type that nobody uses now
+    trusted fn take(self, kind: i64) -> i64 {
+        for i in 0..self.kinds.len() {
+            if self.kinds[i] != kind { continue }
+            mut is_free = true
+            for used in self.taken { if used == i { is_free = false; break } }
+            if is_free { self.taken.push(i); return i }
+        }
+        self.kinds.push(kind)
+        self.taken.push(self.kinds.len() - 1)
+        return self.kinds.len() - 1
+    }
+
+    /// Gives back all locals but the first `n` that are in use
+    trusted fn free_to(self, n: i64) { while self.taken.len() > n { let _ = self.taken.pop() } }
+
+    trusted fn named(self, name: i64, ty: i64) -> i64 = self.named_as(name, ty, W_I64)
+
+    trusted fn named_as(self, name: i64, ty: i64, kind: i64) -> i64 {
+        let at = self.take(kind)
+        vec_push(self.g.loc_syms, name)
+        vec_push(self.g.loc_offs, at)
+        vec_push(self.g.loc_tys, ty)
+        return at
+    }
+
+    /// Ends the scope that had `names` names and `locals` locals
+    trusted fn leave(self, names: i64, locals: i64) {
+        while vec_len(self.g.loc_syms) > names { vec_pop(self.g.loc_syms); vec_pop(self.g.loc_offs); vec_pop(self.g.loc_tys) }
+        self.free_to(locals)
+    }
+
+    trusted fn find(self, name: i64) -> i64 {
+        mut i = vec_len(self.g.loc_syms) - 1
+        while i >= 0 {
+            if vec_get(self.g.loc_syms, i) == name { return vec_get(self.g.loc_offs, i) }
+            i -= 1
+        }
+        return -1
+    }
+
+    trusted fn need(self, id: i64) -> i64 {
+        if self.place[id] == 0 {
+            self.todo.push(id)
+            self.place[id] = self.todo.len()
+        }
+        return self.place[id] - 1
+    }
+
+    trusted fn call_id(self, id: i64) {
+        self.op(W_CALL)
+        self.call_at.push(self.code.len())
+        self.call_to.push(id)
+        if id >= 0 { self.need(id) }
+    }
+
+    trusted fn helper(self, which: i64) { self.call_id(vec_len(self.g.fn_nodes) + which) }
+
+    trusted fn call_name(self, name: str) {
+        let id = cg1_find_fn(self.g, s1_intern(self.a.pool, name))
+        if id < 0 { s1_err(self.a, 1, "undefined_fn", name); return }
+        self.call_id(id)
+    }
+
+    trusted fn type_of(self, text: str) -> i64 {
+        for i in 0..self.types.len() {
+            let known: str = self.types[i]
+            if known == text { return i }
+        }
+        self.types.push(text)
+        return self.types.len() - 1
+    }
+
+    /// The type of a function with `n` parameters
+    trusted fn type_for(self, n: i64) -> i64 {
+        let values = "l" * n
+        return self.type_of(f"{values}>l")
+    }
+
+    /// The number of a function as a value: its place in the table
+    trusted fn value_of(self, id: i64) -> i64 {
+        self.need(id)
+        if self.table_place[id] == 0 {
+            self.table.push(id)
+            self.table_place[id] = self.table.len()
+        }
+        return self.table_place[id]
+    }
+
+    trusted fn text(self, sm: i64) { self.num(self.texts + vec_get(self.g.str_offs, cg1_add_str(self.g, sm))) }
+
+    trusted fn words(self, text: str) { self.text(s1_intern(self.a.pool, text)) }
+
+    trusted fn unsupported(self, nd: i64, what: str) {
+        s1_err(self.a, nd_line(self.a, nd), "unsupported_on_target", f"{what} does not work on WebAssembly yet")
+        self.num(0)
+    }
+
+    // --- Values ---
+
+    /// An `i32` that is not 0 when the condition holds
+    trusted fn cond(self, nd: i64) {
+        let a = self.a
+        let k = nd_kind(a, nd)
+        if k == ND1_BOOL { self.op(W_I32_CONST); self.op(nd_ival(a, nd)); return }
+        if k == ND1_UNOP && nd_op(a, nd) == TK_BANG { self.cond(nd_a(a, nd)); self.op(W_I32_EQZ); return }
+        if k == ND1_BINOP {
+            let op = nd_op(a, nd)
+            if op == TK_ANDAND || op == TK_OROR {
+                self.cond(nd_a(a, nd))
+                self.open(W_IF, W_I32)
+                if op == TK_ANDAND { self.cond(nd_b(a, nd)) } else { self.op(W_I32_CONST); self.op(1) }
+                self.op(W_ELSE)
+                if op == TK_ANDAND { self.op(W_I32_CONST); self.op(0) } else { self.cond(nd_b(a, nd)) }
+                self.end()
+                return
+            }
+            let floats = (nd_flags(a, nd) & 1) != 0
+            let code = if op == TK_EQEQ { if floats { W_F64_EQ } else { W_EQ } }
+            else if op == TK_NEQ { if floats { W_F64_NE } else { W_NE } }
+            else if op == TK_LT { if floats { W_F64_LT } else { W_LT } }
+            else if op == TK_LE { if floats { W_F64_LE } else { W_LE } }
+            else if op == TK_GT { if floats { W_F64_GT } else { W_GT } }
+            else if op == TK_GE { if floats { W_F64_GE } else { W_GE } }
+            else { 0 }
+            if code != 0 {
+                if floats { self.float(nd_a(a, nd)); self.float(nd_b(a, nd)) } else { self.expr(nd_a(a, nd)); self.expr(nd_b(a, nd)) }
+                self.op(code)
+                return
+            }
+        }
+        if k == ND1_CALL && cg1_lookup_bi(self.g, nd_sym(a, nd)) == 1 && nd_klen(a, nd) == 2 && nd_op(a, nd) == 0 {
+            self.expr(nd_kid(a, nd, 0))
+            self.expr(nd_kid(a, nd, 1))
+            self.op(W_EQ)
+            return
+        }
+        self.expr(nd)
+        self.num(0)
+        self.op(W_NE)
+    }
+
+    /// Does `cond` give this one without a detour over an `i64`?
+    trusted fn is_cond(self, nd: i64) -> bool {
+        let a = self.a
+        let k = nd_kind(a, nd)
+        if k == ND1_UNOP { return nd_op(a, nd) == TK_BANG }
+        if k == ND1_CALL { return cg1_lookup_bi(self.g, nd_sym(a, nd)) == 1 && nd_klen(a, nd) == 2 && nd_op(a, nd) == 0 }
+        if k != ND1_BINOP { return false }
+        let op = nd_op(a, nd)
+        return op == TK_ANDAND || op == TK_OROR || op == TK_EQEQ || op == TK_NEQ || op == TK_LT || op == TK_LE || op == TK_GT || op == TK_GE
+    }
+
+    /// The fraction `nd` as an `f64`
+    trusted fn float(self, nd: i64) {
+        let a = self.a
+        let k = nd_kind(a, nd)
+        if k == ND1_FLOAT {
+            self.op(W_F64_CONST)
+            for i in 0..8 { self.op((nd_ival(a, nd) >> (i * 8)) & 255) }
+            return
+        }
+        if k == ND1_BINOP && (nd_flags(a, nd) & 1) != 0 {
+            let op = nd_op(a, nd)
+            let code = if op == TK_PLUS { W_F64_ADD } else if op == TK_MINUS { W_F64_SUB } else if op == TK_STAR { W_F64_MUL } else if op == TK_SLASH { W_F64_DIV } else { 0 }
+            if code != 0 {
+                self.float(nd_a(a, nd))
+                self.float(nd_b(a, nd))
+                self.op(code)
+                return
+            }
+        }
+        if k == ND1_UNOP && nd_op(a, nd) == TK_MINUS && (nd_flags(a, nd) & 1) != 0 {
+            self.float(nd_a(a, nd))
+            self.op(W_F64_NEG)
+            return
+        }
+        if k == ND1_CALL && nd_op(a, nd) == 0 && nd_klen(a, nd) == 1 {
+            let bid = cg1_lookup_bi(self.g, nd_sym(a, nd))
+            if bid == 34 { self.expr(nd_kid(a, nd, 0)); self.op(W_F64_CONVERT); return }
+            if bid == 36 { self.float(nd_kid(a, nd, 0)); self.op(W_F64_SQRT); return }
+        }
+        if k == ND1_IDENT {
+            let at = self.find(nd_sym(a, nd))
+            if at >= 0 && self.kinds[at] == W_F64 { self.op_n(W_GET, at); return }
+        }
+        if k == ND1_CALL && nd_op(a, nd) == 0 && nd_klen(a, nd) == 1 && cg1_lookup_bi(self.g, nd_sym(a, nd)) == 38 && self.load(nd_kid(a, nd, 0), W_LOAD_F64) { return }
+        if self.load(nd, W_LOAD_F64) { return }
+        if (k == ND1_IF && nd_c(a, nd) != 0) && self.is_float(nd) {
+            self.cond(nd_a(a, nd))
+            self.open(W_IF, W_F64)
+            self.float(nd_b(a, nd))
+            self.op(W_ELSE)
+            self.float(nd_c(a, nd))
+            self.end()
+            return
+        }
+        self.expr(nd)
+        self.op(W_BITS_TO_F64)
+    }
+
+    /// Is this certainly a fraction?
+    trusted fn is_float(self, nd: i64) -> bool {
+        let a = self.a
+        if nd == 0 { return false }
+        let k = nd_kind(a, nd)
+        if k == ND1_FLOAT { return true }
+        if k == ND1_BINOP { return (nd_flags(a, nd) & 1) != 0 && !self.is_cond(nd) }
+        if k == ND1_UNOP { return (nd_flags(a, nd) & 1) != 0 && nd_op(a, nd) == TK_MINUS }
+        if k == ND1_IDENT {
+            let at = self.find(nd_sym(a, nd))
+            return at >= 0 && self.kinds[at] == W_F64
+        }
+        if k == ND1_IF { return self.is_float(nd_b(a, nd)) && self.is_float(nd_c(a, nd)) }
+        if k == ND1_BLOCK { return nd_klen(a, nd) == 1 && self.is_float(nd_kid(a, nd, 0)) }
+        if k == ND1_EXPR_STMT { return self.is_float(nd_a(a, nd)) }
+        if k == ND1_CALL {
+            let bid = if nd_op(a, nd) == 0 { cg1_lookup_bi(self.g, nd_sym(a, nd)) } else { 0 }
+            return bid == 34 || bid == 36 || bid == 38 || bid == 56 || cg1_infer_expr_ty(self.g, nd) == self.sym_f64
+        }
+        return k == ND1_FIELD_GET && cg1_infer_expr_ty(self.g, nd) == self.sym_f64
+    }
+
+    /// Loads the 64 bits that `nd` names, as `code` does. Returns false when it names no place in memory.
+    trusted fn load(self, nd: i64, code: i64) -> bool {
+        let a = self.a
+        let k = nd_kind(a, nd)
+        if k == ND1_FIELD_GET {
+            let at = self.field_offset(nd)
+            self.addr(nd_a(a, nd))
+            self.mem(code, at)
+            return true
+        }
+        if k == ND1_INDEX && nd_op(a, nd) == 0 {
+            let before = self.taken.len()
+            self.item_addr(nd, 8)
+            self.mem(code, 0)
+            self.free_to(before)
+            return true
+        }
+        if k == ND1_CALL && nd_op(a, nd) == 0 && nd_klen(a, nd) == 2 && cg1_lookup_bi(self.g, nd_sym(a, nd)) == 6 {
+            let offset = self.addr_at(nd_kid(a, nd, 0), nd_kid(a, nd, 1))
+            self.mem(code, offset)
+            return true
+        }
+        return false
+    }
+
+    /// Stores the value `nd` in the 64 bits at the address on the stack plus `offset`
+    trusted fn keep(self, nd: i64, offset: i64) {
+        if self.is_float(nd) { self.float(nd); self.mem(W_STORE_F64, offset) } else { self.expr(nd); self.mem(W_STORE64, offset) }
+    }
+
+    /// The address `nd` as an `i32`
+    trusted fn addr(self, nd: i64) {
+        self.expr(nd)
+        self.op(W_WRAP)
+    }
+
+    /// The address `place + offset` as an `i32`; what is known of `offset` is the result
+    trusted fn addr_at(self, place: i64, offset: i64) -> i64 {
+        let box = self.g.const_box
+        self.addr(place)
+        if cg1_eval_const_g(self.g, offset, 0, box) != 0 {
+            let n = load64(box, 0)
+            if n >= 0 && n < 1 << 30 { return n }
+        }
+        self.expr(offset)
+        self.op(W_WRAP)
+        self.op(W_I32_ADD)
+        return 0
+    }
+
+    /// The value of `nd` as an `i64`
+    trusted fn expr(self, nd: i64) {
+        let a = self.a
+        let g = self.g
+        if nd == 0 { self.num(0); return }
+        let k = nd_kind(a, nd)
+        if k == ND1_INT || k == ND1_FLOAT || k == ND1_BOOL { self.num(nd_ival(a, nd)); return }
+        if k == ND1_BINOP || k == ND1_UNOP {
+            if cg1_eval_const_g(g, nd, 0, g.const_box) != 0 { self.num(load64(g.const_box, 0)); return }
+            if self.is_cond(nd) { self.cond(nd); self.op(W_EXTEND); return }
+            if (nd_flags(a, nd) & 1) != 0 { self.float(nd); self.op(W_F64_TO_BITS); return }
+        }
+        if k == ND1_STR { self.text(nd_sym(a, nd)); return }
+        if k == ND1_IDENT {
+            let at = self.find(nd_sym(a, nd))
+            if at >= 0 {
+                self.op_n(W_GET, at)
+                if self.kinds[at] == W_F64 { self.op(W_F64_TO_BITS) }
+                return
+            }
+            let tag = cg1_find_var(g, nd_sym(a, nd))
+            if tag >= 0 {
+                let box = self.new(8)
+                self.op_n(W_GET, box); self.op(W_WRAP); self.num(tag); self.mem(W_STORE64, 0)
+                self.op_n(W_GET, box)
+                return
+            }
+            let id = cg1_find_fn(g, nd_sym(a, nd))
+            self.num(if id >= 0 { self.value_of(id) } else { 0 })
+            return
+        }
+        if k == ND1_MOVE || k == ND1_SPLICE { self.expr(nd_a(a, nd)); return }
+        if k == ND1_QUOTE { self.unsupported(nd, "quoted code"); return }
+        if k == ND1_UNOP { // `-x`; `!x` is a condition
+            self.num(0)
+            self.expr(nd_a(a, nd))
+            self.op(W_SUB)
+            return
+        }
+        if k == ND1_BINOP {
+            let op = nd_op(a, nd)
+            self.expr(nd_a(a, nd))
+            self.expr(nd_b(a, nd))
+            self.op(if op == TK_PLUS { W_ADD } else if op == TK_MINUS { W_SUB } else if op == TK_STAR { W_MUL }
+            else if op == TK_SLASH { W_DIV } else if op == TK_PERCENT { W_REM } else if op == TK_AMP { W_AND }
+            else if op == TK_PIPE { W_OR } else if op == TK_CARET { W_XOR } else if op == TK_SHL { W_SHL } else { W_SHR_UNSIGNED })
+            return
+        }
+        if k == ND1_STRUCT_LIT { self.struct_lit(nd); return }
+        if k == ND1_FIELD_GET {
+            let at = self.field_offset(nd)
+            self.addr(nd_a(a, nd))
+            self.mem(W_LOAD64, at)
+            return
+        }
+        if k == ND1_INDEX { self.item(nd); return }
+        if k == ND1_CALL { self.call(nd); return }
+        if k == ND1_IF {
+            self.cond(nd_a(a, nd))
+            self.open(W_IF, W_I64)
+            self.expr(nd_b(a, nd))
+            self.op(W_ELSE)
+            self.expr(nd_c(a, nd))
+            self.end()
+            return
+        }
+        if k == ND1_MATCH { self.choose(nd, true); return }
+        if k == ND1_BLOCK { self.block(nd, true); return }
+        if k == ND1_QUERY { self.unsupported(nd, "`query`"); return }
+        if k == ND1_LAMBDA { self.unsupported(nd, "this function value"); return }
+        self.stmt(nd)
+        self.num(0)
+    }
+
+    /// A new local with the address of `bytes` new bytes
+    trusted fn new(self, bytes: i64) -> i64 {
+        let at = self.local()
+        self.num(bytes)
+        self.helper(WH_ALLOC)
+        self.op_n(W_SET, at)
+        return at
+    }
+
+    trusted fn field_offset(self, nd: i64) -> i64 {
+        let a = self.a
+        let known = nd_sym2(a, nd)
+        let ty = if known != 0 { known } else { cg1_infer_expr_ty(self.g, nd_a(a, nd)) }
+        return cg1_field_off(self.g, ty, nd_sym(a, nd), nd_line(a, nd))
+    }
+
+    trusted fn struct_lit(self, nd: i64) {
+        let a = self.a
+        let si = cg1_find_struct_idx(self.g, nd_sym(a, nd))
+        let fields = if si >= 0 { nd_klen(a, vec_get(self.g.st_nodes, si)) } else { nd_klen(a, nd) }
+        let box = self.new(if fields == 0 { 8 } else { fields * 8 })
+        for i in 0..nd_klen(a, nd) {
+            let field = nd_kid(a, nd, i)
+            self.op_n(W_GET, box); self.op(W_WRAP)
+            self.keep(nd_a(a, field), cg1_field_off(self.g, nd_sym(a, nd), nd_sym(a, field), nd_line(a, nd)))
+        }
+        self.op_n(W_GET, box)
+    }
+
+    /// Ends the program with a message when the index in the local `index` is not below the length in `len`
+    trusted fn check_index(self, index: i64, len: i64, nd: i64) {
+        self.op_n(W_GET, index); self.op_n(W_GET, len); self.op(W_LT_UNSIGNED); self.op(W_I32_EQZ)
+        self.open(W_IF, W_NOTHING)
+        self.fail_index(index, nd, 0, len)
+        self.end()
+    }
+
+    trusted fn fail_index(self, index: i64, nd: i64, kind: i64, len: i64) {
+        let line = nd_line(self.a, nd)
+        self.words(cg1_shown_file(self.g, line))
+        self.num(line & ((1 << LINE_BITS) - 1))
+        self.op_n(W_GET, index)
+        self.op_n(W_GET, len)
+        self.num(kind)
+        self.call_name("__rama_index_fail")
+        self.op(W_UNREACHABLE)
+    }
+
+    /// The address of item `nd` of a list as an `i32`, checked. `size` is the size of an item.
+    trusted fn item_addr(self, nd: i64, size: i64) {
+        let a = self.a
+        let known = self.known_list(nd_a(a, nd))
+        mut list = 0
+        if known < 0 { list = self.place_of(nd_a(a, nd)) }
+        self.item_at(nd, known, list, self.place_of(nd_b(a, nd)), size)
+    }
+
+    trusted fn item_at(self, nd: i64, known: i64, list: i64, index: i64, size: i64) {
+        if (nd_flags(self.a, nd) & 1) == 0 {
+            mut len = 0
+            if known >= 0 { len = self.lists[known + 1] } else {
+                len = self.local()
+                self.op_n(W_GET, list); self.op(W_WRAP); self.mem(W_LOAD64, 8); self.op_n(W_SET, len)
+            }
+            self.check_index(index, len, nd)
+        }
+        if known >= 0 { self.op_n(W_GET, self.lists[known + 2]) } else { self.op_n(W_GET, list); self.op(W_WRAP); self.mem(W_LOAD64, 0); self.op(W_WRAP) }
+        self.op_n(W_GET, index)
+        self.op(W_WRAP)
+        if size > 1 { self.op(W_I32_CONST); self.op(if size == 8 { 3 } else { 2 }); self.op(W_I32_SHL) }
+        self.op(W_I32_ADD)
+    }
+
+    /// A local with the value of `nd`: the one of its variable, or a new one
+    trusted fn place_of(self, nd: i64) -> i64 {
+        if nd_kind(self.a, nd) == ND1_IDENT {
+            let at = self.find(nd_sym(self.a, nd))
+            if at >= 0 && self.kinds[at] == W_I64 { return at }
+        }
+        let at = self.local()
+        self.set_local(nd, at)
+        return at
+    }
+
+    // --- Lists in loops ---
+
+    /// Where `lists` has this list, or -1
+    trusted fn known_list(self, nd: i64) -> i64 {
+        if nd_kind(self.a, nd) != ND1_IDENT { return -1 }
+        for i in 0..self.lists.len() / 3 { if self.lists[i * 3] == nd_sym(self.a, nd) { return i * 3 } }
+        return -1
+    }
+
+    /// Before a loop that cannot change how long a list is or where its items are: puts both into locals for all lists that the
+    /// loop reads. Only calls and raw operations could change them.
+    trusted fn hold_lists(self, nd: i64) {
+        if !self.is_quiet(nd) { return }
+        let (names, own) = (Vec<i64>.with_cap(4), Vec<i64>.with_cap(4))
+        self.find_lists(nd, names, own)
+        for name in names {
+            mut is_own = false
+            for o in own { if o == name { is_own = true; break } }
+            for i in 0..self.lists.len() / 3 { if self.lists[i * 3] == name { is_own = true; break } }
+            let at = self.find(name)
+            if is_own || at < 0 || self.kinds[at] != W_I64 || !self.is_list(name) { continue }
+            let (len, first) = (self.take(W_I64), self.take(W_I32))
+            self.op_n(W_GET, at); self.op(W_WRAP); self.mem(W_LOAD64, 8); self.op_n(W_SET, len)
+            self.op_n(W_GET, at); self.op(W_WRAP); self.mem(W_LOAD64, 0); self.op(W_WRAP); self.op_n(W_SET, first)
+            self.lists.push(name)
+            self.lists.push(len)
+            self.lists.push(first)
+        }
+    }
+
+    trusted fn is_list(self, name: i64) -> bool {
+        let g = self.g
+        mut i = vec_len(g.loc_syms) - 1
+        while i >= 0 {
+            if vec_get(g.loc_syms, i) == name {
+                let ty = s1_sym_str(self.a.pool, vec_get(g.loc_tys, i))
+                return ty == "Vec" || ty.starts_with("Vec<") && !ty.contains(" | ")
+            }
+            i -= 1
+        }
+        return false
+    }
+
+    /// Collects the lists that are read or written by index, and the names that get a value inside
+    trusted fn find_lists(self, nd: i64, names: Vec<i64>, own: Vec<i64>) {
+        if nd == 0 { return }
+        let a = self.a
+        let k = nd_kind(a, nd)
+        if k == ND1_INDEX && nd_op(a, nd) != 1 && nd_kind(a, nd_a(a, nd)) == ND1_IDENT {
+            let name = nd_sym(a, nd_a(a, nd))
+            mut is_new = true
+            for n in names { if n == name { is_new = false; break } }
+            if is_new { names.push(name) }
+        }
+        if k == ND1_LET || k == ND1_FOR { own.push(nd_sym(a, nd)) }
+        if k == ND1_ASSIGN && nd_kind(a, nd_a(a, nd)) == ND1_IDENT { own.push(nd_sym(a, nd_a(a, nd))) }
+        if k == ND1_MATCH { for i in 0..nd_klen(a, nd) { for b in 0..nd_klen(a, nd_kid(a, nd, i)) { own.push(nd_sym(a, nd_kid(a, nd_kid(a, nd, i), b))) } } }
+        self.find_lists(nd_a(a, nd), names, own)
+        self.find_lists(nd_b(a, nd), names, own)
+        self.find_lists(nd_c(a, nd), names, own)
+        for i in 0..nd_klen(a, nd) { if i > 0 || nd_kid(a, nd, 0) != nd_a(a, nd) { self.find_lists(nd_kid(a, nd, i), names, own) } }
+    }
+
+    /// Can this code change neither the length nor the place of a list? Writing items and fields is fine.
+    trusted fn is_quiet(self, nd: i64) -> bool {
+        if nd == 0 { return true }
+        let a = self.a
+        let g = self.g
+        let k = nd_kind(a, nd)
+        if k == ND1_INT || k == ND1_FLOAT || k == ND1_STR || k == ND1_BOOL || k == ND1_IDENT { return true }
+        if k == ND1_DEFER || k == ND1_PROVIDE || k == ND1_QUERY || k == ND1_LAMBDA || k == ND1_QUOTE { return false }
+        if k == ND1_CALL {
+            let op = nd_op(a, nd)
+            if op == 3 { return false }
+            let bid = if op == 0 { cg1_lookup_bi(g, nd_sym(a, nd)) } else { 0 }
+            if bid == 3 || bid == 5 || bid == 7 || bid == 30 || bid == 57 { // a group of values is filled in this way
+                let to = nd_kid(a, nd, 0)
+                if nd_kind(a, to) != ND1_IDENT || !s1_sym_str(a.pool, nd_sym(a, to)).starts_with("__tp_") { return false }
+            } else if bid != 0 && !(bid <= 8 || bid == 27 || bid == 28 || bid == 29 || bid >= 34 && bid <= 38 || bid >= 53 && bid <= 56) { return false }
+            if bid == 0 && cg1_find_var(g, nd_sym(a, nd)) < 0 {
+                let id = cg1_find_fn(g, nd_sym(a, nd))
+                if id < 0 { return false }
+                if self.quiet[id] == 0 {
+                    self.quiet[id] = 1 // also for a function that calls itself
+                    let node = vec_get(g.fn_nodes, id)
+                    if (nd_flags(a, node) & (FN1_FLAG_SIMD | FN1_FLAG_GPU)) == 0 && self.is_quiet(nd_a(a, node)) { self.quiet[id] = 2 }
+                }
+                if self.quiet[id] != 2 { return false }
+            }
+        }
+        if !self.is_quiet(nd_a(a, nd)) || !self.is_quiet(nd_b(a, nd)) || !self.is_quiet(nd_c(a, nd)) { return false }
+        for i in 0..nd_klen(a, nd) { if (i > 0 || nd_kid(a, nd, 0) != nd_a(a, nd)) && !self.is_quiet(nd_kid(a, nd, i)) { return false } }
+        return true
+    }
+
+    trusted fn item(self, nd: i64) {
+        let a = self.a
+        let kind = nd_op(a, nd)
+        let before = self.taken.len()
+        if kind == 1 {
+            let (text, index) = (self.local(), self.local())
+            self.expr(nd_a(a, nd)); self.op_n(W_SET, text)
+            self.expr(nd_b(a, nd)); self.op_n(W_SET, index)
+            if (nd_flags(a, nd) & 1) != 0 {
+                self.op_n(W_GET, text); self.op_n(W_GET, index); self.op(W_ADD); self.op(W_WRAP); self.mem(W_LOAD8, 0)
+            } else {
+                let found = self.local()
+                self.op_n(W_GET, text); self.op_n(W_GET, index)
+                self.helper(WH_TEXT_AT)
+                self.op_n(W_TEE, found)
+                self.num(0); self.op(W_LT)
+                self.open(W_IF, W_NOTHING)
+                self.num(-1); self.op_n(W_GET, found); self.op(W_SUB); self.op_n(W_SET, found) // the length
+                self.fail_index(index, nd, 2, found)
+                self.end()
+                self.op_n(W_GET, found)
+            }
+        } else {
+            self.item_addr(nd, if kind == 2 { 1 } else if kind == 4 { 4 } else { 8 })
+            self.mem(if kind == 2 { W_LOAD8 } else if kind == 4 { W_LOAD32_SIGNED } else { W_LOAD64 }, 0)
+        }
+        self.free_to(before)
+    }
+
+    /// Calls `__rama_assert_fail`; `left` and `right` are locals, or -1
+    trusted fn assert_fails(self, line: i64, op: str, left: i64, right: i64, kind: i64, message: i64) {
+        self.words(s1_line_file(self.a, line))
+        self.num(line & ((1 << LINE_BITS) - 1))
+        self.words(op)
+        if left >= 0 { self.op_n(W_GET, left); self.op_n(W_GET, right) } else { self.num(0); self.num(0) }
+        self.num(kind)
+        if message != 0 { self.expr(message) } else { self.words("") }
+        self.call_name("__rama_assert_fail")
+        self.op(W_UNREACHABLE)
+    }
+
+    trusted fn assertion(self, nd: i64, is_eq: bool) {
+        let a = self.a
+        let line = nd_line(a, nd)
+        let n = nd_klen(a, nd)
+        let (texts, floats) = ((nd_flags(a, nd) & 32) != 0, (nd_flags(a, nd) & CALL1_FLAG_FLOAT_ASSERT) != 0)
+        let message = if is_eq && n == 3 { nd_kid(a, nd, 2) } else if !is_eq && n == 2 { nd_kid(a, nd, 1) } else { 0 }
+        let inner = nd_kid(a, nd, 0)
+        let op = if is_eq { TK_EQEQ } else { nd_op(a, inner) }
+        let compares = is_eq || (nd_kind(a, inner) == ND1_BINOP && (nd_flags(a, inner) & 1) == 0 &&
+        (op == TK_EQEQ || op == TK_NEQ || op == TK_LT || op == TK_LE || op == TK_GT || op == TK_GE))
+        if !compares {
+            self.cond(inner)
+            self.op(W_I32_EQZ)
+            self.open(W_IF, W_NOTHING)
+            self.assert_fails(line, "", -1, -1, 0, message)
+            self.end()
+            return
+        }
+        let before = self.taken.len()
+        let (left, right) = (self.local(), self.local())
+        self.expr(if is_eq { inner } else { nd_a(a, inner) }); self.op_n(W_SET, left)
+        self.expr(if is_eq { nd_kid(a, nd, 1) } else { nd_b(a, inner) }); self.op_n(W_SET, right)
+        self.op_n(W_GET, left)
+        if floats { self.op(W_BITS_TO_F64) }
+        self.op_n(W_GET, right)
+        if floats { self.op(W_BITS_TO_F64); self.op(W_F64_EQ) }
+        else if texts && (op == TK_EQEQ || op == TK_NEQ) { self.call_id(cg1_find_fn(self.g, self.str_eq)); self.num(0); self.op(if op == TK_EQEQ { W_NE } else { W_EQ }) }
+        else {
+            if texts { self.call_name("str_cmp"); self.num(0) }
+            self.op(if op == TK_EQEQ { W_EQ } else if op == TK_NEQ { W_NE } else if op == TK_LT { W_LT } else if op == TK_LE { W_LE } else if op == TK_GT { W_GT } else { W_GE })
+        }
+        self.op(W_I32_EQZ)
+        self.open(W_IF, W_NOTHING)
+        let shown = if op == TK_EQEQ { "==" } else if op == TK_NEQ { "!=" } else if op == TK_LT { "<" } else if op == TK_LE { "<=" } else if op == TK_GT { ">" } else { ">=" }
+        self.assert_fails(line, shown, left, right, if texts { 2 } else { 1 }, message)
+        self.end()
+        self.free_to(before)
+    }
+
+    /// `#store64(place, offset, value)` and the like. The value is left on the stack only when `wanted`.
+    trusted fn store(self, nd: i64, code: i64, wanted: bool) {
+        let a = self.a
+        let before = self.taken.len()
+        let offset = self.addr_at(nd_kid(a, nd, 0), nd_kid(a, nd, 1))
+        if code == W_STORE_F32 { self.float(nd_kid(a, nd, 2)); self.op(W_F32_DEMOTE) } else { self.expr(nd_kid(a, nd, 2)) }
+        if wanted {
+            let kept = self.local()
+            self.op_n(W_TEE, kept)
+            self.mem(code, offset)
+            self.op_n(W_GET, kept)
+        } else { self.mem(code, offset) }
+        self.free_to(before)
+    }
+
+    trusted fn store_code(self, nd: i64) -> i64 {
+        let a = self.a
+        if nd_kind(a, nd) != ND1_CALL || nd_op(a, nd) != 0 || nd_klen(a, nd) != 3 { return 0 }
+        let bid = cg1_lookup_bi(self.g, nd_sym(a, nd))
+        return if bid == 3 { W_STORE8 } else if bid == 30 { W_STORE16 } else if bid == 5 { W_STORE32 } else if bid == 7 { W_STORE64 } else { 0 }
+    }
+
+    /// A built-in operation; `false` when `nd` is none
+    trusted fn built_in(self, nd: i64, bid: i64) -> bool {
+        let a = self.a
+        let g = self.g
+        let n = nd_klen(a, nd)
+        if bid == 27 && (n == 1 || n == 2) { self.assertion(nd, false); self.num(0); return true }
+        if bid == 28 && (n == 2 || n == 3) { self.assertion(nd, true); self.num(0); return true }
+        if (bid == 2 || bid == 29 || bid == 4 || bid == 6 || bid == 41) && n == 2 {
+            let offset = self.addr_at(nd_kid(a, nd, 0), nd_kid(a, nd, 1))
+            self.mem(if bid == 2 { W_LOAD8 } else if bid == 29 { W_LOAD16 } else if bid == 4 { W_LOAD32 } else { W_LOAD64 }, offset)
+            return true
+        }
+        let code = self.store_code(nd)
+        if code != 0 { self.store(nd, code, true); return true }
+        if bid == 8 && n == 1 { self.expr(nd_kid(a, nd, 0)); self.helper(WH_ALLOC); return true }
+        if bid == 9 && n == 1 { self.expr(nd_kid(a, nd, 0)); self.helper(WH_DS_ALLOC); return true }
+        if bid == 10 && n == 0 { self.op_n(W_GLOBAL_GET, WG_DS); self.op(W_EXTEND); return true }
+        if bid == 11 && n == 1 {
+            let mark = self.local()
+            self.expr(nd_kid(a, nd, 0)); self.op_n(W_SET, mark)
+            self.back_to(mark)
+            self.num(0)
+            return true
+        }
+        if bid == 12 && n == 1 { self.slot(nd_kid(a, nd, 0)); self.mem(W_LOAD64, WASM_CTX + 128); return true }
+        if bid == 13 && n == 2 {
+            self.slot(nd_kid(a, nd, 0))
+            self.expr(nd_kid(a, nd, 1))
+            self.mem(W_STORE64, WASM_CTX + 128)
+            self.num(0)
+            return true
+        }
+        if bid == 14 && n == 0 { self.uses_args = true; self.op(W_I32_CONST); self.op(0); self.mem(W_LOAD64, WASM_CTX); return true }
+        if bid == 15 && n == 1 {
+            self.uses_args = true
+            self.op(W_I32_CONST); self.op(0); self.mem(W_LOAD64, WASM_CTX + 8)
+            self.expr(nd_kid(a, nd, 0)); self.num(3); self.op(W_SHL); self.op(W_ADD); self.op(W_WRAP)
+            self.mem(W_LOAD64, 0)
+            return true
+        }
+        if (bid == 34 || bid == 36) && n == 1 { self.float(nd); self.op(W_F64_TO_BITS); return true }
+        if bid == 35 && n == 1 { self.float(nd_kid(a, nd, 0)); self.helper(WH_WHOLE); return true }
+        if (bid == 37 || bid == 38) && n == 1 { self.expr(nd_kid(a, nd, 0)); return true }
+        if bid >= 42 && bid <= 44 && n >= 3 { // atomics: there is one task, so nobody else can come in between
+            let (place, old) = (self.local(), self.local())
+            self.expr(nd_kid(a, nd, 0)); self.expr(nd_kid(a, nd, 1)); self.op(W_ADD); self.op_n(W_SET, place)
+            self.op_n(W_GET, place); self.op(W_WRAP); self.mem(W_LOAD64, 0); self.op_n(W_SET, old)
+            if bid == 44 {
+                let (from, to) = (self.local(), self.local())
+                self.expr(nd_kid(a, nd, 2)); self.op_n(W_SET, from)
+                self.expr(nd_kid(a, nd, 3)); self.op_n(W_SET, to)
+                self.op_n(W_GET, old); self.op_n(W_GET, from); self.op(W_EQ)
+                self.open(W_IF, W_NOTHING)
+                self.op_n(W_GET, place); self.op(W_WRAP); self.op_n(W_GET, to); self.mem(W_STORE64, 0)
+                self.end()
+            } else {
+                self.op_n(W_GET, place); self.op(W_WRAP)
+                if bid == 43 { self.op_n(W_GET, old) }
+                self.expr(nd_kid(a, nd, 2))
+                if bid == 43 { self.op(W_ADD) }
+                self.mem(W_STORE64, 0)
+            }
+            self.op_n(W_GET, old)
+            return true
+        }
+        if bid == 45 && n == 2 {
+            self.expr(nd_kid(a, nd, 1))
+            self.addr(nd_kid(a, nd, 0))
+            self.calls_values = true
+            self.op_n(W_CALL_INDIRECT, self.type_for(1)); self.op(0)
+            return true
+        }
+        if bid >= 53 && bid <= 55 && n == 1 {
+            self.expr(nd_kid(a, nd, 0))
+            self.op(if bid == 53 { W_POPCNT } else if bid == 54 { W_CLZ } else { W_CTZ })
+            return true
+        }
+        if bid == 56 && n == 2 {
+            let offset = self.addr_at(nd_kid(a, nd, 0), nd_kid(a, nd, 1))
+            self.mem(W_LOAD_F32, offset)
+            self.op(W_F64_PROMOTE); self.op(W_F64_TO_BITS)
+            return true
+        }
+        if bid == 57 && n == 3 { self.store(nd, W_STORE_F32, false); self.num(0); return true }
+        if bid == 67 && n == 1 {
+            let path = s1_embedded_path(a, nd)
+            if path == "" { self.num(0); return true }
+            let bytes = read_file(path)
+            self.num(self.texts + vec_get(g.str_offs, cg1_packed(g, path, if bytes is_a FileError { [] } else { bytes })))
+            return true
+        }
+        if bid >= 20 && bid <= 26 { self.num(-38); return true } // the system cannot do it: see `std/os/wasi.rama`
+        if bid == 66 && n == 2 { self.addr(nd_kid(a, nd, 0)); self.mem(W_LOAD64, 0); return true }
+        if bid == 65 { self.num(0); return true }
+        if cg1_find_fn(g, nd_sym(a, nd)) >= 0 { return false } // the prelude has it in Rama too
+        let plain = cg1_find_fn(g, s1_intern(a.pool, f"__plain_{s1_sym_str(a.pool, nd_sym(a, nd))}"))
+        if plain >= 0 { // `std/plain.rama`
+            for i in 0..n { self.expr(nd_kid(a, nd, i)) }
+            self.call_id(plain)
+            return true
+        }
+        self.unsupported(nd, f"`#{s1_sym_str(a.pool, nd_sym(a, nd))}`")
+        return true
+    }
+
+    trusted fn slot(self, nd: i64) {
+        self.expr(nd); self.num(3); self.op(W_SHL); self.op(W_WRAP)
+    }
+
+    /// Gives the data stack back up to the mark in this local. When it has moved to a new place since, that one is emptied.
+    trusted fn back_to(self, mark: i64) {
+        self.op_n(W_GET, mark); self.op(W_WRAP); self.op_n(W_GLOBAL_GET, WG_DS_START)
+        self.op_n(W_GET, mark); self.op_n(W_GLOBAL_GET, WG_DS_START); self.op(W_EXTEND); self.op(W_LT_UNSIGNED); self.op(W_I32_EQZ)
+        self.op_n(W_GET, mark); self.op_n(W_GLOBAL_GET, WG_DS_END); self.op(W_EXTEND); self.op(W_GT_UNSIGNED); self.op(W_I32_EQZ)
+        self.op(0x71) // i32.and
+        self.op(0x1B) // select
+        self.op_n(W_GLOBAL_SET, WG_DS)
+    }
+
+    trusted fn extern_call(self, nd: i64, k: i64) {
+        let a = self.a
+        let node = vec_get(self.g.ext_nodes, k)
+        let lib = s1_sym_str(a.pool, vec_get(self.g.ext_libs, k))
+        if lib.contains(".so") { self.unsupported(nd, f"the C library `{lib}`"); return }
+        for i in 0..nd_klen(a, nd) {
+            let letter = if i < nd_klen(a, node) { wasm_letter(s1_sym_str(a.pool, nd_sym2(a, nd_kid(a, node, i)))) } else { "l" }
+            if letter == "d" { self.float(nd_kid(a, nd, i)) } else { self.expr(nd_kid(a, nd, i)) }
+            if letter == "i" { self.op(W_WRAP) }
+        }
+        mut at = -1
+        for i in 0..self.externs.len() { if self.externs[i] == k { at = i } }
+        if at < 0 { self.externs.push(k); at = self.externs.len() - 1 }
+        self.call_id(-1 - at)
+        let result = s1_sym_str(a.pool, nd_sym2(a, node))
+        if result == "" || result == "unit" { self.num(0); return }
+        let letter = wasm_letter(result)
+        if letter == "d" { self.op(W_F64_TO_BITS) }
+        if letter == "i" { self.op(if result == "i32" || result == "i16" || result == "i8" { W_EXTEND_SIGNED } else { W_EXTEND }) }
+    }
+
+    trusted fn call(self, nd: i64) {
+        let a = self.a
+        let g = self.g
+        let sm = nd_sym(a, nd)
+        let n = nd_klen(a, nd)
+        let op = nd_op(a, nd)
+        if op == 0 && sm != 0 {
+            let before = self.taken.len()
+            let bid = cg1_lookup_bi(g, sm)
+            if bid == 1 && n == 2 { self.cond(nd); self.op(W_EXTEND); return }
+            if bid != 0 && self.built_in(nd, bid) { self.free_to(before); return }
+            let tag = cg1_find_var(g, sm)
+            if tag >= 0 {
+                let values: Vec<i64> = []
+                for i in 0..n { let at = self.local(); self.expr(nd_kid(a, nd, i)); self.op_n(W_SET, at); values.push(at) }
+                let box = self.new((n + 1) * 8)
+                self.op_n(W_GET, box); self.op(W_WRAP); self.num(tag); self.mem(W_STORE64, 0)
+                for i in 0..n { self.op_n(W_GET, box); self.op(W_WRAP); self.op_n(W_GET, values[i]); self.mem(W_STORE64, (i + 1) * 8) }
+                self.op_n(W_GET, box)
+                self.free_to(before)
+                return
+            }
+            for k in 0..vec_len(g.ext_fns) { if vec_get(g.ext_fns, k) == sm { self.extern_call(nd, k); return } }
+        }
+        let first = if op == 2 || op == 3 { 1 } else { 0 }
+        for i in first..n { self.expr(nd_kid(a, nd, i)) }
+        if op == 3 && nd_kind(a, nd_a(a, nd)) == ND1_IDENT {
+            let slot = cg1_find_srv_slot(g, nd_sym(a, nd_a(a, nd)), sm)
+            if slot >= 0 {
+                self.op(W_I32_CONST); self.op(0); self.mem(W_LOAD64, WASM_CTX + WASM_CTX_BYTES + slot * 8); self.op(W_WRAP)
+                self.calls_values = true
+                self.op_n(W_CALL_INDIRECT, self.type_for(n - first)); self.op(0)
+                return
+            }
+        }
+        let id = cg1_find_fn(g, sm)
+        if id < 0 { s1_err(a, nd_line(a, nd), "undefined_fn", s1_sym_str(a.pool, sm)); self.num(0); return }
+        if (nd_flags(a, vec_get(g.fn_nodes, id)) & (FN1_FLAG_SIMD | FN1_FLAG_GPU)) != 0 {
+            for _ in first..n { self.op(W_DROP) }
+            self.unsupported(nd, f"`{s1_shown_name(s1_sym_str(a.pool, sm), false)}` (`@simd` or `@gpu`)")
+            return
+        }
+        if nd_klen(a, vec_get(g.fn_nodes, id)) != n - first {
+            s1_err(a, nd_line(a, nd), "internal", f"call of `{s1_sym_str(a.pool, sm)}` with {n - first} values")
+        }
+        self.call_id(id)
+    }
+
+    // --- Blocks and statements ---
+
+    trusted fn block(self, nd: i64, wanted: bool) {
+        let a = self.a
+        let g = self.g
+        let (names, locals, cleanups) = (vec_len(g.loc_syms), self.taken.len(), vec_len(g.cl_kind))
+        let n = nd_klen(a, nd)
+        for i in 0..n {
+            let st = nd_kid(a, nd, i)
+            if i + 1 < n || !wanted { self.stmt(st) } else { self.expr(if nd_kind(a, st) == ND1_EXPR_STMT { nd_a(a, st) } else { st }) }
+        }
+        if wanted && n == 0 { self.num(0) }
+        if vec_len(g.cl_kind) > cleanups {
+            let kept = self.local()
+            if wanted { self.op_n(W_SET, kept) }
+            self.clean(cleanups)
+            self.drop_cleanups(cleanups)
+            if wanted { self.op_n(W_GET, kept) }
+        }
+        if nd_op(a, nd) == 0 { self.leave(names, locals) }
+    }
+
+    trusted fn drop_cleanups(self, n: i64) {
+        while vec_len(self.g.cl_kind) > n { vec_pop(self.g.cl_kind); vec_pop(self.g.cl_a); vec_pop(self.g.cl_b) }
+    }
+
+    /// What has to happen on the way out of blocks, from the last one back to number `n`
+    trusted fn clean(self, n: i64) {
+        let g = self.g
+        mut i = vec_len(g.cl_kind) - 1
+        while i >= n {
+            let (kind, what, slot) = (vec_get(g.cl_kind, i), vec_get(g.cl_a, i), vec_get(g.cl_b, i))
+            if kind == 0 { self.stmt(what) }
+            else if kind == 1 { self.back_to(what) }
+            else { self.op(W_I32_CONST); self.op(0); self.op_n(W_GET, what); self.mem(W_STORE64, WASM_CTX + WASM_CTX_BYTES + slot * 8) }
+            i -= 1
+        }
+    }
+
+    trusted fn add_cleanup(self, kind: i64, what: i64, slot: i64) {
+        vec_push(self.g.cl_kind, kind)
+        vec_push(self.g.cl_a, what)
+        vec_push(self.g.cl_b, slot)
+    }
+
+    trusted fn set_local(self, nd: i64, at: i64) {
+        self.expr(nd)
+        self.op_n(W_SET, at)
+    }
+
+    /// Is the value in the local `value` what this pattern of a `match` wants?
+    trusted fn fits(self, pat: i64, value: i64) -> bool {
+        let a = self.a
+        if nd_op(a, pat) == 1 { self.op_n(W_GET, value); self.num(nd_ival(a, pat)); self.op(W_EQ); return true }
+        if nd_op(a, pat) == 2 {
+            self.text(nd_sym(a, pat))
+            self.op_n(W_GET, value)
+            self.call_id(cg1_find_fn(self.g, self.str_eq))
+            self.num(0); self.op(W_NE)
+            return true
+        }
+        if nd_sym2(a, pat) == 0 && nd_sym(a, pat) != 0 && s1_sym_str(a.pool, nd_sym(a, pat)) == "_" { return false }
+        let tag = cg1_find_var_in(self.g, nd_sym2(a, pat), nd_sym(a, pat))
+        self.op_n(W_GET, value); self.op(W_WRAP); self.mem(W_LOAD64, 0)
+        self.num(if tag >= 0 { tag } else { 0 })
+        self.op(W_EQ)
+        return true
+    }
+
+    trusted fn choose(self, nd: i64, wanted: bool) {
+        let a = self.a
+        let g = self.g
+        let (names, locals) = (vec_len(g.loc_syms), self.taken.len())
+        let value = self.local()
+        self.set_local(nd_a(a, nd), value)
+        let out = self.depth
+        self.open(W_BLOCK, if wanted { W_I64 } else { W_NOTHING })
+        for i in 0..nd_klen(a, nd) {
+            let arm = nd_kid(a, nd, i)
+            let (arm_names, arm_locals) = (vec_len(g.loc_syms), self.taken.len())
+            let next = self.depth
+            self.open(W_BLOCK, W_NOTHING)
+            if nd_c(a, arm) == 0 {
+                if self.fits(arm, value) { self.op(W_I32_EQZ); self.jump(W_BR_IF, next) }
+            } else {
+                let found = self.depth
+                self.open(W_BLOCK, W_NOTHING)
+                mut pat = arm
+                mut all = false
+                while pat != 0 && !all {
+                    if self.fits(pat, value) { self.jump(W_BR_IF, found) } else { all = true }
+                    pat = nd_c(a, pat)
+                }
+                if !all { self.jump(W_BR, next) }
+                self.end()
+            }
+            for b in 0..nd_klen(a, arm) {
+                let at = self.named(nd_sym(a, nd_kid(a, arm, b)), 0)
+                self.op_n(W_GET, value); self.op(W_WRAP); self.mem(W_LOAD64, (b + 1) * 8)
+                self.op_n(W_SET, at)
+            }
+            if nd_b(a, arm) != 0 { self.cond(nd_b(a, arm)); self.op(W_I32_EQZ); self.jump(W_BR_IF, next) }
+            if wanted { self.expr(nd_a(a, arm)) } else { self.stmt(nd_a(a, arm)) }
+            self.jump(W_BR, out)
+            self.end()
+            self.leave(arm_names, arm_locals)
+        }
+        if wanted { self.num(0) }
+        self.end()
+        self.leave(names, locals)
+    }
+
+    /// Opens a loop: `break` leaves the outer of its two blocks. The result is the depth of the inner one, where it starts again.
+    trusted fn loop_start(self) -> i64 {
+        self.break_to.push(self.depth)
+        self.open(W_BLOCK, W_NOTHING)
+        self.cleanups.push(vec_len(self.g.cl_kind))
+        let again = self.depth
+        self.open(W_LOOP, W_NOTHING)
+        return again
+    }
+
+    /// The body of a loop; `continue` jumps behind it, or to `again`
+    trusted fn loop_body(self, body: i64, again: i64) {
+        if again >= 0 { self.next_to.push(again); self.stmt(body) } else {
+            self.next_to.push(self.depth)
+            self.open(W_BLOCK, W_NOTHING)
+            self.stmt(body)
+            self.end()
+        }
+        self.next_to.pop()
+    }
+
+    trusted fn loop_end(self, again: i64) {
+        self.jump(W_BR, again)
+        self.end()
+        self.end()
+        self.break_to.pop()
+        self.cleanups.pop()
+    }
+
+    trusted fn repeat(self, nd: i64) {
+        let a = self.a
+        let k = nd_kind(a, nd)
+        if k == ND1_WHILE {
+            let again = self.loop_start()
+            self.cond(nd_a(a, nd)); self.op(W_I32_EQZ); self.jump(W_BR_IF, again - 1)
+            self.loop_body(nd_b(a, nd), again)
+            self.loop_end(again)
+            return
+        }
+        if k == ND1_LOOP {
+            let again = self.loop_start()
+            self.loop_body(nd_a(a, nd), again)
+            self.loop_end(again)
+            return
+        }
+        self.for_loop(nd)
+    }
+
+    trusted fn for_loop(self, nd: i64) {
+        let a = self.a
+        let g = self.g
+        let (names, locals) = (vec_len(g.loc_syms), self.taken.len())
+        let kind = nd_op(a, nd)
+        if kind == 0 {
+            let first = self.local()
+            self.set_local(nd_a(a, nd), first)
+            let end = self.local()
+            self.set_local(nd_b(a, nd), end)
+            let at = self.named(nd_sym(a, nd), 0)
+            self.op_n(W_GET, first); self.op_n(W_SET, at)
+            let again = self.loop_start()
+            self.op_n(W_GET, at); self.op_n(W_GET, end); self.op(W_GE)
+            self.jump(W_BR_IF, again - 1)
+            self.loop_body(nd_c(a, nd), -1)
+            self.op_n(W_GET, at); self.num(1); self.op(W_ADD); self.op_n(W_SET, at)
+            self.loop_end(again)
+            self.leave(names, locals)
+            return
+        }
+        let (list, i) = (self.local(), self.local())
+        self.set_local(nd_a(a, nd), list)
+        self.num(0); self.op_n(W_SET, i)
+        let item = self.named(nd_sym(a, nd), 0)
+        let again = self.loop_start()
+        if kind == 1 {
+            self.op_n(W_GET, list); self.op(W_EQZ); self.jump(W_BR_IF, again - 1)
+            self.op_n(W_GET, list); self.op_n(W_GET, i); self.op(W_ADD); self.op(W_WRAP); self.mem(W_LOAD8, 0)
+            self.op_n(W_TEE, item); self.op(W_EQZ); self.jump(W_BR_IF, again - 1)
+        } else {
+            self.op_n(W_GET, i); self.op_n(W_GET, list); self.op(W_WRAP); self.mem(W_LOAD64, 8); self.op(W_GE)
+            self.jump(W_BR_IF, again - 1)
+            self.op_n(W_GET, list); self.op(W_WRAP); self.mem(W_LOAD64, 0); self.op(W_WRAP)
+            self.op_n(W_GET, i)
+            if kind != 3 { self.num(if kind == 4 { 2 } else { 3 }); self.op(W_SHL) }
+            self.op(W_WRAP); self.op(W_I32_ADD)
+            self.mem(if kind == 3 { W_LOAD8 } else if kind == 4 { W_LOAD32_SIGNED } else { W_LOAD64 }, 0)
+            self.op_n(W_SET, item)
+        }
+        self.loop_body(nd_c(a, nd), -1)
+        self.op_n(W_GET, i); self.num(1); self.op(W_ADD); self.op_n(W_SET, i)
+        self.loop_end(again)
+        self.leave(names, locals)
+    }
+
+    trusted fn assign(self, nd: i64) {
+        let a = self.a
+        let (place, value, op) = (nd_a(a, nd), nd_b(a, nd), nd_op(a, nd))
+        let floats = (nd_flags(a, nd) & 1) != 0
+        let k = nd_kind(a, place)
+        if k == ND1_IDENT {
+            let at = self.find(nd_sym(a, place))
+            if at < 0 { s1_err(a, nd_line(a, nd), "undefined_var", "undefined variable in assignment"); return }
+            if self.kinds[at] == W_F64 {
+                if op != TK_ASSIGN { self.op_n(W_GET, at) }
+                self.float(value)
+                if op != TK_ASSIGN { self.op(if op == TK_PLUS_EQ { W_F64_ADD } else { W_F64_SUB }) }
+                self.op_n(W_SET, at)
+                return
+            }
+            if op == TK_ASSIGN { self.set_local(value, at); return }
+            self.op_n(W_GET, at)
+            self.changed(value, op, floats)
+            self.op_n(W_SET, at)
+            return
+        }
+        let before = self.taken.len()
+        if k == ND1_FIELD_GET {
+            let offset = self.field_offset(place)
+            self.addr(nd_a(a, place))
+            if op == TK_ASSIGN { self.keep(value, offset) } else {
+                let at = self.take(W_I32)
+                self.op_n(W_TEE, at)
+                self.op_n(W_GET, at)
+                if floats {
+                    self.mem(W_LOAD_F64, offset)
+                    self.float(value)
+                    self.op(if op == TK_PLUS_EQ { W_F64_ADD } else { W_F64_SUB })
+                    self.mem(W_STORE_F64, offset)
+                } else {
+                    self.mem(W_LOAD64, offset)
+                    self.changed(value, op, false)
+                    self.mem(W_STORE64, offset)
+                }
+            }
+        } else if k == ND1_INDEX {
+            let kind = nd_op(a, place)
+            let size = if kind == 2 { 1 } else if kind == 4 { 4 } else { 8 }
+            if wasm_is_plain(a, value) { self.item_addr(place, size) } else {
+                // the check comes after the value, which may change the list
+                let (list, index, new) = (self.local(), self.local(), self.take(if kind == 0 && self.is_float(value) { W_F64 } else { W_I64 }))
+                let known = self.known_list(nd_a(a, place))
+                if known < 0 { self.set_local(nd_a(a, place), list) }
+                self.set_local(nd_b(a, place), index)
+                if self.kinds[new] == W_F64 { self.float(value); self.op_n(W_SET, new) } else { self.set_local(value, new) }
+                self.item_at(place, known, list, index, size)
+                self.op_n(W_GET, new)
+                self.mem(if kind == 2 { W_STORE8 } else if kind == 4 { W_STORE32 } else if self.kinds[new] == W_F64 { W_STORE_F64 } else { W_STORE64 }, 0)
+                self.free_to(before)
+                return
+            }
+            if kind == 0 { self.keep(value, 0) } else { self.expr(value); self.mem(if kind == 2 { W_STORE8 } else { W_STORE32 }, 0) }
+        }
+        self.free_to(before)
+    }
+
+    /// The old value is on the stack; adds or takes away `value`
+    trusted fn changed(self, value: i64, op: i64, floats: bool) {
+        if floats {
+            self.op(W_BITS_TO_F64)
+            self.float(value)
+            self.op(if op == TK_PLUS_EQ { W_F64_ADD } else { W_F64_SUB })
+            self.op(W_F64_TO_BITS)
+            return
+        }
+        self.expr(value)
+        self.op(if op == TK_PLUS_EQ { W_ADD } else { W_SUB })
+    }
+
+    /// Runs `nd` for what it does; nothing stays on the stack
+    trusted fn stmt(self, nd: i64) {
+        let a = self.a
+        let g = self.g
+        if nd == 0 { return }
+        let k = nd_kind(a, nd)
+        if k == ND1_EXPR_STMT { self.stmt(nd_a(a, nd)); return }
+        if k == ND1_LET {
+            let known = nd_sym2(a, nd)
+            let ty = if known != 0 || nd_a(a, nd) == 0 { known } else { cg1_infer_expr_ty(g, nd_a(a, nd)) }
+            let before = self.taken.len()
+            let names = vec_len(g.loc_syms)
+            let kind = if (ty == 0 || ty == self.sym_f64) && self.is_float(nd_a(a, nd)) || ty == self.sym_f64 { W_F64 } else { W_I64 }
+            if kind == W_F64 { self.float(nd_a(a, nd)) } else { self.expr(nd_a(a, nd)) }
+            if vec_len(g.loc_syms) == names { self.free_to(before) }
+            self.op_n(W_SET, self.named_as(nd_sym(a, nd), ty, kind))
+            return
+        }
+        if k == ND1_ASSIGN { self.assign(nd); return }
+        if k == ND1_IF {
+            self.cond(nd_a(a, nd))
+            self.open(W_IF, W_NOTHING)
+            self.stmt(nd_b(a, nd))
+            if nd_c(a, nd) != 0 { self.op(W_ELSE); self.stmt(nd_c(a, nd)) }
+            self.end()
+            return
+        }
+        if k == ND1_MATCH { self.choose(nd, false); return }
+        if k == ND1_BLOCK { self.block(nd, false); return }
+        if k == ND1_WHILE || k == ND1_LOOP || k == ND1_FOR {
+            let (held, before) = (self.lists.len(), self.taken.len())
+            self.hold_lists(nd)
+            self.repeat(nd)
+            while self.lists.len() > held { let _ = self.lists.pop() }
+            self.free_to(before)
+            return
+        }
+        if k == ND1_BREAK || k == ND1_CONTINUE {
+            if self.break_to.len() == 0 { return }
+            self.clean(self.cleanups[self.cleanups.len() - 1])
+            self.jump(W_BR, if k == ND1_BREAK { self.break_to[self.break_to.len() - 1] } else { self.next_to[self.next_to.len() - 1] })
+            return
+        }
+        if k == ND1_RETURN { self.give_back(nd_a(a, nd)); return }
+        if k == ND1_DEFER { self.add_cleanup(0, nd_a(a, nd), 0); return }
+        if k == ND1_REGION {
+            let (names, locals, cleanups) = (vec_len(g.loc_syms), self.taken.len(), vec_len(g.cl_kind))
+            let mark = self.local()
+            self.op_n(W_GLOBAL_GET, WG_DS); self.op(W_EXTEND); self.op_n(W_SET, mark)
+            self.add_cleanup(1, mark, 0)
+            self.stmt(nd_a(a, nd))
+            self.clean(cleanups)
+            self.drop_cleanups(cleanups)
+            self.leave(names, locals)
+            return
+        }
+        if k == ND1_PROVIDE {
+            let (names, locals, cleanups) = (vec_len(g.loc_syms), self.taken.len(), vec_len(g.cl_kind))
+            for i in 0..nd_klen(a, nd) {
+                let binding = nd_kid(a, nd, i)
+                for s in 0..vec_len(g.srv_srvs) {
+                    if vec_get(g.srv_srvs, s) != nd_sym(a, binding) { continue }
+                    let before = self.local()
+                    let place = WASM_CTX + WASM_CTX_BYTES + s * 8
+                    self.op(W_I32_CONST); self.op(0); self.mem(W_LOAD64, place); self.op_n(W_SET, before)
+                    self.add_cleanup(2, before, s)
+                    let id = cg1_find_fn(g, s1_intern(a.pool, f"{s1_sym_str(a.pool, nd_sym2(a, binding))}__{s1_sym_str(a.pool, vec_get(g.srv_meths, s))}"))
+                    self.op(W_I32_CONST); self.op(0); self.num(if id >= 0 { self.value_of(id) } else { 0 }); self.mem(W_STORE64, place)
+                }
+            }
+            self.stmt(nd_a(a, nd))
+            self.clean(cleanups)
+            self.drop_cleanups(cleanups)
+            self.leave(names, locals)
+            return
+        }
+        let code = self.store_code(nd)
+        if code != 0 { self.store(nd, code, false); return }
+        let (names, before) = (vec_len(g.loc_syms), self.taken.len())
+        self.expr(nd)
+        self.op(W_DROP)
+        if vec_len(g.loc_syms) == names { self.free_to(before) }
+    }
+
+    trusted fn give_back(self, value: i64) {
+        let g = self.g
+        self.expr(value)
+        if vec_len(g.cl_kind) > 0 || g.cur_fn_ens != 0 {
+            let (names, locals) = (vec_len(g.loc_syms), self.taken.len())
+            let result = self.named(s1_intern(self.a.pool, "result"), 0)
+            self.op_n(W_SET, result)
+            self.clean(0)
+            if g.cur_fn_ens != 0 { self.contract(g.cur_fn_ens, 102) }
+            self.op_n(W_GET, result)
+            self.leave(names, locals)
+        }
+        self.op(W_RETURN)
+    }
+
+    trusted fn contract(self, holds: i64, code: i64) {
+        let line = nd_line(self.a, holds)
+        self.cond(holds)
+        self.op(W_I32_EQZ)
+        self.open(W_IF, W_NOTHING)
+        self.words(cg1_shown_file(self.g, line))
+        self.num(line & ((1 << LINE_BITS) - 1))
+        self.words(s1_shown_name(s1_sym_str(self.a.pool, self.g.cur_fn), false))
+        self.num(code)
+        self.call_name("__rama_contract_fail")
+        self.op(W_UNREACHABLE)
+        self.end()
+    }
+
+    // --- Functions ---
+
+    trusted fn begin(self, params: i64) {
+        self.code = []
+        self.call_at = []
+        self.call_to = []
+        self.depth = 0
+        self.leave(0, 0)
+        self.drop_cleanups(0)
+        self.kinds = []
+        self.lists = []
+        for _ in 0..params { let _ = self.local() }
+    }
+
+    trusted fn finish(self, params: i64) -> WasmBody {
+        return WasmBody { code: self.code, call_at: self.call_at, call_to: self.call_to, params, locals: self.kinds, type_id: self.type_for(params) }
+    }
+
+    trusted fn function(self, node: i64) -> WasmBody {
+        let a = self.a
+        let g = self.g
+        let n = nd_klen(a, node)
+        self.begin(0)
+        for i in 0..n { let _ = self.named(nd_sym(a, nd_kid(a, node, i)), nd_sym2(a, nd_kid(a, node, i))) }
+        for i in 0..n { // fractions move into a local of their own type
+            if nd_sym2(a, nd_kid(a, node, i)) != self.sym_f64 { continue }
+            let at = self.take(W_F64)
+            self.op_n(W_GET, i); self.op(W_BITS_TO_F64); self.op_n(W_SET, at)
+            vec_set(g.loc_offs, i, at)
+        }
+        g.cur_fn = nd_sym(a, node)
+        let rules = nd_b(a, node)
+        let has_rules = rules != 0 && nd_kind(a, rules) == ND1_CONTRACT
+        g.cur_fn_ens = if has_rules { nd_b(a, rules) } else { 0 }
+        if has_rules && nd_a(a, rules) != 0 { self.contract(nd_a(a, rules), 101) }
+        let result = nd_sym2(a, node)
+        let gives = result != 0 && s1_sym_str(a.pool, result) != "unit"
+        if !gives { self.stmt(nd_a(a, node)) }
+        self.give_back(if gives { nd_a(a, node) } else { 0 })
+        return self.finish(n)
+    }
+
+    trusted fn written(self, which: i64) -> WasmBody {
+        if which == WH_START {
+            self.begin(0)
+            if self.uses_args {
+                let words = self.local()
+                self.call_name("os_words"); self.op_n(W_SET, words)
+                self.op(W_I32_CONST); self.op(0)
+                self.op_n(W_GET, words); self.op(W_WRAP); self.mem(W_LOAD64, 0)
+                self.mem(W_STORE64, WASM_CTX)
+                self.op(W_I32_CONST); self.op(0)
+                self.op_n(W_GET, words); self.num(8); self.op(W_ADD)
+                self.mem(W_STORE64, WASM_CTX + 8)
+            }
+            self.call_name("main")
+            let code = self.local()
+            self.op_n(W_TEE, code); self.num(0); self.op(W_NE)
+            self.open(W_IF, W_NOTHING)
+            self.op_n(W_GET, code); self.call_name("os_exit"); self.op(W_DROP)
+            self.end()
+            let body = self.finish(0)
+            body.type_id = self.type_of(">")
+            return body
+        }
+        self.begin(if which == WH_TEXT_AT { 2 } else { 1 })
+        if which == WH_ALLOC || which == WH_DS_ALLOC {
+            let (next, end) = if which == WH_ALLOC { (WG_HEAP, WG_HEAP_END) } else { (WG_DS, WG_DS_END) }
+            let after = self.local()
+            // A size that is negative or larger than all of the memory
+            self.op_n(W_GET, 0); self.num(1 << 32); self.op(W_LT_UNSIGNED); self.op(W_I32_EQZ)
+            self.no_memory()
+            self.op_n(W_GET, 0); self.num(7); self.op(W_ADD); self.num(-8); self.op(W_AND); self.op_n(W_SET, 0)
+            self.op_n(W_GLOBAL_GET, next); self.op(W_EXTEND); self.op_n(W_GET, 0); self.op(W_ADD)
+            self.op_n(W_TEE, after)
+            self.op_n(W_GLOBAL_GET, end); self.op(W_EXTEND); self.op(W_GT_UNSIGNED)
+            self.open(W_IF, W_NOTHING)
+            if which == WH_ALLOC { // at least 1 MB more, and an eighth of what there is, so that growing is rare
+                let pages = self.local()
+                self.op_n(W_GET, after); self.op_n(W_GLOBAL_GET, end); self.op(W_EXTEND); self.op(W_SUB)
+                self.num(65535); self.op(W_ADD); self.num(16); self.op(W_SHR_UNSIGNED); self.op_n(W_SET, pages)
+                self.op(W_MEMORY_SIZE); self.op(0); self.op(W_EXTEND); self.num(3); self.op(W_SHR_UNSIGNED); self.num(16); self.op(W_ADD)
+                self.op_n(W_GET, pages); self.op(W_ADD); self.op(W_WRAP)
+                self.op(W_MEMORY_GROW); self.op(0); self.op(W_I32_CONST); self.op(127); self.op(0x46) // i32.eq, -1: refused
+                self.open(W_IF, W_NOTHING) // then only what is needed
+                self.op_n(W_GET, pages); self.op(W_WRAP)
+                self.op(W_MEMORY_GROW); self.op(0); self.op(W_I32_CONST); self.op(127); self.op(0x46)
+                self.no_memory()
+                self.end()
+                self.op(W_MEMORY_SIZE); self.op(0); self.op(W_I32_CONST); self.op(16); self.op(0x74) // i32.shl
+                self.op(W_I32_CONST); self.op(120); self.op(W_I32_ADD) // -8: the end still fits into 32 bits
+                self.op_n(W_GLOBAL_SET, end)
+            } else { // a new place for the data stack, of 64 KB or more
+                self.op_n(W_GET, 0); self.num(65536); self.op(W_ADD); self.helper(WH_ALLOC); self.op(W_WRAP)
+                self.op_n(W_GLOBAL_SET, WG_DS_START)
+                self.op_n(W_GLOBAL_GET, WG_DS_START); self.op_n(W_GLOBAL_SET, WG_DS)
+                self.op_n(W_GLOBAL_GET, WG_DS_START); self.op_n(W_GET, 0); self.op(W_WRAP); self.op(W_I32_ADD)
+                self.op(W_I32_CONST); wasm_sleb(self.code, 65536); self.op(W_I32_ADD)
+                self.op_n(W_GLOBAL_SET, WG_DS_END)
+                self.op_n(W_GLOBAL_GET, WG_DS); self.op(W_EXTEND); self.op_n(W_GET, 0); self.op(W_ADD); self.op_n(W_SET, after)
+            }
+            self.end()
+            self.op_n(W_GLOBAL_GET, next); self.op(W_EXTEND)
+            self.op_n(W_GET, after); self.op(W_WRAP); self.op_n(W_GLOBAL_SET, next)
+            return self.finish(1)
+        }
+        if which == WH_TEXT_AT { // the byte, or -1 - length when there is none
+            let (i, byte) = (self.local(), self.local())
+            self.op_n(W_GET, 1); self.num(0); self.op(W_LT)
+            self.open(W_IF, W_NOTHING)
+            self.num(-1); self.op(W_RETURN)
+            self.end()
+            let again = self.depth
+            self.open(W_LOOP, W_NOTHING)
+            self.op_n(W_GET, 0); self.op_n(W_GET, i); self.op(W_ADD); self.op(W_WRAP); self.mem(W_LOAD8, 0); self.op_n(W_TEE, byte)
+            self.op(W_EQZ)
+            self.open(W_IF, W_NOTHING)
+            self.num(-1); self.op_n(W_GET, i); self.op(W_SUB); self.op(W_RETURN)
+            self.end()
+            self.op_n(W_GET, i); self.op_n(W_GET, 1); self.op(W_EQ)
+            self.open(W_IF, W_NOTHING)
+            self.op_n(W_GET, byte); self.op(W_RETURN)
+            self.end()
+            self.op_n(W_GET, i); self.num(1); self.op(W_ADD); self.op_n(W_SET, i)
+            self.jump(W_BR, again)
+            self.end()
+            self.op(W_UNREACHABLE)
+            return self.finish(2)
+        }
+        // The whole part of a fraction (WH_WHOLE). As on x86-64, one that is too large gives the smallest number.
+        self.op_n(W_GET, 0); self.op(0xFC); self.op(0x06) // i64.trunc_sat_f64_s
+        self.num(1 << 63)
+        self.op_n(W_GET, 0); self.op(W_F64_ABS)
+        self.op(W_F64_CONST); for b in [0, 0, 0, 0, 0, 0, 0xE0, 0x43] { self.op(b) } // 2 to the power of 63
+        self.op(W_F64_LT)
+        self.op(0x1B)
+        let body = self.finish(1)
+        body.type_id = self.type_of("d>l")
+        return body
+    }
+
+    /// When the condition on the stack holds: ends the program with code 105
+    trusted fn no_memory(self) {
+        self.open(W_IF, W_NOTHING)
+        self.op_n(W_GLOBAL_GET, WG_DS_START); self.op_n(W_GLOBAL_SET, WG_DS) // room for the message
+        self.op_n(W_GET, 0)
+        self.call_name("os_no_memory")
+        self.op(W_UNREACHABLE)
+        self.end()
+    }
+
+    // --- The module ---
+
+    trusted fn module(self, heap_start: i64, bodies: Vec<WasmBody>) -> Vec<u8> {
+        let a = self.a
+        let imports = self.externs.len()
+        let out: Vec<u8> = [0, 0x61, 0x73, 0x6D, 1, 0, 0, 0]
+        let extern_types: Vec<i64> = []
+        for k in self.externs { extern_types.push(self.type_of(wasm_extern_type(a, vec_get(self.g.ext_nodes, k)))) }
+
+        let types: Vec<u8> = []
+        wasm_uleb(types, self.types.len())
+        for i in 0..self.types.len() {
+            let text: str = self.types[i]
+            let parts = text.split('>')
+            types.push(0x60)
+            for p in 0..2 {
+                let letters: str = parts[p]
+                wasm_uleb(types, letters.len())
+                for c in letters { types.push(if c == 'i' { W_I32 } else if c == 'd' { W_F64 } else { W_I64 }) }
+            }
+        }
+        wasm_section(out, 1, types)
+
+        if imports > 0 {
+            let part: Vec<u8> = []
+            wasm_uleb(part, imports)
+            for i in 0..imports {
+                let k = self.externs[i]
+                wasm_text(part, s1_sym_str(a.pool, vec_get(self.g.ext_libs, k)))
+                wasm_text(part, s1_sym_str(a.pool, vec_get(self.g.ext_fns, k)))
+                part.push(0)
+                wasm_uleb(part, extern_types[i])
+            }
+            wasm_section(out, 2, part)
+        }
+
+        let functions: Vec<u8> = []
+        wasm_uleb(functions, bodies.len())
+        for i in 0..bodies.len() {
+            let body: WasmBody = bodies[i]
+            wasm_uleb(functions, body.type_id)
+        }
+        wasm_section(out, 3, functions)
+
+        if self.table.len() > 0 || self.calls_values {
+            let part: Vec<u8> = [1, 0x70, 0]
+            wasm_uleb(part, self.table.len() + 1)
+            wasm_section(out, 4, part)
+        }
+
+        let memory: Vec<u8> = [1, 0]
+        wasm_uleb(memory, (heap_start + 65535) >> 16)
+        wasm_section(out, 5, memory)
+
+        let globals: Vec<u8> = [WG_COUNT]
+        for which in 0..WG_COUNT {
+            globals.push(W_I32)
+            globals.push(1)
+            globals.push(W_I32_CONST)
+            let end = (heap_start + 65535) >> 16 << 16
+            wasm_sleb(globals, if which == WG_HEAP { heap_start } else if which == WG_HEAP_END { end } else if which == WG_DS_END { heap_start } else { heap_start - WASM_DS_BYTES })
+            globals.push(W_END)
+        }
+        wasm_section(out, 6, globals)
+
+        let exports: Vec<u8> = [2]
+        wasm_text(exports, "memory")
+        exports.push(2)
+        exports.push(0)
+        wasm_text(exports, "_start")
+        exports.push(0)
+        wasm_uleb(exports, imports + self.place[vec_len(self.g.fn_nodes) + WH_START] - 1)
+        wasm_section(out, 7, exports)
+
+        if self.table.len() > 0 {
+            let part: Vec<u8> = [1, 0, W_I32_CONST, 1, W_END]
+            wasm_uleb(part, self.table.len())
+            for id in self.table { wasm_uleb(part, imports + self.place[id] - 1) }
+            wasm_section(out, 9, part)
+        }
+
+        let code: Vec<u8> = []
+        wasm_uleb(code, bodies.len())
+        for i in 0..bodies.len() {
+            let body: WasmBody = bodies[i]
+            let one: Vec<u8> = []
+            let runs: Vec<i64> = [] // how many locals of the same type follow each other, and their type
+            for l in body.params..body.locals.len() {
+                if runs.len() > 0 && runs[runs.len() - 1] == body.locals[l] { runs[runs.len() - 2] = runs[runs.len() - 2] + 1 } else { runs.push(1); runs.push(body.locals[l]) }
+            }
+            wasm_uleb(one, runs.len() / 2)
+            for r in runs { wasm_uleb(one, r) }
+            mut from = 0
+            for c in 0..body.call_at.len() {
+                let (at, to) = (body.call_at[c], body.call_to[c])
+                one.append_bytes(body.code[from..at])
+                wasm_uleb(one, if to < 0 { -1 - to } else { imports + self.place[to] - 1 })
+                from = at
+            }
+            one.append_bytes(body.code[from..])
+            one.push(W_END)
+            wasm_uleb(code, one.len())
+            code.append_bytes(one)
+        }
+        wasm_section(out, 10, code)
+
+        let rodata: Vec<u8> = self.g.rodata
+        if rodata.len() > 0 {
+            let data: Vec<u8> = [1, 0, W_I32_CONST]
+            wasm_sleb(data, self.texts)
+            data.push(W_END)
+            wasm_uleb(data, rodata.len())
+            data.append_bytes(rodata)
+            wasm_section(out, 11, data)
+        }
+        return out
+    }
+
+    /// The names of the functions, for the messages of the host
+    trusted fn names(self, out: Vec<u8>) {
+        let list: Vec<u8> = []
+        wasm_uleb(list, self.todo.len())
+        for i in 0..self.todo.len() {
+            let id = self.todo[i]
+            let own = vec_len(self.g.fn_nodes)
+            wasm_uleb(list, self.externs.len() + i)
+            wasm_text(list, if id < own { s1_shown_name(s1_sym_str(self.a.pool, vec_get(self.g.fn_syms, id)), false) } else {
+                match id - own { WH_START => "(start)", WH_ALLOC => "(memory)", WH_DS_ALLOC => "(data stack)", WH_TEXT_AT => "(text)", _ => "(whole)" }
+            })
+        }
+        let part: Vec<u8> = []
+        wasm_text(part, "name")
+        wasm_section(part, 1, list)
+        wasm_section(out, 0, part)
+    }
+}
+
+fn wasm_section(out: Vec<u8>, id: i64, part: Vec<u8>) {
+    out.push(id)
+    wasm_uleb(out, part.len())
+    out.append_bytes(part)
+}
+
+/// How an import gets or gives a value of this type: `i` for 32 bits, `l` for 64, `d` for a fraction
+fn wasm_letter(ty: str) -> str {
+    if ty == "f64" { return "d" }
+    return if ty == "i64" || ty == "u64" { "l" } else { "i" }
+}
+
+trusted fn wasm_extern_type(a: S1Ast, node: i64) -> str {
+    mut out = ""
+    for i in 0..nd_klen(a, node) { out = f"{out}{wasm_letter(s1_sym_str(a.pool, nd_sym2(a, nd_kid(a, node, i))))}" }
+    let result = s1_sym_str(a.pool, nd_sym2(a, node))
+    return if result == "" || result == "unit" { f"{out}>" } else { f"{out}>{wasm_letter(result)}" }
+}
+
+/// Is this a value that nothing else can change, and that changes nothing?
+trusted fn wasm_is_plain(a: S1Ast, nd: i64) -> bool {
+    if nd == 0 { return true }
+    let k = nd_kind(a, nd)
+    if k == ND1_INT || k == ND1_BOOL || k == ND1_FLOAT || k == ND1_STR || k == ND1_IDENT { return true }
+    if k == ND1_UNOP { return wasm_is_plain(a, nd_a(a, nd)) }
+    return k == ND1_BINOP && wasm_is_plain(a, nd_a(a, nd)) && wasm_is_plain(a, nd_b(a, nd))
+}
+
+pub trusted fn s1_emit_wasm(ast: S1Ast, items: ptr, out_path: str, opt_lvl: i64) -> i64 {
+    let g = s1_cg_new(ast, items, 2, 0)
+    if g.has_dl != 0 { s1_err(ast, 1, "unsupported_on_target", "`fact` and `rule` do not work on WebAssembly yet"); return 0 }
+    let all = vec_len(g.fn_nodes) + WH_COUNT
+    let w = Wasm {
+        g, a: ast, code: [], call_at: [], call_to: [], depth: 0, kinds: [], taken: [], lists: [], quiet: Vec.zeros(all), sym_f64: s1_intern(ast.pool, "f64"), break_to: [], next_to: [], cleanups: [],
+        todo: [], place: Vec.zeros(all), externs: [], table: [], calls_values: false, table_place: Vec.zeros(all), types: [], uses_args: false,
+        texts: (WASM_CTX + WASM_CTX_BYTES + vec_len(g.srv_srvs) * 8), str_eq: s1_intern(ast.pool, "str_eq")
+    }
+    if cg1_find_fn(g, s1_intern(ast.pool, "main")) < 0 { s1_err(ast, 1, "missing_main", "no main function"); return 0 }
+    w.need(vec_len(g.fn_nodes) + WH_START)
+    w.need(cg1_find_fn(g, s1_intern(ast.pool, "main")))
+    let bodies: Vec<WasmBody> = [WasmBody { code: [], call_at: [], call_to: [], params: 0, locals: [], type_id: 0 }]
+    mut next = 1
+    while next < w.todo.len() || next == 1 {
+        let id = w.todo[next]
+        next += 1
+        bodies.push(if id < vec_len(g.fn_nodes) { w.function(vec_get(g.fn_nodes, id)) } else { w.written(id - vec_len(g.fn_nodes)) })
+        if next == w.todo.len() { bodies[0] = w.written(WH_START) } // it needs to know whether anything reads the command line
+    }
+    if ast.had_err != 0 { return 0 }
+    let heap_start = ((w.texts + bytes_len(g.rodata) + 15) & -16) + WASM_DS_BYTES
+    let out = w.module(heap_start, bodies)
+    if opt_lvl < 2 { w.names(out) }
+    write_file(out_path, out) else { return 0 }
+    return 1
+}

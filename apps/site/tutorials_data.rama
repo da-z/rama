@@ -17,6 +17,7 @@ If you are new to Rama or want to walk through a complete task from scratch, sta
 | [Get started with Rama](/tutorials/getting-started) | Write, format, run, and build a standalone static binary with Rama. |
 | [Storing data in SQLite](/tutorials/database-access) | Keep a list of mountain huts in a database, with SQL that the compiler checks. |
 | [A JSON service with `rama-web`](/tutorials/web-service-rama-web) | Offer the list of huts over HTTP. |
+| [Cloudflare Workers](/tutorials/cloudflare-workers) | Run a mountain huts web service on Cloudflare Workers with D1, KV, and `fetch`. |
 | [Building verified parallel pipelines with `flow!`](/tutorials/verified-dataflow) | Fuse data streams, parallelize across OS threads (`par`, `chunk`, `foldcat`), and prove custom monoids in the kernel. |
 
 > [!TIP]
@@ -410,6 +411,202 @@ curl -s http://127.0.0.1:8081/huts -d '{"name":"Juniper Hut","area":"High Moor",
 {"id":4,"name":"Juniper Hut","area":"High Moor","price":37.25}
 {"error":"price: expected a number, found \"cheap\""}
 ```
+"##)
+
+    book_add(pages, "tutorial-cloudflare-workers", "/tutorials/cloudflare-workers", "", "Cloudflare Workers", 2, "", r##"# Tutorial: Cloudflare Workers
+
+Rama compiles whole programs to WebAssembly (`--target wasm32`) and packages web services for Cloudflare Workers (`--target worker`). In this tutorial you build a small mountain huts service backed by a D1 database and a KV store. The complete program is `apps/web/examples/huts_worker.rama`, and its compiled Worker module is about 40 KB.
+
+So far, this target has been tested locally with Cloudflare's `workerd` runtime and miniflare's D1 and KV. It has not been deployed to Cloudflare yet, and `wrangler` itself has not been run yet.
+
+## A first service
+
+Any web service written with `apps/web/web` (`web.listen`, `web.serve`, and `proto HttpHandler`) runs on Cloudflare Workers without changes. Existing Linux services, such as `apps/web/examples/express_rest.rama`, run there as well:
+
+```rama
+use apps/web/web as web
+
+struct Hello
+
+impl web.HttpHandler for Hello {
+    fn handle(self, cx: web.Cx) {
+        if cx.get("/") { cx.text("Mountain huts are open") }
+    }
+}
+
+fn main(args: Vec<str>) {
+    let server = web.listen(web.Config.from_args(args, 8080))
+    if server is_a web.CannotListen { eprintln(server.message()); return }
+    web.serve(server, Hello)
+}
+```
+
+## Build the folder and try it
+
+Compile the service into a folder for Workers:
+
+```sh
+rama build --target worker apps/web/examples/huts_worker.rama -o huts
+```
+
+Without `-o`, the folder is named `worker`. The compiler writes four files into it:
+
+| File | Purpose |
+| --- | --- |
+| `app.wasm` | The compiled WebAssembly module |
+| `index.js` | Loads `app.wasm` and exports `worker(app)` |
+| `worker.js` | Bridges Cloudflare Workers requests, D1, KV, and `fetch` to WASI |
+| `wrangler.toml` | Worker settings. If the file already exists, the compiler keeps it |
+
+Start a local server with `npx wrangler dev`, or publish with `npx wrangler deploy`:
+
+```sh
+cd huts
+npx wrangler dev
+```
+
+For the mountain huts service below, add the `DB` (D1) and `VISITS` (KV) bindings in `wrangler.toml`, and create the `hut` table in the database:
+
+```sql
+CREATE TABLE hut (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL NOT NULL)
+```
+
+## D1 with `sql!`
+
+`apps/web/workers.rama` exposes a D1 database with `workers.d1("DB")`, matching the binding name in `wrangler.toml`. It speaks the SQLite dialect (`use ext/sqlite@0.1.0`), so `sql!(db) { .. }` checks tables, columns, and types at compile time:
+
+```rama
+@sql.Table
+struct Hut { id: i64, name: str, price: f64 }
+
+impl json.Data for Hut
+
+struct NewHut { name: str, price: f64 }
+
+impl json.Data for NewHut
+```
+
+A `sql!` block with several statements changes everything or nothing. Whole numbers beyond `9,007,199,254,740,991` (or below `-9,007,199,254,740,991`) are refused because D1 would change them.
+
+Inside `handle`, `GET /huts` returns `Vec<Hut>` directly and `POST /huts` inserts a row and returns it:
+
+```rama
+if cx.get("/huts") {
+    let db = self.db
+    let huts = sql!(db) { SELECT * FROM hut ORDER BY id }
+    if db.error() != "" { cx.status(500).text(db.error()); return }
+    cx.json(huts)
+    return
+}
+if cx.post("/huts") {
+    let hut = json.read<NewHut>(cx.body())
+    if hut is_a json.DataError { cx.bad_request(hut.message()); return }
+    let db = self.db
+    let (name, price) = (hut.name, hut.price)
+    let made = sql!(db) { INSERT INTO hut (name, price) VALUES ($name, $price) RETURNING * }
+    if db.error() != "" { cx.bad_request(db.error()); return }
+    cx.created(made)
+    return
+}
+```
+
+## KV
+
+`workers.kv("VISITS")` opens a KV store with `get`, `put`, `put_for(key, value, seconds)` (at least 60 seconds), `delete`, and `keys(prefix)`. `get` returns `str | workers.NoSuchKey | workers.WorkersError`:
+
+```rama
+fn count_visit(visits: workers.Kv) -> i64 | workers.WorkersError {
+    let before = visits.get("all")
+    let n = match before { str => before.to_int() + 1, workers.NoSuchKey => 1, workers.WorkersError => return before }
+    visits.put("all", f"{n}")?
+    return n
+}
+```
+
+## Fetch and settings
+
+`workers.fetch(url)` fetches a page, and `workers.send(method, url, headers, body)` sends a custom request. Both return `workers.Answer | workers.WorkersError`, where `Answer` has `status`, `header(name)`, and `text()`. Settings and secrets from the Worker environment come from `env_get("NAME")`:
+
+```rama
+use apps/web/workers as workers
+
+fn forecast() -> str {
+    let url = env_get("WEATHER_URL")
+    let answer = workers.fetch(url) else { return "no forecast" }
+    return answer.text()
+}
+```
+
+All `workers` calls look like ordinary functions, with no `async` and no `await`. While one request waits for the network, KV, or D1, other requests keep running (40 requests waiting 200 ms each finish together) through JavaScript Promise Integration (JSPI) in the host. On Linux, these calls return `WorkersError` with the message `"this works only in Cloudflare Workers"`.
+
+## Put it together
+
+Here is the full program in `apps/web/examples/huts_worker.rama`:
+
+```rama
+use ext/json@0.1.0 as json
+use ext/sqlite@0.1.0
+use apps/web/web as web
+use apps/web/workers as workers
+
+@sql.Table
+struct Hut { id: i64, name: str, price: f64 }
+
+impl json.Data for Hut
+
+struct NewHut { name: str, price: f64 }
+
+impl json.Data for NewHut
+
+fn count_visit(visits: workers.Kv) -> i64 | workers.WorkersError {
+    let before = visits.get("all")
+    let n = match before { str => before.to_int() + 1, workers.NoSuchKey => 1, workers.WorkersError => return before }
+    visits.put("all", f"{n}")?
+    return n
+}
+
+struct App { db: workers.D1, visits: workers.Kv }
+
+impl web.HttpHandler for App {
+    fn handle(self, cx: web.Cx) {
+        if cx.get("/huts") {
+            let db = self.db
+            let huts = sql!(db) { SELECT * FROM hut ORDER BY id }
+            if db.error() != "" { cx.status(500).text(db.error()); return }
+            cx.json(huts)
+            return
+        }
+        if cx.post("/huts") {
+            let hut = json.read<NewHut>(cx.body())
+            if hut is_a json.DataError { cx.bad_request(hut.message()); return }
+            let db = self.db
+            let (name, price) = (hut.name, hut.price)
+            let made = sql!(db) { INSERT INTO hut (name, price) VALUES ($name, $price) RETURNING * }
+            if db.error() != "" { cx.bad_request(db.error()); return }
+            cx.created(made)
+            return
+        }
+        if cx.get("/visits") {
+            let n = count_visit(self.visits)
+            cx.text(if n is_a i64 { f"visit {n}" } else { n.message() })
+            return
+        }
+    }
+}
+
+fn main(args: Vec<str>) {
+    let server = web.listen(web.Config.from_args(args, 8080))
+    if server is_a web.CannotListen { eprintln(server.message()); return }
+    web.serve(server, App { db: workers.d1("DB"), visits: workers.kv("VISITS") })
+}
+```
+
+## What is different from a server
+
+- **Fresh memory per request:** each request starts the program anew with its own memory. One request cannot see data from another, all memory is freed when the request finishes, and a handler that fails returns status 500 without harming other requests.
+- **Persistent state:** anything that must outlive a single request belongs in KV or D1, not in a struct field.
+- **Streaming:** `cx.stream` works just as on Linux.
+- **Tasks on WebAssembly:** tasks run one after the other when waited on (`ParPool` and `ThreadPool` use one worker, and a full `Channel` grows instead of waiting). A task waiting for another task that waits for it stops with exit code `107`.
 "##)
 
     book_add(pages, "tutorial-verified-dataflow", "/tutorials/verified-dataflow", "", "Building verified parallel pipelines with flow!", 2, "", r##"# Tutorial: Building verified parallel pipelines with `flow!`

@@ -1,0 +1,164 @@
+//! # Cloudflare Workers (`apps/web/workers.rama`)
+//!
+//! What a program can ask Workers for: pages from the internet, a KV store, and a D1 database. Every call waits for the
+//! answer, and other requests go on meanwhile. Settings and secrets of the Worker are in `env_get("NAME")`.
+//!
+//! ```rama
+//! let huts = workers.kv("HUTS") // the name in `wrangler.toml`
+//! huts.put("zermatt", "12 beds")?
+//! ```
+
+use std/sys
+use ext/json@0.1.0 as json
+use ext/sql@0.1.0
+use ext/sqlite@0.1.0
+
+/// Why Workers could not do it, in its own words
+pub struct WorkersError { text: str }
+
+impl Error for WorkersError { fn message(self) -> str = self.text }
+
+/// A question and a reply are one line of JSON, and then bytes.
+struct Reply { head: json.Value, body: Vec<u8> }
+
+fn ask(question: json.Value, body: Vec<u8>) -> Reply | WorkersError {
+    let out = json.write(question).to_bytes()
+    out.push('\n')
+    out.append_bytes(body)
+    let reply = sys_ask_host(out)
+    if reply is_a NoHost { return WorkersError { text: reply.message() } }
+    mut end = 0
+    while reply[end] != '\n' { end += 1 }
+    let head = json.parse(reply.slice_str(0, end))
+    if head is_a json.DataError { return WorkersError { text: head.message() } }
+    let problem = head.get("error").text_or("")
+    if problem.len() > 0 { return WorkersError { text: problem } }
+    return Reply { head, body: reply.slice(end + 1, reply.len() - end - 1) }
+}
+
+// --- The internet ---
+
+/// An answer from the internet. A `status` such as 404 is an answer too, not an error.
+pub struct Answer { status: i64, headers: Vec<(str, str)>, body: Vec<u8> }
+
+impl Answer {
+    pub fn text(self) -> str = self.body.to_str()
+
+    /// The header `name`, in small letters, or ""
+    pub fn header(self, name: str) -> str {
+        for h in self.headers { let (key, value) = h; if key == name { return value } }
+        return ""
+    }
+}
+
+/// Gets the page at `url`.
+pub fn fetch(url: str) -> Answer | WorkersError = send("GET", url, [], [])
+
+/// Sends a request with headers and a body, as in `send("POST", url, [("content-type", "text/plain")], "hello".to_bytes())`.
+pub fn send(method: str, url: str, headers: Vec<(str, str)>, body: Vec<u8>) -> Answer | WorkersError {
+    let list: Vec<json.Value> = []
+    for h in headers { let (key, value) = h; list.push(json! { [key, value] }) }
+    let reply = ask(json! { "fetch": url, "method": method, "headers": list }, body)?
+    let got: Vec<(str, str)> = []
+    for h in reply.head.get("headers").items() { got.push((h.at(0).text_or(""), h.at(1).text_or(""))) }
+    return Answer { status: reply.head.get("status").int_or(0), headers: got, body: reply.body }
+}
+
+// --- KV ---
+
+/// There is nothing under this key.
+pub struct NoSuchKey { key: str }
+
+impl Error for NoSuchKey { fn message(self) -> str = f"there is nothing under the key {self.key}" }
+
+/// A KV store of the Worker
+pub struct Kv { name: str }
+
+pub fn kv(name: str) -> Kv = Kv { name }
+
+impl Kv {
+    pub fn get(self, key: str) -> str | NoSuchKey | WorkersError {
+        let reply = ask(json! { "kv": self.name, "get": key }, [])?
+        if reply.head.get("found").int_or(0) == 0 { return NoSuchKey { key } }
+        return reply.body.to_str()
+    }
+
+    /// Keeps `value`. Other places in the world may see the old one for up to a minute.
+    pub fn put(self, key: str, value: str) -> unit | WorkersError = self.put_for(key, value, 0)
+
+    /// Keeps `value` for this many seconds, at least 60.
+    pub fn put_for(self, key: str, value: str, seconds: i64) -> unit | WorkersError {
+        ask(json! { "kv": self.name, "put": key, "seconds": seconds }, value.to_bytes())?
+    }
+
+    pub fn delete(self, key: str) -> unit | WorkersError {
+        ask(json! { "kv": self.name, "delete": key }, [])?
+    }
+
+    /// All keys that start with `prefix`, in order
+    pub fn keys(self, prefix: str) -> Vec<str> | WorkersError {
+        let reply = ask(json! { "kv": self.name, "list": prefix }, [])?
+        let out: Vec<str> = []
+        for k in reply.head.get("keys").items() { out.push(k.text_or("")) }
+        return out
+    }
+}
+
+// --- D1 ---
+
+/// A D1 database of the Worker, for `sql!(db) { .. }` in the dialect of SQLite. A block with several statements runs
+/// completely or changes nothing.
+pub struct D1 { name: str, problem: str = "" }
+
+pub fn d1(name: str) -> D1 = D1 { name }
+
+impl SqliteSql for D1 { }
+
+impl SqlDb for D1 {
+    fn exec(self, q: SqlQuery) -> i64 = self.run(q, false, [])
+
+    fn query(self, q: SqlQuery) -> Vec<SqlRow> {
+        let rows: Vec<SqlRow> = []
+        return if self.run(q, true, rows) < 0 { [] } else { rows }
+    }
+
+    fn error(self) -> str = self.problem
+}
+
+const LARGEST_IN_JAVASCRIPT = 9_007_199_254_740_991
+
+impl D1 {
+    fn fail(self, problem: str) -> i64 {
+        self.problem = problem
+        return -1
+    }
+
+    fn run(self, q: SqlQuery, wants_rows: bool, rows: Vec<SqlRow>) -> i64 {
+        self.problem = ""
+        if !q.fits(sqlite_dialect()) { return self.fail(f"this query is for {q.dialect}, and D1 speaks SQLite") }
+        let all: Vec<json.Value> = []
+        for i in 0..q.stmts.len() {
+            let (text, params) = q.statement(i, sqlite_dialect())
+            let values: Vec<json.Value> = []
+            for p in 0..params.len() {
+                let n = params.ints[p]
+                if n > LARGEST_IN_JAVASCRIPT || n < -LARGEST_IN_JAVASCRIPT { return self.fail(f"D1 cannot hold the number {n} without changing it") }
+                let text = params.texts[p]
+                let real = params.reals[p]
+                values.push(match params.tags[p] { 2 => json! { text }, 3 => json! { real }, _ => json! { n } })
+            }
+            all.push(json! { "sql": text, "values": values })
+        }
+        let reply = ask(json! { "d1": self.name, "run": all, "rows": wants_rows }, [])
+        if reply is_a WorkersError { return self.fail(reply.text) }
+        for row in reply.head.get("rows").items() {
+            let (cells, nulls) = (Vec<str>.with_cap(row.len()), Vec<bool>.with_cap(row.len()))
+            for cell in row.items() {
+                cells.push(cell.text_or(""))
+                nulls.push(match cell { json.Null => true, _ => false })
+            }
+            rows.push(SqlRow { cells, nulls })
+        }
+        return reply.head.get("changes").int_or(0)
+    }
+}

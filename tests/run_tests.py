@@ -5498,6 +5498,69 @@ def run_riscv_execution_tests(s1_bin, td):
     ok("RISC-V programs run correctly: scopes, shifts, more than 1,024 calls, large constants")
 
 
+def run_wasm_tests(s1_bin, td):
+    """Programs must do the same on WebAssembly as on x86-64, and a web service must work as a Cloudflare Worker."""
+    if not shutil.which("node"):
+        print("  [SKIP] WebAssembly (no Node here)")
+        return
+    from fuzz_safety import Maker
+    env = dict(os.environ, RAMA_HOME=RAMA_DIR)
+    build = lambda path, out, *more: run([s1_bin, "build", "--allow-unformatted", *more, path, "-o", out], cwd=RAMA_DIR, env=env)
+    ways = {
+        "files": "fn main() {\n    let path = \"wasm_test.tmp\"\n    write_file(path, \"one\\ntwo ü\".to_bytes()) else { println(\"no\"); return }\n"
+                 "    let back = read_file(path) else { println(\"no\"); return }\n    println(back.to_str())\n    remove_file(path)\n"
+                 "    let gone = read_file(path)\n    println(if gone is_a FileError { gone.message() } else { \"still there\" })\n}\n",
+        "tasks": "use std/sync\nfn twice(n: i64) -> i64 = n * 2\nfn fill(c: Channel<i64>) { for i in 0..1000 { c.send(i) }; c.close() }\nfn main() {\n"
+                 "    let all: Vec<Task<i64>> = []\n    for i in 0..5 { all.push(Task.spawn(twice, i)) }\n    mut sum = 0\n    for t in all { sum += t.join() }\n"
+                 "    let c = Channel<i64>.new(4)\n    let filler = Task.spawn(fill, c)\n    loop { let n = c.recv(); if n is_a Closed { break } else { sum += n } }\n    filler.join()\n    println(f\"{sum}\")\n}\n",
+        "numbers": "fn main() {\n    let (a, b) = (1.0e300, 0.1)\n    println(f\"{a * a} {b + 0.2} {(-7) / 2} {-7 % 3} {1 << 63} {-8 >> 1} {sqrt(2.0)} {to_i64(-2.9)}\")\n    let none: Vec<i64> = []\n    println(f\"{none[3]}\")\n}\n",
+        "groups": "fn main() {\n    mut (a, b) = (1, 2)\n    for i in 0..9 { let (x, y) = (a + b, a * i); a = y; b = x }\n    let (c, d) = (b, a)\n    let (a, b) = (d + 1, c)\n    println(f\"{a} {b} {c} {d}\")\n}\n",
+    }
+    names = []
+    for name, text in [*ways.items(), *((f"random_{n}", Maker(n).program(n % 4 == 3)) for n in range(40))]:
+        path = os.path.join(td, f"wasm_{name}.rama")
+        with open(path, "w") as f: f.write(text)
+        if build(path, path[:-5]).returncode == 0: names.append(path[:-5])
+        else: assert name not in ways, f"{name} does not compile"
+    for folder in sorted(os.path.basename(os.path.dirname(p)) for p in glob.glob(os.path.join(RAMA_DIR, "examples/verified/*/main.rama"))):
+        out = os.path.join(td, f"wasm_{folder}")
+        r = build(os.path.join(RAMA_DIR, "examples/verified", folder, "main.rama"), out)
+        assert r.returncode == 0, r.stderr
+        names.append(out)
+    for out in names:
+        source = out + ".rama" if os.path.isfile(out + ".rama") else os.path.join(RAMA_DIR, "examples/verified", os.path.basename(out)[5:], "main.rama")
+        r = build(source, out + ".wasm", "--target", "wasm32")
+        assert r.returncode == 0, f"{source}: {r.stdout} {r.stderr}"
+    r = run(["node", "--no-warnings", os.path.join(RAMA_DIR, "tests/wasm_run.mjs"), *(n + ".wasm" for n in names)], cwd=td)
+    lines = r.stdout.splitlines()
+    assert len(lines) == len(names), r.stdout[-500:] + r.stderr[-2000:]
+    for out, line in zip(names, lines):
+        got = json.loads(line)
+        want = subprocess.run([out], cwd=td, stdin=subprocess.DEVNULL, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, timeout=60)
+        text = got["text"].encode("latin1")
+        same = got["code"] == want.returncode or want.returncode == -8 and "by zero" in got["trap"] or want.returncode == -11 and "call stack" in got["trap"]
+        assert same and text == want.stdout, f"{out}: {got['code']} {got['trap']} {text[-300:]}, expected {want.returncode} {want.stdout[-300:]}"
+    ok(f"{len(names)} programs do the same on WebAssembly as on x86-64, 40 of them random")
+
+    app = os.path.join(td, "worker")
+    r = build("tests/worker_app.rama", app, "--target", "worker")
+    assert r.returncode == 0 and sorted(os.listdir(app)) == ["app.wasm", "index.js", "worker.js", "wrangler.toml"], r.stdout + r.stderr
+    settings = os.path.join(app, "wrangler.toml")
+    with open(settings) as f: text = f.read()
+    assert 'name = "worker-app"' in text, text
+    with open(settings, "w") as f: f.write("# mine\n")
+    assert build("tests/worker_app.rama", app, "--target", "worker").returncode == 0
+    with open(settings) as f: assert f.read() == "# mine\n", "the settings of a Worker were overwritten"
+    assert build("apps/web/examples/huts_worker.rama", os.path.join(td, "huts"), "--target", "worker").returncode == 0
+    probe = run(["node", "--experimental-wasm-jspi", "-e", "require('node:sqlite'); process.exit(typeof WebAssembly.Suspending == 'function' ? 0 : 1)"])
+    if probe.returncode != 0:
+        print("  [SKIP] Cloudflare Worker (this Node is too old)")
+        return
+    r = run(["node", "--no-warnings", "--experimental-wasm-jspi", os.path.join(RAMA_DIR, "tests/worker_host.mjs"), os.path.join(app, "app.wasm")])
+    assert r.returncode == 0 and "worker ok" in r.stdout, r.stdout + r.stderr
+    ok("a web service runs as a Cloudflare Worker: D1, KV, fetch, a stream, a failing request, 40 at once")
+
+
 def run_unsupported_target_tests(s1_bin, td):
     """Every target must report code they cannot compile instead of writing a broken program."""
     cases = {
@@ -5514,8 +5577,8 @@ def run_unsupported_target_tests(s1_bin, td):
     }
     good = "fn add(a: i64, b: i64) -> i64 {\n    return if a > 0 { a + b } else { b }\n}\n\nfn main() -> i64 { return add(2, 3) }\n"
     label, comp = "s1", s1_bin
-    for target in ("aarch64-linux", "riscv64-linux", "riscv64-embedded", "wasm32"):
-        small = target in ("riscv64-embedded", "wasm32")  # these compile only straight-line code in `main`
+    for target in ("aarch64-linux", "riscv64-linux", "riscv64-embedded"):
+        small = target == "riscv64-embedded"  # these compile only straight-line code in `main`
         loop = {"loop": "fn main() -> i64 {\n    mut s = 0\n    for i in 0..4 { s += i }\n    return s\n}\n"} if small else {}
         ok_src = "fn main() -> i64 {\n    let a = 20\n    return a % 7 + 1\n}\n" if small else good
         for name, src in [*cases.items(), *loop.items(), ("good", ok_src)]:
@@ -5535,7 +5598,7 @@ def run_unsupported_target_tests(s1_bin, td):
         with open(path, "w") as f: f.write(src)
         r = run([comp, "build", "--allow-unformatted", "--target", "ptx", path, "-o", out], cwd=RAMA_DIR)
         assert r.returncode != 0 and not os.path.exists(out), f"ptx {label} {name}: {r.returncode} {r.stdout} {r.stderr}"
-    ok("ARM64, RISC-V, WebAssembly and PTX targets report unsupported code instead of writing a broken program")
+    ok("ARM64, RISC-V, and PTX targets report unsupported code instead of writing a broken program")
 
 
 def run_field_and_qualified_match_tests(s1_bin, td):
@@ -6966,7 +7029,7 @@ def main():
         assert "AArch64" in run(["readelf", "-h", arm_bin]).stdout
         assert run([comp, "build", "--allow-unformatted", t_src, "--no-prelude", "--target", "riscv64-embedded", "-o", rv_bin]).returncode == 0
         assert "RISC-V" in run(["readelf", "-h", rv_bin]).stdout
-        assert run([comp, "build", "--allow-unformatted", t_src, "--no-prelude", "--target", "wasm32", "-o", wasm_bin]).returncode == 0
+        assert run([comp, "build", "--allow-unformatted", t_src, "--target", "wasm32", "-o", wasm_bin]).returncode == 0
         assert "i64.add" in run(["llvm-objdump", "-d", wasm_bin]).stdout
         assert run([comp, "build", "--allow-unformatted", t_src, "--no-prelude", "--target", "ptx", "-o", ptx_file]).returncode == 0
         if os.path.exists("/opt/cuda/bin/ptxas"):
@@ -6988,7 +7051,7 @@ def main():
             wasm_d = os.path.join(td, "t_deep.wasm")
             assert run([comp, "build", "--allow-unformatted", t_deep, "--no-prelude", "--target", "aarch64-linux", "-o", arm_d]).returncode == 0
             assert run([comp, "build", "--allow-unformatted", t_deep, "--no-prelude", "--target", "riscv64-embedded", "-o", rv_d]).returncode == 0
-            assert run([comp, "build", "--allow-unformatted", t_deep, "--no-prelude", "--target", "wasm32", "-o", wasm_d]).returncode == 0
+            assert run([comp, "build", "--allow-unformatted", t_deep, "--target", "wasm32", "-o", wasm_d]).returncode == 0
             w_dis = run(["llvm-objdump", "-d", wasm_d]).stdout
             assert "5000000000" in w_dis and "i64.rem_s" in w_dis and "i64.div_s" in w_dis, w_dis
             if shutil.which("llvm-mc"):
@@ -7014,7 +7077,7 @@ def main():
             bad_op_src = os.path.join(td, "bad_op.rama")
             with open(bad_op_src, "w") as f:
                 f.write("fn main() -> i64 {\n    return 1 << 2\n}\n")
-            rb_op = run([comp, "build", "--allow-unformatted", bad_op_src, "--no-prelude", "--target", "wasm32", "-o", os.path.join(td, "bad_op.wasm")])
+            rb_op = run([comp, "build", "--allow-unformatted", bad_op_src, "--no-prelude", "--target", "riscv64-embedded", "-o", os.path.join(td, "bad_op")])
             assert rb_op.returncode != 0 and "unsupported_op" in (rb_op.stdout + rb_op.stderr)
             rb_tgt = run([comp, "build", "--allow-unformatted", t_src, "--no-prelude", "--target", "bogus-arch", "-o", os.path.join(td, "bad_t")])
             assert rb_tgt.returncode != 0 and "unknown_target" in (rb_tgt.stdout + rb_tgt.stderr)
@@ -7243,6 +7306,7 @@ def main():
     with tempfile.TemporaryDirectory() as td:
         run_str_ops_and_match_tests(s1_bin, td)
         run_memory_tests(s1_bin, td)
+        run_wasm_tests(s1_bin, td)
         run_unsupported_target_tests(s1_bin, td)
         run_riscv_execution_tests(s1_bin, td)
         run_simd_tests(s1_bin, td)

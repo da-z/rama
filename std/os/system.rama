@@ -288,7 +288,7 @@ pub trusted fn os_take(bytes: i64) -> ptr = #syscall6(9, 0, bytes, 3, 0x22, -1, 
 
 /// The stack of a new task. Its first 64 KB cannot be used, so that a program whose calls go too deep stops there instead of
 /// writing into other memory.
-pub trusted fn os_take_stack(bytes: i64) -> ptr {
+trusted fn os_take_stack(bytes: i64) -> ptr {
     let stack = #syscall6(9, 0, bytes, 3, 0x24022, -1, 0)
     if stack > -4096 && stack < 0 || #syscall3(10, stack, 65536, 0) != 0 { return OS_BAD_VALUE }
     return stack
@@ -304,6 +304,26 @@ pub trusted fn os_give_back(memory: ptr, bytes: i64) -> i64 = #syscall2(11, memo
 
 /// From now on this memory can run as machine code, and not change
 pub trusted fn os_make_code(memory: ptr, bytes: i64) -> i64 = #syscall3(10, memory, bytes, 5)
+
+/// Can several tasks run at the same time here?
+pub fn os_has_tasks() -> bool = true
+
+const STACK_BYTES = 8 << 20 // only what a task really uses takes memory
+
+/// Runs `work(arg)` at the same time as the rest of the program. Returns its stack for `os_join_task`, or `OS_BAD_VALUE`.
+pub trusted fn os_start_task(work: ptr, arg: ptr) -> ptr {
+    let stack = os_take_stack(STACK_BYTES)
+    if stack != OS_BAD_VALUE { rt_spawn(work, arg, stack + STACK_BYTES) }
+    return stack
+}
+
+/// Waits until the task on this stack has ended, and gives the stack back. `#rt_spawn` keeps a flag in its last 8 bytes, which
+/// the system clears at the end of the task.
+pub trusted fn os_join_task(stack: ptr) {
+    let alive = stack + STACK_BYTES - 8
+    while atomic_load(alive, 0) != 0 { os_wait_task(alive, 1) }
+    os_give_back(stack, STACK_BYTES)
+}
 
 /// Sleeps while the 32-bit number at `at` is `value`, until `os_wake`. It may also return early.
 pub trusted fn os_wait_while(at: ptr, value: i64) -> i64 = #syscall6(202, at, 128, value, 0, 0, 0)
@@ -348,6 +368,14 @@ pub trusted fn os_bind(socket: i64, address: ptr) -> i64 = #syscall3(49, socket,
 pub trusted fn os_listen(socket: i64, waiting: i64) -> i64 = #syscall2(50, socket, waiting)
 
 /// The next connection of a listening socket. With `wait` false, reading from it never waits.
+/// Can programs open sockets here? If not, `web.serve` answers one connection after the other that the host hands over.
+pub fn os_has_sockets() -> bool = true
+
+/// Asks the host for what only it can do, such as `fetch` in Workers, and waits. Returns the size of the reply for `os_take_reply`.
+pub trusted fn os_ask_host(question: ptr, n: i64) -> i64 = -38
+
+pub trusted fn os_take_reply(to: ptr) -> i64 = -38
+
 pub trusted fn os_accept(socket: i64, wait: bool) -> i64 = #syscall4(288, socket, 0, 0, OS_PRIVATE | (if wait { 0 } else { OS_NO_WAIT }))
 
 pub trusted fn os_connect(socket: i64, address: ptr) -> i64 = #syscall3(42, socket, address, OS_ADDRESS_BYTES)

@@ -77,6 +77,7 @@ impl Error for CannotListen { fn message(self) -> str = f"cannot listen on port 
 pub struct Server { socket: i64, port: i64, cfg: Config }
 
 pub fn listen(cfg: Config) -> Server | CannotListen {
+    if !sys_has_sockets() { return Server { socket: -1, port: cfg.port, cfg } }
     let socket = sys_tcp_listen(cfg.host_a, cfg.host_b, cfg.host_c, cfg.host_d, cfg.port, cfg.backlog, false)
     if socket < 0 { return CannotListen { port: cfg.port } }
     return Server { socket, port: sys_tcp_bound_port(socket), cfg }
@@ -260,8 +261,37 @@ fn net_conn_process<T: HttpHandler>(app: T, epfd: i64, c: Conn, cfg: Config, tot
 /// Answers requests with `app`, as in `web.serve(server, HutsApi { huts })`, and returns how many it answered, or a
 /// negative number when the system refuses. It runs forever, unless `max_requests` is set.
 pub fn serve<T: HttpHandler>(server: Server, app: T) -> i64 {
+    if !sys_has_sockets() { return net_one_by_one(app, server.cfg) }
     let served = net_loop(app, server.socket, server.cfg)
     sys_close(server.socket)
+    return served
+}
+
+/// On Workers, and wherever else the host hands over the connections. Each of them brings one request.
+fn net_one_by_one<T: HttpHandler>(app: T, cfg: Config) -> i64 {
+    mut served = 0
+    loop {
+        let fd = sys_tcp_accept_nb(-1)
+        if fd < 0 { return served }
+        let text = Vec<u8>.with_cap(1_024)
+        mut wanted = 1 // the request is not complete with fewer bytes
+        mut req = http_empty_req(PARSE_NEED_MORE)
+        while req.status == PARSE_NEED_MORE && text.len() <= MAX_HEADER_BYTES + cfg.max_body && sys_fd_read_into(fd, text, 65_536) > 0 {
+            if text.len() < wanted { continue }
+            req = parse_http_bytes(text, cfg.max_body)
+            wanted = req.total_consumed
+        }
+        if req.status != PARSE_OK { sys_send_all(fd, net_make_400_bytes()) } else {
+            let cx = Cx.new(req)
+            cx.force_close = true
+            cx.sink = fd
+            app.handle(cx)
+            cx.finish()
+            if cx.source < 0 { sys_send_all(fd, cx.to_http_bytes()) } else { sys_run_tasks() } // a task writes the answer
+            served += 1
+        }
+        sys_close(fd)
+    }
     return served
 }
 

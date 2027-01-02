@@ -1,9 +1,9 @@
 ---
 name: rama
-description: Idiomatic Rama programming language reference (0.1.14), compiler CLI and targets, memory safety and effects, standard library modules, OpenCode oc-2 web UI shell, AVX2+FMA SIMD and Blackwell f32 PTX builtins, 51-package verified scientific suite, versioned extensions, dependent proofs, and testing workflow. Use whenever writing, reviewing, proving, testing, or formatting `.rama` files.
+description: Idiomatic Rama programming language reference (0.1.15), compiler CLI and targets, memory safety and effects, standard library modules, OpenCode oc-2 web UI shell, AVX2+FMA SIMD and Blackwell f32 PTX builtins, 51-package verified scientific suite, versioned extensions, dependent proofs, and testing workflow. Use whenever writing, reviewing, proving, testing, or formatting `.rama` files.
 ---
 
-# Rama language skill (0.1.14)
+# Rama language skill (0.1.15)
 
 Rama is a minimal-core, self-hosting, memory-safe, formally verified systems and scientific programming language. It compiles directly to native machine code without an external assembler, linker, or C compiler in the build loop. Keep this skill updated in lockstep whenever syntax, compiler flags, targets, standard library modules, or extensions change.
 
@@ -58,11 +58,18 @@ python3 benchmarks/goose_antt_suite/run_suite.py --verify-only   # check the pro
 | `aarch64-linux` / `arm64` | Static Linux ARM64 ELF64 | Partial: integer functions, `if`, loops, `syscall0` to `syscall6`, `vec_add4`. Strings, floats, `Vec`, structs, and `#alloc` are reported as `unsupported_on_target` |
 | `riscv64-linux` / `riscv64` | Static Linux RV64IM LP64 ELF64 | Partial: the same subset as ARM64 |
 | `riscv64-embedded` | Bare-metal RISC-V 64 binary | Partial: straight-line integer code in `main` only |
-| `wasm32` / `wasm` | Binary WebAssembly 1.0 module | Partial: straight-line integer code in `main` only |
+| `wasm32` / `wasm` | WebAssembly WASI preview 1 module (`memory`, `_start`) | Compiles whole programs (tested on Node `node:wasi`; `-O0` keeps function names). Refuses C libraries, `#gpu_code`, `fact`/`rule`/`query`, `@simd fn`, and quoted code (`unsupported_on_target`). Tasks run one after the other (deadlock exits with 107) |
+| `worker` | Cloudflare Workers folder (`app.wasm`, `index.js`, `worker.js`, `wrangler.toml`) | Packages `apps/web/web` services (`-o folder`, default `worker`; keeps existing `wrangler.toml`). Tested locally with `workerd` and miniflare D1/KV, not yet deployed to Cloudflare |
 | `spirv` | Vulkan SPIR-V 1.3 compute shader | Portable GPU compute via `libvulkan.so.1` (`gpu_dispatch`) |
 | `ptx` | NVIDIA PTX 8.0 (`sm_80`) | Ampere, Ada, and Hopper GPUs via `std/gpu.rama` (`libcuda.so.1`, zero `nvcc`) |
 | `ptx-sm120` / `blackwell` | NVIDIA PTX 8.7 (`sm_120`, `u32`) | Blackwell GPUs (such as RTX 5080) via `std/gpu.rama` (`cuLaunchKernelEx`) |
 | `ptx-f32-sm120` / `blackwell-f32` | NVIDIA PTX 8.7 (`sm_120`, `f32`) | Blackwell `f32` compute kernels (`fma.rn.f32`, `sqrt`, `ex2`, `rsqrt`, `for` loops) |
+
+### Cloudflare Workers (`--target worker`, `apps/web/workers.rama`)
+
+- Build a Worker folder with `rama build --target worker app.rama -o folder` (default folder `worker`). It writes `app.wasm`, `index.js`, `worker.js`, and `wrangler.toml` (leaving an existing `wrangler.toml` untouched), ready for `npx wrangler dev` and `npx wrangler deploy`.
+- Any `apps/web/web` service (`web.listen`, `web.serve`, `proto HttpHandler`, `cx.stream`) runs without changes; `apps/web/examples/express_rest.rama` runs on both Linux and Workers. Each request starts with fresh memory, so requests stay isolated, memory is freed after every request, and a failing handler returns status 500 without harming others.
+- `use apps/web/workers as workers`: `workers.fetch(url)` and `workers.send(method, url, headers, body)` return `Answer | WorkersError`; `workers.kv("NAME")` offers `get`, `put`, `put_for(key, value, seconds)` (at least 60 s), `delete`, and `keys(prefix)`; `workers.d1("NAME")` works with `sql!(db) { .. }` (`use ext/sqlite@0.1.0`, atomic multi-statement blocks, refuses integers beyond `9,007,199,254,740,991`). Settings and secrets come from `env_get("NAME")`. Calls look synchronous via host JSPI while other requests keep running; on Linux they return `WorkersError`. Complete example: `apps/web/examples/huts_worker.rama`.
 
 ### Self-hosting 3-stage bootstrap check
 
@@ -159,7 +166,7 @@ Rama enforces memory safety and side-effect boundaries without a garbage collect
   - `@safe fn`: also rejects slices that leave the function (`slice_escape`) and changes to a container while a slice of it is in use (`slice_invalidation`).
 - **Tasks, locks, and deep copies (`std/sync`, `copy`)**: values given to `Task.spawn`, `Scope.spawn`, `ThreadPool.submit`, `Channel.send`, `Mutex.new`, and `Mutex.set` are deep-copied (`copy(x)` / `#copy(x)` makes a deep copy; numbers and strings are not copied; `Mutex<T>`, `Channel<T>`, and `AtomicInt` are shared; structs holding `ptr` fail with `not_copied` unless `trusted struct`). `Task<T>.join()` returns `T`. `Mutex<T>` owns its value (`Mutex.new(0)`, `with m.lock() as held { held.value += 1 }`, `m.get()`, `m.set(x)`); values cannot escape `with` (`leaves_lock`), shared values cannot enter (`enters_lock`), `lock()` requires `with` (`needs_with`), and `copy(held.value)` takes a copy out. `Channel<T>` has `send`, `recv() -> T | Closed`, `recv_or(x)`, `try_recv() -> T | Nothing`, and `close()`. `ParPool` and `par_for` need a `trusted fn` for now.
 - **Unused names** are warnings: a variable, parameter, loop variable, or pattern name that nothing reads. Start the name with `_` when that is intended (`for _ in 0..3`, `_reason`). Assigning to a variable does not count as reading it.
-- **Runtime trap exit codes**: `requires` violation exits with status `101`, `ensures` violation exits with `102`, `assert` failure exits with `103`, out-of-bounds access or `pop()` on an empty list exits with `104`, invalid or failed allocation exits with `105`, and small integer out of range exits with `106`. Each prints `FAIL file:line: ..` with the reason.
+- **Runtime trap exit codes**: `requires` violation exits with status `101`, `ensures` violation exits with `102`, `assert` failure exits with `103`, out-of-bounds access or `pop()` on an empty list exits with `104`, invalid or failed allocation exits with `105`, small integer out of range exits with `106`, and on WebAssembly a task waiting on a task that waits on it exits with `107`. Each prints `FAIL ...` with the reason.
 - **C libraries**: `extern "libm.so.6" { fn hypot(x: f64, y: f64) -> f64 }` loads the library of the system; calling any `extern` function requires a `trusted fn` (wrap it in a small `trusted fn` helper, or mark `trusted fn main`). `rama build --static` links `NAME.o` for `libNAME.so` from the folder of the file or `~/.cache/rama/c` (x86-64, built with `-ffreestanding -fno-pic`, no missing functions). SQLite: run `sh tools/sqlite/build.sh` once. Libraries of the system hang or crash when several `Task`s call them.
 - **Capabilities and FFI**: Declare interfaces with `proto P { fn f(self) -> str }` and implement them with `impl P for T { .. }` for any type, also `str` or a type of another module; an `impl` must define exactly the functions of its `proto`. `impl T { .. }` adds functions to an existing type. `fn f<T: P>(x: T)` takes only types with an `impl P`, and methods can have type parameters too, called as `x.f(y)` or `x.f<T>(y)`. `impl<T: P> P for Vec<T> { .. }` covers all lists, and `Self` in a `proto` is the implementing type. `impl Data for T` without a body (`proto Data` of `std/data`, also `json.Data`) is written by the compiler for structs and enums: `to_data(self) -> Value` and `from_data(v: Value) -> Self | DataError`; fields with a default value may be missing. `x is_a T` and `x is_not_a T` ask for a type or a proto at compile time, and the branch that does not apply is left out. When a method of a `proto` says what it `needs`, an `impl` that needs more is the error `extra_need`. List requirements with `needs { ... }`, and bind providers lexically with `with Proto = Type { ... }` or `with resource as r { ... }` (which invokes `close()` on scope exit). Declare external C libraries with `extern "libname.so" { fn ... }`; calls to them add the `Ffi` capability, which is inferred everywhere, including `main`, so do not write it. `needs` is an optional promise: a written list (`needs {}` or `needs { Clock }`) rejects anything beyond it. C calls are rejected in `@pure`, `@checkfree`, and `@abortfree` functions.
 
@@ -190,6 +197,7 @@ Import standard modules with `use std/name` (`std/prelude.rama` loads automatica
 | `std/sys.rama` / `std/test_rt.rama` | Files, processes, sockets, and watchers with Rama types (`sys_close`, `sys_wait`, `sys_watcher`, `sys_watch`, `sys_watch_wait`, `SysEvent`, `OS_*` constants) and `rama test` runtime |
 | `apps/web/ui_shell.rama` | Shared OpenCode `oc-2`-inspired web UI shell (dark/light tokens, 0.5px micro-elevation, resizable left rail, 44px header, theme-adaptive `RAMA` wordmark, 6 layout proofs) |
 | `apps/web/chart.rama` | Presentation-layer inline SVG bar chart renderer (`chart_bar_svg`) decoupled from `std/df.rama` |
+| `apps/web/workers.rama` | Cloudflare Workers bindings (`workers.fetch`, `workers.send`, `workers.kv`, `workers.d1`) with host JSPI |
 
 ### Idiomatic core API in `std/prelude.rama` and `std/encoding.rama`
 

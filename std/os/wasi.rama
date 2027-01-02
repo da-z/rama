@@ -1,0 +1,379 @@
+//! What Rama asks of WebAssembly hosts, through WASI preview 1: Node and others that have it, and `worker.js` for Workers
+//! and browsers. The functions here replace those with the same name in `system.rama`; the others, such as
+//! processes and sockets, answer that the system cannot do it (-38).
+
+use std/plain
+
+extern "wasi_snapshot_preview1" {
+    fn args_sizes_get(count: ptr, bytes: ptr) -> i32
+    fn args_get(list: ptr, texts: ptr) -> i32
+    fn environ_sizes_get(count: ptr, bytes: ptr) -> i32
+    fn environ_get(list: ptr, texts: ptr) -> i32
+    fn clock_time_get(clock: i32, precise: i64, out: ptr) -> i32
+    fn random_get(out: ptr, n: i32) -> i32
+    fn proc_exit(code: i32)
+    fn poll_oneoff(asked: ptr, out: ptr, n: i32, done: ptr) -> i32
+    fn fd_read(file: i32, parts: ptr, n: i32, done: ptr) -> i32
+    fn fd_write(file: i32, parts: ptr, n: i32, done: ptr) -> i32
+    fn fd_pwrite(file: i32, parts: ptr, n: i32, at: i64, done: ptr) -> i32
+    fn fd_close(file: i32) -> i32
+    fn sock_accept(file: i32, how: i32, out: ptr) -> i32
+    fn fd_seek(file: i32, at: i64, from: i32, out: ptr) -> i32
+    fn fd_sync(file: i32) -> i32
+    fn fd_readdir(file: i32, out: ptr, most: i32, from: i64, done: ptr) -> i32
+    fn fd_filestat_get(file: i32, out: ptr) -> i32
+    fn fd_filestat_set_size(file: i32, size: i64) -> i32
+    fn fd_prestat_get(file: i32, out: ptr) -> i32
+    fn fd_prestat_dir_name(file: i32, out: ptr, most: i32) -> i32
+    fn path_open(folder: i32, links: i32, path: ptr, n: i32, how: i32, rights: i64, inner: i64, flags: i32, out: ptr) -> i32
+    fn path_filestat_get(folder: i32, links: i32, path: ptr, n: i32, out: ptr) -> i32
+    fn path_create_directory(folder: i32, path: ptr, n: i32) -> i32
+    fn path_unlink_file(folder: i32, path: ptr, n: i32) -> i32
+    fn path_remove_directory(folder: i32, path: ptr, n: i32) -> i32
+    fn path_rename(folder: i32, from: ptr, n: i32, to_folder: i32, to: ptr, m: i32) -> i32
+}
+
+/// Only `worker.js` has this.
+extern "rama" {
+    fn ask(at: ptr, n: i32) -> i32
+    fn take_reply(to: ptr)
+}
+
+/// The number that Linux has for a mistake of WASI, below zero
+fn os_mistake(code: i64) -> i64 {
+    return match code {
+        0 => 0
+        2 | 76 => OS_NO_RIGHT
+        6 => OS_TRY_AGAIN
+        8 => -9
+        20 => OS_EXISTS
+        27 => OS_INTERRUPTED
+        28 => OS_BAD_VALUE
+        29 => -5
+        31 => -21
+        32 => -40
+        33 => -24
+        37 => -36
+        44 => OS_NOT_THERE
+        51 => OS_DISK_FULL
+        54 => OS_NO_FOLDER
+        55 => -39
+        63 => OS_NOT_OWNER
+        69 => OS_READ_ONLY
+        _ => -1000 - code
+    }
+}
+
+/// The words of the command line and the environment as Linux puts them: their number, the words, 0, the settings, and 0
+pub trusted fn os_words() -> ptr {
+    let sizes = #alloc(16)
+    args_sizes_get(sizes, sizes + 4)
+    environ_sizes_get(sizes + 8, sizes + 12)
+    let (words, settings) = (#load32(sizes, 0), #load32(sizes, 8))
+    let places = #alloc((words + settings) * 4)
+    args_get(places, #alloc(#load32(sizes, 4)))
+    environ_get(places + words * 4, #alloc(#load32(sizes, 12)))
+    let out = #alloc((words + settings + 3) * 8)
+    #store64(out, 0, words)
+    for i in 0..words { #store64(out, 8 + i * 8, #load32(places, i * 4)) }
+    for i in 0..settings { #store64(out, 16 + (words + i) * 8, #load32(places, (words + i) * 4)) }
+    return out
+}
+
+pub trusted fn os_exit(code: i64) -> i64 {
+    proc_exit(code)
+    return 0
+}
+
+/// Ends the program because `#alloc` cannot have `bytes`. This must not take memory itself.
+pub trusted fn os_no_memory(bytes: i64) {
+    region {
+        os_say("FAIL: the program asks for ")
+        let digits = #ds_alloc(24)
+        mut (n, at) = (bytes, 24)
+        while n > 9 { at -= 1; #store8(digits, at, 48 + n % 10); n = n / 10 }
+        #store8(digits, at - 1, 48 + n)
+        os_write(2, digits + at - 1, 25 - at)
+        os_say(" bytes, and there is no memory left\n")
+        os_exit(105)
+    }
+}
+
+trusted fn os_say(text: str) -> i64 = os_write(2, text, text.len())
+
+// --- Files ---
+
+const NEXT_NAME = 200 // `#bss_get` from here on: where `os_names` goes on, for 32 folders
+
+/// The open folder that holds `path`, and the path inside of it: 16 bytes, `folder` and `rest`. WASI gives a program folders
+/// that it may use, as open files from 3 on.
+trusted fn os_place(path: ptr, out: ptr) -> i64 {
+    let info = #ds_alloc(16)
+    mut best = -1
+    mut file = 3
+    while fd_prestat_get(file, info) == 0 {
+        let n = #load32(info, 4)
+        let name = #ds_alloc(n + 1)
+        fd_prestat_dir_name(file, name, n)
+        #store8(name, n, 0)
+        let length = os_inside(name, n, path)
+        if length > best {
+            best = length
+            #store64(out, 0, file)
+            mut rest = path + length
+            while #load8(rest, 0) == 47 { rest += 1 }
+            #store64(out, 8, if #load8(rest, 0) == 0 { "." } else { rest })
+        }
+        file += 1
+    }
+    return if best < 0 { OS_NOT_THERE } else { 0 }
+}
+
+/// How many bytes of `path` the folder `name` of `n` bytes stands for, or -1 when the path is not inside of it
+trusted fn os_inside(name: ptr, n: i64, path: ptr) -> i64 {
+    let first = #load8(path, 0)
+    if first != 47 { return if n == 1 && #load8(name, 0) == 46 { 0 } else if n == 1 && #load8(name, 0) == 47 { 0 } else { -1 } }
+    mut size = n
+    while size > 0 && #load8(name, size - 1) == 47 { size -= 1 }
+    for i in 0..size { if #load8(name, i) != #load8(path, i) { return -1 } }
+    return if #load8(path, size) == 47 || #load8(path, size) == 0 { size } else { -1 }
+}
+
+pub trusted fn os_open(path: str, how: i64, mode: i64) -> i64 {
+    region {
+        let (place, out) = (#ds_alloc(16), #ds_alloc(8))
+        let bad = os_place(path, place)
+        if bad != 0 { return bad }
+        let kind = how & 3
+        let reads = 0x200000 | 0x4000 | 2 | 4 | 32 | 8 // ask about the file, list names, read, move, and tell
+        let writes = 0x400000 | 64 | 16 | 256 | 1 // resize, write, flush, take space
+        let rights = if kind == OS_READ { reads } else if kind == OS_WRITE { writes | 4 | 32 | 0x200000 } else { reads | writes }
+        let opens = (if (how & OS_CREATE) != 0 { 1 } else { 0 }) | (if (how & OS_FOLDER) != 0 { 2 } else { 0 }) |
+        (if (how & OS_NEW) != 0 { 4 } else { 0 }) | (if (how & OS_EMPTY) != 0 { 8 } else { 0 })
+        let flags = (if (how & OS_APPEND) != 0 { 1 } else { 0 }) | (if (how & OS_NO_WAIT) != 0 { 4 } else { 0 })
+        let rest: str = #load64(place, 8)
+        let code = path_open(#load64(place, 0), if (how & OS_NO_LINK) != 0 { 0 } else { 1 }, rest, rest.len(), opens, rights, rights, flags, out)
+        if code != 0 { return os_mistake(code) }
+        let file = #load32(out, 0)
+        #bss_set(NEXT_NAME + file % 32, 0)
+        return file
+    }
+}
+
+/// Reads or writes one piece of memory
+trusted fn os_piece(how: i64, file: i64, memory: ptr, n: i64, at: i64) -> i64 {
+    region {
+        let part = #ds_alloc(16)
+        #store32(part, 0, memory)
+        #store32(part, 4, n)
+        let code = if how == 0 { fd_read(file, part, 1, part + 8) } else if how == 1 { fd_write(file, part, 1, part + 8) } else { fd_pwrite(file, part, 1, at, part + 8) }
+        return if code != 0 { os_mistake(code) } else { #load32(part, 8) }
+    }
+}
+
+pub trusted fn os_read(file: i64, to: ptr, most: i64) -> i64 = os_piece(0, file, to, most, 0)
+
+pub trusted fn os_write(file: i64, from: ptr, n: i64) -> i64 = os_piece(1, file, from, n, 0)
+
+pub trusted fn os_write_at(file: i64, from: ptr, n: i64, at: i64) -> i64 = os_piece(2, file, from, n, at)
+
+pub trusted fn os_close(file: i64) -> i64 = os_mistake(fd_close(file))
+
+pub trusted fn os_seek(file: i64, at: i64, from: i64) -> i64 {
+    region {
+        let out = #ds_alloc(8)
+        let code = fd_seek(file, at, from, out)
+        return if code != 0 { os_mistake(code) } else { #load64(out, 0) }
+    }
+}
+
+pub trusted fn os_resize(file: i64, size: i64) -> i64 = os_mistake(fd_filestat_set_size(file, size))
+
+pub trusted fn os_flush(file: i64) -> i64 = os_mistake(fd_sync(file))
+
+/// From what WASI says about a file (at `OS_LOOK_SYSTEM`) to what `os_look` promises
+trusted fn os_look_done(out: ptr, result: i64) -> i64 {
+    if result != 0 { return os_mistake(result) }
+    let st = out + OS_LOOK_SYSTEM
+    let kind = #load8(st, 16)
+    #store64(out, OS_LOOK_MODE, if kind == 3 { OS_KIND_FOLDER | 493 } else if kind == 7 { OS_KIND_LINK | 511 } else if kind == 4 { OS_KIND_FILE | 420 } else { 8192 | 384 })
+    #store64(out, OS_LOOK_SIZE, #load64(st, 32))
+    #store64(out, OS_LOOK_CHANGED, #load64(st, 48) / 1000000000)
+    #store64(out, OS_LOOK_CHANGED + 8, #load64(st, 48) % 1000000000)
+    #store64(out, OS_LOOK_TOUCHED, #load64(st, 56) / 1000000000)
+    #store64(out, OS_LOOK_TOUCHED + 8, #load64(st, 56) % 1000000000)
+    #store64(out, OS_LOOK_DEVICE, #load64(st, 0))
+    #store64(out, OS_LOOK_NUMBER, #load64(st, 8))
+    #store64(out, OS_LOOK_USER, 0)
+    #store64(out, OS_LOOK_GROUP, 0)
+    return 0
+}
+
+/// Calls one of the functions of WASI that take a path: 0 and 1 look at it, 2 makes a folder, 3 removes a file, 4 a folder
+trusted fn os_with_path(what: i64, path: str, out: ptr) -> i64 {
+    region {
+        let place = #ds_alloc(16)
+        let bad = os_place(path, place)
+        if bad != 0 { return bad }
+        let folder = #load64(place, 0)
+        let rest: str = #load64(place, 8)
+        let n = rest.len()
+        if what < 2 { return os_look_done(out, path_filestat_get(folder, 1 - what, rest, n, out + OS_LOOK_SYSTEM)) }
+        return os_mistake(if what == 2 { path_create_directory(folder, rest, n) } else if what == 3 { path_unlink_file(folder, rest, n) } else { path_remove_directory(folder, rest, n) })
+    }
+}
+
+pub trusted fn os_look(path: str, out: ptr) -> i64 = os_with_path(0, path, out)
+
+pub trusted fn os_look_link(path: str, out: ptr) -> i64 = os_with_path(1, path, out)
+
+pub trusted fn os_look_open(file: i64, out: ptr) -> i64 = os_look_done(out, fd_filestat_get(file, out + OS_LOOK_SYSTEM))
+
+pub trusted fn os_make_folder(path: str, mode: i64) -> i64 = os_with_path(2, path, 0)
+
+pub trusted fn os_remove(path: str) -> i64 = os_with_path(3, path, 0)
+
+pub trusted fn os_remove_folder(path: str) -> i64 = os_with_path(4, path, 0)
+
+pub trusted fn os_rename(from: str, to: str) -> i64 {
+    region {
+        let (old, new) = (#ds_alloc(16), #ds_alloc(16))
+        let bad = os_place(from, old) | os_place(to, new)
+        if bad != 0 { return OS_NOT_THERE }
+        let a: str = #load64(old, 8)
+        let b: str = #load64(new, 8)
+        return os_mistake(path_rename(#load64(old, 0), a, a.len(), #load64(new, 0), b, b.len()))
+    }
+}
+
+/// WASI has no permissions of this kind.
+pub trusted fn os_permit(path: str, mode: i64) -> i64 = 0
+
+/// Writes the names as Linux does: how long the entry is at byte 16, the name from byte 19 on, and a zero byte
+pub trusted fn os_names(folder: i64, out: ptr, most: i64) -> i64 {
+    region {
+        let (found, done) = (#ds_alloc(most), #ds_alloc(8))
+        let code = fd_readdir(folder, found, most, #bss_get(NEXT_NAME + folder % 32), done)
+        if code != 0 { return os_mistake(code) }
+        let end = #load32(done, 0)
+        mut (from, to) = (0, 0)
+        while from + 24 <= end {
+            let n = #load32(found, from + 16)
+            let size = (n + 27) & -8
+            if from + 24 + n > end || to + size > most { break }
+            #store16(out, to + 16, size)
+            for i in 0..n { #store8(out, to + 19 + i, #load8(found, from + 24 + i)) }
+            #store8(out, to + 19 + n, 0)
+            #bss_set(NEXT_NAME + folder % 32, #load64(found, from))
+            from += 24 + n
+            to += size
+        }
+        return to
+    }
+}
+
+// --- Connections ---
+
+pub fn os_has_sockets() -> bool = false
+
+/// The next connection that the host hands over. The listening one is always the first file after the three standard ones.
+pub trusted fn os_accept(socket: i64, wait: bool) -> i64 {
+    region {
+        let out = #ds_alloc(8)
+        let code = sock_accept(3, 0, out)
+        return if code != 0 { os_mistake(code) } else { #load32(out, 0) }
+    }
+}
+
+pub trusted fn os_send(socket: i64, from: ptr, n: i64) -> i64 = os_write(socket, from, n)
+
+pub trusted fn os_ask_host(question: ptr, n: i64) -> i64 = ask(question, n)
+
+pub trusted fn os_take_reply(to: ptr) -> i64 { take_reply(to); return 0 }
+
+/// Nobody can tell here whether the other side is still there.
+pub trusted fn os_peek(socket: i64, to: ptr, most: i64) -> i64 = OS_TRY_AGAIN
+
+// --- Time and chance ---
+
+pub trusted fn os_clock(clock: i64, out: ptr) -> i64 {
+    let code = clock_time_get(clock, 1, out)
+    let ns = #load64(out, 0)
+    #store64(out, 0, ns / 1000000000)
+    #store64(out, 8, ns % 1000000000)
+    return os_mistake(code)
+}
+
+pub trusted fn os_sleep(time: ptr) -> i64 {
+    while os_run_next() {}
+    if #load64(time, 0) == 0 && #load64(time, 8) == 0 { return 0 }
+    region {
+        let (asked, out) = (#ds_alloc(48), #ds_alloc(40))
+        for i in 0..6 { #store64(asked, i * 8, 0) }
+        #store32(asked, 16, 1) // the steady clock
+        #store64(asked, 24, #load64(time, 0) * 1000000000 + #load64(time, 8))
+        return os_mistake(poll_oneoff(asked, out, 1, out + 32))
+    }
+}
+
+pub trusted fn os_random(out: ptr, n: i64) -> i64 {
+    let code = random_get(out, n)
+    return if code != 0 { os_mistake(code) } else { n }
+}
+
+/// New memory for what does not come from `#alloc`, such as a stack
+pub trusted fn os_take(bytes: i64) -> ptr = #alloc(bytes)
+
+// --- Tasks: one after the other ---
+
+pub fn os_has_tasks() -> bool = false
+
+const TASKS = 199 // `#bss_get`: all tasks as a list of their work, its value, and a 1 as soon as it has begun, or 2 at the end
+const NEXT_TASK = 198 // those before this number have begun
+
+/// A task begins when somebody waits: for its end, for a value that another task changes, or for time to pass.
+pub trusted fn os_start_task(work: ptr, arg: ptr) -> ptr {
+    if #bss_get(TASKS) == 0 {
+        let none: Vec<i64> = []
+        #bss_set(TASKS, none)
+    }
+    let tasks: Vec<i64> = #bss_get(TASKS)
+    tasks.push(work)
+    tasks.push(arg)
+    tasks.push(0)
+    return tasks.len() / 3 - 1
+}
+
+trusted fn os_run_task(i: i64) {
+    let tasks: Vec<i64> = #bss_get(TASKS)
+    if tasks[i * 3 + 2] == 1 { os_stuck() }
+    if tasks[i * 3 + 2] == 2 { return }
+    tasks[i * 3 + 2] = 1
+    fn_call1(tasks[i * 3], tasks[i * 3 + 1])
+    tasks[i * 3 + 2] = 2
+}
+
+/// Runs the next task that has not begun. Returns false when there is none.
+trusted fn os_run_next() -> bool {
+    let tasks: Vec<i64> = #bss_get(TASKS)
+    if tasks == 0 { return false }
+    loop {
+        let i = #bss_get(NEXT_TASK)
+        if i * 3 >= tasks.len() { return false }
+        #bss_set(NEXT_TASK, i + 1)
+        if tasks[i * 3 + 2] == 0 { os_run_task(i); return true }
+    }
+    return false
+}
+
+trusted fn os_stuck() {
+    os_say("FAIL: the program waits for a task that waits for it. On this system, tasks run one after the other.\n")
+    os_exit(107)
+}
+
+pub trusted fn os_join_task(stack: ptr) { os_run_task(stack) }
+
+pub trusted fn os_wait_while(at: ptr, value: i64) -> i64 {
+    while #load64(at, 0) == value { if !os_run_next() { os_stuck() } }
+    return 0
+}

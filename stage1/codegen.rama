@@ -442,6 +442,13 @@ trusted fn cg1_note_str(g: S1Cg, sm: i64, off: i64) -> i64 {
 
 // Puts a file into the program as a `PackedFile` of `std/deflate`, and its address into a register
 trusted fn cg1_emit_packed(g: S1Cg, dst: i64, name: str, data: Vec<u8>) {
+    let idx = cg1_packed(g, name, data)
+    vec_push(g.str_pos, x1_lea_rip(g.code, dst))
+    vec_push(g.str_idx, idx)
+}
+
+/// Puts a packed file next to the constant texts and gives its number there
+pub trusted fn cg1_packed(g: S1Cg, name: str, data: Vec<u8>) -> i64 {
     let sm = s1_intern(g.ast.pool, f"#file {name}")
     mut idx = cg1_find_str(g, sm)
     if idx < 0 {
@@ -452,8 +459,7 @@ trusted fn cg1_emit_packed(g: S1Cg, dst: i64, name: str, data: Vec<u8>) {
         for n in [data.len(), packed.len()] { for k in 0..8 { ro.push((n >> (k * 8)) & 255) } }
         ro.append_bytes(packed)
     }
-    vec_push(g.str_pos, x1_lea_rip(g.code, dst))
-    vec_push(g.str_idx, idx)
+    return idx
 }
 
 pub trusted fn cg1_add_str(g: S1Cg, sm: i64) -> i64 {
@@ -477,7 +483,7 @@ trusted fn cg1_reg_bi(g: S1Cg, name: str, bid: i64) -> i64 {
     return 0
 }
 
-trusted fn cg1_lookup_bi(g: S1Cg, sm: i64) -> i64 {
+pub trusted fn cg1_lookup_bi(g: S1Cg, sm: i64) -> i64 {
     mut hi = (sm * 2654435761) & 127
     loop {
         let cur = load64(g.bi_ht, hi * 8)
@@ -751,7 +757,7 @@ pub trusted fn cg1_pop_locs(g: S1Cg, saved: i64) -> i64 {
     return 0
 }
 
-trusted fn cg1_find_struct_idx(g: S1Cg, ty_hint: i64) -> i64 {
+pub trusted fn cg1_find_struct_idx(g: S1Cg, ty_hint: i64) -> i64 {
     if ty_hint == 0 { return -1 }
     mut i = 0
     while i < vec_len(g.st_names) {
@@ -787,7 +793,7 @@ pub trusted fn cg1_field_off(g: S1Cg, ty_hint: i64, fld: i64, ln: i64) -> i64 {
     return 0
 }
 
-trusted fn cg1_infer_expr_ty(g: S1Cg, nd: i64) -> i64 {
+pub trusted fn cg1_infer_expr_ty(g: S1Cg, nd: i64) -> i64 {
     if nd == 0 { return 0 }
     let a = g.ast
     let k = nd_kind(a, nd)
@@ -873,7 +879,7 @@ trusted fn cg1_emit_contract_trap(g: S1Cg, cond_nd: i64, code: i64) -> i64 {
     return 0
 }
 
-trusted fn cg1_find_var_in(g: S1Cg, enum_sm: i64, sm: i64) -> i64 {
+pub trusted fn cg1_find_var_in(g: S1Cg, enum_sm: i64, sm: i64) -> i64 {
     mut i = 0
     while i < vec_len(g.var_syms) {
         if (enum_sm == 0 || vec_get(g.var_enums, i) == enum_sm) && vec_get(g.var_syms, i) == sm {
@@ -884,11 +890,11 @@ trusted fn cg1_find_var_in(g: S1Cg, enum_sm: i64, sm: i64) -> i64 {
     return 0 - 1
 }
 
-fn cg1_find_var(g: S1Cg, sm: i64) -> i64 {
+pub fn cg1_find_var(g: S1Cg, sm: i64) -> i64 {
     return cg1_find_var_in(g, 0, sm)
 }
 
-trusted fn cg1_find_srv_slot(g: S1Cg, srv: i64, meth: i64) -> i64 {
+pub trusted fn cg1_find_srv_slot(g: S1Cg, srv: i64, meth: i64) -> i64 {
     mut i = 0
     while i < vec_len(g.srv_srvs) {
         if vec_get(g.srv_srvs, i) == srv && vec_get(g.srv_meths, i) == meth { return i }
@@ -4494,7 +4500,7 @@ trusted fn cg1_emit_fails(g: S1Cg) {
 }
 
 /// The path of the file of a line for messages of a program: inside its project, without the folders of this computer
-fn cg1_shown_file(g: S1Cg, line: i64) -> str {
+pub fn cg1_shown_file(g: S1Cg, line: i64) -> str {
     let file = line >> LINE_BITS
     while g.shown_files.len() <= file { g.shown_files.push("") }
     if g.shown_files[file] == "" {
@@ -5027,7 +5033,8 @@ trusted fn cg1_link_c(g: S1Cg) -> bool {
     return g.c.problem == ""
 }
 
-pub trusted fn s1_codegen_elf_inc(ast: S1Ast, items: ptr, out_path: str, opt_lvl: i64, is_inc: i64, show_stats: i64) -> i64 {
+/// The tables that every target starts with: functions, structs, enums, protos, and built-in operations of the program
+pub trusted fn s1_cg_new(ast: S1Ast, items: ptr, opt_lvl: i64, is_inc: i64) -> S1Cg {
     mut ht_n = 64
     let need_ht = vec_len(items) * 4 + 64
     while ht_n < need_ht { ht_n = ht_n * 2 }
@@ -5205,6 +5212,11 @@ pub trusted fn s1_codegen_elf_inc(ast: S1Ast, items: ptr, out_path: str, opt_lvl
         i += 1
     }
     cg1_analyze_fns(g)
+    return g
+}
+
+pub trusted fn s1_codegen_elf_inc(ast: S1Ast, items: ptr, out_path: str, opt_lvl: i64, is_inc: i64, show_stats: i64) -> i64 {
+    let g = s1_cg_new(ast, items, opt_lvl, is_inc)
     if ast.is_static && vec_len(g.ext_fns) > 0 && !cg1_link_c(g) { return 0 }
 
     let cache_path = str_concat(out_path, ".ramacache")

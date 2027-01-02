@@ -194,6 +194,27 @@ pub trusted fn sys_tcp_bound_port(sfd: i64) -> i64 {
     }
 }
 
+/// False on systems where the host hands over connections one by one, such as Workers.
+pub fn sys_has_sockets() -> bool = os_has_sockets()
+
+/// Runs the tasks that wait for their turn, on systems where only one can run at a time.
+pub trusted fn sys_run_tasks() { if !os_has_tasks() { region { let none = #ds_alloc(16); #store64(none, 0, 0); #store64(none, 8, 0); os_sleep(none) } } }
+
+/// This program does not run where somebody could answer `sys_ask_host`.
+pub struct NoHost
+
+impl Error for NoHost { fn message(self) -> str = "this works only in Cloudflare Workers" }
+
+/// Asks the JavaScript around the program and waits for the reply.
+pub trusted fn sys_ask_host(question: Vec<u8>) -> Vec<u8> | NoHost {
+    let n = os_ask_host(question.data, question.len)
+    if n < 0 { return NoHost }
+    let reply = Vec<u8>.with_cap(n + 1)
+    os_take_reply(reply.data)
+    reply.len = n
+    return reply
+}
+
 /// The next connection of a listening socket, or a negative number. Never waits.
 pub trusted fn sys_tcp_accept_nb(sfd: i64) -> i64 = os_accept(sfd, false)
 

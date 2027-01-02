@@ -11,7 +11,7 @@ This wiki documents the architecture, extension model, and self-hosted tools in 
 
 | Command | Purpose |
 | --- | --- |
-| `rama build <file> -o <out>` | Compile a static x86-64 ELF64 binary (plus PTX, and a subset of the language on AArch64, RISC-V 64, and WASM32) |
+| `rama build <file> -o <out>` | Compile a static x86-64 ELF64 binary (plus WebAssembly/WASI, Cloudflare Workers, PTX, and a subset of the language on AArch64 and RISC-V 64) |
 | `rama run <file> [-- args]` | Compile and execute a Rama program or script |
 | `rama -e '<expr>'` | Run a line of code, or show the value of an expression |
 | `rama check <file>` | Verify canonical format, QTT/ownership semantics, extensions, and proofs |

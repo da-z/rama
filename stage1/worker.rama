@@ -1,0 +1,45 @@
+//! `rama build --target worker`: a folder for Cloudflare Workers. `npx wrangler dev` tries it, and `npx wrangler deploy`
+//! publishes it. `worker.js` comes from `std/os`, and a `wrangler.toml` that is already there stays as it is.
+
+use stage1/ext
+
+/// Makes the folder and returns the path for the program, or "" after saying why it cannot.
+pub fn s1_worker_folder(folder: str, main_path: str) -> str {
+    let _ = mkdir_all(folder)
+    let index = "import { worker } from './worker.js'\nimport app from './app.wasm'\n\nexport default worker(app)\n"
+    let host = read_file(s1_find_std("std/os/worker.js", main_path, path_dirname(main_path))) else { return worker_problem("std/os/worker.js") }
+    let settings = str_concat(folder, "/wrangler.toml")
+    if !file_exists(settings) {
+        let text = f"name = \"{worker_name(main_path)}\"\nmain = \"index.js\"\ncompatibility_date = \"2026-12-01\"\n"
+        write_file(settings, text.to_bytes()) else { return worker_problem(settings) }
+    }
+    write_file(str_concat(folder, "/index.js"), index.to_bytes()) else { return worker_problem(folder) }
+    write_file(str_concat(folder, "/worker.js"), host) else { return worker_problem(folder) }
+    return str_concat(folder, "/app.wasm")
+}
+
+fn last_slash(path: str) -> i64 {
+    mut i = path.len() - 1
+    while i >= 0 && path[i] != '/' { i -= 1 }
+    return i
+}
+
+fn worker_problem(path: str) -> str {
+    eprintln(str_concat("error: cannot read or write ", path))
+    return ""
+}
+
+/// The name of the file, or of its folder when the file is `src/main.rama`. The name of a Worker has only small letters,
+/// digits, and dashes.
+fn worker_name(main_path: str) -> str {
+    mut path = if main_path.ends_with(".rama") { main_path[..main_path.len() - 5] } else { main_path }
+    if path.ends_with("/src/main") { path = path[..path.len() - 9] }
+    let name = path[last_slash(path) + 1..]
+    let out: Vec<u8> = []
+    for b in name {
+        if b >= 'a' && b <= 'z' || b >= '0' && b <= '9' { out.push(b) }
+        else if b >= 'A' && b <= 'Z' { out.push(b + 32) }
+        else if out.len() > 0 { out.push('-') }
+    }
+    return if out.len() == 0 { "rama" } else { out.to_str() }
+}

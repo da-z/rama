@@ -1,0 +1,95 @@
+//! The Worker that `tests/worker_host.mjs` asks: all calls to the host, a handler that fails, and one that waits.
+
+use std/clock
+use ext/json@0.1.0 as json
+use ext/sqlite@0.1.0
+use apps/web/web as web
+use apps/web/workers as workers
+
+@sql.Table
+struct Hut { id: i64, name: str, price: f64 }
+
+impl json.Data for Hut
+
+struct NewHut { name: str, price: f64 }
+
+impl json.Data for NewHut
+
+fn count_visit(visits: workers.Kv) -> i64 | workers.WorkersError {
+    let before = visits.get("all")
+    let n = match before { str => before.to_int() + 1, workers.NoSuchKey => 1, workers.WorkersError => return before }
+    visits.put("all", f"{n}")?
+    return n
+}
+
+struct App { db: workers.D1, visits: workers.Kv }
+
+impl web.HttpHandler for App {
+    fn handle(self, cx: web.Cx) {
+        if cx.get("/huts") {
+            let db = self.db
+            let huts = sql!(db) { SELECT * FROM hut ORDER BY id }
+            if db.error() != "" { cx.status(500).text(db.error()); return }
+            cx.json(huts)
+            return
+        }
+        if cx.post("/huts") {
+            let hut = json.read<NewHut>(cx.body())
+            if hut is_a json.DataError { cx.bad_request(hut.message()); return }
+            let db = self.db
+            let (name, price) = (hut.name, hut.price)
+            let made = sql!(db) {
+                UPDATE hut SET price = price + 1;
+                INSERT INTO hut (name, price) VALUES ($name, $price) RETURNING *
+            }
+            if db.error() != "" { cx.bad_request(db.error()); return }
+            cx.created(made)
+            return
+        }
+        if cx.get("/crash") { let none: Vec<i64> = []; cx.text(f"{none[cx.path().len()]}"); return }
+        if cx.get("/slow") { Clock.sleep_ns(200_000_000); cx.text("slept"); return }
+        if cx.get("/visits") {
+            let n = count_visit(self.visits)
+            cx.text(if n is_a i64 { f"visit {n}" } else { n.message() })
+            return
+        }
+        if cx.get("/keys") {
+            let (kv, out) = (self.visits, Vec<u8>.with_cap(64))
+            kv.put("b/2", "zwei ü") else { return }
+            kv.put_for("b/1", "eins", 60) else { return }
+            kv.delete("all") else { return }
+            let keys = kv.keys("b/")
+            if keys is_a Vec<str> { for k in keys { out.append(k).push(' ') } }
+            let (two, gone) = (kv.get("b/2"), kv.get("all"))
+            if two is_a str { out.append(two) }
+            if gone is_a workers.NoSuchKey { out.append(", ").append(gone.message()) }
+            cx.text(out.to_str())
+            return
+        }
+        if cx.get("/large") {
+            let db = self.db
+            let n = 1 << 60
+            let _ = sql!(db) { SELECT * FROM hut WHERE id = $n }
+            cx.text(db.error())
+            return
+        }
+        if cx.get("/events") {
+            let out = cx.stream("text/event-stream")
+            for i in 0..3 { out.event(f"{i}"); Clock.sleep_ns(20_000_000) }
+            out.close()
+            return
+        }
+        if cx.get("/none") { let kept = workers.kv("NOTHING").put("a", "b"); cx.text(if kept is_a workers.WorkersError { kept.message() } else { "kept" }); return }
+        if cx.get("/page") {
+            let page = workers.fetch(f"{env_get("OTHER")}/hello")
+            cx.text(if page is_a workers.Answer { f"{page.status} {page.text()}" } else { page.message() })
+            return
+        }
+    }
+}
+
+fn main(args: Vec<str>) {
+    let server = web.listen(web.Config.from_args(args, 8080))
+    if server is_a web.CannotListen { eprintln(server.message()); return }
+    with Clock = SystemClock { web.serve(server, App { db: workers.d1("DB"), visits: workers.kv("VISITS") }) }
+}

@@ -1,0 +1,247 @@
+//! What x86-64 does in one or a few instructions, written in Rama for targets without them. The compiler calls
+//! `__plain_NAME` for `#NAME`. Results are the same on every target, to the last bit: sums are added up in the same order.
+
+trusted fn bits(x: f64) -> i64 = f64_bits(x)
+
+trusted fn from_bits(x: i64) -> f64 = bits_to_f64(x)
+
+/// Is `a` below `b`, as numbers without a sign?
+fn below(a: i64, b: i64) -> bool = (a ^ (1 << 63)) < (b ^ (1 << 63))
+
+fn one_if(x: bool) -> i64 = if x { 1 } else { 0 }
+
+const NO_NUMBER = 971 // from this exponent on, a number is 0, infinite, or not a number
+
+/// `x` is `m * 2^e`: `first_bits` gives `m`, whose highest bit is at 53, and `power` gives `e`
+trusted fn power(x: f64) -> i64 {
+    let e = (bits(x) >> 52) & 2047
+    if e != 0 { return e - 1076 }
+    let larger = (bits(x * 9223372036854775808.0) >> 52) & 2047 // 0, or smaller than every ordinary number
+    return if larger != 0 { larger - 63 - 1076 } else { 2048 - 1076 }
+}
+
+trusted fn first_bits(x: f64) -> i64 {
+    let ordinary = ((bits(x) >> 52) & 2047) != 0
+    let whole = bits(if ordinary { x } else { x * 9223372036854775808.0 })
+    return (whole & ((1 << 52) - 1) | (1 << 52)) << 1
+}
+
+/// The upper 64 bits of a product of two positive numbers
+fn upper_product(a: i64, b: i64) -> i64 {
+    let (al, ah) = (a & 0xffffffff, a >> 32)
+    let (bl, bh) = (b & 0xffffffff, b >> 32)
+    let middle = ah * bl + ((al * bl) >> 32)
+    let other = al * bh + (middle & 0xffffffff)
+    return ah * bh + (middle >> 32) + (other >> 32)
+}
+
+/// `x * 2^n`, rounded once
+trusted fn scaled(x: f64, n: i64) -> f64 {
+    mut (y, e) = (x, n)
+    for _ in 0..2 {
+        if e > 1023 { y = y * from_bits(2046 << 52); e -= 1023 }
+        if e < -1022 { y = y * from_bits(54 << 52); e += 969 }
+    }
+    let last = if e > 1023 { 1023 } else if e < -1022 { -1022 } else { e }
+    return y * from_bits((last + 1023) << 52)
+}
+
+/// `x * y + z`, rounded only once at the end
+pub trusted fn __plain_fma_f64(x: f64, y: f64, z: f64) -> f64 {
+    let (xm, xe) = (first_bits(x), power(x))
+    let (ym, ye) = (first_bits(y), power(y))
+    let (zm, ze) = (first_bits(z), power(z))
+    if xe >= NO_NUMBER || ye >= NO_NUMBER { return x * y + z }
+    if ze == NO_NUMBER { return z }
+    if ze > NO_NUMBER { return x * y } // `z` is 0
+    // The product as `high` and `low`, and `z` at the same place. Bits that are cut off leave a 1 at the end.
+    mut (high, low) = (upper_product(xm, ym), xm * ym)
+    mut e = xe + ye
+    mut d = ze - e
+    mut (zhigh, zlow) = (0, 0)
+    if d > 0 {
+        if d < 64 { zlow = zm << d; zhigh = zm >> (64 - d) } else {
+            zhigh = zm
+            e = ze - 64
+            d -= 64
+            if d >= 64 { low = 1; high = 0 } else if d > 0 {
+                low = (high << (64 - d)) | (low >> d) | one_if((low << (64 - d)) != 0)
+                high = high >> d
+            }
+        }
+    } else if d == 0 { zlow = zm } else if d > -64 { zlow = (zm >> -d) | one_if((zm << (64 + d)) != 0) } else { zlow = 1 }
+    mut negative = (bits(x) ^ bits(y)) < 0
+    if negative == (bits(z) < 0) {
+        low = low + zlow
+        high = high + zhigh + one_if(below(low, zlow))
+    } else {
+        let before = low
+        low = low - zlow
+        high = high - zhigh - one_if(below(before, low))
+        if high < 0 {
+            low = -low
+            high = -high - one_if(low != 0)
+            negative = !negative
+        }
+        if high == 0 {
+            if low == 0 { return x * y + z }
+            e -= 64
+            high = low
+            low = 0
+            if high < 0 { high = (high >> 1) | (high & 1); e += 1 }
+        }
+    }
+    e += 64
+    let up = #clz64(high) - 1
+    if up > 0 { high = (high << up) | (low >> (64 - up)) | one_if((low << up) != 0) } else { high = high | one_if(low != 0) }
+    e -= up
+    // `high` has its first bit at 62. A result below the ordinary numbers has fewer bits, so all that is cut off stays as a 1.
+    if e < -1085 { high = ((high >> 10) | one_if((high << 54) != 0)) << 10 }
+    let whole = to_f64(if negative { -high } else { high })
+    if e == -1085 { // the result has one bit less than an ordinary number
+        let edge = if negative { -9223372036854775808.0 } else { 9223372036854775808.0 }
+        if whole == edge { return scaled(whole, e) }
+        let half = (high >> 1) | (high & 1) | (1 << 62)
+        return scaled(2.0 * to_f64(if negative { -half } else { half }) - edge, e)
+    }
+    return scaled(whole, e)
+}
+
+/// `x` as the nearest number with 32 bits. `place` has 4 bytes.
+trusted fn short(x: f64, place: ptr) -> f64 {
+    #store_f32(place, 0, x)
+    return #load_f32(place, 0)
+}
+
+/// `a * b + c` of three numbers with 32 bits, rounded only once. The product is exact; the sum must not be rounded to an even
+/// number in the middle, so its last bit says whether something was cut off.
+trusted fn short_fma(a: f64, b: f64, c: f64, place: ptr) -> f64 {
+    let product = a * b
+    let sum = product + c
+    let back = sum - product
+    let lost = (product - (sum - back)) + (c - back)
+    let whole = bits(sum)
+    if lost != 0.0 && (whole & 1) == 0 && (whole >> 52 & 2047) != 2047 { return short(from_bits(if (lost > 0.0) == (sum > 0.0) { whole + 1 } else { whole - 1 }), place) }
+    return short(sum, place)
+}
+
+pub trusted fn __plain_simd_i32_sum(p: ptr, n: i64) -> i64 {
+    mut sum = 0
+    for i in 0..n { sum += (#load32(p, i * 4) ^ 0x80000000) - 0x80000000 }
+    return sum
+}
+
+pub trusted fn __plain_simd_i64_sum(p: ptr, n: i64) -> i64 {
+    mut sum = 0
+    for i in 0..n { sum += #load64(p, i * 8) }
+    return sum
+}
+
+trusted fn f64_at(p: ptr, i: i64) -> f64 = from_bits(#load64(p, i * 8))
+
+pub trusted fn __plain_simd_f64_sum(p: ptr, n: i64) -> f64 {
+    mut (a, b, c, d) = (0.0, 0.0, 0.0, 0.0)
+    mut i = 0
+    while i + 4 <= n {
+        a += f64_at(p, i)
+        b += f64_at(p, i + 1)
+        c += f64_at(p, i + 2)
+        d += f64_at(p, i + 3)
+        i += 4
+    }
+    mut sum = (a + c) + (b + d)
+    while i < n { sum += f64_at(p, i); i += 1 }
+    return sum
+}
+
+pub trusted fn __plain_simd_f64_dot(p: ptr, q: ptr, n: i64) -> f64 {
+    mut (a, b, c, d) = (0.0, 0.0, 0.0, 0.0)
+    mut i = 0
+    while i + 4 <= n {
+        a += f64_at(p, i) * f64_at(q, i)
+        b += f64_at(p, i + 1) * f64_at(q, i + 1)
+        c += f64_at(p, i + 2) * f64_at(q, i + 2)
+        d += f64_at(p, i + 3) * f64_at(q, i + 3)
+        i += 4
+    }
+    mut sum = (a + c) + (b + d)
+    while i < n { sum += f64_at(p, i) * f64_at(q, i); i += 1 }
+    return sum
+}
+
+/// `out[i] += x * p[i]`
+pub trusted fn __plain_simd_f64_axpy(out: ptr, p: ptr, x: f64, n: i64) -> i64 {
+    let whole = n & -4
+    for i in 0..n {
+        let y = if i < whole { #fma_f64(f64_at(p, i), x, f64_at(out, i)) } else { f64_at(p, i) * x + f64_at(out, i) }
+        #store64(out, i * 8, bits(y))
+    }
+    return 0
+}
+
+trusted fn with_op(a: f64, b: f64, op: i64) -> f64 = if op == 0 { a + b } else if op == 1 { a - b } else if op == 2 { a * b } else { a / b }
+
+pub trusted fn __plain_simd_f64_bcast_vv(out: ptr, p: ptr, q: ptr, n: i64, op: i64) -> i64 {
+    for i in 0..n { #store64(out, i * 8, bits(with_op(f64_at(p, i), f64_at(q, i), op))) }
+    return 0
+}
+
+pub trusted fn __plain_simd_f64_bcast_vs(out: ptr, p: ptr, x: f64, n: i64, op: i64) -> i64 {
+    for i in 0..n { #store64(out, i * 8, bits(with_op(f64_at(p, i), x, op))) }
+    return 0
+}
+
+pub trusted fn __plain_vec_add4(out: ptr, p: ptr, q: ptr) -> ptr {
+    let (low, high) = (#load64(p, 0), #load64(p, 8))
+    let (low2, high2) = (#load64(q, 0), #load64(q, 8))
+    for i in 0..2 {
+        #store32(out, i * 4, (low >> (i * 32)) + (low2 >> (i * 32)))
+        #store32(out, 8 + i * 4, (high >> (i * 32)) + (high2 >> (i * 32)))
+    }
+    return out
+}
+
+/// The sum of eight numbers with 32 bits, in the order of the instructions of x86-64
+trusted fn sum_of_eight(p: ptr, place: ptr) -> f64 {
+    for i in 0..4 { #store_f32(p, i * 4, #load_f32(p, i * 4) + #load_f32(p, 16 + i * 4)) }
+    let (a, b) = (short(#load_f32(p, 0) + #load_f32(p, 4), place), short(#load_f32(p, 8) + #load_f32(p, 12), place))
+    return short(a + b, place)
+}
+
+pub trusted fn __plain_simd_f32_sum(p: ptr, n: i64) -> f64 {
+    region {
+        let (sums, place) = (#ds_alloc(32), #ds_alloc(8))
+        for i in 0..4 { #store64(sums, i * 8, 0) }
+        let whole = if n > 0 { n & -8 } else { 0 }
+        for i in 0..whole { #store_f32(sums, (i & 7) * 4, #load_f32(sums, (i & 7) * 4) + #load_f32(p, i * 4)) }
+        mut sum = sum_of_eight(sums, place)
+        for i in whole..n { sum += #load_f32(p, i * 4) }
+        return sum
+    }
+}
+
+pub trusted fn __plain_simd_f32_dot(p: ptr, q: ptr, n: i64) -> f64 {
+    region {
+        let (sums, place) = (#ds_alloc(32), #ds_alloc(8))
+        for i in 0..4 { #store64(sums, i * 8, 0) }
+        let whole = if n > 0 { n & -8 } else { 0 }
+        for i in 0..whole { #store_f32(sums, (i & 7) * 4, short_fma(#load_f32(p, i * 4), #load_f32(q, i * 4), #load_f32(sums, (i & 7) * 4), place)) }
+        mut sum = sum_of_eight(sums, place)
+        for i in whole..n { sum += #load_f32(p, i * 4) * #load_f32(q, i * 4) }
+        return sum
+    }
+}
+
+/// `out[i] += x * p[i]`
+pub trusted fn __plain_simd_f32_axpy(out: ptr, p: ptr, x: f64, n: i64) -> i64 {
+    region {
+        let place = #ds_alloc(8)
+        let factor = short(x, place)
+        let whole = n & -8
+        for i in 0..n {
+            let (a, b) = (#load_f32(p, i * 4), #load_f32(out, i * 4))
+            #store_f32(out, i * 4, if i < whole { short_fma(a, factor, b, place) } else { short(a * factor, place) + b })
+        }
+        return 0
+    }
+}

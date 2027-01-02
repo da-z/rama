@@ -41,7 +41,7 @@ pub struct HttpReq {
     status: i64
 }
 
-fn http_empty_req(st: i64) -> HttpReq {
+pub fn http_empty_req(st: i64) -> HttpReq {
     return HttpReq {
         method: "",
         raw_target: "",
@@ -779,7 +779,7 @@ impl Cx {
     ///     cx.later()
     ///     Task.spawn(slow_answer, cx)
     pub fn later(self) -> Cx {
-        let (read_end, write_end) = sys_socket_pair()
+        let (read_end, write_end) = if self.sink >= 0 { (self.sink, self.sink) } else { sys_socket_pair() }
         if read_end < 0 { return self.status(503).json(json! { "error": "too many open connections" }) }
         self.source = read_end
         self.sink = write_end
@@ -799,7 +799,7 @@ impl Cx {
 
     /// Sends the head of the response now, and its body piece by piece. Use it in another task, after `later`.
     pub fn stream(self, ctype: str) -> Stream {
-        if self.sink < 0 { self.later() }
+        if self.source < 0 { self.later() }
         self.res_ctype = if header_value_safe(ctype) { ctype } else { "application/octet-stream" }
         self.set_header("Cache-Control", "no-cache")
         self.streams = true

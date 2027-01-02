@@ -1,0 +1,71 @@
+//! # Mountain Huts on Cloudflare Workers (`apps/web/examples/huts_worker.rama`)
+//!
+//! A web service with a D1 database and a KV store. Build the folder for Workers and try it on this computer:
+//!
+//! ```bash
+//! rama build --target worker apps/web/examples/huts_worker.rama -o huts
+//! cd huts
+//! npx wrangler dev
+//! ```
+//!
+//! `wrangler.toml` needs the two bindings, `DB` and `VISITS`, and the database a table:
+//!
+//! ```sql
+//! CREATE TABLE hut (id INTEGER PRIMARY KEY, name TEXT NOT NULL, price REAL NOT NULL)
+//! ```
+
+use ext/json@0.1.0 as json
+use ext/sqlite@0.1.0
+use apps/web/web as web
+use apps/web/workers as workers
+
+@sql.Table
+struct Hut { id: i64, name: str, price: f64 }
+
+impl json.Data for Hut
+
+struct NewHut { name: str, price: f64 }
+
+impl json.Data for NewHut
+
+fn count_visit(visits: workers.Kv) -> i64 | workers.WorkersError {
+    let before = visits.get("all")
+    let n = match before { str => before.to_int() + 1, workers.NoSuchKey => 1, workers.WorkersError => return before }
+    visits.put("all", f"{n}")?
+    return n
+}
+
+struct App { db: workers.D1, visits: workers.Kv }
+
+impl web.HttpHandler for App {
+    fn handle(self, cx: web.Cx) {
+        if cx.get("/huts") {
+            let db = self.db
+            let huts = sql!(db) { SELECT * FROM hut ORDER BY id }
+            if db.error() != "" { cx.status(500).text(db.error()); return }
+            cx.json(huts)
+            return
+        }
+        if cx.post("/huts") {
+            let hut = json.read<NewHut>(cx.body())
+            if hut is_a json.DataError { cx.bad_request(hut.message()); return }
+            let db = self.db
+            let (name, price) = (hut.name, hut.price)
+            let made = sql!(db) { INSERT INTO hut (name, price) VALUES ($name, $price) RETURNING * }
+            if db.error() != "" { cx.bad_request(db.error()); return }
+            cx.created(made)
+            return
+        }
+        if cx.get("/visits") {
+            let n = count_visit(self.visits)
+            cx.text(if n is_a i64 { f"visit {n}" } else { n.message() })
+            return
+        }
+    }
+}
+
+fn main(args: Vec<str>) {
+    let server = web.listen(web.Config.from_args(args, 8080))
+    if server is_a web.CannotListen { eprintln(server.message()); return }
+    web.serve(server, App { db: workers.d1("DB"), visits: workers.kv("VISITS") })
+}

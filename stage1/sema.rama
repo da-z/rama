@@ -1501,6 +1501,22 @@ fn s1_note_name(s: S1Sema, around: i64, nd: i64) {
     trace.push(sum)
 }
 
+// Does a value in `let (a, b) = (x, y)` mention a name that is given before it, as in `let (a, b) = (b, a)`?
+fn s1_parts_use(a: S1Ast, parts: Vec<i64>, names: Vec<i64>) -> bool {
+    for i in 1..parts.len() { for j in 0..i { if s1_mentions(a, parts[i], nd_sym(a, names[j])) { return true } } }
+    return false
+}
+
+fn s1_mentions(a: S1Ast, nd: i64, name: i64) -> bool {
+    if nd == 0 { return false }
+    let k = nd_kind(a, nd)
+    if k == ND1_INT || k == ND1_FLOAT || k == ND1_STR || k == ND1_BOOL { return false }
+    if nd_sym(a, nd) == name { return true }
+    if s1_mentions(a, nd_a(a, nd), name) || s1_mentions(a, nd_b(a, nd), name) || s1_mentions(a, nd_c(a, nd), name) { return true }
+    for i in 0..nd_klen(a, nd) { if (i > 0 || nd_kid(a, nd, 0) != nd_a(a, nd)) && s1_mentions(a, nd_kid(a, nd, i), name) { return true } }
+    return false
+}
+
 trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
     if nd == 0 { return 0 }
     let a = s.ast
@@ -1817,6 +1833,8 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
         let klen = nd_klen(a, nd)
         let bnds = Vec.with_cap(klen + 1)
         for i in 0..klen { bnds.push(nd_kid(a, nd, i)) }
+        let parts = Vec.with_cap(klen)
+        if nd_kind(a, rhs) == ND1_TUPLE_LIT { for i in 0..nd_klen(a, rhs) { parts.push(nd_kid(a, rhs, i)) } }
         s1_sema_expr(s, rhs, 0)
         s1_check_same_type(s, rhs)
         let etys = s1_tuple_types(a.pool, s1_infer_ty(s, rhs))
@@ -1830,7 +1848,11 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
         nd_set_sym(a, lt, tsym)
         nd_set_a(a, lt, rhs)
         let stmts = Vec.with_cap(klen + 1)
-        stmts.push(lt)
+        // `let (a, b) = (x, y)` needs no group in memory. All values are there before the first name is.
+        let direct = parts.len() == klen && etys.len() == klen
+        let mixed = direct && s1_parts_use(a, parts, bnds)
+        if !direct { stmts.push(lt) }
+        if mixed { for i in 0..klen { stmts.push(s1_let_nd(a, s1_intern(a.pool, f"__dt_{nd}_{i}"), if s1_sym_str(a.pool, etys[i]) != "?" { etys[i] } else { 0 }, parts[i], ln)) } }
         let l64 = s1_intern(a.pool, "load64")
         for i in 0..klen {
             let bsym = nd_sym(a, bnds[i])
@@ -1844,11 +1866,9 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
             nd_set_sym(a, ld, l64)
             let la = Vec.with_cap(2); la.push(id); la.push(off_nd)
             nd_set_kids(a, ld, la)
-            let bl = s1_nd_new(a, ND1_LET, ln)
-            nd_set_sym(a, bl, bsym)
-            nd_set_sym2(a, bl, bty)
+            if mixed { nd_set_sym(a, id, s1_intern(a.pool, f"__dt_{nd}_{i}")) }
+            let bl = s1_let_nd(a, bsym, bty, if mixed { id } else if direct { parts[i] } else { ld }, ln)
             nd_set_flags(a, bl, bfl)
-            nd_set_a(a, bl, ld)
             stmts.push(bl)
             s1_sema_push_loc(s, bsym, bty, bfl, 0, 0, 0)
             s1_lock_part(s, rhs)
@@ -5776,7 +5796,8 @@ pub trusted fn s1_sema_run(ast: S1Ast, items: ptr) -> i64 {
                 m += 1
             }
         } else if k == ND1_EXTERN {
-            let ffi_sym = s1_intern(ast.pool, "Ffi")
+            let is_system = ast.system != "" && s1_line_file(ast, nd_line(ast, nd)).ends_with(f"std/os/{ast.system}.rama")
+            let ffi_sym = if is_system { 0 } else { s1_intern(ast.pool, "Ffi") } // asking the system needs nothing
             mut m = 0
             while m < nd_klen(ast, nd) {
                 let fnd = nd_kid(ast, nd, m)

@@ -33,6 +33,7 @@ use stage1/sema
 use stage1/targets
 use stage1/test_cmd
 use stage1/vector
+use stage1/worker
 
 pub trusted fn path_dirname(p: str) -> str {
     let n = str_len(p)
@@ -112,6 +113,25 @@ trusted fn s1_source(ast: S1Ast, path: str) -> ptr {
     return bytes
 }
 
+// `std/os/system.rama` is the file for Linux. That of another system replaces the functions with the same names.
+trusted fn s1_other_system(ast: S1Ast, path: str, linux: ptr) -> ptr {
+    let other = f"{path[..path.len() - 11]}{ast.system}.rama"
+    let fb = s1_source(ast, other)
+    if fb == 0 { s1_err(ast, 1, "unresolved_use", f"cannot read `{other}`"); return linux }
+    let toks = s1_lex(bytes_ptr(fb), bytes_len(fb), ast.pool)
+    s1_mark_file(ast, toks, other)
+    let all = vec_new()
+    if !s1_lex_ok(ast, toks) { return linux }
+    s1_parse_items(ast, toks, all)
+    let own = vec_len(all)
+    for nd in linux {
+        mut is_there = false
+        for i in 0..own { if nd_kind(ast, nd) == ND1_FN && nd_kind(ast, vec_get(all, i)) == ND1_FN && nd_sym(ast, nd) == nd_sym(ast, vec_get(all, i)) { is_there = true } }
+        if !is_there { vec_push(all, nd) }
+    }
+    return all
+}
+
 // Loads module `mi` once. A file that another file uses as an extension adds only its runtime items.
 trusted fn s1_load_module(ast: S1Ast, mi: i64, is_used: bool, out_items: ptr) -> bool {
     let m = s1_module(ast, mi)
@@ -129,9 +149,10 @@ trusted fn s1_load_module(ast: S1Ast, mi: i64, is_used: bool, out_items: ptr) ->
     m.file = ast.files.len()
     if m.path.ends_with("std/prelude.rama") { ast.pool.has_floats = false } // it only names the type
     if !s1_lex_ok(ast, toks) { return true }
-    let raw = vec_new()
+    mut raw = vec_new()
     m.from = vec_len(ast.nodes)
     s1_parse_items(ast, toks, raw)
+    if ast.system != "" && m.path.ends_with("std/os/system.rama") { raw = s1_other_system(ast, m.path, raw) }
     m.to = vec_len(ast.nodes)
     let has_dsl = ast.has_dsl
     ast.has_dsl = prev_dsl
@@ -618,7 +639,7 @@ trusted fn main(args: Vec<str>) -> i64 {
     if input_path == "" {
         let project = find_project() else { return 2 }
         input_path = project.main_file() else { return 2 }
-        if is_build != 0 && out_path == "" { out_path = project.program() }
+        if is_build != 0 && out_path == "" { out_path = if target == "worker" { "worker" } else { project.program() } }
     }
     if is_profile != 0 && out_path != "" && !out_path.ends_with(".html") && !out_path.ends_with(".json") && !out_path.ends_with(".sums") { // the last one is for `profile_compare`
         eprintln(f"error: a report is a page or data, so its name ends with .html or .json: {out_path}")
@@ -629,7 +650,7 @@ trusted fn main(args: Vec<str>) -> i64 {
         let options = ["--rate", f"{watch.rate}", if opt_lvl == 0 { "-O0" } else { "-O2" }]
         return profile_compare(against, input_path, options, args[arg_start..])
     }
-    if out_path == "" && is_profile == 0 { out_path = "a.out" }
+    if out_path == "" && is_profile == 0 { out_path = if target == "worker" { "worker" } else { "a.out" } }
 
     let user_fb = read_file(input_path) else {
         eprint("error: cannot read ")
@@ -645,6 +666,7 @@ trusted fn main(args: Vec<str>) -> i64 {
     let ast = s1_ast_new(pool)
     ast.filename = input_path
     ast.is_static = is_static
+    if target == "wasm" || target == "wasm32" || target == "worker" { ast.system = "wasi" }
     ast.marks.on = is_profile != 0
     if is_profile != 0 && watch.gpu { ast.marks.cupti = s1_find_cupti() }
     let items = vec_new()
@@ -680,7 +702,11 @@ trusted fn main(args: Vec<str>) -> i64 {
         println(" hole(s)")
     } else if is_build != 0 {
         if str_len(target) > 0 && target != "x86_64-linux" {
-            if s1_codegen_target(ast, items, target, out_path) == 0 { return 1 }
+            if target == "worker" {
+                out_path = s1_worker_folder(out_path, input_path)
+                if out_path == "" { return 1 }
+            }
+            if s1_codegen_target(ast, items, target, out_path, opt_lvl) == 0 { return 1 }
         } else {
             if s1_codegen_elf_inc(ast, items, out_path, opt_lvl, if is_static || ast.embeds { 0 } else { is_inc }, show_stats) == 0 { return 1 }
         }

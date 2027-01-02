@@ -6,8 +6,6 @@
 
 use std/os/system
 
-const SYNC_STACK_BYTES = 8 << 20 // only what a task really uses takes memory
-
 /// Memory that tasks share, all zero, which stays valid until the program ends. Nothing else is in its 64-byte lines.
 pub trusted fn sync_cell(bytes: i64) -> ptr {
     let size = (bytes + 63) & -64
@@ -35,13 +33,6 @@ pub trusted fn sync_wait_change(p: ptr, off: i64, old: i64) -> i64 = #wait_chang
 
 pub trusted fn sync_futex_wake(addr: ptr, count: i64) {
     os_wake(addr, count)
-}
-
-// Waits until the thread started on this stack has exited, so that its stack can be unmapped.
-// `rt_spawn` keeps a flag in the last 8 bytes, which the kernel clears (and wakes) at thread exit.
-trusted fn sync_thread_wait(stack_top: ptr) {
-    let alive = stack_top - 8
-    while atomic_load(alive, 0) != 0 { os_wait_task(alive, 1) }
 }
 
 pub trusted struct AtomicInt {
@@ -136,7 +127,7 @@ trusted fn sync_swap(p: ptr, new: i64) -> i64 {
 //   [40] closed (0=open, 1=closed)
 //   [48] not_empty_seq (futex word for readers)
 //   [56] not_full_seq (futex word for writers)
-//   [64..] ring buffer entries (cap * 8 bytes)
+//   [64] address of the values, which start at [128] (cap * 8 bytes)
 /// Passes values from tasks to other tasks, in order: `Channel<str>.new(8)` has room for 8 that nobody has taken yet.
 /// The other side gets a copy of each value.
 pub trusted struct Channel<T> {
@@ -152,8 +143,9 @@ pub struct Nothing
 impl<T: Copied> Channel<T> {
     pub trusted fn new(cap_in: i64) -> Channel<T> {
         let cap = if cap_in < 1 { 1 } else { cap_in }
-        let m = sync_cell(64 + list_bytes(cap, 8))
+        let m = sync_cell(128 + list_bytes(cap, 8))
         store64(m, 32, cap)
+        store64(m, 64, m + 128)
         return Channel { mem: m }
     }
 
@@ -168,6 +160,16 @@ impl<T: Copied> Channel<T> {
         sync_futex_wake(self.mem, 1)
     }
 
+    // Twice as much room, for systems where nobody could take a value meanwhile. The channel is full.
+    trusted fn grow(self, cap: i64) {
+        let (old, new, head) = (load64(self.mem, 64), sync_cell(list_bytes(cap * 2, 8)), load64(self.mem, 8))
+        for i in 0..cap { store64(new, i * 8, load64(old, (head + i) % cap * 8)) }
+        store64(self.mem, 64, new)
+        store64(self.mem, 8, 0)
+        store64(self.mem, 16, cap)
+        store64(self.mem, 32, cap * 2)
+    }
+
     /// Waits while the channel is full. Returns false when it is closed.
     pub trusted fn send(self, val: T) -> bool {
         let own = #copy(val)
@@ -179,10 +181,11 @@ impl<T: Copied> Channel<T> {
                 return false
             }
             let cnt = load64(self.mem, 24)
+            if cnt == load64(self.mem, 32) && !os_has_tasks() { self.grow(cnt) }
             let cap = load64(self.mem, 32)
             if cnt < cap {
                 let tail = load64(self.mem, 16)
-                store64(self.mem, 64 + tail * 8, own)
+                store64(load64(self.mem, 64), tail * 8, own)
                 let ntail = tail + 1
                 store64(self.mem, 16, if ntail == cap { 0 } else { ntail })
                 store64(self.mem, 24, cnt + 1)
@@ -200,7 +203,7 @@ impl<T: Copied> Channel<T> {
     // Takes the first value out. The channel is locked, has one, and is open to others afterwards.
     trusted fn take_first(self) -> T {
         let (head, cap) = (load64(self.mem, 8), load64(self.mem, 32))
-        let val: T = #load64(self.mem, 64 + head * 8)
+        let val: T = #load64(load64(self.mem, 64), head * 8)
         store64(self.mem, 8, if head + 1 == cap { 0 } else { head + 1 })
         store64(self.mem, 24, load64(self.mem, 24) - 1)
         atomic_add(self.mem, 56, 1)
@@ -300,12 +303,11 @@ impl<T> Task<T> {
 /// Starts `work(arg)` without a copy of `arg`. The caller answers for what both tasks do with it. `task_wait` takes the result.
 pub trusted fn task_start(work: ptr, arg: ptr) -> ptr {
     let ctx = sync_cell(48)
-    let stack = os_take_stack(SYNC_STACK_BYTES)
-    if stack == OS_BAD_VALUE { eprintln("FAIL: the system has no memory for the stack of another task"); os_exit(105) }
     store64(ctx, 8, work)
     store64(ctx, 16, arg)
+    let stack = os_start_task(__sync_task_trampoline, ctx)
+    if stack == OS_BAD_VALUE { eprintln("FAIL: the system has no memory for the stack of another task"); os_exit(105) }
     store64(ctx, 32, stack)
-    rt_spawn(__sync_task_trampoline, ctx, stack + SYNC_STACK_BYTES)
     return ctx
 }
 
@@ -313,9 +315,7 @@ pub trusted fn task_start(work: ptr, arg: ptr) -> ptr {
 pub trusted fn task_wait(ctx: ptr) -> ptr {
     let state = ctx + 40
     if atomic_cas(state, 0, 0, 1) == 0 {
-        let stack = load64(ctx, 32)
-        sync_thread_wait(stack + SYNC_STACK_BYTES)
-        sync_munmap(stack, SYNC_STACK_BYTES)
+        os_join_task(load64(ctx, 32))
         atomic_store(state, 0, 2)
         sync_futex_wake(state, 1000000)
     }
@@ -434,7 +434,7 @@ pub struct ParPool {
 
 impl ParPool {
     pub trusted fn new(n_workers_in: i64) -> ParPool {
-        let nw = if n_workers_in < 1 { 1 } else { n_workers_in }
+        let nw = if n_workers_in < 1 || !os_has_tasks() { 1 } else { n_workers_in }
         let ctrl = sync_cell(64 + list_bytes(nw, 64))
         store64(ctrl, 48, nw)
         for t in 0..nw {
@@ -559,12 +559,14 @@ impl ThreadPool {
         let most = if count < 1 { 1 } else { count }
         let jobs = Channel<Job>.new(most * 16)
         let workers: Vec<Task<unit>> = []
-        for _ in 0..most { workers.push(Task.spawn(__sync_pool_worker, jobs)) }
+        if os_has_tasks() { for _ in 0..most { workers.push(Task.spawn(__sync_pool_worker, jobs)) } }
         return ThreadPool { jobs, workers }
     }
 
     /// Gives `work(arg)` to the next task that is free. It gets a copy of `arg`.
-    pub trusted fn submit<A: Copied, R>(self, work: Fn<A, R>, arg: A) { self.jobs.send(Job { work, arg: #copy(arg) }) }
+    pub trusted fn submit<A: Copied, R>(self, work: Fn<A, R>, arg: A) {
+        if self.workers.len() == 0 { work(#copy(arg)) } else { self.jobs.send(Job { work, arg: #copy(arg) }) }
+    }
 
     /// Waits until all jobs are done.
     pub fn close(self) {

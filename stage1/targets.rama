@@ -3,7 +3,7 @@
 // Zero external toolchains:
 //   1. `aarch64-linux` (`arm64`)       — Static ARM64 Linux ELF64 (EM_AARCH64=183)
 //   2. `riscv64-embedded` (`embedded`) — Bare-metal RV64I ELF64 (EM_RISCV=243)
-//   3. `wasm32` (`wasm`)               — Binary WebAssembly 1.0 module
+//   3. `wasm32` (`wasm`)               — WebAssembly module, written by `wasm.rama`
 //   4. `ptx` (`cuda`)                  — NVIDIA PTX 8.0 compute kernel
 //   5. `spirv`                         — Binary SPIR-V 1.3 Vulkan compute shader
 // =============================================================================
@@ -12,33 +12,7 @@ use stage1/ir_multi
 use stage1/lex
 use stage1/output
 use stage1/parse
-
-trusted fn t1_uleb(buf: ptr, v_in: i64) -> i64 {
-    mut v = v_in
-    loop {
-        mut b = v & 127
-        v = v >> 7
-        if v != 0 { b = b | 128 }
-        bytes_push(buf, b)
-        if v == 0 { break }
-    }
-    return 0
-}
-
-trusted fn t1_sleb(buf: ptr, v_in: i64) -> i64 {
-    mut v = v_in
-    loop {
-        mut b = v & 127
-        let neg = v < 0
-        // Arithmetic shift right by 7
-        v = if neg { (v >> 7) | (0 - 144115188075855872) } else { v >> 7 }
-        let done = (v == 0 && (b & 64) == 0) || (v == 0 - 1 && (b & 64) != 0)
-        if !done { b = b | 128 }
-        bytes_push(buf, b)
-        if done { break }
-    }
-    return 0
-}
+use stage1/wasm
 
 pub trusted fn t1_write_generic_elf64(path: str, e_machine: i64, base_vaddr: i64, code: ptr) -> i64 {
     let clen = bytes_len(code)
@@ -205,134 +179,6 @@ trusted fn t1_emit_riscv64(ast: S1Ast, items: ptr, out_path: str) -> i64 {
     bytes_push_u32(cb, 0x00100073) // ebreak
     bytes_push_u32(cb, 0x0000006F) // jal x0, 0
     return t1_write_generic_elf64(out_path, 243, 0x80000000, cb)
-}
-
-// --- 3. Binary WebAssembly 1.0 (`wasm32`) ---
-
-trusted fn t1_wasm_expr(a: S1Ast, nd: i64, body: ptr, loc_names: ptr, loc_idxs: ptr, nloc_box: ptr) -> i64 {
-    if nd == 0 { bytes_push(body, 0x42); t1_sleb(body, 0); return 0 }
-    let k = nd_kind(a, nd)
-    if k == ND1_INT || k == ND1_BOOL {
-        bytes_push(body, 0x42); t1_sleb(body, nd_ival(a, nd))
-        return 0
-    }
-    if k == ND1_UNOP {
-        if nd_op(a, nd) == TK_MINUS {
-            bytes_push(body, 0x42); t1_sleb(body, 0)
-            t1_wasm_expr(a, nd_a(a, nd), body, loc_names, loc_idxs, nloc_box)
-            bytes_push(body, 0x7D) // i64.sub
-            return 0
-        }
-        s1_err(a, nd_line(a, nd), "unsupported_op", "unsupported unary operator for wasm32")
-        return 0
-    }
-    if k == ND1_IDENT {
-        let sm = nd_sym(a, nd)
-        mut i = vec_len(loc_names) - 1
-        while i >= 0 {
-            if vec_get(loc_names, i) == sm {
-                bytes_push(body, 0x20); t1_uleb(body, vec_get(loc_idxs, i))
-                return 0
-            }
-            i -= 1
-        }
-        s1_err(a, nd_line(a, nd), "undefined_ident", s1_sym_str(a.pool, sm))
-        return 0
-    }
-    if k == ND1_BINOP {
-        t1_wasm_expr(a, nd_a(a, nd), body, loc_names, loc_idxs, nloc_box)
-        t1_wasm_expr(a, nd_b(a, nd), body, loc_names, loc_idxs, nloc_box)
-        let op = nd_op(a, nd)
-        if op == TK_PLUS { bytes_push(body, 0x7C) }
-        else if op == TK_MINUS { bytes_push(body, 0x7D) }
-        else if op == TK_STAR { bytes_push(body, 0x7E) }
-        else if op == TK_SLASH { bytes_push(body, 0x7F) }
-        else if op == TK_PERCENT { bytes_push(body, 0x81) }
-        else if op == TK_AMP { bytes_push(body, 0x83) }
-        else if op == TK_PIPE { bytes_push(body, 0x84) }
-        else if op == TK_CARET { bytes_push(body, 0x85) }
-        else { s1_err(a, nd_line(a, nd), "unsupported_op", "unsupported binary operator for wasm32") }
-        return 0
-    }
-    if k == ND1_BLOCK {
-        let saved = vec_len(loc_names)
-        mut produced = 0
-        mut i = 0
-        while i < nd_klen(a, nd) {
-            let st = nd_kid(a, nd, i)
-            let sk = nd_kind(a, st)
-            if sk == ND1_LET {
-                t1_wasm_expr(a, nd_a(a, st), body, loc_names, loc_idxs, nloc_box)
-                let idx = load64(nloc_box, 0)
-                store64(nloc_box, 0, idx + 1)
-                vec_push(loc_names, nd_sym(a, st))
-                vec_push(loc_idxs, idx)
-                bytes_push(body, 0x21); t1_uleb(body, idx)
-                produced = 0
-            } else if sk == ND1_RETURN {
-                t1_wasm_expr(a, nd_a(a, st), body, loc_names, loc_idxs, nloc_box)
-                bytes_push(body, 0x0F)
-                while vec_len(loc_names) > saved { vec_pop(loc_names); vec_pop(loc_idxs) }
-                return 0
-            } else if sk == ND1_EXPR_STMT {
-                t1_wasm_expr(a, nd_a(a, st), body, loc_names, loc_idxs, nloc_box)
-                if i + 1 < nd_klen(a, nd) { bytes_push(body, 0x1A); produced = 0 } else { produced = 1 }
-            } else {
-                s1_err(a, nd_line(a, st), "unsupported_on_target", "this statement is not supported on wasm32 yet")
-            }
-            i += 1
-        }
-        while vec_len(loc_names) > saved { vec_pop(loc_names); vec_pop(loc_idxs) }
-        if produced == 0 { bytes_push(body, 0x42); t1_sleb(body, 0) }
-        return 0
-    }
-    s1_err(a, nd_line(a, nd), "unsupported_on_target", "this expression is not supported on wasm32 yet")
-    return 0
-}
-
-trusted fn t1_wasm_sec(out: ptr, sec_id: i64, sec: ptr) -> i64 {
-    bytes_push(out, sec_id)
-    t1_uleb(out, bytes_len(sec))
-    bytes_push_bytes(out, sec)
-    return 0
-}
-
-trusted fn t1_emit_wasm32(ast: S1Ast, items: ptr, out_path: str) -> i64 {
-    let mnd = t1_find_main(ast, items)
-    if mnd == 0 { s1_err(ast, 1, "missing_main", "no main function"); return 0 }
-    let expr = bytes_new(256)
-    let loc_names = vec_new()
-    let loc_idxs = vec_new()
-    let nloc_box = alloc(8)
-    store64(nloc_box, 0, 0)
-    t1_wasm_expr(ast, nd_a(ast, mnd), expr, loc_names, loc_idxs, nloc_box)
-    if ast.had_err != 0 { return 0 }
-    bytes_push(expr, 0x0B)
-    let out = bytes_new(512)
-    bytes_push(out, 0); bytes_push(out, 97); bytes_push(out, 115); bytes_push(out, 109)
-    bytes_push_u32(out, 1)
-    let s_ty = bytes_new(16)
-    t1_uleb(s_ty, 1); bytes_push(s_ty, 0x60); t1_uleb(s_ty, 0); t1_uleb(s_ty, 1); bytes_push(s_ty, 0x7E)
-    t1_wasm_sec(out, 1, s_ty)
-    let s_fn = bytes_new(8)
-    t1_uleb(s_fn, 1); t1_uleb(s_fn, 0)
-    t1_wasm_sec(out, 3, s_fn)
-    let s_ex = bytes_new(16)
-    t1_uleb(s_ex, 1); t1_uleb(s_ex, 4); bytes_push_str(s_ex, "main"); bytes_push(s_ex, 0); t1_uleb(s_ex, 0)
-    t1_wasm_sec(out, 7, s_ex)
-    let fbody = bytes_new(256)
-    let nlocs = load64(nloc_box, 0)
-    if nlocs > 0 {
-        t1_uleb(fbody, 1); t1_uleb(fbody, nlocs); bytes_push(fbody, 0x7E)
-    } else {
-        t1_uleb(fbody, 0)
-    }
-    bytes_push_bytes(fbody, expr)
-    let s_cd = bytes_new(256)
-    t1_uleb(s_cd, 1); t1_uleb(s_cd, bytes_len(fbody)); bytes_push_bytes(s_cd, fbody)
-    t1_wasm_sec(out, 10, s_cd)
-    write_file(out_path, out) else { return 0 }
-    return 1
 }
 
 // --- 4. NVIDIA PTX 8.0 Compute Kernel (`--target ptx`) ---
@@ -1172,18 +1018,18 @@ trusted fn t1_emit_spirv(ast: S1Ast, items: ptr, out_path: str) -> i64 {
     return 1
 }
 
-pub trusted fn s1_codegen_target(ast: S1Ast, items: ptr, target: str, out_path: str) -> i64 {
+pub trusted fn s1_codegen_target(ast: S1Ast, items: ptr, target: str, out_path: str, opt_lvl: i64) -> i64 {
     match target {
         "aarch64-linux" | "arm64" => return t1_emit_aarch64_ir(ast, items, out_path)
         "riscv64-linux" | "riscv64" => return t1_emit_riscv64_linux_ir(ast, items, out_path)
         "riscv64-embedded" | "embedded" => return t1_emit_riscv64(ast, items, out_path)
-        "wasm32" | "wasm" => return t1_emit_wasm32(ast, items, out_path)
+        "wasm32" | "wasm" | "worker" => return s1_emit_wasm(ast, items, out_path, opt_lvl)
         "ptx" | "cuda" => return t1_emit_ptx(ast, items, out_path, 0)
         "ptx-sm120" | "blackwell" => return t1_emit_ptx(ast, items, out_path, 1)
         "ptx-f32-sm120" | "blackwell-f32" => return t1_emit_ptx_f32(ast, items, out_path)
         "spirv" => return t1_emit_spirv(ast, items, out_path)
         _ => {
-            s1_err(ast, 1, "unknown_target", f"unsupported target '{target}' (supported: x86_64-linux, aarch64-linux, riscv64-embedded, wasm32, ptx, ptx-f32-sm120, spirv)")
+            s1_err(ast, 1, "unknown_target", f"unsupported target '{target}' (supported: x86_64-linux, aarch64-linux, riscv64-embedded, wasm32, worker, ptx, ptx-f32-sm120, spirv)")
             return 0
         }
     }

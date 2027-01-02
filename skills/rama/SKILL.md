@@ -1,9 +1,9 @@
 ---
 name: rama
-description: Idiomatic Rama programming language reference (0.1.9), compiler CLI and targets, memory safety and effects, standard library modules, OpenCode oc-2 web UI shell, AVX2+FMA SIMD and Blackwell f32 PTX builtins, 51-package verified scientific suite, versioned extensions, dependent proofs, and testing workflow. Use whenever writing, reviewing, proving, testing, or formatting `.rama` files.
+description: Idiomatic Rama programming language reference (0.1.10), compiler CLI and targets, memory safety and effects, standard library modules, OpenCode oc-2 web UI shell, AVX2+FMA SIMD and Blackwell f32 PTX builtins, 51-package verified scientific suite, versioned extensions, dependent proofs, and testing workflow. Use whenever writing, reviewing, proving, testing, or formatting `.rama` files.
 ---
 
-# Rama language skill (0.1.9)
+# Rama language skill (0.1.10)
 
 Rama is a minimal-core, self-hosting, memory-safe, formally verified systems and scientific programming language. It compiles directly to native machine code without an external assembler, linker, or C compiler in the build loop. Keep this skill updated in lockstep whenever syntax, compiler flags, targets, standard library modules, or extensions change.
 
@@ -46,7 +46,7 @@ The commands below start with `./stage1/rama`, for work inside the repository of
 ./stage1/rama run tools/spec_fuzz.rama -- --strict-lint spec.rama
 ./stage1/rama run tools/rama_core.rama -- out.ramacert # independent zero-tactic certificate verifier
 ./stage1/rama run tools/syntax_gen.rama -- editors
-python3 benchmarks/goose_antt_suite/run_suite.py --verify-only   # verify all 51 packages in examples/verified/
+python3 benchmarks/goose_antt_suite/run_suite.py --verify-only   # check the proofs of the 51 programs in examples/verified/
 ```
 
 ### Supported `--target` values
@@ -318,7 +318,6 @@ Extensions live under `ext/<name>/<semver>/ext.rama` and are scoped to the impor
 ```rama
 use ext/atelier@0.1.0       // declarative vector graphics & Bezier path DSL (canvas, paper ->, palette, layer, path { M .. -- ~ -- cycle }, #hex@op%, deg, polar)
 use ext/flow@0.1.0          // zero-alloc CPS stream fusion, Clojure Reducers `par N [chunk C]` / `fold(..., combine=...)` / `monoid` / order-preserving `foldcat` / `remove` / short-circuiting `take`/`drop`/`take_while`, and event-sourced `depot -> state -> on -> derive -> replay` services
-use ext/prover@0.1.0        // De Morgan CubeI lattice, PathEq family, algebraic cubical! { path ... } and theorem elaborator
 use ext/json@0.1.0 as json  // json! with Rama values, jq!, json.write(x), json.read<T>(text), json.parse(text); values: v.get("name"), v.at(0), v.items(), v.text_or(""), v.int_or(0); see `impl json.Data for T`
 use ext/xml@0.1.0           // quasi-quoted xml!, xml_str!, xml_query! with {expr} auto-escaping, {!raw}, {?cond => val}, fragments
 use ext/html@0.1.0          // checked, auto-escaped HTML: html! { <ul>{for x in xs { <li>{x}</li> }}</ul> }, html_into!(out) { .. }
@@ -382,7 +381,8 @@ Built-in proof terms and tactics:
 - `ring`: multivariate polynomial ideal reduction over equality hypotheses (emits monomial-multiplier certificates; note `^` is bitwise XOR in core Rama)
 - `bv_decide`: bit-exact 64-bit two's-complement SMT via Tseitin bit-blasting and CDCL with RUP certificates and concrete counterexamples
 - `simp` and `simp(h1, ...)`: kernel-checked equational simplifier elaborating to primitive `rw`, `rw_rev`, `refl`, and `decide` steps
-- `grind`: combined decision tactic elaborating to primitive kernel proof terms
+- `grind`: combines the others, and tries both cases of every `if` and number `match` inside the `total fn`s of the goal
+- `if c { proof } else { proof }`: both cases by hand; in each, `c` or its opposite is a hypothesis
 - `rw(h, body)` and `rw_rev(h, body)`: forward and reverse rewriting along an equality proof
 - `subst(eq, h)` and `subst_rev(eq, h)`: transport a hypothesis along an equality proof
 - `sym(h)`, `trans(p, q)`, `cong(Ctor, h)`, `inj(h)` / `inj(h, idx)`: equality and constructor injectivity combinators

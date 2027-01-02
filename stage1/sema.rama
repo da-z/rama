@@ -2475,7 +2475,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
             }
             if nd_b(a, arm) != 0 {
                 s1_ask_all(s, nd_b(a, arm))
-                nd_set_a(a, arm, s1_with_facts(a, nd_a(a, arm), s1_facts(s, nd_b(a, arm), true)))
+                nd_set_a(a, arm, s1_with_facts(s, nd_b(a, arm), nd_a(a, arm), s1_facts(s, nd_b(a, arm), true)))
                 s1_sema_condition(s, nd_b(a, arm))
             }
             s1_sema_expr(s, nd_a(a, arm), is_ret)
@@ -2530,15 +2530,17 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
                 s1_sema_stmt(s, st)
             }
             if i + 1 < n { s1_check_unused(s, st) }
-            let rest = if yes.names.len() + no.names.len() > 0 { s1_narrow_rest(s, choice, yes, no) } else { no_facts.names }
-            if rest.len() > 0 { // comes after this statement
-                let kids: Vec<i64> = []
-                for j in 0..n {
-                    kids.push(nd_kid(a, nd, j))
-                    if j == i { for r in rest { kids.push(r) } }
+            if yes.names.len() + no.names.len() > 0 {
+                let steps: Vec<i64> = []
+                for j in i + 1..n { steps.push(nd_kid(a, nd, j)) }
+                let rest = s1_narrow_rest(s, choice, yes, no, steps)
+                if rest.len() > steps.len() {
+                    let kids: Vec<i64> = []
+                    for j in 0..i + 1 { kids.push(nd_kid(a, nd, j)) }
+                    for r in rest { kids.push(r) }
+                    nd_set_kids(a, nd, kids)
+                    n = kids.len()
                 }
-                nd_set_kids(a, nd, kids)
-                n += rest.len()
             }
             i += 1
         }
@@ -2660,7 +2662,7 @@ fn s1_sema_stmt(s: S1Sema, nd: i64) -> i64 {
         let pby = vec_new()
         mut wi = 0
         while wi < sn { vec_push(pnn, vec_get(s.loc_bnonneg, wi)); vec_push(pby, vec_get(s.loc_bby, wi)); wi += 1 }
-        s1_ask_present(s, nd_a(a, nd))
+        s1_narrow_while(s, nd)
         s1_sema_expr(s, nd_a(a, nd), 0)
         s1_check_condition(s, nd_a(a, nd))
         s1_sema_expr(s, nd_b(a, nd), 0)
@@ -3970,7 +3972,7 @@ fn s1_add_facts(s: S1Sema, cond: i64, truth: bool, out: Facts) {
     if k != ND1_IS_A || nd_kind(a, nd_a(a, cond)) != ND1_IDENT { return }
     let sm = nd_sym(a, nd_a(a, cond))
     let li = s1_sema_find_loc(s, sm)
-    if li < 0 || (vec_get(s.loc_flags, li) & 1) != 0 || !s1_is_alts(a.pool, vec_get(s.loc_tys, li)) { return } // a `mut` variable can change
+    if li < 0 || !s1_is_alts(a.pool, vec_get(s.loc_tys, li)) { return }
     mut at = -1
     for i in 0..out.names.len() { if out.names[i] == sm { at = i } }
     let all = s1_alts(a.pool, if at < 0 { vec_get(s.loc_tys, li) } else { vec_get(out.types, at) })
@@ -3988,13 +3990,78 @@ fn s1_facts(s: S1Sema, cond: i64, truth: bool) -> Facts {
     return out
 }
 
-// The same code where the variables have the types of `facts`
-fn s1_with_facts(a: S1Ast, body: i64, facts: Facts) -> i64 {
+fn s1_is_mut_var(s: S1Sema, sm: i64) -> bool {
+    let li = s1_sema_find_loc(s, sm)
+    return li >= 0 && (vec_get(s.loc_flags, li) & 1) != 0
+}
+
+// The same code where the variables have the types of `facts`. A `mut` variable has its type only until something changes it.
+fn s1_with_facts(s: S1Sema, cond: i64, body: i64, facts: Facts) -> i64 {
+    let a = s.ast
     mut out = body
     for i in 0..facts.names.len() {
-        out = s1_narrowed(a, out, vec_get(facts.names, i), s1_alts(a.pool, vec_get(facts.types, i)))
+        let (sm, ty) = (vec_get(facts.names, i), vec_get(facts.types, i))
+        if s1_is_mut_var(s, sm) && (s1_changes(a, cond, sm) || s1_changes(a, out, sm)) {
+            if nd_kind(a, out) != ND1_BLOCK || s1_changes(a, cond, sm) { continue }
+            let steps: Vec<i64> = []
+            for k in 0..nd_klen(a, out) { steps.push(nd_kid(a, out, k)) }
+            nd_set_kids(a, out, s1_narrow_steps(s, sm, ty, steps, nd_line(a, out)))
+            continue
+        }
+        out = s1_narrowed(a, out, sm, s1_alts(a.pool, ty))
         nd_set_flags(a, out, COND1_FLAG_ASKS)
     }
+    return out
+}
+
+// Does `nd` change the variable `sm`, or have another one of this name?
+fn s1_changes(a: S1Ast, nd: i64, sm: i64) -> bool {
+    if nd == 0 { return false }
+    let k = nd_kind(a, nd)
+    if k == ND1_IDENT { return nd_sym(a, nd) == sm && (nd_flags(a, nd) & EXPR1_FLAG_MUT_ARG) != 0 }
+    if k == ND1_ASSIGN && nd_kind(a, nd_a(a, nd)) == ND1_IDENT && nd_sym(a, nd_a(a, nd)) == sm { return true }
+    if (k == ND1_LET || k == ND1_FOR || k == ND1_PARAM) && nd_sym(a, nd) == sm && (nd_flags(a, nd) & VAR1_FLAG_NARROWED) == 0 { return true }
+    if k == ND1_LET_TUPLE { for i in 0..nd_klen(a, nd) { if nd_sym(a, nd_kid(a, nd, i)) == sm { return true } } }
+    if k == ND1_MATCH {
+        for i in 0..nd_klen(a, nd) {
+            let arm = nd_kid(a, nd, i)
+            for b in 0..nd_klen(a, arm) { if nd_sym(a, nd_kid(a, arm, b)) == sm { return true } }
+        }
+    }
+    if s1_changes(a, nd_a(a, nd), sm) || s1_changes(a, nd_b(a, nd), sm) || s1_changes(a, nd_c(a, nd), sm) { return true }
+    for i in 0..nd_klen(a, nd) { if s1_changes(a, nd_kid(a, nd, i), sm) { return true } }
+    return false
+}
+
+// Gives the variable `old` in `nd` the name `new`
+fn s1_rename(a: S1Ast, nd: i64, old: i64, new: i64) {
+    if nd == 0 { return }
+    if nd_kind(a, nd) == ND1_IDENT && nd_sym(a, nd) == old { nd_set_sym(a, nd, new) }
+    s1_rename(a, nd_a(a, nd), old, new)
+    s1_rename(a, nd_b(a, nd), old, new)
+    s1_rename(a, nd_c(a, nd), old, new)
+    for i in 0..nd_klen(a, nd) { s1_rename(a, nd_kid(a, nd, i), old, new) }
+}
+
+// The statements `steps`, in which the variable `sm` has the type `ty`. When one of them changes it, those before read a
+// second variable of that type, and so does the right side of `node = node.next`.
+fn s1_narrow_steps(s: S1Sema, sm: i64, ty: i64, steps: Vec<i64>, ln: i64) -> Vec<i64> {
+    let a = s.ast
+    let value = s1_alt_value(a, sm, s1_alts(a.pool, ty), ln)
+    mut end = 0
+    while end < steps.len() && !s1_changes(a, vec_get(steps, end), sm) { end += 1 }
+    let out: Vec<i64> = []
+    let is_last = end == steps.len()
+    let name = if is_last { sm } else { s1_intern(a.pool, f"{s1_sym_str(a.pool, sm)}'") }
+    if !is_last {
+        for i in 0..end { s1_rename(a, vec_get(steps, i), sm, name) }
+        let change = vec_get(steps, end)
+        let is_set = nd_kind(a, change) == ND1_ASSIGN && nd_kind(a, nd_a(a, change)) == ND1_IDENT && !s1_changes(a, nd_b(a, change), sm)
+        if is_set { s1_rename(a, nd_b(a, change), sm, name) }
+        else if end == 0 { return steps }
+    }
+    out.push(s1_narrow_nd(a, name, ty, value, ln))
+    for step in steps { out.push(step) }
     return out
 }
 
@@ -4017,7 +4084,7 @@ fn s1_narrow_sides(s: S1Sema, cond: i64) {
     let facts = s1_facts(s, nd_a(a, cond), nd_op(a, cond) == TK_ANDAND)
     s1_narrow_sides(s, nd_a(a, cond))
     s1_narrow_sides(s, nd_b(a, cond))
-    nd_set_b(a, cond, s1_with_facts(a, nd_b(a, cond), facts))
+    nd_set_b(a, cond, s1_with_facts(s, nd_a(a, cond), nd_b(a, cond), facts))
     nd_set_flags(a, cond, nd_flags(a, cond) | COND1_FLAG_ASKS)
 }
 
@@ -4028,8 +4095,8 @@ fn s1_narrow_if(s: S1Sema, nd: i64) {
     s1_ask_all(s, cond)
     let (yes, no) = (s1_facts(s, cond, true), s1_facts(s, cond, false))
     s1_narrow_sides(s, cond)
-    nd_set_b(a, nd, s1_with_facts(a, nd_b(a, nd), yes))
-    if nd_c(a, nd) != 0 { nd_set_c(a, nd, s1_with_facts(a, nd_c(a, nd), no)) }
+    nd_set_b(a, nd, s1_with_facts(s, cond, nd_b(a, nd), yes))
+    if nd_c(a, nd) != 0 { nd_set_c(a, nd, s1_with_facts(s, cond, nd_c(a, nd), no)) }
 }
 
 fn s1_narrowed(a: S1Ast, body: i64, sm: i64, types: Vec<i64>) -> i64 {
@@ -4046,21 +4113,39 @@ fn s1_if_in(a: S1Ast, nd: i64) -> i64 {
     return if nd_kind(a, nd) == ND1_IF { nd } else { 0 }
 }
 
-// After `if v is_not_a str { return }`, `v` is a `str`. Returns `let v: str = ..` for the statements that follow the statement
-// `nd`, which is checked already. `yes` and `no` are the facts for a true and a false condition.
-fn s1_narrow_rest(s: S1Sema, nd: i64, yes: Facts, no: Facts) -> Vec<i64> {
+// In `while node { .. }`, `node` is there at the start of each round.
+fn s1_narrow_while(s: S1Sema, nd: i64) {
     let a = s.ast
-    let out: Vec<i64> = []
-    if nd_kind(a, nd) != ND1_IF { return out }
+    let cond = nd_a(a, nd)
+    s1_ask_all(s, cond)
+    let yes = s1_facts(s, cond, true)
+    s1_narrow_sides(s, cond)
+    nd_set_b(a, nd, s1_with_facts(s, cond, nd_b(a, nd), yes))
+}
+
+// After `if v is_not_a str { return }`, `v` is a `str`. Returns the statements `steps`, which follow the statement `nd`, with
+// this knowledge. `nd` is checked already. `yes` and `no` are the facts for a true and a false condition.
+fn s1_narrow_rest(s: S1Sema, nd: i64, yes: Facts, no: Facts, steps: Vec<i64>) -> Vec<i64> {
+    let a = s.ast
+    if nd_kind(a, nd) != ND1_IF { return steps }
     let first = s1_diverges(s, nd_b(a, nd))
     let second = nd_c(a, nd) != 0 && s1_diverges(s, nd_c(a, nd))
-    if first == second { return out }
+    if first == second { return steps }
     let facts = if first { no } else { yes }
-    let ln = nd_line(a, nd)
+    let other = if first { nd_c(a, nd) } else { nd_b(a, nd) }
+    mut out = steps
     for i in 0..facts.names.len() {
-        let (sm, ty) = (vec_get(facts.names, i), vec_get(facts.types, i))
-        out.push(s1_narrow_nd(a, sm, ty, s1_alt_value(a, sm, s1_alts(a.pool, ty), ln), ln))
+        let sm = vec_get(facts.names, i)
+        if s1_is_mut_var(s, sm) && (s1_changes(a, nd_a(a, nd), sm) || s1_changes(a, other, sm)) { continue }
+        out = if s1_is_mut_var(s, sm) { s1_narrow_steps(s, sm, vec_get(facts.types, i), out, nd_line(a, nd)) }
+        else { s1_narrow_all(a, sm, vec_get(facts.types, i), out, nd_line(a, nd)) }
     }
+    return out
+}
+
+fn s1_narrow_all(a: S1Ast, sm: i64, ty: i64, steps: Vec<i64>, ln: i64) -> Vec<i64> {
+    let out = [s1_narrow_nd(a, sm, ty, s1_alt_value(a, sm, s1_alts(a.pool, ty), ln), ln)]
+    for step in steps { out.push(step) }
     return out
 }
 

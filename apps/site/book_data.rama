@@ -112,7 +112,7 @@ Rama keeps the core language small and self-hosted, then puts four capabilities 
 1. Direct native compilation: the self-hosted compiler (`stage1/rama`) compiles itself to a bit-identical 3-stage static ELF64 fixed point (`ramac2 == ramac3`) with zero libc dependency.
 2. Compile-time safety: ownership tracking, safe slices, `@safe` and `trusted fn` boundaries, and algebraic `proto` and `with` effects prevent data leaks and make side effects explicit.
 3. Built-in dependent verification: `inductive` types, `total fn`, and `proof` declarations live beside production functions and export standalone `.ramacert` certificates checked by the independent `tools/rama_core.rama` verifier.
-4. File-scoped, versioned DSL extensions: domain languages such as `flow!`, `atelier!`, `sql!`, `json!`, `xml!`, and `cubical!` are ordinary `.rama` modules. Two files in the same program can use different versions of an extension, and files that do not import an extension pay zero compile-time or runtime cost.
+4. File-scoped, versioned DSL extensions: domain languages such as `flow!`, `atelier!`, `sql!`, `json!`, and `xml!` are ordinary `.rama` modules. Two files in the same program can use different versions of an extension, and files that do not import an extension pay zero compile-time or runtime cost.
 
 ## Who this book is for
 
@@ -289,7 +289,7 @@ The file holds a few constants:
 ```rama
 const NAME = "huts"
 const VERSION = "0.1.0"
-const RAMA = "0.1.9"
+const RAMA = "0.1.10"
 ```
 
 | Constant | Meaning |
@@ -381,7 +381,7 @@ Run tests with `rama test file.rama`.
     "ch01-05-profile", "/book/ch01-05-profile", "1.5.", "What makes a program slow", 2, "", "",
     r##"# What makes a program slow
 
-`rama profile` runs a program and shows where its time and memory go. The program needs no changes, and nothing has to be installed. This one counts the huts of a long trip and takes a quarter of a second, which is too much:
+`rama profile` runs a program and shows where its time and memory go. The program needs no changes, and nothing has to be installed. This one counts the different huts of a long trip. It takes a tenth of a second, which is too much:
 
 ```rama
 fn visited(huts: Vec<i64>, hut: i64) -> bool {
@@ -389,10 +389,11 @@ fn visited(huts: Vec<i64>, hut: i64) -> bool {
     return false
 }
 
+// The trail is a circle with 20,000 huts, one for each night.
 fn different_huts(nights: i64) -> i64 {
     let huts: Vec<i64> = []
     for night in 0..nights {
-        let hut = night * 7919 % 20011
+        let hut = night % 20000
         if !visited(huts, hut) { huts.push(hut) }
     }
     return huts.len()
@@ -408,11 +409,11 @@ rama profile trips.rama
 ```
 
 ```text
-  252.9 ms, 0.9 processors busy, 0.0% of it in the system
-  5.5 instructions per cycle, 0.0 cache misses and 0.0 wrong branches per 1,000 instructions
+   97.1 ms, 0.9 processors busy, 0.0% of it in the system
+  4.8 instructions per cycle, 0.0 cache misses and 0.0 wrong branches per 1,000 instructions
 
      own  with calls  ins/cycle  misses  branches  function
-  100.0%      100.0%        5.5     0.0       0.0  visited                      trips.rama:1
+  100.0%      100.0%        4.8     0.0       0.0  visited                      trips.rama:1
 
      own  line
   100.0%  trips.rama:2                 for h in huts { if h == hut { return true } }
@@ -1671,7 +1672,8 @@ Every automated tactic in Rama emits a checkable low-level proof certificate ver
 | `omega` | Linear integer arithmetic over `Int` (or overflow-checked `i64`) | Exact 128-bit Farkas + GCD-cut certificate (`OC`) |
 | `ring` | Multivariate polynomial equalities over `Int` | Ideal reduction witness (`RING`) |
 | `bv_decide` | Bit-exact 64-bit two's-complement arithmetic, shifts, and bitwise ops | CDCL SAT RUP refutation (`BV ... (RUP ...)`) |
-| `simp` / `grind` | Equational rewriting and first-order goal splitting | Primitive `(RW ...)`, `(INTRO ...)`, `(OMEGA ...)` terms |
+| `simp` / `grind` | Rewriting; `grind` also tries both cases of an `if` in a `total fn` | Primitive `(RW ...)`, `(SPLIT ...)`, `(OMEGA ...)` terms |
+| `if c { .. } else { .. }` | The two cases by hand; each knows whether `c` is true | `(SPLIT ...)` with one proof per case |
 
 ```rama
 proof linear_bound(a: Int, b: Int, h1: 0 <= a, h2: a <= b) : a + a <= b + b {
@@ -1686,6 +1688,19 @@ proof pythagorean_identity(m: Int, n: Int)
 
 proof xor_involution(x: i64, k: i64) : Eq((x ^ k) ^ k, x) {
     bv_decide
+}
+```
+
+A function with an `if` needs a proof for each case. `grind` tries them all:
+
+```rama
+total fn limit(x: Int, lo: Int, hi: Int) -> Int = if x < lo { lo } else if x > hi { hi } else { x }
+
+proof never_above(x: Int, lo: Int, hi: Int, order: lo <= hi) : limit(x, lo, hi) <= hi { grind }
+
+// The same by hand
+proof never_below(x: Int, lo: Int, hi: Int, order: lo <= hi) : lo <= limit(x, lo, hi) {
+    if x < lo { omega } else if x > hi { omega } else { omega }
 }
 ```
 "#
@@ -1786,7 +1801,7 @@ rama build --target ptx-sm120 kernel.rama -o kernel.ptx
 rama build --target spirv kernel.rama -o kernel.spv
 ```
 
-The repository includes 51 formally verified scientific computing packages under `examples/verified/` spanning FlashAttention, 3D multigrid, molecular dynamics, quantum Chebyshev propagation, and alignment kernels.
+The folder `examples/verified/` has 51 scientific programs, from sequence alignment and molecular dynamics to attention and multigrid solvers. Their proofs cover the checks of sizes and ranges that the programs call, mostly for chosen values, and facts of arithmetic that the calculations rely on. The calculations themselves are tested against simple versions, not proved.
 "#
     ))
 
@@ -1828,7 +1843,6 @@ pub comptime fn ext_highlight(body: str) -> str {
 | --- | --- | --- |
 | [`ext/flow@0.1.0`](/extensions/flow) | `flow!` | Streams in one loop, parallel `fold` and `foldcat`, proved `monoid`, event logs with `service` |
 | [`ext/atelier@0.1.0`](/extensions/atelier) | `atelier!` | Declarative vector graphics, named palettes, scoped `layer`, cubic and quadratic Bézier paths |
-| [`ext/prover@0.1.0`](/extensions/prover) | `cubical!` | De Morgan interval lattice, `PathEq`, algebraic path normalizer, zero-trust theorem elaborator |
 | [`ext/sql@0.1.0`](/extensions/sql) | `sql!(db)` / `sql!` | SQL that the compiler checks, for code that works with any database |
 | [`ext/sqlite@0.1.0`](/extensions/sqlite) | `sql!(db)` / `sql!` | The same with the dialect and the driver of SQLite, and `with db.begin() as tx` transactions |
 | [`ext/postgres@0.1.0`](/extensions/postgres) | `sql!(db)` / `sql!` | PostgreSQL: its dialect, and a driver in Rama that needs no library |
@@ -1875,14 +1889,10 @@ pub comptime fn ext_highlight(body: str) -> str {
     "ext/pug/0.1.0/ext.rama", ""
     ))
     vec_push(pages, bp(
-    "ext-prover", "/extensions/prover", "7.9.", "ext/prover@0.1.0: Cubical prover", 2, "",
-    "ext/prover/0.1.0/ext.rama", ""
-    ))
-    vec_push(pages, bp(
-    "ch07-06-data-and-languages", "/book/ch07-06-data-and-languages", "7.10.", "XML, JSON, Clojure, ML & checkers", 2, "", "",
-    r#"# Data, dialect, and static-checker extensions
+    "ch07-06-data-and-languages", "/book/ch07-06-data-and-languages", "7.9.", "XML, JSON, Clojure, and OCaml", 2, "", "",
+    r#"# Data and other languages
 
-Beyond `flow!`, `atelier!`, `sql!`, `html!`, and `cubical!`, Rama ships additional self-documenting extensions covering structured data, polyglot syntax, and static discipline. Click any link below to read its live literate documentation and runnable examples:
+These extensions bring data formats and other languages into a Rama file. Each page has examples that you can run:
 
 - [ext/xml@0.1.0: Quasi-quoted XML DSL, auto-escaping `xml_str!`, and `xml_query!`](/extensions/xml)
 - [ext/json@0.1.0: JSON for your own types, `json!`, and `jq!`](/extensions/json)
@@ -2007,7 +2017,7 @@ Reproduce locally with `python3 benchmarks/bench_qsort.py --check`:
 | `stage0/` | Small C compiler that only builds `stage1/` |
 | `stage1/` | Self-hosted pure-Rama compiler, formatter, profiler, LSP, and `rama doc` |
 | `std/` | Zero-libc standard library (`prelude`, `sys`, `encoding`, `math`, `linalg`, `sync`, `stm`, `pds`, `gpu`, `cli`, `clock`) |
-| `ext/` | 16 self-documenting versioned pure-Rama extensions (`flow`, `atelier`, `prover`, `sql`, `html`, `haml`, `pug`, `xml`, `json`, `clj`, `ml`) |
+| `ext/` | 15 self-documenting versioned pure-Rama extensions (`flow`, `atelier`, `sql`, `html`, `haml`, `pug`, `xml`, `json`, `clj`, `ml`) |
 | `tools/` | Independent `rama_core.rama` proof rechecker, `spec_fuzz.rama` mutation auditor, and `syntax_gen.rama` editor grammar generator |
 | `spec/` & `spec-self/` | Literate language specification, canonical proofs, and 109-theorem self-hosted QTT metatheory |
 | `examples/tutorials/` | Runnable companion programs for the Tutorials section (`database_access`, `web_service`) |

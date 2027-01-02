@@ -113,8 +113,6 @@ typedef struct {
     int32_t ph_disp[8];
     uint32_t n_ph;
     // Known non-negative loop induction variables (for unsigned % K -> IR_UMOD_CONST)
-    uint32_t nonneg_syms[16];
-    uint32_t n_nonneg;
     // Loop break/continue labels
     int32_t loop_cont[16];
     int32_t loop_brk[16];
@@ -577,18 +575,7 @@ static int16_t ir_lower_expr(IrCtx *ir, uint32_t nd) {
             }
             if ((n->op == TOK_SLASH || n->op == TOK_PERCENT) && imm >= 2 && imm <= 1000000000) {
                 int16_t d = ir_new_vreg(ir);
-                uint8_t nn = 0;
-                if (cg->ast->nodes[n->a].kind == ND_IDENT) {
-                    uint32_t asym = cg->ast->nodes[n->a].sym;
-                    for (uint32_t ni = 0; ni < ir->n_nonneg; ni++) {
-                        if (ir->nonneg_syms[ni] == asym) { nn = 1; break; }
-                    }
-                }
-                if (nn && n->op == TOK_PERCENT && (imm & (imm - 1)) == 0) {
-                    ir_emit(ir, IR_AND_IMM, d, va, -1, -1, imm - 1, 0);
-                    return d;
-                }
-                ir_emit(ir, (n->op == TOK_SLASH) ? IR_DIV_CONST : IR_MOD_CONST, d, va, -1, -1, imm, nn);
+                ir_emit(ir, (n->op == TOK_SLASH) ? IR_DIV_CONST : IR_MOD_CONST, d, va, -1, -1, imm, 0);
                 return d;
             }
         }
@@ -771,7 +758,7 @@ static int16_t ir_lower_expr(IrCtx *ir, uint32_t nd) {
         CgFn *fn = cg_find_fn(cg, n->sym);
         if (fn && fn->inline_ok && cg->inline_depth < 3) {
             const Node *fnd = &cg->ast->nodes[fn->node];
-            if (na == fnd->kids_len && ir_node_eligible(cg, fnd->a)) {
+            if (na == fnd->kids_len && ir_node_eligible(cg, fnd->a) && !cg_names_clash(cg, fnd, ir->var_syms, ir->n_vars)) {
                 const Node *body = &cg->ast->nodes[fnd->a];
                 bool has_mut = false;
                 for (uint32_t s = 0; s + 1 < body->kids_len; s++) {
@@ -1157,8 +1144,6 @@ static void ir_lower_stmt(IrCtx *ir, uint32_t nd) {
         int32_t l_body = ir_new_label(ir), l_cont = ir_new_label(ir), l_end = ir_new_label(ir);
         ir_emit(ir, IR_JCC, -1, iv, end_v, -1, l_end, 0x8D); // jge end
         ir_emit(ir, IR_LABEL, -1, -1, -1, -1, l_body, 1);
-        uint32_t saved_nonneg = ir->n_nonneg;
-        if (lo_c >= 0 && ir->n_nonneg < 16) ir->nonneg_syms[ir->n_nonneg++] = n->sym;
         // 4x/8x unroll small straight-line counted loops when (hi_c - lo_c) is a multiple of 8/4 (e.g. fill loops)
         int64_t hi_c_u = -1;
         int unroll_k = 1;
@@ -1200,7 +1185,6 @@ static void ir_lower_stmt(IrCtx *ir, uint32_t nd) {
             ir_lower_stmt(ir, n->c);
         }
         ir->loop_depth--;
-        ir->n_nonneg = saved_nonneg;
         ir_emit(ir, IR_LABEL, -1, -1, -1, -1, l_cont, 0);
         ir_emit(ir, IR_ADD_IMM, iv, iv, -1, -1, disp_unroll ? unroll_k : 1, 0);
         ir_emit(ir, IR_JCC, -1, iv, end_v, -1, l_body, 0x8C); // jl body

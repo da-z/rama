@@ -1,0 +1,156 @@
+//! # Proofs about an interval and about paths
+//!
+//! Two small theories, written with the same `inductive`, `total fn`, and `proof` as every other proof. `rama prove
+//! examples/paths.rama` checks them.
+//!
+//! ## De Morgan Interval Lattice & Bidirectional Mode Proofs
+//!
+//! Defines the two-endpoint Boolean interval `CubeI { I0, I1 }` with reversal (`cube_neg`),
+//! meet (`cube_and`), and join (`cube_or`), proving involution, commutativity, associativity,
+//! De Morgan laws, and absorption directly inside Rama's proof kernel.
+
+inductive CubeI {
+    I0,
+    I1
+}
+
+/// De Morgan interval reversal (`1 - i`).
+total fn cube_neg(i: CubeI) -> CubeI {
+    match i {
+        I0 => I1,
+        I1 => I0
+    }
+}
+
+/// Interval meet (`min(a, b)`).
+total fn cube_and(a: CubeI, b: CubeI) -> CubeI {
+    match a {
+        I0 => I0,
+        I1 => b
+    }
+}
+
+/// Interval join (`max(a, b)`).
+total fn cube_or(a: CubeI, b: CubeI) -> CubeI {
+    match a {
+        I0 => b,
+        I1 => I1
+    }
+}
+
+proof cubical_neg_involutive(i: CubeI) : Eq(cube_neg(cube_neg(i)), i) {
+    match i { I0 => refl, I1 => refl }
+}
+proof cubical_and_zero_l(b: CubeI) : Eq(cube_and(I0, b), I0) { refl }
+proof cubical_and_one_l(b: CubeI) : Eq(cube_and(I1, b), b) { refl }
+proof cubical_and_comm(a: CubeI, b: CubeI) : Eq(cube_and(a, b), cube_and(b, a)) {
+    match a {
+        I0 => match b { I0 => refl, I1 => refl },
+        I1 => match b { I0 => refl, I1 => refl }
+    }
+}
+proof cubical_and_assoc(a: CubeI, b: CubeI, c: CubeI) : Eq(cube_and(cube_and(a, b), c), cube_and(a, cube_and(b, c))) {
+    match a {
+        I0 => refl,
+        I1 => refl
+    }
+}
+proof cubical_or_zero_l(b: CubeI) : Eq(cube_or(I0, b), b) { refl }
+proof cubical_or_one_l(b: CubeI) : Eq(cube_or(I1, b), I1) { refl }
+proof cubical_or_comm(a: CubeI, b: CubeI) : Eq(cube_or(a, b), cube_or(b, a)) {
+    match a {
+        I0 => match b { I0 => refl, I1 => refl },
+        I1 => match b { I0 => refl, I1 => refl }
+    }
+}
+proof cubical_or_assoc(a: CubeI, b: CubeI, c: CubeI) : Eq(cube_or(cube_or(a, b), c), cube_or(a, cube_or(b, c))) {
+    match a {
+        I0 => refl,
+        I1 => refl
+    }
+}
+proof cubical_demorgan(a: CubeI, b: CubeI) : Eq(cube_neg(cube_and(a, b)), cube_or(cube_neg(a), cube_neg(b))) {
+    match a {
+        I0 => match b { I0 => refl, I1 => refl },
+        I1 => match b { I0 => refl, I1 => refl }
+    }
+}
+proof cubical_demorgan_or(a: CubeI, b: CubeI) : Eq(cube_neg(cube_or(a, b)), cube_and(cube_neg(a), cube_neg(b))) {
+    match a {
+        I0 => match b { I0 => refl, I1 => refl },
+        I1 => match b { I0 => refl, I1 => refl }
+    }
+}
+proof cubical_absorb_and(a: CubeI, b: CubeI) : Eq(cube_and(a, cube_or(a, b)), a) {
+    match a {
+        I0 => refl,
+        I1 => refl
+    }
+}
+proof cubical_absorb_or(a: CubeI, b: CubeI) : Eq(cube_or(a, cube_and(a, b)), a) {
+    match a {
+        I0 => refl,
+        I1 => refl
+    }
+}
+
+/// Bidirectional checking mode: `Synth` (infer) vs `Check` (against expected type).
+inductive BiDir {
+    BdSynth,
+    BdCheck
+}
+
+total fn bidir_flip(m: BiDir) -> BiDir {
+    match m {
+        BdSynth => BdCheck,
+        BdCheck => BdSynth
+    }
+}
+
+proof cubical_bidir_involutive(m: BiDir) : Eq(bidir_flip(bidir_flip(m)), m) {
+    match m { BdSynth => refl, BdCheck => refl }
+}
+
+//! ## Indexed Path Type Family & Higher-Order Combinators
+//!
+//! `PathEq(a, b) : Prop` models propositional paths with a single constructor `PathRefl(x)`,
+//! demonstrating indexed family elimination (`path_sym`, `path_trans`, `path_ap`) and
+//! bidirectional transport between `PathEq` and kernel `Eq`.
+
+/// Indexed propositional path family witnessed by reflexivity `PathRefl(x)`.
+inductive PathEq(a: Int, b: Int) : Prop {
+    PathRefl(x: Int) : PathEq(x, x)
+}
+
+/// Symmetry of propositional paths by dependent inversion on `PathEq(a, b)`.
+proof path_sym(a: Int, b: Int, p: PathEq(a, b)) : PathEq(b, a) {
+    match p {
+        PathRefl(x) => PathRefl(a)
+    }
+}
+
+/// Transitivity of propositional paths (`p : PathEq(a, b)` composed with `q : PathEq(b, c)`).
+proof path_trans(a: Int, b: Int, c: Int, p: PathEq(a, b), q: PathEq(b, c)) : PathEq(a, c) {
+    match p {
+        PathRefl(x) => q
+    }
+}
+
+/// Higher-order congruence (`ap`): any total function `f : Fn<Int, Int>` preserves `PathEq`.
+proof path_ap(f: Fn<Int, Int>, a: Int, b: Int, p: PathEq(a, b)) : PathEq(app(f, a), app(f, b)) {
+    match p {
+        PathRefl(x) => PathRefl(app(f, a))
+    }
+}
+
+/// Convert `PathEq(a, b)` into core kernel equality `Eq(a, b)`.
+proof path_to_eq(a: Int, b: Int, p: PathEq(a, b)) : Eq(a, b) {
+    match p {
+        PathRefl(x) => refl
+    }
+}
+
+/// Convert core kernel equality `Eq(a, b)` into `PathEq(a, b)`.
+proof eq_to_path(a: Int, b: Int, e: Eq(a, b)) : PathEq(a, b) {
+    rw(e, PathRefl(b))
+}

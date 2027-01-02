@@ -11,12 +11,72 @@ Rama wants to be a self-hosted, memory-safe, formally verified systems programmi
 
 Read [spec/rama_spec.rama](spec/rama_spec.rama) for the language specification, [apps/site/](apps/site/) for the Rama Book and tutorials, and [skills/rama/SKILL.md](skills/rama/SKILL.md) for the syntax and standard library reference.
 
+## A quick taste
+
+```rama
+use ext/json@0.1.0 as json
+
+struct Hut { name: str, price: i64 }
+struct Missing
+
+impl json.Data for Hut
+
+// The result says that there may be no hut.
+fn cheapest(huts: Vec<Hut>) -> Hut | Missing {
+    mut best: Hut | Missing = Missing
+    for hut in huts {
+        if !best || hut.price < best.price { best = hut }
+    }
+    return best
+}
+
+total fn discount(price: Int, off: Int) -> Int = if off > price { 0 } else { price - off }
+
+// Checked for all numbers, and no byte of it is in the program
+proof never_negative(price: Int, off: Int) : 0 <= discount(price, off) { grind }
+
+test "no huts, no answer" {
+    assert(!cheapest([]))
+}
+
+fn main() {
+    let huts = [Hut { name: "Alma", price: 42 }, Hut { name: "Brisa", price: 35 }]
+    let hut = cheapest(huts)
+    if hut { println(f"{hut.name} costs {hut.price}") } // without the `if`, this does not compile
+    println(json.write(huts))
+}
+```
+
+```text
+Brisa costs 35
+[{"name":"Alma","price":42},{"name":"Brisa","price":35}]
+```
+
+`rama run` starts it, `rama test` runs the tests, and `rama prove` checks the proofs. There is no null and no garbage collector, and the program is one small file without any library.
+
+Other languages fit inside. `ml!` is OCaml, `clj!` is Clojure, and both become plain Rama functions before the compiler checks the types:
+
+```rama
+use ext/ml@0.1.0
+
+ml! {
+    let rec factorial n =
+        if n <= 1 then 1 else n * factorial (n - 1)
+}
+
+fn main() { println(f"{factorial(10)}") }
+```
+
+```text
+3628800
+```
+
 ## Five pillars
 
 1. **Small, uniform core.** Rama keeps syntax noise low with one canonical formatter (`rama fmt`), inferred local types, slices (`a[lo..hi]`), parallel assignment (`a, b = b, a`), tuples, `?` error propagation, inline lambdas, and a small reusable standard library (`len()`, `str`, `Vec<u8>`, `Vec`, `Map`).
 2. **Formal correctness in proofs.** Inductive types, indexed families, `total fn`, and `proof` declarations live beside production code and erase to zero bytes at compile time. The proof kernel provides structural induction, `refl`, `omega` (128-bit LIA with overflow checks), `ring`, 64-bit `bv_decide`, `simp`, and `grind`, exporting `.ramacert` certificates replayed by the independent checker in [tools/rama_core.rama](tools/rama_core.rama).
 3. **Memory safety and effects without a GC.** Safety combines linear ownership (`own` and `move`), non-aliasing `mut` borrows, O(1) data-stack `region` arenas, `@safe` and `trusted fn` boundaries, `@checkfree` bounds-check elimination, and static capability services (`proto`, `needs`, `with`).
-4. **Versioned extensions.** They are written in Rama and apply per file. Domain tools such as `sql!`, `html!`, `xml!`, `json!`, `flow!`, `cubical!`, and static checkers live outside the core in `ext/<name>/<ver>/ext.rama`. Each extension is verified with zero axioms and zero holes before AST merge, and two files in one binary can pin different major versions (`@1.0.0` alongside `@2.0.0`).
+4. **Versioned extensions.** They are written in Rama and apply per file. Domain tools such as `sql!`, `html!`, `xml!`, `json!`, and `flow!` live outside the core in `ext/<name>/<ver>/ext.rama`. Each extension is verified with zero axioms and zero holes before AST merge, and two files in one binary can pin different major versions (`@1.0.0` alongside `@2.0.0`).
 5. **Direct native compilation and self-hosting.** The compiler writes machine code itself, without LLVM. Linux on x86-64 is the only complete target today. ARM64 and RISC-V on Linux compile integer code, loops, and system calls, WebAssembly compiles straight-line integer code, and GPU kernels compile to SPIR-V and PTX. macOS, the BSDs, and Windows are planned. The self-hosted compiler (`stage1/rama`) compiles itself to a bit-identical 3-stage fixed point (`ramac2 == ramac3`) with zero libc dependency.
 
 ## Measured baseline
@@ -60,6 +120,7 @@ cmp stage1/ramac2 stage1/ramac3 && mv -f stage1/ramac2 stage1/rama
 # Verify proofs, run tests, and serve or export the Rama Book website
 ./stage1/rama prove spec/rama_spec.rama
 ./stage1/rama prove spec-self/metatheory.rama
+./stage1/rama prove spec-self/inliner.rama
 python3 tests/run_tests.py
 ./stage1/rama build -O2 apps/site/site.rama -o ./rama-site
 ./rama-site --port 8080
@@ -73,11 +134,11 @@ python3 tests/run_tests.py
 | `stage0/` | Small C compiler that only builds `stage1/` |
 | `stage1/` | Self-hosted pure-Rama compiler, formatter, profiler, LSP, and `rama doc` |
 | `std/` | Zero-libc standard library (`prelude`, `sys`, `encoding`, `math`, `linalg`, `df`, `sync`, `stm`, `pds`, `gpu`, `cli`, `clock`) |
-| `ext/` | Versioned pure-Rama extensions (`flow`, `sql`, `html`, `xml`, `json`, `prover`, `atelier`, `clj`, `ml`, `quantum`, `accel`) |
+| `ext/` | Versioned pure-Rama extensions (`flow`, `sql`, `html`, `xml`, `json`, `atelier`, `clj`, `ml`, `quantum`, `accel`) |
 | `spec/`, `spec-self/` | Literate specification, canonical proofs, AnTT spec, and 109-theorem QTT metatheory |
 | `tools/` | Independent `rama_core.rama` certificate rechecker, `spec_fuzz.rama` mutation auditor, and `syntax_gen.rama` editor generator |
 | `apps/` | `web` (`rama-web`), `site` (Rama Book and tutorials), `git`, `forge`, `pkg`, `notebook`, `rune`, `sql` |
-| `examples/` | Tutorials (`examples/tutorials/`) and 51 verified scientific computing packages (`examples/verified/`) |
+| `examples/` | Tutorials (`examples/tutorials/`) and 51 scientific programs (`examples/verified/`). Their proofs cover the checks of sizes and ranges, and facts of arithmetic. The calculations themselves are tested, not proved |
 | `benchmarks/` | Reproducible CPU, STM/PDS, and GPU benchmark suites |
 
 ## Current limitations

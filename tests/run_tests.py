@@ -174,17 +174,8 @@ fn main() {
     rspec = run([comp, "prove", f"{RAMA_DIR}/spec/rama_spec.rama"], cwd=RAMA_DIR)
     assert rspec.returncode == 0 and "9 theorem(s) proved, 0 axiom(s), 0 hole(s)" in rspec.stdout, f"rama_spec failed ({comp}): {rspec.stdout} {rspec.stderr}"
     ok(f"[{os.path.basename(comp)}] spec/rama_spec.rama (literate Language Specification proved)")
-    # `cubical!` proves with the kernel of the compiler, and rejects what is false
-    build_and_run("ext_prover_paths", """
-use ext/prover@0.1.0
-cubical! { theorem square(a: i64, b: i64) : Eq((a + b) * (a + b), a * a + 2 * a * b + b * b) by ring }
-fn main() -> i64 {
-    println(f"{cubical! { path 2 * (3 + 4) == 14 }}")
-    return 0
-}
-""", expect_out="1", compiler=comp)
-    check_negative("ext_prover_rejects_false",
-        "use ext/prover@0.1.0\ncubical! { theorem bogus(a: i64, b: i64) : Eq((a + b) * (a + b), a * a + b * b) by ring }\nfn main() -> i64 { return 0 }",
+    check_negative("ring_rejects_false",
+        "proof bogus(a: i64, b: i64) : Eq((a + b) * (a + b), a * a + b * b) { ring }\nfn main() -> i64 { return 0 }",
         "error[", compiler=comp)
     check_negative("lexer_rejects_i64_wraparound_in_proof",
         "proof bogus_wrap() : Eq(18446744073709551616, 0) { refl }\nfn main() -> i64 { return 0 }",
@@ -2429,11 +2420,14 @@ fn main() {
         with open(path, "w") as f: f.write(code)
         r = run([b, "run", "--allow-unformatted", opt, path], timeout=20)
         assert r.returncode == 0 and r.stdout == want, f"{b} {opt}: {r.returncode} {r.stdout}{r.stderr}"
-    for body in ("let x: str | i64 = if c { \"a\" } else { 1 }\n", "mut x: str | i64 = if c { \"a\" } else { 1 }\n    if x is_not_a str { return }\n",
+    for body in ("let x: str | i64 = if c { \"a\" } else { 1 }\n", "mut x: str | i64 = if c { \"a\" } else { 1 }\n    if x is_not_a str { return }\n    x = 4\n",
             "let x: str | i64 = if c { \"a\" } else { 1 }\n    if x is_a i64 { loop { break } }\n", "let x: str | i64 = if c { \"a\" } else { 1 }\n    if x is_a i64 { println(\"n\") }\n"):
         with open(path, "w") as f: f.write(start + body + "    println(shout(x))\n}\n")
         r = run([b, "check", "--allow-unformatted", path])
         assert r.returncode != 0 and "is `str`, not `str | i64`: find out which one it is with `is_a` or `match`" in r.stderr, f"{b} {body}: {r.stdout}{r.stderr}"
+    with open(path, "w") as f: f.write(start + "mut x: str | i64 = if c { \"a\" } else { 1 }\n    if x is_not_a str { return }\n    println(shout(x))\n    x = 4\n}\n")
+    r = run([b, "run", "--allow-unformatted", path])
+    assert r.returncode == 0 and r.stdout == "a\n", f"{r.stdout}{r.stderr}"
     ok("the type of a variable after an early exit and in the arms of match")
 
 
@@ -3383,6 +3377,204 @@ def run_every_value_tests(s1_bin):
     ok("match: numbers, texts, and truth values need an arm for every value, as enums do; `x.to_f64()` works on every number")
 
 
+MUT_TOP = 'struct Hut { name: str, price: i64 }\nstruct Missing\nfn get(n: i64) -> Hut | Missing { if n > 0 { return Hut { name: "a", price: n } }; return Missing }\nfn clear(mut h: Hut | Missing) -> bool { h = Missing; return true }\n'
+
+MUT_CHANGED = [
+    'mut a = get(1); if a { a = get(0); println(a.name) }',
+    'mut a = get(1); if a && clear(mut a) { println(a.name) }',
+    'mut a = get(1); if a { clear(mut a); println(a.name) }',
+    'mut a = get(1); if !a { return }; a = get(0); println(a.name)',
+    'mut a = get(1); for i in 0..3 { if a { if i > 1 { a = get(0) }; println(a.name) } }',
+    'mut a = get(1); while a { for i in 0..2 { println(a.name); a = get(0) } }',
+    'mut a = get(1); let b = get(2); if a { a, b = b, a; println(a.name) }',
+    'mut a = get(1); if !a && clear(mut a) { return } else { a = get(0) }; println(a.name)',
+    'mut a = get(1); if !a { return } else { a = get(0) }; println(a.name)',
+    'mut a = get(1); if !a { a = get(0) }; println(a.name)',
+    'mut a = get(1); while a { a = get(0) }; println(a.name)',
+]
+
+MUT_KNOWN = [
+    ('mut a = get(1); if a { println(a.name); a = get(0) }; println(f"{if a { 1 } else { 0 }}")', 'a\n0\n'),
+    ('mut a = get(3); while a { println(f"{a.price}"); let n = a.price - 1; a = get(n) }', '3\n2\n1\n'),
+    ('mut a = get(1); if !a { return }; for _ in 0..2 { a.price = a.price * 3 }; println(f"{a.price}")', '9\n'),
+    ('mut a = get(1); if a { let a = get(0); println(f"{if a { 1 } else { 0 }}") }', '0\n'),
+    ('mut a = get(1); if a { let t = f"{a.name}!"; a = get(0); println(t) }', 'a!\n'),
+]
+
+MUT_PROGRAM = '''struct Hut { name: str, price: i64 }
+struct Missing
+struct Node { x: i64, next: Node | Missing }
+fn cheapest(huts: Vec<Hut>) -> Hut | Missing {
+    mut best: Hut | Missing = Missing
+    for hut in huts { if !best || hut.price < best.price { best = hut } }
+    return best
+}
+fn total(start: Node | Missing) -> i64 {
+    mut node = start
+    mut sum = 0
+    while node { sum += node.x; let y = node.x; sum += y; node = node.next }
+    return sum
+}
+fn find(start: Node | Missing, x: i64) -> i64 {
+    mut node = start
+    mut at = 0
+    while node && node.x != x { at += 1; node = node.next }
+    return if node { at } else { -1 }
+}
+fn rest(h: Hut | Missing) -> i64 {
+    mut a = h
+    if !a { return 0 }
+    mut t = a.price
+    t += a.price
+    a = Missing
+    if a { return -1 }
+    return t
+}
+fn either(h: Hut | Missing) -> str {
+    mut a = h
+    if a { let n = a.name; a = Missing; return f"{n} {if a { "there" } else { "gone" }}" }
+    return "none"
+}
+fn swap2(h: Hut | Missing) -> i64 { mut a = h; if a { a.price = a.price + 1; println(a.name); return a.price }; return 0 }
+fn main() {
+    let list = Node { x: 1, next: Node { x: 2, next: Node { x: 3, next: Missing } } }
+    let h = Hut { name: "Brisa", price: 35 }
+    let b = cheapest([Hut { name: "Alma", price: 42 }, h, Hut { name: "C", price: 50 }])
+    println(f"{if b { b.name } else { "-" }} {total(list)} {total(Missing)} {find(list, 3)} {find(list, 9)} {rest(h)} {rest(Missing)} {either(h)} {either(Missing)} {swap2(h)}")
+}
+'''
+
+
+def run_mut_fact_tests(s1_bin):
+    """The type of a `mut` variable is known until something changes the variable."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "main.rama")
+        for code in MUT_CHANGED:
+            with open(path, "w") as f: f.write(MUT_TOP + "fn main() { " + code + " }\n")
+            r = run([s1_bin, "check", "--allow-unformatted", path], cwd=tmp)
+            assert r.returncode == 1 and "`Hut | Missing`" in r.stdout + r.stderr, f"{code}: {r.stdout}{r.stderr}"
+        for code, want in [(MUT_TOP + "fn main() { " + c + " }\n", w) for c, w in MUT_KNOWN] + [(MUT_PROGRAM, "Brisa\nBrisa 12 0 2 -1 70 0 Brisa gone none 36\n")]:
+            with open(path, "w") as f: f.write(code)
+            for args in ([], ["-O2"]):
+                r = run([s1_bin, "run", *args, "--allow-unformatted", path], cwd=tmp)
+                assert r.stdout == want, f"{code}: {r.stdout}{r.stderr}"
+    ok(f"`mut` variables: their type is known until they change, and {len(MUT_CHANGED)} uses after a change are errors")
+
+
+def run_readme_tests(s1_bin):
+    """The examples of README.md compile and print what it says; their tests and proofs pass."""
+    text = open(os.path.join(RAMA_DIR, "README.md")).read()
+    found = re.findall(r"```rama\n(.*?)```\n\n```text\n(.*?)```", text, re.S)
+    assert len(found) == text.count("```rama\n") == 2, len(found)
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "main.rama")
+        for code, want in found:
+            with open(path, "w") as f: f.write(code)
+            r = run([s1_bin, "run", path], cwd=tmp)
+            assert r.stdout == want and "warning" not in r.stderr, r.stdout + r.stderr
+            assert run([s1_bin, "test", path], cwd=tmp).returncode == 0
+            r = run([s1_bin, "prove", path], cwd=tmp)
+            assert r.returncode == 0 and ("proof " not in code or "1 theorem(s) proved" in r.stdout), r.stdout + r.stderr
+    ok(f"README.md: {len(found)} examples print what it says")
+
+
+SPLIT_TOP = """total fn limit(x: Int, lo: Int, hi: Int) -> Int = if x < lo { lo } else if x > hi { hi } else { x }
+total fn limit64(x: i64, lo: i64, hi: i64) -> i64 = if x < lo { lo } else if x > hi { hi } else { x }
+total fn discount(price: i64, off: i64) -> i64 = if off > price { 0 } else { price - off }
+total fn either(a: bool, b: bool) -> bool = if a { true } else { b }
+total fn sign(x: Int) -> Int = if x == 0 { 0 } else if x < 0 { -1 } else { 1 }
+total fn days(month: Int) -> Int = match month { 2 => 28, 4 => 30, 6 => 30, _ => 31 }
+total fn inside(x: Int, n: Int) -> bool = x >= 0 && x < n
+total fn long(m: Int) -> Int = match m { 1 => 31, 2 => 28, 3 => 31, 4 => 30, 5 => 31, 6 => 30, 7 => 31, 8 => 31, 9 => 30, 10 => 31, 11 => 30, _ => 31 }
+total fn always(x: Int) -> Int = match x { _ => 3 }
+total fn fits(x: i64) -> i64 = if 2 + 3 * 4 == 14 { x } else { 0 }
+"""
+
+SPLIT_TRUE = [
+    "(x: Int, lo: Int, hi: Int, order: lo <= hi) : limit(x, lo, hi) <= hi { grind }",
+    "(x: i64, lo: i64, hi: i64, order: lo <= hi) : lo <= limit64(x, lo, hi) { grind }",
+    "(x: Int, lo: Int, hi: Int, order: lo <= hi) : Eq(limit(limit(x, lo, hi), lo, hi), limit(x, lo, hi)) { grind }",
+    "(price: i64, off: i64, p: 0 <= price, o: 0 <= off) : discount(price, off) <= price { grind }",
+    "(a: bool, b: bool) : Eq(either(a, b), either(b, a)) { grind }",
+    "(x: Int, h: Eq(sign(x), 0)) : Eq(x, 0) { grind }",
+    "(m: Int) : 28 <= days(m) { grind }",
+    "(x: Int, n: Int, h: Eq(inside(x, n), true)) : x < n { grind }",
+    "(x: Int, lo: Int, hi: Int, order: lo <= hi) : limit(x, lo, hi) <= hi { if x < lo { order } else if x > hi { omega } else { omega } }",
+    "(x: Int, lo: Int, hi: Int, order: lo <= hi) : limit(x, lo, hi) <= hi { if x < lo || x > hi { if x < lo { order } else { grind } } else { grind } }",
+    "(x: Int, h: Not(Eq(x, 0)), g: 0 <= x) : 1 <= x { grind }",
+    "(x: Int, y: Int) : x <= x { if 0 <= x && x < y && y < 9 { omega } else { grind } }",
+    "(x: Int, y: Int, z: Int, h: z <= 0) : z <= 5 { if (0 <= x || x < y) && !(y < 9 && z < 3) { omega } else { grind } }",
+    "(p: bool, q: bool) : Eq(p && q, q && p) { grind }",
+    "(p: bool, q: bool) : Eq(p != q, q != p) { grind }",
+    "(m: Int) : 28 <= long(m) { grind }",
+    "(x: Int) : Eq(always(x), 3) { grind }",
+    "(x: i64) : Eq(fits(x), x) { grind }",
+]
+
+# Functions whose proof would count on beyond 64 bits while the program wraps around
+LITERALS = [
+    "if (9223372036854775807 + 1) < 0 { 1 } else { x }",
+    "if 4294967296 * 4294967296 == 0 { 1 } else { x }",
+    "if -(-9223372036854775807 - 1) < 0 { 1 } else { x }",
+    "if (if x < 0 { 9223372036854775807 } else { 9223372036854775807 }) + 1 < 0 { 1 } else { x }",
+    "match 9223372036854775807 + 2 { -9223372036854775807 => 1, _ => x }",
+]
+
+SPLIT_FALSE = [
+    ("(x: Int, lo: Int, hi: Int) : limit(x, lo, hi) <= hi { grind }", "grind could not prove"),
+    ("(x: Int, lo: Int, hi: Int, order: lo <= hi) : limit(x, lo, hi) < hi { grind }", "grind could not prove"),
+    ("(price: i64, off: i64) : discount(price, off) <= price { grind }", "grind could not prove"),
+    ("(m: Int) : 29 <= days(m) { grind }", "grind could not prove"),
+    ("(x: Int, h: Eq(sign(x), 1)) : x <= 5 { grind }", "grind could not prove"),
+    ("(a: bool, b: bool) : Eq(either(a, b), a) { grind }", "grind could not prove"),
+    ("(x: Int, lo: Int, hi: Int, order: lo <= hi) : limit(x, lo, hi) <= hi { omega }", "omega does not look into `if` and `match`"),
+    ("(x: i64, lo: i64, hi: i64, order: lo <= hi) : limit64(x, lo, hi) <= hi { bv_decide }", "does not know what `limit64(..)` is"),
+    ("(x: Int, lo: Int, hi: Int, order: lo <= hi) : limit(x, lo, hi) <= hi { if x < lo { order } }", "needs an `else`"),
+    ("(x: Int, h: Not(Eq(x, 0))) : 1 <= x { grind }", "grind could not prove"),
+    ("(p: bool, q: bool) : Eq(p && q, q || p) { grind }", "grind could not prove"),
+    ("(x: Int) : x <= 3 { if x / x < 1 { omega } else { omega } }", "must be a `bool` whose divisions"),
+]
+
+
+def run_name_tests(s1_bin):
+    """Equal names in functions that the optimizer expands: cases, random programs, and the proof of the rule."""
+    r = run([s1_bin, "test", "tests/test_names.rama"], cwd=RAMA_DIR)
+    assert r.returncode == 0 and "6 passed, 0 failed" in r.stdout, r.stdout + r.stderr
+    r = run([sys.executable, "-I", "tests/fuzz_names.py", s1_bin, "200"], cwd=RAMA_DIR, timeout=200)
+    assert r.returncode == 0 and " 0 wrong" in r.stdout, r.stdout + r.stderr
+    r = run([s1_bin, "prove", "spec-self/inliner.rama"], cwd=RAMA_DIR)
+    assert r.returncode == 0 and "20 theorem(s) proved, 0 axiom(s), 0 hole(s)" in r.stdout, r.stdout + r.stderr
+    ok("equal names in expanded functions: 6 cases, 200 random programs, 20 theorems about the rule")
+
+def run_case_split_tests(s1_bin):
+    """`grind` and `if` in proofs try both cases of a condition, and the independent checker agrees."""
+    with tempfile.TemporaryDirectory() as tmp:
+        path = os.path.join(tmp, "main.rama")
+        with open(path, "w") as f: f.write(SPLIT_TOP + "".join(f"proof p{i}{p}\n" for i, p in enumerate(SPLIT_TRUE)))
+        r = run([s1_bin, "run", "tools/rama_core.rama", "--", path], cwd=RAMA_DIR)
+        assert f"proofs={len(SPLIT_TRUE)} axioms=0 holes=0" in r.stdout, r.stdout + r.stderr
+        for proof, want in SPLIT_FALSE:
+            with open(path, "w") as f: f.write(SPLIT_TOP + f"proof p{proof}\n")
+            r = run([s1_bin, "prove", "--allow-unformatted", path], cwd=tmp)
+            assert r.returncode == 1 and want in r.stdout + r.stderr, f"{proof}: {r.stdout}{r.stderr}"
+        bodies = [f"= {b}" for b in LITERALS] + ["{ let k = 9223372036854775807; if k + 1 < 0 { 1 } else { x } }"]
+        for body in bodies:
+            with open(path, "w") as f: f.write(f"total fn h(x: i64) -> i64 {body}\nproof p() : Eq(h(0), 0) {{ grind }}\n")
+            r = run([s1_bin, "prove", "--allow-unformatted", path], cwd=tmp)
+            assert r.returncode == 1 and "total_fn_literal" in r.stdout + r.stderr, f"{body}: {r.stdout}{r.stderr}"
+        # Goals that grow without end stop with a message, in little memory, and leave no process behind.
+        vs = [f"v{i}" for i in range(16)]
+        deep = vs[0]
+        for v in vs[1:]: deep = f"least({deep}, {v})"
+        eqs = ", ".join(f"h{i}: Eq({vs[i]}, {vs[i + 1]} + {vs[i * 3 % 10]})" for i in range(9))
+        top = "total fn least(a: Int, b: Int) -> Int = if a < b { a } else { b }\n"
+        for goal in [f"{deep} <= v15", f"least(v0, v5) <= 0"]:
+            with open(path, "w") as f: f.write(f"{top}proof p({', '.join(v + ': Int' for v in vs)}, {eqs}) : {goal} {{ grind }}\n")
+            r = run(["bash", "-c", 'ulimit -v 4000000; exec "$0" prove --allow-unformatted "$1"', s1_bin, path], cwd=tmp)
+            assert r.returncode == 1 and "proof_too_long" in r.stdout + r.stderr, f"{goal}: {r.returncode} {r.stdout}{r.stderr}"
+    ok(f"proofs by cases: {len(SPLIT_TRUE)} proved and checked again by rama_core, {len(SPLIT_FALSE)} wrong ones refused")
+
+
 NO_VALUE = [
     ("fn f(n: i64) -> i64 { let b = n; b + 1 }", "`f` can end without a `return` of `i64`: write `return` before the last value"),
     ("fn f(n: i64) -> i64 { if n > 5 { return 1 } }", "`f` can end without a `return` of `i64`\n"),
@@ -4098,7 +4290,7 @@ def run_fresh_extension_tests(s1_bin, td):
     with open(path, "w") as f: f.write('use ext/html@0.1.0\nfn main() { println(html! { <b>hi</b> }) }\n')
     r = run([b, "run", "--allow-unformatted", path], env=env, timeout=60)
     assert r.returncode == 0 and r.stdout == "<b>hi</b>\n", f"{b} html: {r.stdout}{r.stderr}"
-    assert len(names) >= 13 and all(n.endswith("@0.1.0") for n in names), names
+    assert len(names) >= 12 and all(n.endswith("@0.1.0") for n in names), names
     ok(f"{len(names)} extensions build with an empty cache")
 
 
@@ -6018,7 +6210,7 @@ def main():
             "apps/sql/spec.rama",
             "ext/atelier/0.1.0/ext.rama",
             "ext/ml/0.1.0/ext.rama",
-            "ext/prover/0.1.0/ext.rama",
+            "examples/paths.rama",
             "ext/sql/0.1.0/ext.rama",
             "ext/xml/0.1.0/ext.rama",
         ]
@@ -6197,8 +6389,8 @@ def main():
                 ("/art/rama_mark.svg", "<svg xmlns="),
                 ("/definition", "Five pillars"),
                 ("/ext", "Literate Documentation"),
-                ("/ext/prover", "De Morgan Interval Lattice"),
-                ("/ext/prover@0.1.0", "De Morgan Interval Lattice"),
+                ("/ext/ml", "OCaml in Rama"),
+                ("/ext/ml@0.1.0", "OCaml in Rama"),
                 ("/ext/flow", "data streams in one loop"),
                 ("/ext/atelier", "Declarative Vector Graphics"),
             ]:
@@ -6564,6 +6756,10 @@ def main():
         run_ml_tests(s1_bin)
         run_every_value_tests(s1_bin)
         run_no_value_tests(s1_bin)
+        run_mut_fact_tests(s1_bin)
+        run_case_split_tests(s1_bin)
+        run_name_tests(s1_bin)
+        run_readme_tests(s1_bin)
         run_unicode_tests(s1_bin)
         run_long_text_tests(s1_bin)
         run_deflate_tests(s1_bin, td)
@@ -8700,32 +8896,13 @@ fn main() {
     assert rnb.returncode == 0 and "NOTEBOOK_OK|1,3|25|2" in rnb.stdout, f"{label} notebook: {rnb.stdout} {rnb.stderr}"
     ok("v0.52 Data Science (`std/linalg.rama` 13 proofs, `std/df.rama` 9 proofs) & Reactive Notebook (`apps/notebook/notebook.rama`)")
 
-    # 38. Milestone v0.53: Next-Gen Verification (`ext/prover/0.1.0/ext.rama` cubical paths & `tools/rama_core.rama` rechecker)
-    with tempfile.TemporaryDirectory() as td:
-        cub_p = os.path.join(td, "cubical_test.rama")
-        with open(cub_p, "w") as f:
-            f.write(
-                'use ext/prover@0.1.0\n'
-                'fn main() -> i64 {\n'
-                '    let ok = cubical! { path x + 1 == x + 1 }\n'
-                '    println(f"CUBICAL|{ok}")\n'
-                '    return 0\n'
-                '}\n'
-            )
-        cub_bad = os.path.join(td, "cubical_bad.rama")
-        with open(cub_bad, "w") as f:
-            f.write('use ext/prover@0.1.0\nfn main() -> i64 { return cubical! { path x == y } }\n')
-        rsf_p2 = run([s1_bin, "tools/spec_fuzz.rama", "--strict-lint", "ext/prover/0.1.0/ext.rama", "tools/rama_core.rama"], cwd=RAMA_DIR)
-        assert rsf_p2.returncode == 0 and "lint_warnings=0" in rsf_p2.stdout, f"spec_fuzz p2: {rsf_p2.stdout} {rsf_p2.stderr}"
-        label, comp = "stage1", s1_bin
-        assert "19 theorem(s) proved" in run([comp, "prove", "ext/prover/0.1.0/ext.rama"], cwd=RAMA_DIR).stdout
-        rc_ok = run([comp, "run", "--allow-unformatted", cub_p], cwd=RAMA_DIR)
-        assert rc_ok.returncode == 0 and "CUBICAL|1" in rc_ok.stdout, f"{label} cubical ok: {rc_ok.stdout} {rc_ok.stderr}"
-        rc_bad = run([comp, "check", "--allow-unformatted", cub_bad], cwd=RAMA_DIR)
-        assert rc_bad.returncode != 0 and "dsl_error" in rc_bad.stderr, f"{label} cubical bad: {rc_bad.stderr}"
-        rc_aud = run([comp, "run", "tools/rama_core.rama", "--", "spec/memory_safety.rama", "ext/prover/0.1.0/ext.rama"], cwd=RAMA_DIR)
-        assert rc_aud.returncode == 0 and "VERIFIED spec/memory_safety.rama: proofs=60" in rc_aud.stdout, f"{label} rama_core: {rc_aud.stdout} {rc_aud.stderr}"
-    ok("v0.53 Next-Gen Verification (`ext/prover@0.1.0` cubical paths, 19 proofs + `tools/rama_core.rama` independent rechecker)")
+    # 38. Proofs of `examples/paths.rama` & `tools/rama_core.rama`, the independent checker
+    rsf_p2 = run([s1_bin, "tools/spec_fuzz.rama", "--strict-lint", "examples/paths.rama", "tools/rama_core.rama"], cwd=RAMA_DIR)
+    assert rsf_p2.returncode == 0 and "lint_warnings=0" in rsf_p2.stdout, f"spec_fuzz p2: {rsf_p2.stdout} {rsf_p2.stderr}"
+    assert "19 theorem(s) proved" in run([s1_bin, "prove", "examples/paths.rama"], cwd=RAMA_DIR).stdout
+    rc_aud = run([s1_bin, "run", "tools/rama_core.rama", "--", "spec/memory_safety.rama", "examples/paths.rama"], cwd=RAMA_DIR)
+    assert rc_aud.returncode == 0 and "VERIFIED spec/memory_safety.rama: proofs=60" in rc_aud.stdout, f"rama_core: {rc_aud.stdout} {rc_aud.stderr}"
+    ok("`examples/paths.rama` (19 proofs) and `tools/rama_core.rama`, the independent checker")
 
     # 39. Milestone v0.54: Content-Addressed SHA-256 Package Registry (`apps/pkg/pkg.rama`)
     rsf_pk = run([s1_bin, "tools/spec_fuzz.rama", "--strict-lint", "apps/pkg/pkg.rama"], cwd=RAMA_DIR)
@@ -9132,60 +9309,92 @@ fn main() {
         assert rvm.returncode == 0 and "VERIFIED" in rvm.stdout and "proofs=109 axioms=0 holes=0" in rvm.stdout, f"{label} rama_core metatheory: {rvm.stdout} {rvm.stderr}"
 
         meta_cert = open(os.path.join(td, "meta_stage1.ramacert")).read()
-        rc_rec = run([rc_bin, "--receipt", "spec-self/metatheory.rama", "ext/prover/0.1.0/ext.rama", "tools/rama_core.rama"], cwd=RAMA_DIR)
+        rc_rec = run([rc_bin, "--receipt", "spec-self/metatheory.rama", "examples/paths.rama", "tools/rama_core.rama"], cwd=RAMA_DIR)
         assert rc_rec.returncode == 0 and rc_rec.stdout.count("waivers=0 status=CLEAN_TCB") == 3, f"receipt failed: {rc_rec.stdout} {rc_rec.stderr}"
 
         # 45e. Direct .ramacert negative replay tests against zero-tactic tools/rama_core.rama
         t23_cert = open(os.path.join(td, "t23_stage1.ramacert")).read()
         assert "(ARM Ms00 () (FAM_CTOR Ms00))" in meta_cert, "expected ARM Ms00 in meta_cert"
         tampers = [
-            ("univ_t0_t0", "s1_binERT 1\nIND Bad 1 1\n  CTOR Mk 1 Type0\nEND\n"),
-            ("neg_pos_fn", "s1_binERT 1\nIND Bad 1 1\n  CTOR Mk 1 Fn<Bad,i64>\nEND\n"),
-            ("fam_neg_pos", "s1_binERT 1\nIND U 1 1\n  CTOR U0 0\nFAM Bad 0 1 U 1\n  FCTOR Mk 1\n    HYP h (NOT (FAM Bad (C U0)))\n    RET (C U0)\nEND\n"),
-            ("forged_refl", "s1_binERT 1\nTHM fake 0\n  GOAL (EQ (I 0) (I 1))\n  PROOF (REFL)\nEND\n"),
+            ("univ_t0_t0", "RAMACERT 1\nIND Bad 1 1\n  CTOR Mk 1 Type0\nEND\n"),
+            ("neg_pos_fn", "RAMACERT 1\nIND Bad 1 1\n  CTOR Mk 1 Fn<Bad,i64>\nEND\n"),
+            ("fam_neg_pos", "RAMACERT 1\nIND U 1 1\n  CTOR U0 0\nFAM Bad 0 1 U 1\n  FCTOR Mk 1\n    HYP h (NOT (FAM Bad (C U0)))\n    RET (C U0)\nEND\n"),
+            ("forged_refl", "RAMACERT 1\nTHM fake 0\n  GOAL (EQ (I 0) (I 1))\n  PROOF (REFL)\nEND\n"),
             ("forged_omega", t23_cert.replace("(ABSURD_OMEGA", "(REFL) ; (ABSURD_OMEGA")),
             ("forged_imatch", meta_cert.replace("(ARM Ms00 () (FAM_CTOR Ms00))", "")),
-            ("imatch_pred", "s1_binERT 1\nIND N 1 2 CTOR Z 0 CTOR S 1 N\nTFN pred 0 N 1 PARAM n N BODY (EMATCH (V n) (ARM CTOR Z () (C Z)) (ARM CTOR S (k) (V k)))\nFAM D 0 2 N N 1 FCTOR Same 1 PARAM x N RET (V x) (V x)\nTHM boom 2 PARAM n N HYP h (FAM D (V n) (C S (A pred (V n)))) GOAL (FALSE) PROOF (IMATCH h)\nEND\n"),
-            ("bv_on_int", "s1_binERT 1\nTHM bad 0 GOAL (LT (OP + (I 9223372036854775807) (I 1)) (I 9223372036854775807)) PROOF (BV 1 1 1 (RUP ()))\nEND\n"),
-            ("rw_mixed_dom", "s1_binERT 1\nTHM bad 3 PARAM x i64 PARAM v Int HYP h (EQ (I 1) (V v)) GOAL (LT (V x) (OP + (V x) (I64 1))) PROOF (RW (VAR h) (OMEGA (OV_HYPS) (OV_GOAL) (LIA 0)))\nEND\n"),
-            ("let_shadow_ind", "s1_binERT 1\nFAM D 0 1 i64 2 FCTOR D0 0 RET (I64 0) FCTOR D1 1 HYP h (FAM D (I64 0)) RET (I64 1)\nTHM spin 2 HYP h (FAM D (I64 0)) HYP g (FAM D (I64 1)) GOAL (FALSE) PROOF (LET h (VAR g) (IMATCH h (ARM D1 (q) (THM spin (VAR q) (VAR g)))))\nEND\n"),
-            ("redecl_i64", "s1_binERT 1\nIND i64 1 0\nEND\n"),
-            ("dep_binder", "s1_binERT 1\nTHM wrong 2 PARAM T Type0 PARAM x T GOAL (FORALL T Type0 (EXISTS y T (TRUE))) PROOF (FORALL_INTRO Y Type0 (EXISTS_INTRO (V x) (REFL)))\nEND\n"),
-            ("internal_q1", "s1_binERT 1\nTHM bad 2 PARAM #q1 Int HYP h (FORALL x Int (EQ (V x) (V x))) GOAL (FORALL y Int (EQ (V y) (V #q1))) PROOF (VAR h)\nEND\n"),
-            ("tfn_dup_param", "s1_binERT 1\nIND N 1 2 CTOR Z 0 CTOR S 1 N\nTFN spin 0 N 2 PARAM n N PARAM n N BODY (EMATCH (V n) (ARM CTOR Z () (C Z)) (ARM CTOR S (k) (CALL spin (V k) (V n))))\nEND\n"),
-            ("tfn_elet_shadow", "s1_binERT 1\nIND N 1 2 CTOR Z 0 CTOR S 1 N\nTFN spin 0 N 1 PARAM n N BODY (EMATCH (V n) (ARM CTOR Z () (C Z)) (ARM CTOR S (k) (ELET k (V n) (CALL spin (V k)))))\nEND\n"),
-            ("prop_large_elim", "s1_binERT 1\nIND Big 2 1 CTOR Mk 1 Type0\nIND P 0 1 CTOR Hide 1 Big\nTFN out 0 Big 1 PARAM p P BODY (EMATCH (V p) (ARM CTOR Hide (x) (V x)))\nEND\n"),
-            ("decide_neg_min", "s1_binERT 1\nTHM bad 0 GOAL (LT (OP - (I 0) (I -9223372036854775808)) (I 0)) PROOF (DECIDE)\nEND\n"),
-            ("decide_div_zero", "s1_binERT 1\nTHM bad 0 GOAL (EQ (OP / (I 1) (I 0)) (I 0)) PROOF (DECIDE)\nEND\n"),
-            ("ring_i64_to_int", "s1_binERT 1\nTHM bad 2 PARAM x i64 HYP h (EQ (OP + (OP + (V x) (I64 9223372036854775807)) (I64 1)) (OP - (OP - (V x) (I64 9223372036854775807)) (I64 1))) GOAL (EQ (OP + (I 9223372036854775807) (I 1)) (OP - (OP - (I 0) (I 9223372036854775807)) (I 1))) PROOF (RING 1 1 ((1 -1 (0))))\nEND\n"),
-            ("r2_c1_term_ty", "s1_binERT 1\nIND E 1 0\nTHM bad 0 GOAL (FORALL E Int (EXISTS x E (TRUE))) PROOF (FORALL_INTRO Int Int (EXISTS_INTRO (I 0) (REFL)))\nEND\n"),
-            ("r2_c1b_tyvar_ind", "s1_binERT 1\nIND E 1 0\nTHM boom 2 PARAM E Type0 PARAM x E GOAL (FALSE) PROOF (MATCH x)\nEND\n"),
-            ("r2_c2_alpha_i64", "s1_binERT 1\nTHM no 2 PARAM x Int HYP h (LT (OP + (V x) (I 1)) (V x)) GOAL (FALSE) PROOF (ABSURD_OMEGA (OV_HYPS) (OC 1 1 0 0))\nTHM wrap 0 GOAL (LT (OP + (I64 9223372036854775807) (I64 1)) (I64 9223372036854775807)) PROOF (BV 1 2 1 (RUP ()))\nTHM boom 0 GOAL (FALSE) PROOF (THM no (I 9223372036854775807) (THM wrap))\nEND\n"),
-            ("r2_m1_dep_param", "s1_binERT 1\nTHM good 2 PARAM A Type0 PARAM x A GOAL (EXISTS y A (TRUE)) PROOF (EXISTS_INTRO (V x) (REFL))\nTHM bad 3 PARAM A Type0 PARAM B Type0 PARAM x A GOAL (EXISTS y B (TRUE)) PROOF (THM good (V B) (V x))\nEND\n"),
-            ("r2_m2_sim_subst", "s1_binERT 1\nTHM f 3 PARAM A Type0 PARAM B Type0 PARAM x A GOAL (EXISTS y A (TRUE)) PROOF (EXISTS_INTRO (V x) (REFL))\nTHM bad 3 PARAM B Type0 PARAM C Type0 PARAM x B GOAL (EXISTS y C (TRUE)) PROOF (THM f (V B) (V C) (V x))\nEND\n"),
-            ("r2_m3_imatch_dep", "s1_binERT 1\nFAM D 0 1 Int 1 FCTOR Mk 2 PARAM A Type0 PARAM x A RET (I 0)\nTHM wrong 2 PARAM A Type0 HYP h (FAM D (I 0)) GOAL (EXISTS y A (TRUE)) PROOF (IMATCH h (ARM Mk (B x) (EXISTS_INTRO (V x) (REFL))))\nEND\n"),
-            ("r2_c6_ho_i64_bad", "s1_binERT 1\nTFN cb 0 i64 1 PARAM x i64 BODY (V x)\nTFN invoke 0 Int 1 PARAM cb Fn<Int,Int> BODY (CALL cb (I 9223372036854775807))\nTHM bad 0 GOAL (EQ (A invoke (LAM x Int (V x))) (I64 9223372036854775807)) PROOF (REFL)\nEND\n"),
-            ("r3_empty_fn_ind", "s1_binERT 1\nIND Fn<Int,Int> 1 0\nTHM nofun 1 PARAM f Fn<Int,Int> GOAL (FALSE) PROOF (MATCH f)\nTHM boom 0 GOAL (FALSE) PROOF (THM nofun (LAM x Int (V x)))\nEND\n"),
-            ("r3_empty_cert", "s1_binERT 1\nEND\n"),
-            ("r3_ho_shadow_cert", "s1_binERT 1\nIND X 1 1 CTOR X0 0\nIND N 1 2 CTOR Z 0 CTOR S 2 N Fn<X,N>\nTFN f 0 X 1 PARAM n N BODY (EMATCH (V n) (ARM CTOR Z () (CALL X0)) (ARM CTOR S (k f) (CALL f (V k))))\nTHM s 1 PARAM w X GOAL (EQ (V w) (C X0)) PROOF (MATCH w (ARM X0 () (REFL)))\nTHM boom 0 GOAL (FALSE) PROOF (ABSURD (THM s (A f (C S (C Z) (LAM z X (C Z))))))\nEND\n"),
-            ("r3_dep_idty_cert", "s1_binERT 1\nTFN idTy 0 Type0 1 PARAM A Type0 BODY (V A)\nFAM Inhab 0 1 Type0 1 FCTOR Mk 2 PARAM T Type0 PARAM x T RET (V T)\nTHM bad 3 PARAM T Type0 PARAM t T PARAM B Type0 GOAL (FAM Inhab (V B)) PROOF (FAM_CTOR Mk (A idTy (V B)) (V t))\nEND\n"),
-            ("r4_ctor_shadow_cert", "s1_binERT 1\nIND D 1 1 CTOR Z 0\nTFN run 0 D 1 PARAM g Fn<D,D> BODY (ELET f (V g) (CALL f (V Z)))\nFAM P 0 1 D 1 FCTOR f 1 PARAM a D RET (V a)\nTHM unique 1 PARAM d D GOAL (EQ (V d) (C Z)) PROOF (MATCH d (ARM Z () (REFL)))\nTHM boom 0 GOAL (FALSE) PROOF (ABSURD (THM unique (A run (LAM x D (V x)))))\nEND\n"),
-            ("r4_replay_ctx_leak", "s1_binERT 1\nIND Void 1 0\nTHM leak 1 PARAM X Type0 GOAL (TRUE) PROOF (REFL)\nIND N 1 1 CTOR Neg 1 Fn<X,Void>\nIND X 1 1 CTOR Wrap 1 N\nTFN out 0 Void 1 PARAM w X BODY (EMATCH (V w) (ARM CTOR Wrap (n) (EMATCH (V n) (ARM CTOR Neg (f) (CALL f (V w))))))\nTHM boom 0 GOAL (FALSE) PROOF (MATCH (A out (C Wrap (C Neg (LAM x X (A out (V x)))))))\nEND\n"),
-            ("r4_lam_escape_cert", "s1_binERT 1\nTHM esc 1 PARAM B Type0 GOAL (EQ (HAPP (LAM A Type0 (LAM x A (V x))) (V B)) (LAM x B (V x))) PROOF (REFL)\nEND\n"),
-            ("r4_div_neg1_cert", "s1_binERT 1\nTFN divm1 0 i64 1 PARAM x i64 BODY (OP / (V x) (I -1))\nTHM t 1 PARAM x i64 GOAL (EQ (A divm1 (V x)) (A divm1 (V x))) PROOF (REFL)\nEND\n"),
-            ("r5_late_ctor_hijack", "s1_binERT 1\nIND T 1 1 CTOR Good 0\nTFN f 0 T 0 BODY (V Good)\nTFN g 0 T 0 BODY (CALL f)\nTHM before 0 GOAL (EQ (A g) (C Good)) PROOF (REFL)\nIND U 1 1 CTOR f 0\nTHM bad 0 GOAL (FALSE) PROOF (ABSURD (THM before))\nEND\n"),
-            ("r5_empty_list_binder", "s1_binERT 1\nIND T 1 1 CTOR T0 0\nIND Box 1 1 CTOR Mk 1 T\nIND Void 1 0\nTFN loop 0 Void 1 PARAM n T BODY (ELET n (V n) (ELET () (CALL Mk (V n)) (EMATCH (V ()) (ARM CTOR Mk (m) (CALL loop (V m))))))\nTHM boom 0 GOAL (FALSE) PROOF (MATCH (A loop (C T0)))\nEND\n"),
-            ("r5_lam_shadow_ctx_cert", "s1_binERT 1\nTHM bad 3 PARAM A Type0 PARAM B Type0 PARAM f Fn<Fn<A,bool>,bool> GOAL (EQ (HAPP (LAM A Type0 (HAPP (V f) (LAM y A (B 1)))) (V B)) (HAPP (V f) (LAM y B (B 1)))) PROOF (REFL)\nEND\n"),
-            ("r6_tfn_wild_cert", "s1_binERT 1\nIND U 1 1 CTOR U0 0\nIND W 1 1 CTOR W0 0\nIND Box 1 1 CTOR Mk 1 Fn<U,W>\nTFN _ 0 U 1 PARAM u U BODY (V U0)\nTFN g 0 U 1 PARAM b Box BODY (EMATCH (V b) (ARM CTOR Mk (_) (CALL _ (V U0))))\nTHM uniq 1 PARAM u U GOAL (EQ (V u) (C U0)) PROOF (MATCH u (ARM U0 () (REFL)))\nTHM boom 0 GOAL (FALSE) PROOF (ABSURD (THM uniq (A g (C Mk (LAM x U (C W0))))))\nEND\n"),
-            ("r7_h1_cert", "s1_binERT 1\nTFN ap 0 bool 1 PARAM g Fn<i64,bool> BODY (CALL app (V g) (I 9223372036854775807))\nTFN gtt 0 bool 1 PARAM y Int BODY (OP > (OP + (V y) (V y)) (V y))\nTHM leak 0 GOAL (EQ (A ap (LAM x i64 (OP > (OP + (V x) (V x)) (V x)))) (A gtt (I 9223372036854775807))) PROOF (REFL)\nEND\n"),
-            ("r7_thm_wild_cert", "s1_binERT 1\nTHM _ 0 GOAL (EQ (I 1) (I 1)) PROOF (REFL)\nEND\n"),
-            ("r7_axiom_wild_cert", "s1_binERT 1\nAXIOM _ 0 GOAL (EQ (I 1) (I 1))\nEND\n"),
-            ("r7_trailing_end_cert", "s1_binERT 1\nTHM ok 0 GOAL (EQ (I 1) (I 1)) PROOF (REFL)\nEND\nGARBAGE\n"),
-            ("r8_ce2_imatch_cert", "s1_binERT 1\nTFN neg 0 bool 1 PARAM x i64 BODY (ELET y (OP + (OP + (I 9223372036854775807) (I 1)) (OP * (V x) (I 0))) (OP > (V y) (I 0)))\nTFN gt 0 bool 2 PARAM a Int PARAM b Int BODY (OP > (V a) (V b))\nFAM F 0 1 bool 1 FCTOR Mk 1 PARAM x i64 RET (A neg (V x))\nTHM leak 2 PARAM v bool HYP h (FAM F (V v)) GOAL (EQ (V v) (A gt (OP + (I 9223372036854775807) (I 1)) (I 0))) PROOF (IMATCH h (ARM Mk (x) (REFL)))\nEND\n"),
-            ("r8_ce3_let_if_cert", "s1_binERT 1\nTFN f 0 bool 2 PARAM b bool PARAM x i64 BODY (ELET y (IF (V b) (OP + (I 9223372036854775807) (I 1)) (V x)) (OP > (V y) (I 0)))\nTFN gt 0 bool 2 PARAM a Int PARAM b Int BODY (OP > (V a) (V b))\nTHM bad 1 PARAM x i64 GOAL (EQ (A f (B 1) (V x)) (A gt (OP + (I 9223372036854775807) (I 1)) (I 0))) PROOF (REFL)\nEND\n"),
-            ("r8_str_ctor_cert", "s1_binERT 1\nIND S 1 1 CTOR Mk 1 str\nTHM ok 0 GOAL (EQ (I 1) (I 1)) PROOF (REFL)\nEND\n"),
+            ("imatch_pred", "RAMACERT 1\nIND N 1 2 CTOR Z 0 CTOR S 1 N\nTFN pred 0 N 1 PARAM n N BODY (EMATCH (V n) (ARM CTOR Z () (V Z)) (ARM CTOR S (k) (V k)))\nFAM D 0 2 N N 1 FCTOR Same 1 PARAM x N RET (V x) (V x)\nTHM boom 2 PARAM n N HYP h (FAM D (V n) (C S (A pred (V n)))) GOAL (FALSE) PROOF (IMATCH h)\nEND\n"),
+            ("bv_on_int", "RAMACERT 1\nTHM bad 0 GOAL (LT (OP + (I 9223372036854775807) (I 1)) (I 9223372036854775807)) PROOF (BV 1 1 1 (RUP ()))\nEND\n"),
+            ("rw_mixed_dom", "RAMACERT 1\nTHM bad 3 PARAM x i64 PARAM v Int HYP h (EQ (I 1) (V v)) GOAL (LT (V x) (OP + (V x) (I64 1))) PROOF (RW (VAR h) (OMEGA (OV_HYPS) (OV_GOAL) (LIA 0)))\nEND\n"),
+            ("let_shadow_ind", "RAMACERT 1\nFAM D 0 1 i64 2 FCTOR D0 0 RET (I64 0) FCTOR D1 1 HYP h (FAM D (I64 0)) RET (I64 1)\nTHM spin 2 HYP h (FAM D (I64 0)) HYP g (FAM D (I64 1)) GOAL (FALSE) PROOF (LET h (VAR g) (IMATCH h (ARM D1 (q) (THM spin (VAR q) (VAR g)))))\nEND\n"),
+            ("redecl_i64", "RAMACERT 1\nIND i64 1 0\nEND\n"),
+            ("dep_binder", "RAMACERT 1\nTHM wrong 2 PARAM T Type0 PARAM x T GOAL (FORALL T Type0 (EXISTS y T (TRUE))) PROOF (FORALL_INTRO Y Type0 (EXISTS_INTRO (V x) (REFL)))\nEND\n"),
+            ("internal_q1", "RAMACERT 1\nTHM bad 2 PARAM #q1 Int HYP h (FORALL x Int (EQ (V x) (V x))) GOAL (FORALL y Int (EQ (V y) (V #q1))) PROOF (VAR h)\nEND\n"),
+            ("tfn_dup_param", "RAMACERT 1\nIND N 1 2 CTOR Z 0 CTOR S 1 N\nTFN spin 0 N 2 PARAM n N PARAM n N BODY (EMATCH (V n) (ARM CTOR Z () (V Z)) (ARM CTOR S (k) (CALL spin (V k) (V n))))\nEND\n"),
+            ("tfn_elet_shadow", "RAMACERT 1\nIND N 1 2 CTOR Z 0 CTOR S 1 N\nTFN spin 0 N 1 PARAM n N BODY (EMATCH (V n) (ARM CTOR Z () (V Z)) (ARM CTOR S (k) (ELET k (V n) (CALL spin (V k)))))\nEND\n"),
+            ("prop_large_elim", "RAMACERT 1\nIND Big 2 1 CTOR Mk 1 Type0\nIND P 0 1 CTOR Hide 1 Big\nTFN out 0 Big 1 PARAM p P BODY (EMATCH (V p) (ARM CTOR Hide (x) (V x)))\nEND\n"),
+            ("decide_neg_min", "RAMACERT 1\nTHM bad 0 GOAL (LT (OP - (I 0) (I -9223372036854775808)) (I 0)) PROOF (DECIDE)\nEND\n"),
+            ("decide_div_zero", "RAMACERT 1\nTHM bad 0 GOAL (EQ (OP / (I 1) (I 0)) (I 0)) PROOF (DECIDE)\nEND\n"),
+            ("ring_i64_to_int", "RAMACERT 1\nTHM bad 2 PARAM x i64 HYP h (EQ (OP + (OP + (V x) (I64 9223372036854775807)) (I64 1)) (OP - (OP - (V x) (I64 9223372036854775807)) (I64 1))) GOAL (EQ (OP + (I 9223372036854775807) (I 1)) (OP - (OP - (I 0) (I 9223372036854775807)) (I 1))) PROOF (RING 1 1 ((1 -1 (0))))\nEND\n"),
+            ("r2_c1_term_ty", "RAMACERT 1\nIND E 1 0\nTHM bad 0 GOAL (FORALL E Int (EXISTS x E (TRUE))) PROOF (FORALL_INTRO Int Int (EXISTS_INTRO (I 0) (REFL)))\nEND\n"),
+            ("r2_c1b_tyvar_ind", "RAMACERT 1\nIND E 1 0\nTHM boom 2 PARAM E Type0 PARAM x E GOAL (FALSE) PROOF (MATCH x)\nEND\n"),
+            ("r2_c2_alpha_i64", "RAMACERT 1\nTHM no 2 PARAM x Int HYP h (LT (OP + (V x) (I 1)) (V x)) GOAL (FALSE) PROOF (ABSURD_OMEGA (OV_HYPS) (OC 1 1 0 0))\nTHM wrap 0 GOAL (LT (OP + (I64 9223372036854775807) (I64 1)) (I64 9223372036854775807)) PROOF (BV 1 2 1 (RUP ()))\nTHM boom 0 GOAL (FALSE) PROOF (THM no (I 9223372036854775807) (THM wrap))\nEND\n"),
+            ("r2_m1_dep_param", "RAMACERT 1\nTHM good 2 PARAM A Type0 PARAM x A GOAL (EXISTS y A (TRUE)) PROOF (EXISTS_INTRO (V x) (REFL))\nTHM bad 3 PARAM A Type0 PARAM B Type0 PARAM x A GOAL (EXISTS y B (TRUE)) PROOF (THM good (V B) (V x))\nEND\n"),
+            ("r2_m2_sim_subst", "RAMACERT 1\nTHM f 3 PARAM A Type0 PARAM B Type0 PARAM x A GOAL (EXISTS y A (TRUE)) PROOF (EXISTS_INTRO (V x) (REFL))\nTHM bad 3 PARAM B Type0 PARAM C Type0 PARAM x B GOAL (EXISTS y C (TRUE)) PROOF (THM f (V B) (V C) (V x))\nEND\n"),
+            ("r2_m3_imatch_dep", "RAMACERT 1\nFAM D 0 1 Int 1 FCTOR Mk 2 PARAM A Type0 PARAM x A RET (I 0)\nTHM wrong 2 PARAM A Type0 HYP h (FAM D (I 0)) GOAL (EXISTS y A (TRUE)) PROOF (IMATCH h (ARM Mk (B x) (EXISTS_INTRO (V x) (REFL))))\nEND\n"),
+            ("r2_c6_ho_i64_bad", "RAMACERT 1\nTFN cb 0 i64 1 PARAM x i64 BODY (V x)\nTFN invoke 0 Int 1 PARAM cb Fn<Int,Int> BODY (CALL cb (I 9223372036854775807))\nTHM bad 0 GOAL (EQ (A invoke (LAM x Int (V x))) (I64 9223372036854775807)) PROOF (REFL)\nEND\n"),
+            ("r3_empty_fn_ind", "RAMACERT 1\nIND Fn<Int,Int> 1 0\nTHM nofun 1 PARAM f Fn<Int,Int> GOAL (FALSE) PROOF (MATCH f)\nTHM boom 0 GOAL (FALSE) PROOF (THM nofun (LAM x Int (V x)))\nEND\n"),
+            ("r3_empty_cert", "RAMACERT 1\nEND\n"),
+            ("r3_ho_shadow_cert", "RAMACERT 1\nIND X 1 1 CTOR X0 0\nIND N 1 2 CTOR Z 0 CTOR S 2 N Fn<X,N>\nTFN f 0 X 1 PARAM n N BODY (EMATCH (V n) (ARM CTOR Z () (CALL X0)) (ARM CTOR S (k f) (CALL f (V k))))\nTHM s 1 PARAM w X GOAL (EQ (V w) (C X0)) PROOF (MATCH w (ARM X0 () (REFL)))\nTHM boom 0 GOAL (FALSE) PROOF (ABSURD (THM s (A f (C S (C Z) (LAM z X (C Z))))))\nEND\n"),
+            ("r3_dep_idty_cert", "RAMACERT 1\nTFN idTy 0 Type0 1 PARAM A Type0 BODY (V A)\nFAM Inhab 0 1 Type0 1 FCTOR Mk 2 PARAM T Type0 PARAM x T RET (V T)\nTHM bad 3 PARAM T Type0 PARAM t T PARAM B Type0 GOAL (FAM Inhab (V B)) PROOF (FAM_CTOR Mk (A idTy (V B)) (V t))\nEND\n"),
+            ("r4_ctor_shadow_cert", "RAMACERT 1\nIND D 1 1 CTOR Z 0\nTFN run 0 D 1 PARAM g Fn<D,D> BODY (ELET f (V g) (CALL f (V Z)))\nFAM P 0 1 D 1 FCTOR f 1 PARAM a D RET (V a)\nTHM unique 1 PARAM d D GOAL (EQ (V d) (C Z)) PROOF (MATCH d (ARM Z () (REFL)))\nTHM boom 0 GOAL (FALSE) PROOF (ABSURD (THM unique (A run (LAM x D (V x)))))\nEND\n"),
+            ("r4_replay_ctx_leak", "RAMACERT 1\nIND Void 1 0\nTHM leak 1 PARAM X Type0 GOAL (TRUE) PROOF (REFL)\nIND N 1 1 CTOR Neg 1 Fn<X,Void>\nIND X 1 1 CTOR Wrap 1 N\nTFN out 0 Void 1 PARAM w X BODY (EMATCH (V w) (ARM CTOR Wrap (n) (EMATCH (V n) (ARM CTOR Neg (f) (CALL f (V w))))))\nTHM boom 0 GOAL (FALSE) PROOF (MATCH (A out (C Wrap (C Neg (LAM x X (A out (V x)))))))\nEND\n"),
+            ("r4_lam_escape_cert", "RAMACERT 1\nTHM esc 1 PARAM B Type0 GOAL (EQ (HAPP (LAM A Type0 (LAM x A (V x))) (V B)) (LAM x B (V x))) PROOF (REFL)\nEND\n"),
+            ("r4_div_neg1_cert", "RAMACERT 1\nTFN divm1 0 i64 1 PARAM x i64 BODY (OP / (V x) (I -1))\nTHM t 1 PARAM x i64 GOAL (EQ (A divm1 (V x)) (A divm1 (V x))) PROOF (REFL)\nEND\n"),
+            ("r5_late_ctor_hijack", "RAMACERT 1\nIND T 1 1 CTOR Good 0\nTFN f 0 T 0 BODY (V Good)\nTFN g 0 T 0 BODY (CALL f)\nTHM before 0 GOAL (EQ (A g) (C Good)) PROOF (REFL)\nIND U 1 1 CTOR f 0\nTHM bad 0 GOAL (FALSE) PROOF (ABSURD (THM before))\nEND\n"),
+            ("r5_empty_list_binder", "RAMACERT 1\nIND T 1 1 CTOR T0 0\nIND Box 1 1 CTOR Mk 1 T\nIND Void 1 0\nTFN loop 0 Void 1 PARAM n T BODY (ELET n (V n) (ELET () (CALL Mk (V n)) (EMATCH (V ()) (ARM CTOR Mk (m) (CALL loop (V m))))))\nTHM boom 0 GOAL (FALSE) PROOF (MATCH (A loop (C T0)))\nEND\n"),
+            ("r5_lam_shadow_ctx_cert", "RAMACERT 1\nTHM bad 3 PARAM A Type0 PARAM B Type0 PARAM f Fn<Fn<A,bool>,bool> GOAL (EQ (HAPP (LAM A Type0 (HAPP (V f) (LAM y A (B 1)))) (V B)) (HAPP (V f) (LAM y B (B 1)))) PROOF (REFL)\nEND\n"),
+            ("r6_tfn_wild_cert", "RAMACERT 1\nIND U 1 1 CTOR U0 0\nIND W 1 1 CTOR W0 0\nIND Box 1 1 CTOR Mk 1 Fn<U,W>\nTFN _ 0 U 1 PARAM u U BODY (V U0)\nTFN g 0 U 1 PARAM b Box BODY (EMATCH (V b) (ARM CTOR Mk (_) (CALL _ (V U0))))\nTHM uniq 1 PARAM u U GOAL (EQ (V u) (C U0)) PROOF (MATCH u (ARM U0 () (REFL)))\nTHM boom 0 GOAL (FALSE) PROOF (ABSURD (THM uniq (A g (C Mk (LAM x U (C W0))))))\nEND\n"),
+            ("r7_h1_cert", "RAMACERT 1\nTFN ap 0 bool 1 PARAM g Fn<i64,bool> BODY (CALL app (V g) (I 9223372036854775807))\nTFN gtt 0 bool 1 PARAM y Int BODY (OP > (OP + (V y) (V y)) (V y))\nTHM leak 0 GOAL (EQ (A ap (LAM x i64 (OP > (OP + (V x) (V x)) (V x)))) (A gtt (I 9223372036854775807))) PROOF (REFL)\nEND\n"),
+            ("r7_thm_wild_cert", "RAMACERT 1\nTHM _ 0 GOAL (EQ (I 1) (I 1)) PROOF (REFL)\nEND\n"),
+            ("r7_axiom_wild_cert", "RAMACERT 1\nAXIOM _ 0 GOAL (EQ (I 1) (I 1))\nEND\n"),
+            ("r7_trailing_end_cert", "RAMACERT 1\nTHM ok 0 GOAL (EQ (I 1) (I 1)) PROOF (REFL)\nEND\nGARBAGE\n"),
+            ("r8_ce2_imatch_cert", "RAMACERT 1\nTFN neg 0 bool 1 PARAM x i64 BODY (ELET y (OP + (OP + (I 9223372036854775807) (I 1)) (OP * (V x) (I 0))) (OP > (V y) (I 0)))\nTFN gt 0 bool 2 PARAM a Int PARAM b Int BODY (OP > (V a) (V b))\nFAM F 0 1 bool 1 FCTOR Mk 1 PARAM x i64 RET (A neg (V x))\nTHM leak 2 PARAM v bool HYP h (FAM F (V v)) GOAL (EQ (V v) (A gt (OP + (I 9223372036854775807) (I 1)) (I 0))) PROOF (IMATCH h (ARM Mk (x) (REFL)))\nEND\n"),
+            ("r8_ce3_let_if_cert", "RAMACERT 1\nTFN f 0 bool 2 PARAM b bool PARAM x i64 BODY (ELET y (IF (V b) (OP + (I 9223372036854775807) (I 1)) (V x)) (OP > (V y) (I 0)))\nTFN gt 0 bool 2 PARAM a Int PARAM b Int BODY (OP > (V a) (V b))\nTHM bad 1 PARAM x i64 GOAL (EQ (A f (B 1) (V x)) (A gt (OP + (I 9223372036854775807) (I 1)) (I 0))) PROOF (REFL)\nEND\n"),
+            ("r8_str_ctor_cert", "RAMACERT 1\nIND S 1 1 CTOR Mk 1 str\nTHM ok 0 GOAL (EQ (I 1) (I 1)) PROOF (REFL)\nEND\n"),
         ]
+        # `SPLIT`: one honest certificate, so that the forged ones below fail for what they claim and not for their form
+        sign = "RAMACERT 1\nTFN f 0 Int 1 PARAM x Int BODY (IF (OP < (V x) (I 0)) (I 0) (I 1))\n"
+        x_neg = "(SPLIT (OP < (V x) (I 0)) c "
+        honest = sign + f"THM ok 1 PARAM x Int GOAL (OR (EQ (A f (V x)) (I 0)) (EQ (A f (V x)) (I 1))) PROOF {x_neg}(INL (REFL)) (INR (REFL)))\nEND\n"
+        tampers += [
+            ("split_wrong_case", sign + f"THM bad 1 PARAM x Int GOAL (EQ (A f (V x)) (I 0)) PROOF {x_neg}(REFL) (REFL))\nEND\n"),
+            ("split_swapped", sign + f"THM bad 1 PARAM x Int GOAL (OR (EQ (A f (V x)) (I 0)) (EQ (A f (V x)) (I 1))) PROOF {x_neg}(INR (REFL)) (INL (REFL)))\nEND\n"),
+            ("split_capture", sign + f"THM bad 1 PARAM x Int GOAL (OR (FORALL y Int (EQ (A f (V y)) (I 0))) (FORALL y Int (EQ (A f (V y)) (I 1)))) PROOF {x_neg}(INL (FORALL_INTRO y Int (REFL))) (INR (FORALL_INTRO y Int (REFL))))\nEND\n"),
+            ("split_capture_same_name", sign + f"THM bad 1 PARAM x Int GOAL (OR (FORALL x Int (EQ (A f (V x)) (I 0))) (FORALL x Int (EQ (A f (V x)) (I 1)))) PROOF {x_neg}(INL (FORALL_INTRO y Int (REFL))) (INR (FORALL_INTRO y Int (REFL))))\nEND\n"),
+            ("split_leak", sign + f"THM bad 1 PARAM x Int GOAL (AND (TRUE) (EQ (A f (V x)) (I 0))) PROOF (PAIR {x_neg}(REFL) (REFL)) (REFL))\nEND\n"),
+            ("split_leak_thm", honest.replace("END\n", "THM bad 1 PARAM x Int GOAL (EQ (A f (V x)) (I 1)) PROOF (REFL)\nEND\n")),
+            ("split_name_shadow", honest.replace(" c (INL", " x (INL")),
+            ("split_name_wild", honest.replace(" c (INL", " _ (INL")),
+            ("split_not_bool", honest.replace("(SPLIT (OP < (V x) (I 0))", "(SPLIT (OP + (V x) (I 0))")),
+            ("split_unknown_var", honest.replace("(SPLIT (OP < (V x) (I 0))", "(SPLIT (OP < (V z) (I 0))")),
+            ("split_div_zero", honest.replace("(SPLIT (OP < (V x) (I 0))", "(SPLIT (OP < (OP / (I 1) (V x)) (I 0))")),
+            ("split_one_case", honest.replace(" (INR (REFL)))", ")")),
+            ("split_prop", honest.replace("(SPLIT (OP < (V x) (I 0))", "(SPLIT (LT (V x) (I 0))")),
+            ("unequal_eq", "RAMACERT 1\nTHM bad 2 PARAM x Int HYP h (EQ (V x) (I 0)) GOAL (FALSE) PROOF (UNEQUAL (VAR h) c (REFL) (REFL))\nEND\n"),
+            ("unequal_one_side", "RAMACERT 1\nTHM bad 2 PARAM x Int HYP h (NOT (EQ (V x) (I 0))) GOAL (LT (V x) (I 0)) PROOF (UNEQUAL (VAR h) c (VAR c) (VAR c))\nEND\n"),
+            ("unequal_bool", "RAMACERT 1\nTHM bad 2 PARAM x bool HYP h (NOT (EQ (V x) (B 1))) GOAL (TRUE) PROOF (UNEQUAL (VAR h) c (REFL) (REFL))\nEND\n"),
+            ("unequal_shadow", "RAMACERT 1\nTHM bad 2 PARAM x Int HYP h (NOT (EQ (V x) (I 0))) GOAL (TRUE) PROOF (UNEQUAL (VAR h) x (REFL) (REFL))\nEND\n"),
+            ("literal_wraps", "RAMACERT 1\nTFN f 0 i64 1 PARAM x i64 BODY (IF (OP < (OP + (I 9223372036854775807) (I 1)) (I 0)) (I 1) (V x))\nTHM bad 0 GOAL (EQ (A f (I64 0)) (I64 0)) PROOF (REFL)\nEND\n"),
+            ("literal_let", "RAMACERT 1\nTFN f 0 i64 1 PARAM x i64 BODY (ELET k (I 9223372036854775807) (IF (OP < (OP + (V k) (I 1)) (I 0)) (I 1) (V x)))\nTHM bad 0 GOAL (EQ (A f (I64 0)) (I64 0)) PROOF (REFL)\nEND\n"),
+            ("literal_neg", "RAMACERT 1\nTFN f 0 i64 1 PARAM x i64 BODY (IF (OP < (UNOP - (I -9223372036854775808)) (I 0)) (I 1) (V x))\nTHM bad 0 GOAL (EQ (A f (I64 0)) (I64 0)) PROOF (REFL)\nEND\n"),
+            ("split_hyp", "RAMACERT 1\nTHM bad 1 PARAM x Int GOAL (LT (V x) (I 0)) PROOF (SPLIT (OP < (V x) (I 0)) c (VAR c) (VAR c))\nEND\n"),
+        ]
+        hp = os.path.join(td, "honest.ramacert")
+        open(hp, "w").write(honest)
+        rt = run([rc_bin, "--cert", hp], cwd=RAMA_DIR)
+        assert rt.returncode == 0 and "proofs=1" in rt.stdout, f"rama_core rejects an honest SPLIT: {rt.stdout} {rt.stderr}"
         for tname, ttxt in tampers:
+            assert ttxt.startswith("RAMACERT 1\n"), tname
             tp = os.path.join(td, f"tamper_{tname}.ramacert")
             open(tp, "w").write(ttxt)
             rt = run([rc_bin, "--cert", tp], cwd=RAMA_DIR)
@@ -9227,23 +9436,6 @@ fn main() {
         rv = run([rc_bin, "--cert", cp], cwd=RAMA_DIR)
         assert rv.returncode == 0 and "proofs=14 axioms=0 holes=0" in rv.stdout, f"{label} rama_core r2_pos: {rv.stdout} {rv.stderr}"
 
-        # 45f. Upgraded ext/prover@0.1.0 algebraic path normalization + zero-trust theorem elaborator
-        cub2 = os.path.join(td, "cub2.rama")
-        open(cub2, "w").write(
-            'use ext/prover@0.1.0\n'
-            'cubical! { theorem elab_add_comm(a: Int, b: Int) : Eq(a + b, b + a) by omega }\n'
-            'fn main() -> i64 {\n'
-            '    let a = cubical! { path (x + y) - y == x }\n'
-            '    let b = cubical! { path 2 * (x + 1) == x + x + 2 }\n'
-            '    println(f"CUB2|{a}|{b}")\n'
-            '    return 0\n'
-            '}\n'
-        )
-        label, comp = "stage1", s1_bin
-        assert run([comp, "prove", cub2], cwd=RAMA_DIR).returncode == 0
-        r2 = run([comp, "run", "--allow-unformatted", cub2], cwd=RAMA_DIR)
-        assert r2.returncode == 0 and "CUB2|1|1" in r2.stdout, f"{label} cub2: {r2.stdout} {r2.stderr}"
-
         # 45g. Anneal-style differential semantics oracle: prover WHNF total fn proofs MUST agree with compiled -O2 x86-64 execution
         diff_src = os.path.join(td, "diff_sem.rama")
         open(diff_src, "w").write(
@@ -9279,7 +9471,7 @@ fn main() {
         assert run([comp, "build", "-O2", "--allow-unformatted", diff_src, "-o", dbin], cwd=RAMA_DIR).returncode == 0
         dr = run([dbin], cwd=RAMA_DIR)
         assert dr.returncode == 0 and dr.stdout.strip() == "DIFF|5|7|0|156", f"{label} diff_sem: {dr.stdout} {dr.stderr}"
-    ok("v0.61 Best-in-Class Prover Soundness (53 negative cases, 7 -O2 runtime checks, LIA/Ring/64-bit BV/Tier-3, 109-proof self-hosted QTT metatheory + independent rama_core + Anneal receipts + 30 cert replays + differential WHNF/-O2 oracle)")
+    ok("v0.61 Best-in-Class Prover Soundness (74 negative cases, 7 -O2 runtime checks, LIA/Ring/64-bit BV/Tier-3, 109-proof self-hosted QTT metatheory + independent rama_core + Anneal receipts + 30 cert replays + differential WHNF/-O2 oracle)")
 
     # 46. Milestone v0.62: Whole-Project Review P0 Regression & -O0 vs -O2 Differential Verification Suite
     with tempfile.TemporaryDirectory() as td:
@@ -9306,13 +9498,6 @@ fn main() {
         check_negative("m46_region_alloc_escape",
             'fn bad() -> ptr { region r { let p = region_alloc(16); return p } }\nfn main() -> i64 { return 0 }',
             "region_escape", compiler=comp)
-        check_negative("m46_cubical_unparsed",
-            'use ext/prover@0.1.0\nfn main() -> i64 { return cubical! { path )+( == )+( } }',
-            "dsl_error", compiler=comp)
-        check_negative("m46_cubical_overflow",
-            'use ext/prover@0.1.0\nfn main() -> i64 { return cubical! { path 9223372036854775807 + 1 == -9223372036854775807 - 1 } }',
-            "dsl_error", compiler=comp)
-
         # 46b. Positive match move-arm independence + pipeline lambda RHS + >32 call args + PDS/linalg/math fixes
         fe_pos = os.path.join(td, "m46_fe_pos.rama")
         open(fe_pos, "w").write(
@@ -9677,7 +9862,7 @@ fn main() {
 
         # 46g. Literate self-documenting extensions (`rama doc ext/*` for all versioned extensions) & ext/sql SQLite tutorials
         ext_specs = [
-            "ext/flow", "ext/atelier", "ext/prover",
+            "ext/flow", "ext/atelier",
             "ext/sql", "ext/sql@0.1.0", "ext/sqlite", "ext/postgres", "ext/json", "ext/xml", "ext/clj", "ext/ml",
         ]
         for esp in ext_specs:

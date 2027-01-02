@@ -2,6 +2,20 @@
 
 Rama is an alpha project: every version can change the language. Updates count up the last number: 0.1.1, 0.1.2, and so on. Each version below lists what is new and, under "Upgrade", what to change in your code. `rama --version` prints the version you have.
 
+## 0.1.10
+
+- **Equal names in expanded functions:** with `-O2`, the default, the compiler puts small functions in the place of their call. Names could mix up there. `fn a(x: i64) -> i64 { let x = x + 1; return x }` gave 3 for `a(3)`, `inc(inc(10))` could use a value from the function around it, and in a loop `for i in ..`, the remainder of a negative number could come out positive when its name was also `i`. All earlier versions have this mistake, so please update. `spec-self/inliner.rama` proves the new rule for all programs of its model, and the test suite compares random programs at `-O0` and `-O2` with results from Python.
+- **The type of a `mut` variable is known until the variable changes:** `if !best || hut.price < best.price { best = hut }` and `while node { sum += node.x; node = node.next }` compile. Before, such a variable needed a copy with `let`.
+- **Proofs look into `if` and `match`:** `grind` tries both cases of a condition, so `limit(x, lo, hi) <= hi` is proved in one word. By hand it is `if x < lo { omega } else { .. }` inside a proof. The independent checker `rama_core` knows the step too. `omega` and `bv_decide` now say when such a split is missing; `bv_decide` used to name a counterexample that was none.
+- **A proof that never ends stops:** some goals, such as `least` inside of itself 15 times, made `rama prove` take all memory of the computer. Now a proof may calculate 5,000,000 steps, 400 times as many as the longest one in this repository needs, and then fails with `proof_too_long`.
+- **Numbers in a `total fn` must fit in 64 bits:** `if (9223372036854775807 + 1) < 0 { .. }` was calculated without limit in proofs, while the program wraps around, so a false statement about the program could be proved. It is an error now (`total_fn_literal`), and so is such a calculation with names without a type: write `let k: i64 = ..`.
+- **Forged proof certificates are tested again:** the 45 forgeries in the test suite had a wrong first line and were refused for that alone. With the right one, all are still refused, each for its own reason, and 21 new ones are too.
+- **README:** a quick taste of Rama, whose examples the test suite runs.
+
+### Upgrade
+
+- `ext/prover` is gone, because `cubical! { theorem .. by ring }` only repeated what `proof` does: write `proof name(..) : .. { ring }`. Its proofs about an interval and about paths are in `examples/paths.rama`.
+
 ## 0.1.9
 
 - **`@noheap`:** a function with this annotation takes no memory, and neither does anything that it calls. The error shows the way: "it calls `report`, which calls `table`, which has a new list". It replaces the extension `ext/noheap`, which read only the text of a function and missed most cases.

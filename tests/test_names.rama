@@ -1,0 +1,120 @@
+//! The optimizer expands small functions, and equal names must not mix up: neither a name in the function with one of the caller,
+//! nor a new name with an older one that it hides. `spec-self/inliner.rama` proves the rule; this runs the cases that were wrong.
+
+fn hides(x: i64) -> i64 {
+    let x = x + 1
+    return x
+}
+
+fn hides_twice(x: i64) -> i64 {
+    let y = x * 2
+    let y = y + x
+    let x = y + x
+    return x * 100 + y
+}
+
+fn inc(x: i64) -> i64 { return x + 1 }
+
+fn rest(i: i64) -> i64 { return i % 8 }
+
+fn at(xs: Vec<i64>, k: i64) -> i64 { return xs[k] }
+
+fn zero(k: i64) -> i64 {
+    let i = 0
+    return i + k
+}
+
+fn twice(x: i64) -> i64 = inc(if x == 0 { 5 } else { 0 })
+
+fn nested(x: i64) -> i64 { return inc(inc(10)) + x }
+
+// The compiler knows the arguments here.
+fn hides_3() -> i64 { return hides(3) }
+fn hides_twice_3() -> i64 { return hides_twice(3) }
+fn twice_1() -> i64 { return twice(1) }
+fn nested_0() -> i64 { return nested(0) }
+fn inc_3() -> i64 { return inc(inc(inc(1))) }
+
+test "a new name hides a parameter with a known value" {
+    assert_eq(hides_3(), 4)
+    assert_eq(hides_twice_3(), 1209)
+}
+
+test "calls inside of calls keep their own names" {
+    assert_eq(twice_1(), 1)
+    assert_eq(nested_0(), 12)
+    assert_eq(inc_3(), 4)
+}
+
+fn rests() -> i64 {
+    mut sum = 0
+    for i in 0..4 { sum += rest(i - 10) }
+    return sum
+}
+
+fn hidden_rests() -> i64 {
+    mut sum = 0
+    for i in 0..4 {
+        let i = i - 10
+        sum += i % 8 + i / 8
+    }
+    return sum
+}
+
+test "what is known about the variable of a loop is not known about another one with its name" {
+    assert_eq(rests(), -10)
+    assert_eq(hidden_rests(), -13)
+}
+
+fn two_lists(xs: Vec<i64>, ys: Vec<i64>) -> i64 {
+    mut sum = 0
+    for k in 0..xs.len() { sum += xs[k] * at(ys, k) + at(xs, k) }
+    return sum
+}
+
+fn inner_list(xs: Vec<i64>) -> i64 {
+    mut sum = 0
+    for k in 0..xs.len() {
+        sum += xs[k]
+        let xs = [7, 8, 9]
+        sum += xs[k] * 100
+    }
+    return sum
+}
+
+test "a loop that reads two lists with the same name" {
+    assert_eq(two_lists([1, 2, 3], [10, 20, 30]), 146)
+    assert_eq(inner_list([1, 2, 3]), 2406)
+}
+
+fn fill(n: i64) -> i64 {
+    let out = Vec<i64>.with_cap(n)
+    for i in 0..n { out.push(i * 3) }
+    let old = out
+    let out = Vec<i64>.with_cap(n)
+    for i in 0..n { out.push(i + 1) }
+    mut sum = 0
+    for i in 0..n { sum += old[i] * 1000 + out[i] }
+    return sum + out.len() * 100000 + old.len() * 1000000
+}
+
+fn room(n: i64) -> i64 {
+    let out = Vec<i64>.with_cap(n)
+    let n = n * 50
+    for i in 0..n { out.push(i) }
+    return out.len() + out[n - 1]
+}
+
+test "new lists that hide each other, and a hidden size" {
+    assert_eq(fill(4), 4418010)
+    assert_eq(room(4), 399)
+}
+
+fn goes_on(n: i64) -> i64 {
+    mut i = 5
+    mut c = zero(1)
+    while i < n { c += 1; i += 1 }
+    return c
+}
+
+test "a name that is 0 in an expanded function" { assert_eq(goes_on(8), 4) }

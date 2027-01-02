@@ -407,9 +407,11 @@ struct S1Cg {
     ext_nodes: ptr,
     c: CCode, // C libraries that become a part of the program
     has_c: bool,
-    inl_csyms: ptr,
-    inl_cvals: ptr,
-    inl_cbase: i64,
+    // Names inside of inlined functions, the newest last. `env_known` is 1 where `env_vals` is the value in every run.
+    env_syms: Vec<i64>,
+    env_known: Vec<i64>,
+    env_vals: Vec<i64>,
+    env_base: i64, // where the names of the innermost function start; the ones before are not visible in it
     tre_acc_off: i64,
     tre_top_pos: i64,
     tre_active: i64
@@ -1292,27 +1294,48 @@ pub trusted fn cg1_magic_s64(d: i64, out_box: ptr) {
     store64(out_box, 8, p - 64)
 }
 
+// The newest name `sm` of the innermost inlined function, or -1. A name without a known value hides an older one with a value:
+// `spec-self/inliner.rama` proves that inlining is right with this rule, and only with it.
+fn cg1_env_find(g: S1Cg, sm: i64) -> i64 {
+    mut i = g.env_syms.len() - 1
+    while i >= g.env_base {
+        if g.env_syms[i] == sm { return i }
+        i -= 1
+    }
+    return -1
+}
+
+pub fn cg1_env_push(g: S1Cg, sm: i64, known: i64, value: i64) {
+    g.env_syms.push(sm)
+    g.env_known.push(known)
+    g.env_vals.push(value)
+}
+
+/// Starts the names of an inlined function: the ones from `from` on are its parameters. Gives back what `cg1_env_leave` needs.
+pub fn cg1_env_enter(g: S1Cg, from: i64) -> i64 {
+    let before = g.env_base
+    g.env_base = from
+    g.inline_depth = g.inline_depth + 1
+    return before
+}
+
+pub fn cg1_env_leave(g: S1Cg, from: i64, before: i64) {
+    while g.env_syms.len() > from { g.env_syms.pop(); g.env_known.pop(); g.env_vals.pop() }
+    g.env_base = before
+    g.inline_depth = g.inline_depth - 1
+}
+
 /// Zero-allocation constant evaluator with zero-arg const-function folding (`-O2`).
 pub trusted fn cg1_eval_const_g(g: S1Cg, nd: i64, depth: i64, out: ptr) -> i64 {
     if nd == 0 || depth >= 30 { return 0 }
     let ast = g.ast
     let k = nd_kind(ast, nd)
     if k == ND1_INT || k == ND1_BOOL { store64(out, 0, nd_ival(ast, nd)); return 1 }
-    if k == ND1_IDENT && vec_len(g.inl_csyms) > g.inl_cbase {
-        let sm = nd_sym(ast, nd)
-        mut ci = vec_len(g.inl_csyms) - 1
-        while ci >= g.inl_cbase {
-            if vec_get(g.inl_csyms, ci) == sm {
-                mut seen_cnt = 0
-                mut li = g.loc_base
-                while li < vec_len(g.loc_syms) {
-                    if vec_get(g.loc_syms, li) == sm { seen_cnt += 1 }
-                    li += 1
-                }
-                if seen_cnt <= 1 { store64(out, 0, vec_get(g.inl_cvals, ci)); return 1 }
-            }
-            ci -= 1
-        }
+    if k == ND1_IDENT {
+        let at = cg1_env_find(g, nd_sym(ast, nd))
+        if at < 0 || g.env_known[at] == 0 { return 0 }
+        store64(out, 0, g.env_vals[at])
+        return 1
     }
     if k == ND1_CALL && g.can_inline != 0 && nd_op(ast, nd) == 0 && nd_klen(ast, nd) == 0 && nd_sym(ast, nd) != 0 {
         let fid = cg1_find_fn(g, nd_sym(ast, nd))
@@ -1560,7 +1583,7 @@ trusted fn cg1_try_inline(g: S1Cg, nd: i64) -> i64 {
         ms += 1
     }
     // Evaluate arguments in caller scope; alias local args safely when all trailing args are pure simple.
-    let saved_ic = vec_len(g.inl_csyms)
+    let saved_env = g.env_syms.len()
     let arg_cf = Vec.zeros(4)
     let arg_cv = Vec.zeros(4)
     mut o0 = 0
@@ -1612,17 +1635,12 @@ trusted fn cg1_try_inline(g: S1Cg, nd: i64) -> i64 {
         vec_push(g.loc_syms, nd_sym(a, pnd))
         vec_push(g.loc_offs, poff)
         vec_push(g.loc_tys, nd_sym2(a, pnd))
-        if i < 4 && arg_cf[i] != 0 {
-            vec_push(g.inl_csyms, nd_sym(a, pnd))
-            vec_push(g.inl_cvals, arg_cv[i])
-        }
+        if i < 4 { cg1_env_push(g, nd_sym(a, pnd), arg_cf[i], arg_cv[i]) }
         i += 1
     }
     let prev_base = g.loc_base
-    let prev_ib = g.inl_cbase
+    let prev_env = cg1_env_enter(g, saved_env)
     g.loc_base = pbase
-    g.inl_cbase = saved_ic
-    g.inline_depth = g.inline_depth + 1
     let marks = a.marks
     let before = marks.now
     if marks.on { marks.enter(sm, nd_line(a, fnd)) }
@@ -1633,9 +1651,7 @@ trusted fn cg1_try_inline(g: S1Cg, nd: i64) -> i64 {
     }
     cg1_expr(g, nd_a(a, nd_kid(a, body, nb - 1)))
     marks.now = before
-    g.inline_depth = g.inline_depth - 1
-    g.inl_cbase = prev_ib
-    while vec_len(g.inl_csyms) > saved_ic { vec_pop(g.inl_csyms); vec_pop(g.inl_cvals) }
+    cg1_env_leave(g, saved_env, prev_env)
     g.loc_base = prev_base
     cg1_pop_locs(g, saved_l)
     g.cur_slots = saved_sp
@@ -3612,7 +3628,7 @@ trusted fn cg1_stmt_at(g: S1Cg, nd: i64) -> i64 {
         if ty == 0 && nd_a(a, nd) != 0 {
             ty = cg1_infer_expr_ty(g, nd_a(a, nd))
         }
-        let nsm = nd_sym(a, nd)
+        let nsm = if g.inline_depth == 0 { nd_sym(a, nd) } else { 0 } // `zero_syms` is about the function itself
         if nsm != 0 {
             mut zi = 0
             while zi < vec_len(g.zero_syms) {
@@ -3627,6 +3643,7 @@ trusted fn cg1_stmt_at(g: S1Cg, nd: i64) -> i64 {
         }
         cg1_expr(g, nd_a(a, nd))
         let off = cg1_alloc_loc(g, nd_sym(a, nd), ty)
+        if g.inline_depth > 0 { cg1_env_push(g, nd_sym(a, nd), 0, 0) }
         cg1_store_loc(cb, off, R_RAX)
         return 0
     }
@@ -3636,7 +3653,7 @@ trusted fn cg1_stmt_at(g: S1Cg, nd: i64) -> i64 {
         if nd_kind(a, lhs) == ND1_IDENT {
             let lsm = nd_sym(a, lhs)
             mut zi = 0
-            while zi < vec_len(g.zero_syms) {
+            while zi < vec_len(g.zero_syms) && g.inline_depth == 0 {
                 if vec_get(g.zero_syms, zi) == lsm { vec_set(g.zero_syms, zi, 0) }
                 zi += 1
             }
@@ -5149,9 +5166,10 @@ pub trusted fn s1_codegen_elf_inc(ast: S1Ast, items: ptr, out_path: str, opt_lvl
         ext_nodes: vec_new(),
         c: CCode { code: [], data: [], zeros: 0, places: Map.new(), problem: "" },
         has_c: false,
-        inl_csyms: vec_new(),
-        inl_cvals: vec_new(),
-        inl_cbase: 0,
+        env_syms: [],
+        env_known: [],
+        env_vals: [],
+        env_base: 0,
         tre_acc_off: 0,
         tre_top_pos: 0,
         tre_active: 0

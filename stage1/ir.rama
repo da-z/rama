@@ -92,23 +92,25 @@ struct S1Ir {
     var_syms: ptr,
     var_vregs: ptr,
     n_vars: i64,
-    licm_syms: ptr,
-    licm_vregs: ptr,
+    var_base: i64, // where the variables of the innermost inlined function start; the ones before are not visible in it
+    // What is known about a variable belongs to its register, never to its name: another variable may have the same one.
+    licm_of: ptr, // register of a list
+    licm_vregs: ptr, // and the one that holds the address of its items
     n_licm: i64,
     fvec_syms: ptr,
+    fvec_of: ptr, // register of a list that is new, or -1 once it is used
     fvec_cap_c: ptr,
-    fvec_cap_sym: ptr,
+    fvec_cap_of: ptr, // register of the number it has room for, or -1
     fvec_is32: ptr,
     n_fvec: i64,
-    ph_syms: ptr,
-    ph_vec: ptr,
+    ph_of: ptr,
     ph_dp: ptr,
     ph_len: ptr,
     ph_is32: ptr,
     ph_fused: ptr,
     ph_disp: ptr,
     n_ph: i64,
-    nonneg_syms: ptr,
+    nonneg_of: ptr,
     n_nonneg: i64,
     loop_cont: ptr,
     loop_brk: ptr,
@@ -128,7 +130,7 @@ trusted fn ir1_new(g: S1Cg) -> S1Ir {
     for i in 0..ir.n_calls * 8 { store64(ir.calls, i * 8, 0) }
     for i in 0..ir.n_vregs { store64(ir.v_reg, i * 8, 0); store64(ir.v_spill, i * 8, 0) }
     for i in 0..4 { store64(ir.used_cs, i * 8, 0) }
-    ir.n_insts = 0; ir.n_calls = 0; ir.n_vregs = 0; ir.n_labels = 0; ir.overflow = 0; ir.n_vars = 0
+    ir.n_insts = 0; ir.n_calls = 0; ir.n_vregs = 0; ir.n_labels = 0; ir.overflow = 0; ir.n_vars = 0; ir.var_base = 0
     ir.n_licm = 0; ir.n_fvec = 0; ir.n_ph = 0; ir.n_nonneg = 0; ir.loop_depth = 0
     ir.has_call = 0; ir.rdx_used = 0; ir.n_spills = 0
     return ir
@@ -148,23 +150,24 @@ trusted fn ir1_make(g: S1Cg) -> S1Ir {
         var_syms: alloc(128 * 8),
         var_vregs: alloc(128 * 8),
         n_vars: 0,
-        licm_syms: alloc(16 * 8),
+        var_base: 0,
+        licm_of: alloc(16 * 8),
         licm_vregs: alloc(16 * 8),
         n_licm: 0,
         fvec_syms: alloc(16 * 8),
+        fvec_of: alloc(16 * 8),
         fvec_cap_c: alloc(16 * 8),
-        fvec_cap_sym: alloc(16 * 8),
+        fvec_cap_of: alloc(16 * 8),
         fvec_is32: alloc(16 * 8),
         n_fvec: 0,
-        ph_syms: alloc(8 * 8),
-        ph_vec: alloc(8 * 8),
+        ph_of: alloc(8 * 8),
         ph_dp: alloc(8 * 8),
         ph_len: alloc(8 * 8),
         ph_is32: alloc(8 * 8),
         ph_fused: alloc(8 * 8),
         ph_disp: alloc(8 * 8),
         n_ph: 0,
-        nonneg_syms: alloc(16 * 8),
+        nonneg_of: alloc(16 * 8),
         n_nonneg: 0,
         loop_cont: alloc(16 * 8),
         loop_brk: alloc(16 * 8),
@@ -216,17 +219,43 @@ trusted fn ir1_imm(ir: S1Ir, i: i64) -> i64 = load64(ir.insts, i * 56 + 48)
 
 trusted fn ir1_find_var(ir: S1Ir, sm: i64) -> i64 {
     mut i = ir.n_vars - 1
-    while i >= 0 {
+    while i >= ir.var_base {
         if load64(ir.var_syms, i * 8) == sm { return load64(ir.var_vregs, i * 8) }
         i -= 1
     }
     return -1
 }
 
-trusted fn ir1_find_licm(ir: S1Ir, sm: i64) -> i64 {
+// A new variable with the register `v`
+trusted fn ir1_bind(ir: S1Ir, sm: i64, v: i64) {
+    if ir.n_vars >= 128 { ir.overflow = 1; return }
+    store64(ir.var_syms, ir.n_vars * 8, sm)
+    store64(ir.var_vregs, ir.n_vars * 8, v)
+    ir.n_vars = ir.n_vars + 1
+}
+
+/// The register of a variable that is never negative
+trusted fn ir1_set_nonneg(ir: S1Ir, v: i64) {
+    if ir.n_nonneg >= 16 { return }
+    store64(ir.nonneg_of, ir.n_nonneg * 8, v)
+    ir.n_nonneg = ir.n_nonneg + 1
+}
+
+trusted fn ir1_is_nonneg(ir: S1Ir, v: i64) -> bool {
+    for i in 0..ir.n_nonneg { if load64(ir.nonneg_of, i * 8) == v { return true } }
+    return false
+}
+
+/// The list in register `v` is not new any more.
+trusted fn ir1_used_vec(ir: S1Ir, v: i64) {
+    for i in 0..ir.n_fvec { if load64(ir.fvec_of, i * 8) == v { store64(ir.fvec_of, i * 8, -1) } }
+}
+
+// Where the items of the list in register `v` are, when a loop around has read that before, or -1
+trusted fn ir1_find_licm(ir: S1Ir, v: i64) -> i64 {
     mut i = ir.n_licm - 1
-    while i >= 0 {
-        if load64(ir.licm_syms, i * 8) == sm { return load64(ir.licm_vregs, i * 8) }
+    while i >= 0 && v >= 0 {
+        if load64(ir.licm_of, i * 8) == v { return load64(ir.licm_vregs, i * 8) }
         i -= 1
     }
     return -1
@@ -580,7 +609,7 @@ fn ir1_load_ahead(ir: S1Ir, vec: i64) -> i64 {
 }
 
 fn ir1_vec_data_ahead(ir: S1Ir, vec_nd: i64) -> i64 {
-    let cached = ir1_find_licm(ir, nd_sym(ir.g.ast, vec_nd))
+    let cached = ir1_find_licm(ir, ir1_find_var(ir, nd_sym(ir.g.ast, vec_nd)))
     return if cached >= 0 { cached } else { ir1_load_ahead(ir, ir1_lower_expr(ir, vec_nd)) }
 }
 
@@ -592,12 +621,12 @@ trusted fn ir1_read_lists_ahead(ir: S1Ir, body: i64, cond: i64, own: i64) {
     ir1_collect_hoist_vecs(ir.g, body, syms, count)
     for i in 0..load64(count, 0) {
         let sym = load64(syms, i * 8)
-        if ir.n_licm >= 16 || sym == own || ir1_find_licm(ir, sym) >= 0 { continue }
+        if ir.n_licm >= 16 || sym == own { continue }
         if ir1_vec_mutated_in(ir.g, body, sym) || ir1_vec_mutated_in(ir.g, cond, sym) { continue }
         let list = ir1_find_var(ir, sym)
-        if list < 0 { continue }
+        if list < 0 || ir1_find_licm(ir, list) >= 0 { continue }
         let dp = ir1_load_ahead(ir, list)
-        store64(ir.licm_syms, ir.n_licm * 8, sym)
+        store64(ir.licm_of, ir.n_licm * 8, list)
         store64(ir.licm_vregs, ir.n_licm * 8, dp)
         ir.n_licm = ir.n_licm + 1
     }
@@ -637,13 +666,8 @@ trusted fn ir1_lower_for_items(ir: S1Ir, nd: i64) {
     if !fixed { ir1_emit(ir, IR1_LOAD64, data, list, -1, -1, 0, 0) }
     ir1_emit(ir, match kind { 1 | 3 => IR1_IDX_LD8, 4 => IR1_IDX_LD32, _ => IR1_IDX_LD64 }, x, data, i, -1, 0, 0)
     if kind == 1 { ir1_emit(ir, IR1_JZ, -1, x, -1, -1, l_end, 0) }
-    store64(ir.var_syms, ir.n_vars * 8, own)
-    store64(ir.var_vregs, ir.n_vars * 8, x)
-    ir.n_vars = ir.n_vars + 1
-    if (kind == 1 || kind == 3) && ir.n_nonneg < 16 {
-        store64(ir.nonneg_syms, ir.n_nonneg * 8, own)
-        ir.n_nonneg = ir.n_nonneg + 1
-    }
+    ir1_bind(ir, own, x)
+    if kind == 1 || kind == 3 { ir1_set_nonneg(ir, x) }
     ir.loop_depth = depth + 1
     store64(ir.loop_cont, depth * 8, l_cont)
     store64(ir.loop_brk, depth * 8, l_end)
@@ -671,7 +695,7 @@ fn ir1_is_sum_of(ast: S1Ast, body: i64, x: i64) -> bool {
 fn ir1_lower_vec_data(ir: S1Ir, vec_nd: i64) -> i64 {
     let ast = ir.g.ast
     if nd_kind(ast, vec_nd) == ND1_IDENT {
-        let cached = ir1_find_licm(ir, nd_sym(ast, vec_nd))
+        let cached = ir1_find_licm(ir, ir1_find_var(ir, nd_sym(ast, vec_nd)))
         if cached >= 0 { return cached }
     }
     let vv = ir1_lower_expr(ir, vec_nd)
@@ -775,14 +799,8 @@ trusted fn ir1_lower_expr_at(ir: S1Ir, nd: i64) -> i64 {
     }
     if k == ND1_IDENT {
         // Any non-hoisted reference to a fresh vec (aliasing, helper call, read) invalidates push-hoisting
-        let isym = nd_sym(ast, nd)
-        mut fi = 0
-        while fi < ir.n_fvec {
-            if load64(ir.fvec_syms, fi * 8) == isym { store64(ir.fvec_syms, fi * 8, 0) }
-            fi += 1
-        }
-        let v = ir1_find_var(ir, isym)
-        if v >= 0 { return v }
+        let v = ir1_find_var(ir, nd_sym(ast, nd))
+        if v >= 0 { ir1_used_vec(ir, v); return v }
         ir.overflow = 1
         return 0
     }
@@ -886,20 +904,12 @@ trusted fn ir1_lower_expr_at(ir: S1Ir, nd: i64) -> i64 {
             }
             if (op == TK_SLASH || op == TK_PERCENT) && imm >= 2 && imm <= 1000000000 {
                 let d = ir1_new_vreg(ir)
-                mut nn = 0
-                if nd_kind(ast, nd_a(ast, nd)) == ND1_IDENT {
-                    let asym = nd_sym(ast, nd_a(ast, nd))
-                    mut ni = 0
-                    while ni < ir.n_nonneg {
-                        if load64(ir.nonneg_syms, ni * 8) == asym { nn = 1; break }
-                        ni += 1
-                    }
-                }
-                if nn != 0 && op == TK_PERCENT && (imm & (imm - 1)) == 0 {
+                let nn = nd_kind(ast, nd_a(ast, nd)) == ND1_IDENT && ir1_is_nonneg(ir, va)
+                if nn && op == TK_PERCENT && (imm & (imm - 1)) == 0 {
                     ir1_emit(ir, IR1_AND_IMM, d, va, -1, -1, imm - 1, 0)
                     return d
                 }
-                ir1_emit(ir, if op == TK_SLASH { IR1_DIV_CONST } else { IR1_MOD_CONST }, d, va, -1, -1, imm, nn)
+                ir1_emit(ir, if op == TK_SLASH { IR1_DIV_CONST } else { IR1_MOD_CONST }, d, va, -1, -1, imm, if nn { 1 } else { 0 })
                 return d
             }
         }
@@ -1076,10 +1086,10 @@ trusted fn ir1_lower_expr_at(ir: S1Ir, nd: i64) -> i64 {
             let vn = nd_kid(ast, nd, st_i)
             let val = ir1_lower_expr(ir, nd_kid(ast, nd, st_i + 1))
             if nd_kind(ast, vn) == ND1_IDENT {
-                let vsym = nd_sym(ast, vn)
+                let list = ir1_find_var(ir, nd_sym(ast, vn))
                 mut pi = ir.n_ph - 1
-                while pi >= 0 {
-                    if load64(ir.ph_syms, pi * 8) == vsym {
+                while pi >= 0 && list >= 0 {
+                    if load64(ir.ph_of, pi * 8) == list {
                         let is32 = load64(ir.ph_is32, pi * 8) != 0
                         ir1_emit(ir, if is32 { IR1_IDX_ST32 } else { IR1_IDX_ST64 }, -1,
                         load64(ir.ph_dp, pi * 8), load64(ir.ph_len, pi * 8), val, load64(ir.ph_disp, pi * 8), 0)
@@ -1087,14 +1097,9 @@ trusted fn ir1_lower_expr_at(ir: S1Ir, nd: i64) -> i64 {
                             let lv = load64(ir.ph_len, pi * 8)
                             ir1_emit(ir, IR1_ADD_IMM, lv, lv, -1, -1, 1, 0)
                         }
-                        return load64(ir.ph_vec, pi * 8)
+                        return list
                     }
                     pi -= 1
-                }
-                mut fi = 0
-                while fi < ir.n_fvec {
-                    if load64(ir.fvec_syms, fi * 8) == vsym { store64(ir.fvec_syms, fi * 8, 0) }
-                    fi += 1
                 }
             }
             let vv = ir1_lower_expr(ir, vn)
@@ -1130,26 +1135,19 @@ trusted fn ir1_lower_expr_at(ir: S1Ir, nd: i64) -> i64 {
                     store64(avs, i * 8, ir1_lower_expr(ir, arg))
                     i += 1
                 }
-                let saved_v = ir.n_vars
-                let prev_ic = vec_len(g.inl_csyms)
-                i = 0
-                while i < na && ir.n_vars < 128 {
+                let (saved_v, saved_base, saved_env) = (ir.n_vars, ir.var_base, g.env_syms.len())
+                for i in 0..na {
                     let ps = nd_sym(ast, nd_kid(ast, fnd, i))
                     mut pv = load64(avs, i * 8)
                     if has_mut != 0 {
                         pv = ir1_new_vreg(ir)
                         ir1_emit(ir, IR1_MOV, pv, load64(avs, i * 8), -1, -1, 0, 0)
                     }
-                    store64(ir.var_syms, ir.n_vars * 8, ps)
-                    store64(ir.var_vregs, ir.n_vars * 8, pv)
-                    ir.n_vars = ir.n_vars + 1
-                    if load64(aic, i * 8) != 0 {
-                        vec_push(g.inl_csyms, ps)
-                        vec_push(g.inl_cvals, load64(acv, i * 8))
-                    }
-                    i += 1
+                    ir1_bind(ir, ps, pv)
+                    cg1_env_push(g, ps, load64(aic, i * 8), load64(acv, i * 8))
                 }
-                g.inline_depth = g.inline_depth + 1
+                ir.var_base = saved_v
+                let prev_env = cg1_env_enter(g, saved_env)
                 let before = ast.marks.now
                 if ast.marks.on { ast.marks.enter(sm, nd_line(ast, fnd)) }
                 s = 0
@@ -1159,9 +1157,9 @@ trusted fn ir1_lower_expr_at(ir: S1Ir, nd: i64) -> i64 {
                 }
                 let res = ir1_lower_expr(ir, nd_a(ast, nd_kid(ast, body, bk - 1)))
                 ast.marks.now = before
-                g.inline_depth = g.inline_depth - 1
-                while vec_len(g.inl_csyms) > prev_ic { vec_pop(g.inl_csyms); vec_pop(g.inl_cvals) }
+                cg1_env_leave(g, saved_env, prev_env)
                 ir.n_vars = saved_v
+                ir.var_base = saved_base
                 return res
             }
         }
@@ -1203,19 +1201,8 @@ trusted fn ir1_lower_stmt_at(ir: S1Ir, nd: i64) {
         let val = ir1_lower_expr(ir, nd_a(ast, nd))
         let v = ir1_new_vreg(ir)
         ir1_emit(ir, IR1_MOV, v, val, -1, -1, 0, 0)
-        if ir.n_vars < 128 {
-            store64(ir.var_syms, ir.n_vars * 8, nd_sym(ast, nd))
-            store64(ir.var_vregs, ir.n_vars * 8, v)
-            ir.n_vars = ir.n_vars + 1
-        } else { ir.overflow = 1 }
-        // Invalidate any fresh vec shadowed or whose capacity var is shadowed
-        mut vi = 0
-        while vi < ir.n_fvec {
-            if load64(ir.fvec_syms, vi * 8) == nd_sym(ast, nd) || load64(ir.fvec_cap_sym, vi * 8) == nd_sym(ast, nd) {
-                store64(ir.fvec_syms, vi * 8, 0)
-            }
-            vi += 1
-        }
+        ir1_bind(ir, nd_sym(ast, nd), v)
+        if g.inline_depth > 0 { cg1_env_push(g, nd_sym(ast, nd), 0, 0) } // it hides a parameter with this name
         let init = nd_a(ast, nd)
         if ir.loop_depth == 0 && init != 0 && nd_kind(ast, init) == ND1_CALL && nd_sym(ast, init) != 0 && ir.n_fvec < 16 {
             let cnm = s1_sym_str(ast.pool, nd_sym(ast, init))
@@ -1227,15 +1214,17 @@ trusted fn ir1_lower_stmt_at(ir: S1Ir, nd: i64) {
                 if cg1_eval_const_g(g, carg, 0, g.const_box) != 0 && load64(g.const_box, 0) >= 0 {
                     let fi = ir.n_fvec
                     store64(ir.fvec_syms, fi * 8, nd_sym(ast, nd))
+                    store64(ir.fvec_of, fi * 8, v)
                     store64(ir.fvec_cap_c, fi * 8, load64(g.const_box, 0))
-                    store64(ir.fvec_cap_sym, fi * 8, 0)
+                    store64(ir.fvec_cap_of, fi * 8, -1)
                     store64(ir.fvec_is32, fi * 8, if is32 { 1 } else { 0 })
                     ir.n_fvec = fi + 1
                 } else if nd_kind(ast, carg) == ND1_IDENT {
                     let fi = ir.n_fvec
                     store64(ir.fvec_syms, fi * 8, nd_sym(ast, nd))
+                    store64(ir.fvec_of, fi * 8, v)
                     store64(ir.fvec_cap_c, fi * 8, -1)
-                    store64(ir.fvec_cap_sym, fi * 8, nd_sym(ast, carg))
+                    store64(ir.fvec_cap_of, fi * 8, ir1_find_var(ir, nd_sym(ast, carg)))
                     store64(ir.fvec_is32, fi * 8, if is32 { 1 } else { 0 })
                     ir.n_fvec = fi + 1
                 }
@@ -1247,16 +1236,9 @@ trusted fn ir1_lower_stmt_at(ir: S1Ir, nd: i64) {
         let lhs = nd_a(ast, nd)
         let op = nd_op(ast, nd)
         if nd_kind(ast, lhs) == ND1_IDENT {
-            let asym = nd_sym(ast, lhs)
-            mut fi = 0
-            while fi < ir.n_fvec {
-                if load64(ir.fvec_syms, fi * 8) == asym || load64(ir.fvec_cap_sym, fi * 8) == asym {
-                    store64(ir.fvec_syms, fi * 8, 0)
-                }
-                fi += 1
-            }
-            let dst = ir1_find_var(ir, asym)
+            let dst = ir1_find_var(ir, nd_sym(ast, lhs))
             if dst < 0 { ir.overflow = 1; return }
+            for i in 0..ir.n_fvec { if load64(ir.fvec_of, i * 8) == dst || load64(ir.fvec_cap_of, i * 8) == dst { store64(ir.fvec_of, i * 8, -1) } }
             if op == TK_ASSIGN {
                 let val = ir1_lower_expr(ir, nd_b(ast, nd))
                 ir1_emit(ir, IR1_MOV, dst, val, -1, -1, 0, 0)
@@ -1411,70 +1393,63 @@ trusted fn ir1_lower_stmt_at(ir: S1Ir, nd: i64) {
         ir1_emit(ir, IR1_MOV, iv, v_init, -1, -1, 0, 0)
         let end_v = ir1_new_vreg(ir)
         ir1_emit(ir, IR1_MOV, end_v, vend, -1, -1, 0, 0)
-        if ir.n_vars < 128 {
-            store64(ir.var_syms, ir.n_vars * 8, nd_sym(ast, nd))
-            store64(ir.var_vregs, ir.n_vars * 8, iv)
-            ir.n_vars = ir.n_vars + 1
-        }
+        ir1_bind(ir, nd_sym(ast, nd), iv)
         ir1_read_lists_ahead(ir, body, 0, 0)
         // Hoist fresh with_cap vector pushes (top-level loop only, no early exits)
         let saved_ph = ir.n_ph
         if lo_c == 0 && ir.loop_depth == 0 && !ir1_has_early_exit(g, body) {
             let has_hi_c = cg1_eval_const_g(g, nd_b(ast, nd), 0, g.const_box) != 0
             let hi_c = if has_hi_c { load64(g.const_box, 0) } else { -1 }
-            let hi_sym = if nd_kind(ast, nd_b(ast, nd)) == ND1_IDENT { nd_sym(ast, nd_b(ast, nd)) } else { 0 }
+            let hi_of = if nd_kind(ast, nd_b(ast, nd)) == ND1_IDENT { ir1_find_var(ir, nd_sym(ast, nd_b(ast, nd))) } else { -1 }
             let po_box = alloc(16)
             mut fi = 0
             while fi < ir.n_fvec && ir.n_ph < 8 {
                 let fsym = load64(ir.fvec_syms, fi * 8)
-                if fsym != 0 {
+                let vv = load64(ir.fvec_of, fi * 8)
+                if vv >= 0 && ir1_find_var(ir, fsym) == vv { // the loop can see it by its name
                     let cap_ok = (has_hi_c && load64(ir.fvec_cap_c, fi * 8) >= 0 && load64(ir.fvec_cap_c, fi * 8) >= hi_c) ||
-                    (hi_sym != 0 && load64(ir.fvec_cap_sym, fi * 8) == hi_sym)
+                    (hi_of >= 0 && load64(ir.fvec_cap_of, fi * 8) == hi_of)
                     if cap_ok {
                         store64(po_box, 0, 0)
                         store64(po_box, 8, 0)
                         ir1_scan_vec_push_uses(g, body, fsym, po_box)
                         if load64(po_box, 0) == 1 && load64(po_box, 8) == 0 {
-                            let vv = ir1_find_var(ir, fsym)
-                            if vv >= 0 {
-                                let dp = ir1_new_vreg(ir)
-                                ir1_emit(ir, IR1_LOAD64, dp, vv, -1, -1, 0, 0)
-                                mut uncond = 0
-                                if nd_kind(ast, body) == ND1_BLOCK {
-                                    mut has_cf = 0
-                                    mut bi = 0
-                                    while bi < nd_klen(ast, body) {
-                                        let bs = nd_kid(ast, body, bi)
-                                        let bsk = nd_kind(ast, bs)
-                                        if bsk == ND1_BREAK || bsk == ND1_CONTINUE || bsk == ND1_RETURN { has_cf = 1 }
-                                        let ex = if bsk == ND1_EXPR_STMT { nd_a(ast, bs) } else { bs }
-                                        if nd_kind(ast, ex) == ND1_CALL && nd_sym(ast, ex) != 0 {
-                                            let sti = if nd_op(ast, ex) == 2 { 1 } else { 0 }
-                                            if nd_klen(ast, ex) == sti + 2 {
-                                                let vn = nd_kid(ast, ex, sti)
-                                                if nd_kind(ast, vn) == ND1_IDENT && nd_sym(ast, vn) == fsym { uncond = 1 }
-                                            }
+                            let dp = ir1_new_vreg(ir)
+                            ir1_emit(ir, IR1_LOAD64, dp, vv, -1, -1, 0, 0)
+                            mut uncond = 0
+                            if nd_kind(ast, body) == ND1_BLOCK {
+                                mut has_cf = 0
+                                mut bi = 0
+                                while bi < nd_klen(ast, body) {
+                                    let bs = nd_kid(ast, body, bi)
+                                    let bsk = nd_kind(ast, bs)
+                                    if bsk == ND1_BREAK || bsk == ND1_CONTINUE || bsk == ND1_RETURN { has_cf = 1 }
+                                    let ex = if bsk == ND1_EXPR_STMT { nd_a(ast, bs) } else { bs }
+                                    if nd_kind(ast, ex) == ND1_CALL && nd_sym(ast, ex) != 0 {
+                                        let sti = if nd_op(ast, ex) == 2 { 1 } else { 0 }
+                                        if nd_klen(ast, ex) == sti + 2 {
+                                            let vn = nd_kid(ast, ex, sti)
+                                            if nd_kind(ast, vn) == ND1_IDENT && nd_sym(ast, vn) == fsym { uncond = 1 }
                                         }
-                                        bi += 1
                                     }
-                                    if has_cf != 0 { uncond = 0 }
+                                    bi += 1
                                 }
-                                mut lv = iv
-                                if uncond == 0 {
-                                    lv = ir1_new_vreg(ir)
-                                    ir1_emit(ir, IR1_IMM, lv, -1, -1, -1, 0, 0)
-                                }
-                                let pi = ir.n_ph
-                                store64(ir.ph_syms, pi * 8, fsym)
-                                store64(ir.ph_vec, pi * 8, vv)
-                                store64(ir.ph_dp, pi * 8, dp)
-                                store64(ir.ph_len, pi * 8, lv)
-                                store64(ir.ph_is32, pi * 8, load64(ir.fvec_is32, fi * 8))
-                                store64(ir.ph_fused, pi * 8, uncond)
-                                store64(ir.ph_disp, pi * 8, 0)
-                                ir.n_ph = pi + 1
-                                store64(ir.fvec_syms, fi * 8, 0)
+                                if has_cf != 0 { uncond = 0 }
                             }
+                            mut lv = iv
+                            if uncond == 0 {
+                                lv = ir1_new_vreg(ir)
+                                ir1_emit(ir, IR1_IMM, lv, -1, -1, -1, 0, 0)
+                            }
+                            let pi = ir.n_ph
+                            store64(ir.ph_of, pi * 8, vv)
+                            store64(ir.ph_dp, pi * 8, dp)
+                            store64(ir.ph_len, pi * 8, lv)
+                            store64(ir.ph_is32, pi * 8, load64(ir.fvec_is32, fi * 8))
+                            store64(ir.ph_fused, pi * 8, uncond)
+                            store64(ir.ph_disp, pi * 8, 0)
+                            ir.n_ph = pi + 1
+                            store64(ir.fvec_of, fi * 8, -1)
                         }
                     }
                 }
@@ -1487,10 +1462,7 @@ trusted fn ir1_lower_stmt_at(ir: S1Ir, nd: i64) {
         ir1_emit(ir, IR1_JCC, -1, iv, end_v, -1, l_end, 0x8D)
         ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, l_body, 1)
         let saved_nonneg = ir.n_nonneg
-        if lo_c >= 0 && ir.n_nonneg < 16 {
-            store64(ir.nonneg_syms, ir.n_nonneg * 8, nd_sym(ast, nd))
-            ir.n_nonneg = ir.n_nonneg + 1
-        }
+        if lo_c >= 0 { ir1_set_nonneg(ir, iv) }
         mut unroll_k = 1
         if lo_c == 0 && cg1_eval_const_g(g, nd_b(ast, nd), 0, g.const_box) != 0 {
             let hi_u = load64(g.const_box, 0)
@@ -1551,7 +1523,7 @@ trusted fn ir1_lower_stmt_at(ir: S1Ir, nd: i64) {
         ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, l_end, 0)
         mut pi = saved_ph
         while pi < ir.n_ph {
-            ir1_emit(ir, IR1_STORE64, -1, load64(ir.ph_vec, pi * 8), load64(ir.ph_len, pi * 8), -1, 8, 0)
+            ir1_emit(ir, IR1_STORE64, -1, load64(ir.ph_of, pi * 8), load64(ir.ph_len, pi * 8), -1, 8, 0)
             pi += 1
         }
         ir.n_ph = saved_ph

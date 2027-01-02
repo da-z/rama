@@ -67,7 +67,16 @@ struct S1ProofK {
     tfn_nd_cap: i64,
     scratch_oc: S1OmegaCert,
     rows_buf: ptr,
-    test_buf: ptr
+    test_buf: ptr,
+    // Conditions that are known in the current case, and whether they are true. `pk_norm` uses them while `known_on` is set,
+    // and then `stuck` is the first condition of an `if` it could not decide.
+    known_t: ptr,
+    known_v: ptr,
+    known_on: bool,
+    stuck: ptr,
+    splits_left: i64,
+    // How often `pk_norm` ran for the current proof. At `PK_MOST_STEPS` nothing is calculated any more, and the proof fails.
+    steps: i64
 }
 
 struct S1Ind {
@@ -1863,6 +1872,7 @@ fn pk_eval_body(pk: S1ProofK, nd: i64, env_s: ptr, env_v: ptr, expect_ty: i64, f
             if res != 0 && ity != 0 { return pk_elab_domain(pk, res, ity) }
             return res
         }
+        pk_note_stuck(pk, cn)
         return 0
     }
     if k == ND1_CALL {
@@ -1937,7 +1947,12 @@ fn pk_eval_body(pk: S1ProofK, nd: i64, env_s: ptr, env_v: ptr, expect_ty: i64, f
         let sc = pk_norm(pk, sc0, fuel - 1)
         if sc == 0 { return 0 }
         let sck = pt1_k(sc)
-        if sck != PT1_CTOR && sck != PT1_INT && sck != PT1_BOOL { return 0 }
+        let sc_ty = pk_infer_term_ty(pk, sc)
+        let is_num = sck != PT1_INT && (sc_ty == pk.sym_i64 || sc_ty == pk.sym_Int)
+        if sck != PT1_CTOR && sck != PT1_INT && sck != PT1_BOOL && !is_num {
+            if sc_ty == pk.sym_bool { pk_note_stuck(pk, sc) }
+            return 0
+        }
         let mty = if expect_ty == pk.sym_i64 || expect_ty == pk.sym_Int { expect_ty }
         else if nd < pk.tfn_nd_cap { pk_arr_get(pk.tfn_nd_ty, nd) }
         else { 0 }
@@ -1952,7 +1967,13 @@ fn pk_eval_body(pk: S1ProofK, nd: i64, env_s: ptr, env_v: ptr, expect_ty: i64, f
                     let r = pk_eval_body(pk, nd_a(a, arm), env_s, env_v, mty, fuel - 1)
                     return if r != 0 && mty != 0 { pk_elab_domain(pk, r, mty) } else { r }
                 }
-                if !is_bp && sck == PT1_INT && pt1_iv(sc) == nd_ival(a, arm) {
+                mut is_hit = sck == PT1_INT && pt1_iv(sc) == nd_ival(a, arm)
+                if !is_bp && is_num {
+                    let same = pk_norm(pk, pt1_bin(PT1_BINOP, TK_EQEQ, sc, pt1_int_ty(nd_ival(a, arm), sc_ty)), fuel - 1)
+                    if pt1_k(same) != PT1_BOOL { pk_note_stuck(pk, same); return 0 }
+                    is_hit = pt1_iv(same) != 0
+                }
+                if !is_bp && is_hit {
                     let r = pk_eval_body(pk, nd_a(a, arm), env_s, env_v, mty, fuel - 1)
                     return if r != 0 && mty != 0 { pk_elab_domain(pk, r, mty) } else { r }
                 }
@@ -1998,7 +2019,41 @@ trusted fn pk_i128_fits_i64(a: ptr) -> bool {
     return false
 }
 
-trusted fn pk_norm(pk: S1ProofK, t: ptr, fuel: i64) -> ptr {
+fn pk_norm(pk: S1ProofK, t: ptr, fuel: i64) -> ptr {
+    if pk.steps >= PK_MOST_STEPS { return t }
+    pk.steps = pk.steps + 1
+    let r = pk_norm_plain(pk, t, fuel)
+    if !pk.known_on || r == 0 { return r }
+    for i in 0..vec_len(pk.known_t) {
+        if pk_pt_alpha_eq(pk, vec_get(pk.known_t, i), r) { return pt1_bool(vec_get(pk.known_v, i)) }
+    }
+    return r
+}
+
+// Can a proof try both values of `c`? It must be a `bool` that always has one.
+fn pk_can_split(pk: S1ProofK, c: ptr) -> bool {
+    return pt1_is_div_free(c) && pk_infer_term_ty(pk, c) == pk.sym_bool
+}
+
+// The part of the condition `c` to decide first: `a` in `a && b`. 0 when it cannot be split.
+fn pk_split_atom(pk: S1ProofK, c: ptr) -> ptr {
+    mut t = c
+    loop {
+        if pt1_k(t) == PT1_NOT { t = pt1_arg(t, 0); continue }
+        if pt1_k(t) != PT1_BINOP { break }
+        let op = pt1_op(t)
+        let of_bools = (op == TK_EQEQ || op == TK_NEQ) && pk_infer_term_ty(pk, pt1_arg(t, 0)) == pk.sym_bool
+        if !of_bools && op != TK_ANDAND && op != TK_OROR { break }
+        t = pt1_arg(t, if pt1_k(pt1_arg(t, 0)) == PT1_BOOL { 1 } else { 0 })
+    }
+    return if pt1_k(t) != PT1_BOOL && pk_can_split(pk, t) { t } else { 0 }
+}
+
+fn pk_note_stuck(pk: S1ProofK, c: ptr) {
+    if pk.known_on && pk.stuck == 0 && c != 0 { pk.stuck = pk_split_atom(pk, c) }
+}
+
+trusted fn pk_norm_plain(pk: S1ProofK, t: ptr, fuel: i64) -> ptr {
     if t == 0 || fuel <= 0 { return t }
     let k = pt1_k(t)
     if k == PT1_NOT && pt1_na(t) == 1 {
@@ -2207,7 +2262,10 @@ trusted fn pk_norm(pk: S1ProofK, t: ptr, fuel: i64) -> ptr {
         let saved = pk_ctx_len(pk)
         pk_ctx_push(pk, pt1_s(t), pt1_ty(t), 0, 0)
         let old = pt1_arg(t, 0)
+        let known_on = pk.known_on
+        pk.known_on = false // the variable of `forall x` may have the name of another one
         let nb = pk_norm(pk, old, fuel - 1)
+        pk.known_on = known_on
         pk_ctx_pop(pk, saved)
         if nb != old { return pt1_quant(k, pt1_s(t), pt1_ty(t), nb) }
         return t
@@ -2882,6 +2940,32 @@ fn pk_nz_from_atom(pk: S1ProofK, nd: i64, want_true: i64) -> i64 {
     return 0
 }
 
+/// The value of a sum, difference, product, or negation of numbers in the source into `out`. False when it has another part, or when
+/// a step leaves 64 bits: a proof would count on without limit there, and the program would wrap around.
+trusted fn pk_literal_value(a: S1Ast, nd: i64, out: ptr) -> bool {
+    let k = nd_kind(a, nd)
+    if k == ND1_INT { s1_i128_from_i64(nd_ival(a, nd), out); return true }
+    let (l, r) = (alloc(16), alloc(16))
+    s1_i128_from_i64(0, l)
+    if k == ND1_UNOP && nd_op(a, nd) == TK_MINUS { return pk_literal_value(a, nd_a(a, nd), r) && s1_i128_sub(l, r, out) && pk_i128_fits_i64(out) }
+    if k != ND1_BINOP || !pk_literal_value(a, nd_a(a, nd), l) || !pk_literal_value(a, nd_b(a, nd), r) { return false }
+    let op = nd_op(a, nd)
+    if op == TK_SLASH || op == TK_PERCENT { return pk_literal_ratio(op, l, r, out) }
+    let ok = if op == TK_PLUS { s1_i128_add(l, r, out) } else if op == TK_MINUS { s1_i128_sub(l, r, out) } else if op == TK_STAR { s1_i128_mul(l, r, out) } else { false }
+    return ok && pk_i128_fits_i64(out)
+}
+
+trusted fn pk_literal_ratio(op: i64, l: ptr, r: ptr, out: ptr) -> bool {
+    let (x, y) = (load64(l, 8), load64(r, 8))
+    if y == 0 || y == -1 { return false }
+    s1_i128_from_i64(if op == TK_SLASH { x / y } else { x % y }, out)
+    return true
+}
+
+fn pk_literal_err(pk: S1ProofK, ln: i64) {
+    pk_err(pk, ln, "total_fn_literal", "this number does not fit in 64 bits, or is calculated from names without a type; write one, as in `let k: i64 = ..`")
+}
+
 trusted fn pk_check_tfn_expr(pk: S1ProofK, tf: S1Tfn, dec_param: i64, dec_param_ty: i64,
 allowed_fns: i64, smaller: ptr, loc_syms: ptr, loc_tys: ptr, nd: i64, expected_ty: i64) -> i64 {
     let a = pk.ast
@@ -2928,6 +3012,7 @@ allowed_fns: i64, smaller: ptr, loc_syms: ptr, loc_tys: ptr, nd: i64, expected_t
         smaller, loc_syms, loc_tys, nd_a(a, nd), 0)
         if at == 0 { return 0 }
         if nd_op(a, nd) == TK_MINUS && pk_is_numeric_ty(pk, at) {
+            if at == pk.sym_num_lit && !pk_literal_value(a, nd, alloc(16)) { pk_literal_err(pk, ln); return 0 }
             if nd < pk.tfn_nd_cap && at != pk.sym_num_lit { pk_arr_set(pk.tfn_nd_ty, nd, at) }
             return at
         }
@@ -2948,6 +3033,7 @@ allowed_fns: i64, smaller: ptr, loc_syms: ptr, loc_tys: ptr, nd: i64, expected_t
         }
         let op = nd_op(a, nd)
         if op == TK_PLUS || op == TK_MINUS || op == TK_STAR || op == TK_SLASH || op == TK_PERCENT {
+            if ut == pk.sym_num_lit && !pk_literal_value(a, nd, alloc(16)) { pk_literal_err(pk, ln); return 0 }
             if op == TK_SLASH || op == TK_PERCENT {
                 let rhs = nd_b(a, nd)
                 mut ok_div = 0
@@ -3986,9 +4072,20 @@ trusted fn pk_bv_decide_prove(pk: S1ProofK, goal0: ptr, line: i64, cb: ptr) -> b
         return true
     }
     if res == 0 && vec_len(cnf.model) > 0 {
+        let n = vec_len(bm.atoms)
+        for ai in 0..n {
+            if pt1_k(vec_get(bm.atoms, ai)) != PT1_VAR {
+                let mb = bytes_new(128)
+                let what = vec_get(bm.atoms, ai)
+                bytes_push_str(mb, "bv_decide does not know what ")
+                bytes_push_str(mb, if pt1_k(what) == PT1_APP { str_concat3("`", s1_sym_str(pk.ast.pool, pt1_s(what)), "(..)`") } else { "a part of the goal" })
+                bytes_push_str(mb, " is, and the goal is false for some values of it; split its cases with `if c { .. } else { .. }`")
+                s1_err(pk.ast, line, "proof_bv_decide", bytes_to_str(mb))
+                return false
+            }
+        }
         let mb = bytes_new(128)
         bytes_push_str(mb, "bv_decide refuted goal (64-bit counterexample:")
-        let n = vec_len(bm.atoms)
         mut ai = 0
         while ai < n {
             let atom = vec_get(bm.atoms, ai)
@@ -4414,7 +4511,7 @@ cb: ptr, depth: i64) -> bool {
     if pk_try_simp_close(pk, goal, cb) { return true }
     if depth >= 12 { return false }
     mut i = 0
-    while i < n_lemmas {
+    while i < n_lemmas && pk.steps < PK_MOST_STEPS {
         let lcb = pk_subcb(cb)
         let eq0 = pk_infer_proof(pk, vec_get(lemma_nds, i), lcb)
         if eq0 != 0 {
@@ -4447,7 +4544,7 @@ cb: ptr, depth: i64) -> bool {
     if n_lemmas == 0 {
         let clen = pk_ctx_len(pk)
         mut ci = 0
-        while ci < clen {
+        while ci < clen && pk.steps < PK_MOST_STEPS {
             let hyp = vec_get(pk.ctx_hyp, ci)
             let var = vec_get(pk.ctx_var, ci)
             if hyp != 0 && var != 0 {
@@ -4498,8 +4595,211 @@ fn pk_is_absurd_hyp(pk: S1ProofK, h0: ptr) -> bool {
     return false
 }
 
-trusted fn pk_try_grind(pk: S1ProofK, goal0: ptr, line: i64, cb: ptr, depth: i64) -> bool {
-    if depth > 8 { return false }
+// A name that means nothing else here
+fn pk_fresh_name(pk: S1ProofK, goal: ptr, prefix: str) -> i64 {
+    loop {
+        pk.alpha_seq = pk.alpha_seq + 1
+        let vn = s1_intern(pk.ast.pool, str_concat(prefix, int_to_str(pk.alpha_seq)))
+        if !pk_ctx_has_var(pk, vn) && !pk_is_bad_binder(pk, vn) && !pt1_has_free_var(pk, goal, vn) { return vn }
+    }
+}
+
+// --- Case splits on a condition ---
+
+// What the condition `c` says when it is true (`value` 1) or false (0), in the form that `omega` reads: `not (a < b)` is `b <= a`.
+fn pk_cond_prop(pk: S1ProofK, c: ptr, value: i64) -> ptr {
+    if pt1_k(c) == PT1_BINOP {
+        let a = pt1_arg(c, 0)
+        let b = pt1_arg(c, 1)
+        let op = pt1_op(c)
+        if pk_is_numeric_ty(pk, pk_unify_ty(pk, pk_infer_term_ty(pk, a), pk_infer_term_ty(pk, b))) {
+            if op == TK_LT { return if value != 0 { pt1_bin(PT1_LT, 0, a, b) } else { pt1_bin(PT1_LE, 0, b, a) } }
+            if op == TK_LE { return if value != 0 { pt1_bin(PT1_LE, 0, a, b) } else { pt1_bin(PT1_LT, 0, b, a) } }
+            if op == TK_GT { return if value != 0 { pt1_bin(PT1_LT, 0, b, a) } else { pt1_bin(PT1_LE, 0, a, b) } }
+            if op == TK_GE { return if value != 0 { pt1_bin(PT1_LE, 0, b, a) } else { pt1_bin(PT1_LT, 0, a, b) } }
+            if op == TK_EQEQ || op == TK_NEQ {
+                let same = pt1_bin(PT1_EQ, 0, a, b)
+                return if (value != 0) == (op == TK_EQEQ) { same } else { pt1_call1(PT1_NOT, 0, same) }
+            }
+        }
+    }
+    return pt1_bin(PT1_EQ, 0, c, pt1_bool(value))
+}
+
+// Opens the case where `c` has this value: the goal and all hypotheses are evaluated with it, and it becomes a hypothesis itself.
+// Returns the new goal. `hyps` receives the old hypotheses for `pk_case_close`.
+fn pk_case_open(pk: S1ProofK, c: ptr, value: i64, goal: ptr, name: i64, hyps: ptr) -> ptr {
+    vec_push(pk.known_t, c)
+    vec_push(pk.known_v, value)
+    pk.known_on = true
+    for i in 0..pk_ctx_len(pk) {
+        let h = vec_get(pk.ctx_hyp, i)
+        vec_push(hyps, h)
+        if h != 0 { vec_set(pk.ctx_hyp, i, pk_norm(pk, h, 64)) }
+    }
+    let ng = pk_norm(pk, goal, 64)
+    pk.known_on = false
+    pk_ctx_push(pk, name, 0, pk_cond_prop(pk, c, value), 0)
+    return ng
+}
+
+fn pk_case_close(pk: S1ProofK, hyps: ptr) {
+    pk_ctx_pop(pk, vec_len(hyps))
+    for i in 0..vec_len(hyps) { vec_set(pk.ctx_hyp, i, vec_get(hyps, i)) }
+    pk_vec_truncate(pk.known_t, vec_len(pk.known_t) - 1)
+    pk_vec_truncate(pk.known_v, vec_len(pk.known_v) - 1)
+}
+
+fn pk_cert_split(pk: S1ProofK, cb: ptr, c: ptr, name: i64, yes: ptr, no: ptr) {
+    if cb == 0 { return }
+    pk_cert_put(cb, "(SPLIT ")
+    emit_pterm_sexpr(pk, cb, c)
+    pk_cert_put(cb, " ")
+    pk_cert_put(cb, s1_sym_str(pk.ast.pool, name))
+    pk_cert_put(cb, " ")
+    pk_cert_append(cb, yes)
+    pk_cert_put(cb, " ")
+    pk_cert_append(cb, no)
+    pk_cert_put(cb, ")")
+}
+
+// `Eq(a < b && c, true)` has the condition `a < b` to split on
+fn pk_note_bools(pk: S1ProofK, p: ptr) {
+    if pt1_k(p) != PT1_EQ { return }
+    for i in 0..2 {
+        let side = pt1_arg(p, i)
+        if pt1_k(side) == PT1_BINOP || pt1_k(side) == PT1_NOT {
+            let c = pk_split_atom(pk, side)
+            if c != 0 && (pt1_k(c) == PT1_BINOP || pt1_k(c) == PT1_VAR) { pk_note_stuck(pk, c) }
+        }
+    }
+}
+
+// The first condition that keeps a `total fn` in the goal or in a hypothesis from being evaluated, or 0
+fn pk_find_split(pk: S1ProofK, goal: ptr) -> ptr {
+    pk.stuck = 0
+    pk.known_on = true
+    pk_note_bools(pk, pk_norm(pk, goal, 64))
+    mut i = pk_ctx_len(pk) - 1
+    while i >= 0 && pk.stuck == 0 {
+        if vec_get(pk.ctx_hyp, i) != 0 { pk_note_bools(pk, pk_norm(pk, vec_get(pk.ctx_hyp, i), 64)) }
+        i -= 1
+    }
+    pk.known_on = false
+    return pk.stuck
+}
+
+const PK_DEEPEST_SPLIT = 32
+const PK_MOST_SPLITS = 1000 // in one `grind`
+const PK_MOST_STEPS = 5000000 // in one proof; the longest one in this repository needs 12,400
+
+fn pk_grind_split(pk: S1ProofK, goal: ptr, line: i64, cb: ptr, depth: i64, splits: i64) -> bool {
+    if splits == 0 || pk.splits_left == 0 || pk_ctx_len(pk) >= 256 { return false }
+    pk.splits_left -= 1
+    let c = pk_find_split(pk, goal)
+    if c == 0 { return pk_grind_unequal(pk, goal, line, cb, depth, splits) }
+    let name = pk_fresh_name(pk, goal, "_g")
+    let yes = pk_subcb(cb)
+    let no = pk_subcb(cb)
+    for value in 0..2 {
+        let hyps = vec_new()
+        let ng = pk_case_open(pk, c, value, goal, name, hyps)
+        let ok = pk_try_grind(pk, ng, line, if value != 0 { yes } else { no }, depth, splits - 1)
+        pk_case_close(pk, hyps)
+        if !ok { return false }
+    }
+    pk_cert_split(pk, cb, c, name, yes, no)
+    return true
+}
+
+fn pk_ctx_has_hyp(pk: S1ProofK, p: ptr) -> bool {
+    for i in 0..pk_ctx_len(pk) {
+        let h = vec_get(pk.ctx_hyp, i)
+        if h != 0 && pk_pt_alpha_eq(pk, h, p) { return true }
+    }
+    return false
+}
+
+// Two numbers that differ: one of them is less. `omega` cannot use `a != b`, but it can use `a < b`.
+fn pk_grind_unequal(pk: S1ProofK, goal: ptr, line: i64, cb: ptr, depth: i64, splits: i64) -> bool {
+    for i in 0..pk_ctx_len(pk) {
+        let h = vec_get(pk.ctx_hyp, i)
+        let var = vec_get(pk.ctx_var, i)
+        if h == 0 || var == 0 || pt1_k(h) != PT1_NOT || pt1_k(pt1_arg(h, 0)) != PT1_EQ { continue }
+        let a = pt1_arg(pt1_arg(h, 0), 0)
+        let b = pt1_arg(pt1_arg(h, 0), 1)
+        if !pk_is_numeric_ty(pk, pk_unify_ty(pk, pk_infer_term_ty(pk, a), pk_infer_term_ty(pk, b))) { continue }
+        let less = pt1_bin(PT1_LT, 0, a, b)
+        let more = pt1_bin(PT1_LT, 0, b, a)
+        if pk_ctx_has_hyp(pk, less) || pk_ctx_has_hyp(pk, more) { continue }
+        let name = pk_fresh_name(pk, goal, "_g")
+        let out = bytes_new(64)
+        for side in 0..2 {
+            let saved = pk_ctx_len(pk)
+            pk_ctx_push(pk, name, 0, if side == 0 { less } else { more }, 0)
+            let scb = pk_subcb(cb)
+            let ok = pk_try_grind(pk, goal, line, scb, depth, splits - 1)
+            pk_ctx_pop(pk, saved)
+            if !ok { return false }
+            pk_cert_put(out, " ")
+            pk_cert_append(out, scb)
+        }
+        if cb != 0 {
+            pk_cert_put(cb, "(UNEQUAL (VAR ")
+            pk_cert_put(cb, s1_sym_str(pk.ast.pool, var))
+            pk_cert_put(cb, ") ")
+            pk_cert_put(cb, s1_sym_str(pk.ast.pool, name))
+            pk_cert_append(cb, out)
+            pk_cert_put(cb, ")")
+        }
+        return true
+    }
+    return false
+}
+
+// What an `if` in a proof does: the proof `proof`, or when `cond` is not 0, one of two more such steps
+struct S1Case { cond: ptr, yes: ptr, no: ptr, proof: i64 }
+
+fn pk_case(cond: ptr, yes: ptr, no: ptr) -> S1Case = S1Case { cond, yes, no, proof: 0 }
+
+fn pk_prove_case(pk: S1ProofK, step: S1Case, goal: ptr, cb: ptr, ln: i64) -> bool {
+    let c = step.cond
+    if c == 0 { return pk_check_proof(pk, step.proof, goal, cb) }
+    if pt1_k(c) == PT1_NOT { return pk_prove_case(pk, pk_case(pt1_arg(c, 0), step.no, step.yes), goal, cb, ln) }
+    if pt1_k(c) == PT1_BINOP && pt1_op(c) == TK_ANDAND {
+        return pk_prove_case(pk, pk_case(pt1_arg(c, 0), pk_case(pt1_arg(c, 1), step.yes, step.no), step.no), goal, cb, ln)
+    }
+    if pt1_k(c) == PT1_BINOP && pt1_op(c) == TK_OROR {
+        return pk_prove_case(pk, pk_case(pt1_arg(c, 0), step.yes, pk_case(pt1_arg(c, 1), step.yes, step.no)), goal, cb, ln)
+    }
+    if !pk_can_split(pk, c) || !pk_prop_well_typed_silent(pk, pk_cond_prop(pk, c, 1)) {
+        pk_err(pk, ln, "proof_if", "the condition of an `if` in a proof must be a `bool` whose divisions are all by a number")
+        return false
+    }
+    pk.known_on = true
+    let now = pk_norm(pk, c, 64)
+    pk.known_on = false
+    if pt1_k(now) == PT1_BOOL { return pk_prove_case(pk, if pt1_iv(now) != 0 { step.yes } else { step.no }, goal, cb, ln) } // decided already
+    if pk_ctx_len(pk) >= 256 {
+        pk_err(pk, ln, "proof_if", "a proof can have at most 256 names and open cases")
+        return false
+    }
+    let name = pk_fresh_name(pk, goal, "_g")
+    let yes = pk_subcb(cb)
+    let no = pk_subcb(cb)
+    for value in 0..2 {
+        let hyps = vec_new()
+        let ng = pk_case_open(pk, c, value, goal, name, hyps)
+        let ok = pk_prove_case(pk, if value != 0 { step.yes } else { step.no }, ng, if value != 0 { yes } else { no }, ln)
+        pk_case_close(pk, hyps)
+        if !ok { return false }
+    }
+    pk_cert_split(pk, cb, c, name, yes, no)
+    return true
+}
+
+trusted fn pk_try_grind(pk: S1ProofK, goal0: ptr, line: i64, cb: ptr, depth: i64, splits: i64) -> bool {
+    if depth > 8 || pk.steps >= PK_MOST_STEPS { return false }
     let goal = pk_norm(pk, goal0, 64)
     if pk_try_simp_close(pk, goal, cb) { return true }
     let clen = pk_ctx_len(pk)
@@ -4530,22 +4830,12 @@ trusted fn pk_try_grind(pk: S1ProofK, goal0: ptr, line: i64, cb: ptr, depth: i64
     }
     let gk = pt1_k(goal)
     if gk == PT1_IMP && clen < 256 {
-        pk.alpha_seq = pk.alpha_seq + 1
-        mut vname = str_concat("_g", int_to_str(pk.alpha_seq))
-        mut vn = s1_intern(pk.ast.pool, vname)
-        loop {
-            if !pk_ctx_has_var(pk, vn) && !pk_is_bad_binder(pk, vn) &&
-            !pt1_has_free_var(pk, goal, vn) {
-                break
-            }
-            pk.alpha_seq = pk.alpha_seq + 1
-            vname = str_concat("_g", int_to_str(pk.alpha_seq))
-            vn = s1_intern(pk.ast.pool, vname)
-        }
+        let vn = pk_fresh_name(pk, goal, "_g")
+        let vname = s1_sym_str(pk.ast.pool, vn)
         let saved = pk_ctx_len(pk)
         pk_ctx_push(pk, vn, 0, pt1_arg(goal, 0), 0)
         let bcb = pk_subcb(cb)
-        let ok = pk_try_grind(pk, pt1_arg(goal, 1), line, bcb, depth + 1)
+        let ok = pk_try_grind(pk, pt1_arg(goal, 1), line, bcb, depth + 1, splits)
         pk_ctx_pop(pk, saved)
         if ok && cb != 0 {
             pk_cert_put(cb, "(IMP_INTRO ")
@@ -4557,18 +4847,8 @@ trusted fn pk_try_grind(pk: S1ProofK, goal0: ptr, line: i64, cb: ptr, depth: i64
         return ok
     }
     if gk == PT1_FORALL && clen < 256 {
-        pk.alpha_seq = pk.alpha_seq + 1
-        mut vname = str_concat("_gv", int_to_str(pk.alpha_seq))
-        mut vn = s1_intern(pk.ast.pool, vname)
-        loop {
-            if !pk_ctx_has_var(pk, vn) && !pk_is_bad_binder(pk, vn) &&
-            !pt1_has_free_var(pk, goal, vn) {
-                break
-            }
-            pk.alpha_seq = pk.alpha_seq + 1
-            vname = str_concat("_gv", int_to_str(pk.alpha_seq))
-            vn = s1_intern(pk.ast.pool, vname)
-        }
+        let vn = pk_fresh_name(pk, goal, "_gv")
+        let vname = s1_sym_str(pk.ast.pool, vn)
         let saved = pk_ctx_len(pk)
         pk_ctx_push(pk, vn, pt1_ty(goal), 0, 0)
         let g_is_ty = if pk_univ_level(pk, pt1_ty(goal)) >= 1 { 1 } else { 0 }
@@ -4576,7 +4856,7 @@ trusted fn pk_try_grind(pk: S1ProofK, goal0: ptr, line: i64, cb: ptr, depth: i64
         let bcb = pk_subcb(cb)
         mut ok = false
         if sg != 0 {
-            ok = pk_try_grind(pk, sg, line, bcb, depth + 1)
+            ok = pk_try_grind(pk, sg, line, bcb, depth + 1, splits)
         }
         pk_ctx_pop(pk, saved)
         if ok && cb != 0 {
@@ -4594,8 +4874,8 @@ trusted fn pk_try_grind(pk: S1ProofK, goal0: ptr, line: i64, cb: ptr, depth: i64
         let c1 = pk_subcb(cb)
         let c2 = pk_subcb(cb)
         mut ok = 0
-        if pk_try_grind(pk, pt1_arg(goal, 0), line, c1, depth + 1) {
-            if pk_try_grind(pk, pt1_arg(goal, 1), line, c2, depth + 1) {
+        if pk_try_grind(pk, pt1_arg(goal, 0), line, c1, depth + 1, splits) {
+            if pk_try_grind(pk, pt1_arg(goal, 1), line, c2, depth + 1, splits) {
                 ok = 1
             }
         }
@@ -4648,7 +4928,7 @@ trusted fn pk_try_grind(pk: S1ProofK, goal0: ptr, line: i64, cb: ptr, depth: i64
                 let ng = pt1_rewrite(pk, goal, pt1_arg(eqp, 0), pt1_arg(eqp, 1))
                 if !pt1_eq(ng, goal) {
                     let bcb = pk_subcb(cb)
-                    if pk_try_grind(pk, ng, line, bcb, depth + 1) {
+                    if pk_try_grind(pk, ng, line, bcb, depth + 1, 0) {
                         if cb != 0 {
                             pk_cert_put(cb, "(RW (VAR ")
                             pk_cert_put(cb, s1_sym_str(pk.ast.pool, var))
@@ -4663,7 +4943,7 @@ trusted fn pk_try_grind(pk: S1ProofK, goal0: ptr, line: i64, cb: ptr, depth: i64
         }
         ri += 1
     }
-    return false
+    return pk_grind_split(pk, goal, line, cb, depth, splits)
 }
 
 // =============================================================================
@@ -5934,9 +6214,24 @@ trusted fn pk_check_proof(pk: S1ProofK, nd: i64, goal0: ptr, cb: ptr) -> bool {
             "i64 arithmetic in omega may overflow; add explicit bounds, use Int, or use bv_decide")
         } else {
             s1_err(a, ln, "proof_omega",
-            "omega could not prove linear arithmetic goal from hypotheses")
+            if pk_find_split(pk, goal) != 0 { "omega does not look into `if` and `match`; `grind` tries every case of them" }
+            else { "omega could not prove linear arithmetic goal from hypotheses" })
         }
         return false
+    }
+
+    if k == ND1_IF {
+        if nd_c(a, nd) == 0 {
+            s1_err(a, ln, "proof_if", "an `if` in a proof needs an `else` with the proof of the other case")
+            return false
+        }
+        let c0 = pk_ast_to_pterm(pk, nd_a(a, nd))
+        if c0 == 0 { return false }
+        let ck = pt1_k(c0)
+        let c1 = if ck == PT1_LT || ck == PT1_LE { pt1_bin(PT1_BINOP, if ck == PT1_LT { TK_LT } else { TK_LE }, pt1_arg(c0, 0), pt1_arg(c0, 1)) } else { c0 }
+        let yes = S1Case { cond: 0, yes: 0, no: 0, proof: nd_b(a, nd) }
+        let no = S1Case { cond: 0, yes: 0, no: 0, proof: nd_c(a, nd) }
+        return pk_prove_case(pk, pk_case(pk_norm(pk, pk_elab_domain(pk, c1, 0), 64), yes, no), goal, cb, ln)
     }
 
     if k == ND1_P_ABSURD {
@@ -6176,8 +6471,9 @@ trusted fn pk_check_proof(pk: S1ProofK, nd: i64, goal0: ptr, cb: ptr) -> bool {
             return false
         }
         if nm == "grind" && !pk_ctx_has_var(pk, nd_sym(a, nd)) {
-            if pk_try_grind(pk, goal, ln, cb, 0) { return true }
-            s1_err(a, ln, "proof_grind", "grind could not prove goal")
+            pk.splits_left = PK_MOST_SPLITS
+            if pk_try_grind(pk, goal, ln, cb, 0, PK_DEEPEST_SPLIT) { return true }
+            s1_err(a, ln, "proof_grind", if pk.splits_left == 0 { "grind gave up after 1000 cases" } else { "grind could not prove goal" })
             return false
         }
     }
@@ -6289,7 +6585,13 @@ pub trusted fn s1_proof_run_ex(ast: S1Ast, items: ptr, strict: i64, out_stats: p
         tfn_nd_cap: vec_len(ast.nodes) + 1,
         scratch_oc: s1_oc_zero(),
         rows_buf: 0,
-        test_buf: 0
+        test_buf: 0,
+        known_t: vec_new(),
+        known_v: vec_new(),
+        known_on: false,
+        stuck: 0,
+        splits_left: 0,
+        steps: 0
     }
     let do_cert = if str_len(cert_path) > 0 { 1 } else { 0 }
     let cert = if do_cert != 0 {
@@ -6982,7 +7284,13 @@ pub trusted fn s1_proof_run_ex(ast: S1Ast, items: ptr, strict: i64, out_stats: p
                         } else {
                             let pcb = if do_cert != 0 { bytes_new(64) } else { 0 }
                             let had_err_before = ast.had_err
-                            if pk_check_proof(pk, nd_b(ast, nd), th.goal, pcb) {
+                            pk.steps = 0
+                            let proved = pk_check_proof(pk, nd_b(ast, nd), th.goal, pcb)
+                            let endless = pk.steps >= PK_MOST_STEPS
+                            if endless {
+                                s1_err(ast, nd_line(ast, nd), "proof_too_long", "this proof needs more than 5,000,000 steps: prove a part of it as its own `proof` and use that")
+                            }
+                            if proved && !endless {
                                 pk.checked = pk.checked + 1
                                 if do_cert != 0 {
                                     pk_cert_put(cert, "THM ")

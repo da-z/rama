@@ -532,6 +532,10 @@ struct RcKernel {
     ctx_hyp: Vec<i64>,
     ctx_small: Vec<str>,
     unfolded: Vec<str>,
+    // Conditions of the open `SPLIT` cases and their values. Only the evaluation at the start of a case uses them (`known_on`).
+    known_t: Vec<i64>,
+    known_v: Vec<i64>,
+    known_on: bool,
     pos_vars: Vec<str>,
     sx_ty: Vec<str>,
     sx_dom: Vec<str>,
@@ -586,6 +590,9 @@ fn rc_kernel_new() -> RcKernel {
         ctx_hyp: [],
         ctx_small: [],
         unfolded: [],
+        known_t: [],
+        known_v: [],
+        known_on: false,
         pos_vars: [],
         sx_ty: [],
         sx_dom: [],
@@ -1571,6 +1578,36 @@ fn rc_vec_has_str(v: Vec<str>, s: str) -> bool {
     return false
 }
 
+/// The value of a sum, difference, product, or negation of numbers into `out`. False when it has another part, or when a step leaves
+/// 64 bits: a proof would count on without limit there, and the program would wrap around.
+fn rc_literal_value(k: RcKernel, eid: i64, out: Wide) -> bool {
+    let sx = k.sx
+    let hd = rc_sx_head(sx, eid)
+    let ln = rc_sx_len(sx, eid)
+    if hd == "I" && ln == 2 {
+        let bx = [0]
+        if !rc_i64_parse(rc_sx_atom(sx, rc_sx_at(sx, eid, 1)), bx) { return false }
+        rc_i128_from_i64(bx[0], out)
+        return true
+    }
+    let (l, r) = (rc_wide(), rc_wide())
+    mut ok = false
+    if hd == "UNOP" && ln == 3 && rc_sx_atom(sx, rc_sx_at(sx, eid, 1)) == "-" {
+        ok = rc_literal_value(k, rc_sx_at(sx, eid, 2), r) && rc_i128_sub(l, r, out)
+    } else if hd == "OP" && ln == 4 {
+        if !rc_literal_value(k, rc_sx_at(sx, eid, 2), l) || !rc_literal_value(k, rc_sx_at(sx, eid, 3), r) { return false }
+        let op = rc_sx_atom(sx, rc_sx_at(sx, eid, 1))
+        if op == "+" { ok = rc_i128_add(l, r, out) }
+        else if op == "-" { ok = rc_i128_sub(l, r, out) }
+        else if op == "*" { ok = rc_i128_mul(l, r, out) }
+        else if (op == "/" || op == "%") && r.lo != 0 && r.lo != -1 {
+            rc_i128_from_i64(if op == "/" { l.lo / r.lo } else { l.lo % r.lo }, out)
+            ok = true
+        }
+    }
+    return ok && ((out.hi == 0 && out.lo >= 0) || (out.hi == -1 && out.lo < 0))
+}
+
 fn rc_check_tfn_expr(k: RcKernel, tf_idx: i64, dec_param: str, dec_ty: str, allowed_fns: i64,
 sub_vars: Vec<str>, loc_names: Vec<str>, loc_tys: Vec<str>, eid: i64, expect_ty: str) -> str {
     let sx = k.sx
@@ -1607,6 +1644,7 @@ sub_vars: Vec<str>, loc_names: Vec<str>, loc_tys: Vec<str>, eid: i64, expect_ty:
         let at = rc_check_tfn_expr(k, tf_idx, dec_param, dec_ty, allowed_fns, sub_vars, loc_names, loc_tys, rc_sx_at(sx, eid, 2), "")
         if op == "-" {
             if !rc_is_numeric_ty(at) { return "" }
+            if at == "#num" && !rc_literal_value(k, eid, rc_wide()) { rc_fail(k, "a number in a total fn does not fit in 64 bits or has no type"); return "" }
             rc_sx_set_ty(k, eid, at)
             return at
         }
@@ -1639,6 +1677,7 @@ sub_vars: Vec<str>, loc_names: Vec<str>, loc_tys: Vec<str>, eid: i64, expect_ty:
             }
             let ut = rc_unify_ty(lt, rt)
             if !rc_is_numeric_ty(ut) { return "" }
+            if ut == "#num" && !rc_literal_value(k, eid, rc_wide()) { rc_fail(k, "a number in a total fn does not fit in 64 bits or has no type"); return "" }
             rc_sx_set_dom(k, eid, ut)
             return ut
         }
@@ -2226,6 +2265,9 @@ fn rc_eval_tfn_expr(k: RcKernel, eid: i64, env_n: Vec<str>, env_v: Vec<i64>, exp
         let sn = rc_norm(k, sv, fuel - 1)
         let sk = rc_pt_k(k, sn)
         let mty = if expect_ty == "i64" || expect_ty == "Int" { expect_ty } else { rc_sx_get_ty(k, eid) }
+        // A number that is not known, but may be known to equal the pattern or not
+        let num_ty = if sk != PT_INT { rc_infer_term_ty(k, sn) } else { "" }
+        let is_num = num_ty == "i64" || num_ty == "Int"
         mut ai = 2
         while ai < ln {
             let arm = rc_sx_at(sx, eid, ai)
@@ -2254,13 +2296,20 @@ fn rc_eval_tfn_expr(k: RcKernel, eid: i64, env_n: Vec<str>, env_v: Vec<i64>, exp
                     let r = rc_eval_tfn_expr(k, rc_sx_at(sx, arm, 3), env_n, env_v, mty, fuel - 1)
                     return if r >= 0 && mty.len() > 0 { rc_pt_elab_domain(k, r, mty) } else { r }
                 }
-            } else if ak == "INT" && sk == PT_INT {
+            } else if ak == "INT" && (sk == PT_INT || is_num) {
                 let bx = [0]
-                if rc_i64_parse(rc_sx_atom(sx, rc_sx_at(sx, arm, 2)), bx) && bx[0] == rc_pt_ival(k, sn) {
+                if !rc_i64_parse(rc_sx_atom(sx, rc_sx_at(sx, arm, 2)), bx) { return -1 }
+                mut is_hit = sk == PT_INT && bx[0] == rc_pt_ival(k, sn)
+                if is_num {
+                    let same = rc_norm(k, rc_pt_bin(k, PT_BINOP, "==", sn, rc_pt_int_ty(k, bx[0], num_ty)), fuel - 1)
+                    if rc_pt_k(k, same) != PT_BOOL { return -1 }
+                    is_hit = rc_pt_ival(k, same) != 0
+                }
+                if is_hit {
                     let r = rc_eval_tfn_expr(k, rc_sx_at(sx, arm, 3), env_n, env_v, mty, fuel - 1)
                     return if r >= 0 && mty.len() > 0 { rc_pt_elab_domain(k, r, mty) } else { r }
                 }
-            } else if ak == "WILD" && (sk == PT_CTOR || sk == PT_INT || sk == PT_BOOL) {
+            } else if ak == "WILD" && (sk == PT_CTOR || sk == PT_INT || sk == PT_BOOL || is_num) {
                 let r = rc_eval_tfn_expr(k, rc_sx_at(sx, arm, 2), env_n, env_v, mty, fuel - 1)
                 return if r >= 0 && mty.len() > 0 { rc_pt_elab_domain(k, r, mty) } else { r }
             }
@@ -2272,13 +2321,25 @@ fn rc_eval_tfn_expr(k: RcKernel, eid: i64, env_n: Vec<str>, env_v: Vec<i64>, exp
 }
 
 fn rc_norm(k: RcKernel, t: i64, fuel: i64) -> i64 {
+    let r = rc_norm_plain(k, t, fuel)
+    if !k.known_on || r < 0 { return r }
+    for i in 0..k.known_t.len() {
+        if rc_pt_alpha_eq(k, k.known_t[i], r) { return rc_pt_bool(k, k.known_v[i]) }
+    }
+    return r
+}
+
+fn rc_norm_plain(k: RcKernel, t: i64, fuel: i64) -> i64 {
     if t < 0 || fuel <= 0 { return t }
     let tk = rc_pt_k(k, t)
     if tk == PT_VAR || tk == PT_INT || tk == PT_BOOL || tk == PT_TRUE || tk == PT_FALSE || tk == PT_LAM { return t }
     if tk == PT_FORALL || tk == PT_EXISTS {
         let saved = k.ctx_var.len()
         rc_ctx_push(k, rc_pt_name(k, t), rc_pt_ty(k, t), -1, "")
+        let known_on = k.known_on
+        k.known_on = false // the variable of a quantifier may have the name of another one
         let nb = rc_norm(k, rc_pt_arg(k, t, 0), fuel - 1)
+        k.known_on = known_on
         rc_ctx_truncate(k, saved)
         return rc_pt_quant(k, tk, rc_pt_name(k, t), rc_pt_ty(k, t), nb)
     }
@@ -3987,6 +4048,88 @@ fn rc_unify_indices(k: RcKernel, lhs: Vec<i64>, rhs: Vec<i64>, nidx: i64, binder
     return 1
 }
 
+/// What the condition `c` says when it is true or false. Every `bool` term is one of both, which is the axiom behind `SPLIT`.
+fn rc_cond_prop(k: RcKernel, c: i64, value: bool) -> i64 {
+    if rc_pt_k(k, c) == PT_BINOP {
+        let a = rc_pt_arg(k, c, 0)
+        let b = rc_pt_arg(k, c, 1)
+        let op = rc_pt_op(k, c)
+        if rc_is_numeric_ty(rc_unify_ty(rc_infer_term_ty(k, a), rc_infer_term_ty(k, b))) {
+            if op == "<" { return if value { rc_pt_bin(k, PT_LT, "", a, b) } else { rc_pt_bin(k, PT_LE, "", b, a) } }
+            if op == "<=" { return if value { rc_pt_bin(k, PT_LE, "", a, b) } else { rc_pt_bin(k, PT_LT, "", b, a) } }
+            if op == ">" { return if value { rc_pt_bin(k, PT_LT, "", b, a) } else { rc_pt_bin(k, PT_LE, "", a, b) } }
+            if op == ">=" { return if value { rc_pt_bin(k, PT_LE, "", b, a) } else { rc_pt_bin(k, PT_LT, "", a, b) } }
+            if op == "==" || op == "!=" {
+                let same = rc_pt_bin(k, PT_EQ, "", a, b)
+                return if value == (op == "==") { same } else { rc_pt_un(k, PT_NOT, same) }
+            }
+        }
+    }
+    return rc_pt_bin(k, PT_EQ, "", c, rc_pt_bool(k, if value { 1 } else { 0 }))
+}
+
+/// `(SPLIT cond name yes no)`: `yes` proves the goal where `cond` is true, `no` where it is false. In each case the goal and the
+/// hypotheses are evaluated once with that value, and `name` is the hypothesis that says it.
+fn rc_check_split(k: RcKernel, sid: i64, goal: i64) -> bool {
+    let sx = k.sx
+    let c0 = rc_sexp_to_pt(k, rc_sx_at(sx, sid, 1))
+    if c0 < 0 { return rc_fail(k, "SPLIT condition is malformed") }
+    if rc_infer_term_ty(k, c0) != "bool" || !rc_pt_is_div_free(k, c0) { return rc_fail(k, "SPLIT condition is not a bool that always has a value") }
+    let c = rc_norm(k, c0, 64)
+    let vn = rc_sx_atom(sx, rc_sx_at(sx, sid, 2))
+    if vn.len() == 0 || vn == "_" || rc_is_bad_binder(k, vn) || rc_ctx_has_var(k, vn) { return rc_fail(k, "SPLIT hypothesis shadows outer variable/type/ctor or uses reserved name") }
+    let saved = k.ctx_var.len()
+    for case in 0..2 {
+        let value = case == 0
+        let hyps: Vec<i64> = []
+        k.known_t.push(c)
+        k.known_v.push(if value { 1 } else { 0 })
+        k.known_on = true
+        for i in 0..saved {
+            let h = k.ctx_hyp[i]
+            hyps.push(h)
+            if h >= 0 { k.ctx_hyp[i] = rc_norm(k, h, 64) }
+        }
+        let ng = rc_norm(k, goal, 64)
+        k.known_on = false
+        let hyp = rc_cond_prop(k, c, value)
+        mut ok = rc_check_prop(k, hyp)
+        if ok {
+            rc_ctx_push(k, vn, "", hyp, "")
+            ok = rc_check_proof(k, rc_sx_at(sx, sid, 3 + case), ng)
+        }
+        rc_ctx_truncate(k, saved)
+        for i in 0..saved { k.ctx_hyp[i] = hyps[i] }
+        k.known_t.pop()
+        k.known_v.pop()
+        if !ok { return false }
+    }
+    return true
+}
+
+/// `(UNEQUAL p name less more)`: `p` proves that two numbers differ, so one of them is less; `name` says which
+fn rc_check_unequal(k: RcKernel, sid: i64, goal: i64) -> bool {
+    let sx = k.sx
+    let p0 = rc_infer_proof(k, rc_sx_at(sx, sid, 1))
+    if p0 < 0 { return rc_fail(k, "UNEQUAL needs a proof") }
+    let p = rc_norm(k, p0, 64)
+    if rc_pt_k(k, p) != PT_NOT || rc_pt_k(k, rc_pt_arg(k, p, 0)) != PT_EQ { return rc_fail(k, "UNEQUAL needs a proof of Not(Eq(a, b))") }
+    let a = rc_pt_arg(k, rc_pt_arg(k, p, 0), 0)
+    let b = rc_pt_arg(k, rc_pt_arg(k, p, 0), 1)
+    let vn = rc_sx_atom(sx, rc_sx_at(sx, sid, 2))
+    if vn.len() == 0 || vn == "_" || rc_is_bad_binder(k, vn) || rc_ctx_has_var(k, vn) { return rc_fail(k, "UNEQUAL hypothesis shadows outer variable/type/ctor or uses reserved name") }
+    let saved = k.ctx_var.len()
+    for side in 0..2 {
+        let hyp = if side == 0 { rc_pt_bin(k, PT_LT, "", a, b) } else { rc_pt_bin(k, PT_LT, "", b, a) }
+        if !rc_check_prop(k, hyp) { return rc_fail(k, "UNEQUAL is for numbers") }
+        rc_ctx_push(k, vn, "", hyp, "")
+        let ok = rc_check_proof(k, rc_sx_at(sx, sid, 3 + side), goal)
+        rc_ctx_truncate(k, saved)
+        if !ok { return false }
+    }
+    return true
+}
+
 fn rc_check_proof(k: RcKernel, sid: i64, goal_in: i64) -> bool {
     let sx = k.sx
     if !rc_sx_is_list(sx, sid) || rc_sx_len(sx, sid) == 0 { return rc_fail(k, "malformed proof term") }
@@ -4057,6 +4200,8 @@ fn rc_check_proof(k: RcKernel, sid: i64, goal_in: i64) -> bool {
         rc_ctx_truncate(k, saved)
         return ok
     }
+    if hd == "SPLIT" && ln == 5 { return rc_check_split(k, sid, goal) }
+    if hd == "UNEQUAL" && ln == 5 { return rc_check_unequal(k, sid, goal) }
     if hd == "SORRY" && ln == 1 {
         k.n_holes += 1
         return rc_fail(k, "certificate contains a proof hole")

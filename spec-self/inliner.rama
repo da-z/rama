@@ -1,0 +1,351 @@
+//! # The inliner keeps the meaning of a program
+//!
+//! With `-O2`, the compiler puts the body of a small function in the place of its call, and calculates what it already knows.
+//! Both sides use names, and the same name may mean different things in them. This file models what `stage1/ir.rama` and
+//! `cg1_eval_const_g` in `stage1/codegen.rama` do, and proves `inline_ok`: the registers hold in the end what the call gives.
+//!
+//! Three rules make it true, and the compiler has to follow them:
+//! 1. Names of a function that is expanded are looked up in its own frame only. The names around it are not visible.
+//! 2. The newest name wins, also when its value is not known. `skipping_is_wrong` shows what happens otherwise.
+//! 3. What is known about a variable belongs to its register, not to its name.
+
+// =============================================================================
+// 1. Programs and what they mean
+// =============================================================================
+
+/// `f(a, b)` with `fn f(x, y) { body }` is `Arg(x, a, Arg(y, b, Enter(body)))`: arguments are calculated outside of `f`, and fill the
+/// frame that `Enter` makes the only one.
+inductive Code {
+    Num(n: Int),
+    Var(x: Int),
+    Add(a: Code, b: Code),
+    Mul(a: Code, b: Code),
+    If(c: Code, yes: Code, no: Code),
+    Let(x: Int, a: Code, rest: Code),
+    Arg(x: Int, a: Code, rest: Code),
+    Enter(body: Code)
+}
+
+/// Variables with their values, the newest first
+inductive Frame {
+    Nothing,
+    Bind(x: Int, v: Int, rest: Frame)
+}
+
+total fn look(f: Frame, x: Int) -> Int {
+    match f {
+        Nothing => 0,
+        Bind(y, v, rest) => if x == y { v } else { look(rest, x) }
+    }
+}
+
+total fn choose(c: Int, yes: Int, no: Int) -> Int = if c == 0 { no } else { yes }
+
+/// The value of `e` in the frame `f`; `g` is the frame of the call that is being prepared
+total fn run(e: Code, f: Frame, g: Frame) -> Int {
+    match e {
+        Num(n) => n,
+        Var(x) => look(f, x),
+        Add(a, b) => run(a, f, Nothing) + run(b, f, Nothing),
+        Mul(a, b) => run(a, f, Nothing) * run(b, f, Nothing),
+        If(c, yes, no) => choose(run(c, f, Nothing), run(yes, f, Nothing), run(no, f, Nothing)),
+        Let(x, a, rest) => run(rest, Bind(x, run(a, f, Nothing), f), Nothing),
+        Arg(x, a, rest) => run(rest, f, Bind(x, run(a, f, Nothing), g)),
+        Enter(body) => run(body, g, Nothing)
+    }
+}
+
+// =============================================================================
+// 2. Registers: no names, and a register is written once
+// =============================================================================
+
+inductive Regs {
+    Empty,
+    Push(v: Int, rest: Regs)
+}
+
+total fn count(r: Regs) -> Int {
+    match r {
+        Empty => 0,
+        Push(_v, rest) => count(rest) + 1
+    }
+}
+
+/// Register `i`; the newest one has the largest number
+total fn get(r: Regs, i: Int) -> Int {
+    match r {
+        Empty => 0,
+        Push(v, rest) => if i == count(rest) { v } else { get(rest, i) }
+    }
+}
+
+inductive Op {
+    Imm(n: Int),
+    Reg(i: Int),
+    Sum(a: Op, b: Op),
+    Product(a: Op, b: Op),
+    Choice(c: Op, yes: Op, no: Op),
+    Set(a: Op, rest: Op)
+}
+
+/// `Set` puts a value into a new register for the rest.
+total fn exec(o: Op, r: Regs) -> Int {
+    match o {
+        Imm(n) => n,
+        Reg(i) => get(r, i),
+        Sum(a, b) => exec(a, r) + exec(b, r),
+        Product(a, b) => exec(a, r) * exec(b, r),
+        Choice(c, yes, no) => choose(exec(c, r), exec(yes, r), exec(no, r)),
+        Set(a, rest) => exec(rest, Push(exec(a, r), r))
+    }
+}
+
+// =============================================================================
+// 3. The compiler
+// =============================================================================
+
+inductive Known {
+    No,
+    Yes(v: Int)
+}
+
+/// The names that are visible, the newest first: the register of each, and its value if that is known
+inductive Scope {
+    NoNames,
+    Name(x: Int, i: Int, k: Known, rest: Scope)
+}
+
+/// `cg1_env_find`: the newest name decides, known or not
+total fn known_var(s: Scope, x: Int) -> Known {
+    match s {
+        NoNames => No,
+        Name(y, _i, k, rest) => if x == y { k } else { known_var(rest, x) }
+    }
+}
+
+/// `ir1_find_var`
+total fn reg_of(s: Scope, x: Int) -> Op {
+    match s {
+        NoNames => Imm(0),
+        Name(y, i, _k, rest) => if x == y { Reg(i) } else { reg_of(rest, x) }
+    }
+}
+
+total fn known_add(a: Known, b: Known) -> Known {
+    match a {
+        No => No,
+        Yes(x) => match b { No => No, Yes(y) => Yes(x + y) }
+    }
+}
+
+total fn known_mul(a: Known, b: Known) -> Known {
+    match a {
+        No => No,
+        Yes(x) => match b { No => No, Yes(y) => Yes(x * y) }
+    }
+}
+
+/// `cg1_eval_const_g`
+total fn known(e: Code, s: Scope) -> Known {
+    match e {
+        Num(n) => Yes(n),
+        Var(x) => known_var(s, x),
+        Add(a, b) => known_add(known(a, s), known(b, s)),
+        Mul(a, b) => known_mul(known(a, s), known(b, s)),
+        If(_c, _yes, _no) => No,
+        Let(_x, _a, _rest) => No,
+        Arg(_x, _a, _rest) => No,
+        Enter(_body) => No
+    }
+}
+
+/// A number when it is known, otherwise the calculation
+total fn pick(k: Known, o: Op) -> Op {
+    match k {
+        No => o,
+        Yes(v) => Imm(v)
+    }
+}
+
+/// `ir1_lower_expr`: `s` are the visible names, `t` the ones of the call that is being prepared, and `n` is the next register
+total fn compile(e: Code, s: Scope, t: Scope, n: Int) -> Op {
+    match e {
+        Num(v) => Imm(v),
+        Var(x) => pick(known_var(s, x), reg_of(s, x)),
+        Add(a, b) => pick(known_add(known(a, s), known(b, s)), Sum(compile(a, s, NoNames, n), compile(b, s, NoNames, n))),
+        Mul(a, b) => pick(known_mul(known(a, s), known(b, s)), Product(compile(a, s, NoNames, n), compile(b, s, NoNames, n))),
+        If(c, yes, no) => Choice(compile(c, s, NoNames, n), compile(yes, s, NoNames, n), compile(no, s, NoNames, n)),
+        Let(x, a, rest) => Set(compile(a, s, NoNames, n), compile(rest, Name(x, n, No, s), NoNames, n + 1)),
+        Arg(x, a, rest) => Set(compile(a, s, NoNames, n), compile(rest, s, Name(x, n, known(a, s), t), n + 1)),
+        Enter(body) => compile(body, t, NoNames, n)
+    }
+}
+
+// =============================================================================
+// 4. The proof
+// =============================================================================
+
+/// What the compiler knows about a value is right.
+inductive Right(k: Known, v: Int) : Prop {
+    RNo(v: Int) : Right(No, v),
+    RYes(v: Int) : Right(Yes(v), v)
+}
+
+/// The names of the compiler and the variables of the program are the same ones, and the registers hold their values.
+inductive Agree(s: Scope, f: Frame, r: Regs) : Prop {
+    ANone(r: Regs) : Agree(NoNames, Nothing, r),
+    AName(x: Int, i: Int, k: Known, v: Int, s: Scope, f: Frame, r: Regs, lo: 0 <= i, hi: i < count(r), at: Eq(get(r, i), v), kn: Right(k, v), more: Agree(s, f, r)) : Agree(Name(x, i, k, s), Bind(x, v, f), r)
+}
+
+proof count_nonneg(r: Regs) : 0 <= count(r) {
+    match r {
+        Empty => omega,
+        Push(v, rest) => {
+            let h = count_nonneg(rest)
+            omega
+        }
+    }
+}
+
+proof get_old(v: Int, r: Regs, i: Int, h: i < count(r)) : Eq(get(Push(v, r), i), get(r, i)) { grind }
+
+proof get_new(v: Int, r: Regs) : Eq(get(Push(v, r), count(r)), v) { grind }
+
+proof still_there(v: Int, r: Regs, i: Int, h: i < count(r)) : i < count(Push(v, r)) { grind }
+
+proof newest_there(v: Int, r: Regs) : count(r) < count(Push(v, r)) { grind }
+
+/// A new register changes nothing about the older ones.
+proof agree_push(w: Int, s: Scope, f: Frame, r: Regs, a: Agree(s, f, r)) : Agree(s, f, Push(w, r)) {
+    match a {
+        ANone(r0) => ANone(Push(w, r)),
+        AName(x, i, k, v, s0, f0, r0, lo, hi, at, kn, more) => {
+            let old = get_old(w, r, i, hi)
+            AName(x, i, k, v, s0, f0, Push(w, r), lo, still_there(w, r, i, hi), trans(old, at), kn, agree_push(w, s0, f0, r, more))
+        }
+    }
+}
+
+/// A new name for the value in the newest register
+proof agree_name(x: Int, k: Known, v: Int, w: Int, s: Scope, f: Frame, r: Regs, a: Agree(s, f, r), at: Eq(w, v), kn: Right(k, v)) : Agree(Name(x, count(r), k, s), Bind(x, v, f), Push(w, r)) {
+    let lo = count_nonneg(r)
+    AName(x, count(r), k, v, s, f, Push(w, r), lo, newest_there(w, r), trans(get_new(w, r), at), kn, agree_push(w, s, f, r, a))
+}
+
+proof known_var_ok(x: Int, s: Scope, f: Frame, r: Regs, a: Agree(s, f, r)) : Right(known_var(s, x), look(f, x)) {
+    match a {
+        ANone(r0) => RNo(0),
+        AName(y, i, k, v, s0, f0, r0, lo, hi, at, kn, more) => if x == y { kn } else { known_var_ok(x, s0, f0, r, more) }
+    }
+}
+
+proof reg_of_ok(x: Int, s: Scope, f: Frame, r: Regs, a: Agree(s, f, r)) : Eq(exec(reg_of(s, x), r), look(f, x)) {
+    match a {
+        ANone(r0) => refl,
+        AName(y, i, k, v, s0, f0, r0, lo, hi, at, kn, more) => if x == y { at } else { reg_of_ok(x, s0, f0, r, more) }
+    }
+}
+
+proof known_add_ok(a: Known, b: Known, v: Int, w: Int, ha: Right(a, v), hb: Right(b, w)) : Right(known_add(a, b), v + w) {
+    match ha {
+        RNo(x) => RNo(v + w),
+        RYes(x) => match hb { RNo(y) => RNo(v + w), RYes(y) => RYes(v + w) }
+    }
+}
+
+proof known_mul_ok(a: Known, b: Known, v: Int, w: Int, ha: Right(a, v), hb: Right(b, w)) : Right(known_mul(a, b), v * w) {
+    match ha {
+        RNo(x) => RNo(v * w),
+        RYes(x) => match hb { RNo(y) => RNo(v * w), RYes(y) => RYes(v * w) }
+    }
+}
+
+/// A value that the compiler calculates is the value of the program.
+proof known_ok(e: Code, s: Scope, f: Frame, g: Frame, r: Regs, a: Agree(s, f, r)) : Right(known(e, s), run(e, f, g)) {
+    match e {
+        Num(n) => RYes(n),
+        Var(x) => known_var_ok(x, s, f, r, a),
+        Add(p, q) => known_add_ok(known(p, s), known(q, s), run(p, f, Nothing), run(q, f, Nothing), known_ok(p, s, f, Nothing, r, a), known_ok(q, s, f, Nothing, r, a)),
+        Mul(p, q) => known_mul_ok(known(p, s), known(q, s), run(p, f, Nothing), run(q, f, Nothing), known_ok(p, s, f, Nothing, r, a), known_ok(q, s, f, Nothing, r, a)),
+        If(c, yes, no) => RNo(run(If(c, yes, no), f, g)),
+        Let(x, p, rest) => RNo(run(Let(x, p, rest), f, g)),
+        Arg(x, p, rest) => RNo(run(Arg(x, p, rest), f, g)),
+        Enter(body) => RNo(run(Enter(body), f, g))
+    }
+}
+
+proof pick_ok(k: Known, o: Op, v: Int, r: Regs, h: Right(k, v), at: Eq(exec(o, r), v)) : Eq(exec(pick(k, o), r), v) {
+    match h {
+        RNo(x) => at,
+        RYes(x) => refl
+    }
+}
+
+proof add_same(a: Int, b: Int, x: Int, y: Int, h: Eq(a, x), i: Eq(b, y)) : Eq(a + b, x + y) { omega }
+
+proof mul_same(a: Int, b: Int, x: Int, y: Int, h: Eq(a, x), i: Eq(b, y)) : Eq(a * b, x * y) { simp }
+
+proof choose_same(a: Int, b: Int, c: Int, x: Int, y: Int, z: Int, h: Eq(a, x), i: Eq(b, y), j: Eq(c, z)) : Eq(choose(a, b, c), choose(x, y, z)) { simp }
+
+/// The theorem: the expanded code gives what the program means, for every program, every depth of calls, and all equal names.
+proof inline_ok(e: Code, s: Scope, t: Scope, f: Frame, g: Frame, r: Regs, a: Agree(s, f, r), b: Agree(t, g, r)) : Eq(exec(compile(e, s, t, count(r)), r), run(e, f, g)) {
+    match e {
+        Num(n) => refl,
+        Var(x) => pick_ok(known_var(s, x), reg_of(s, x), look(f, x), r, known_var_ok(x, s, f, r, a), reg_of_ok(x, s, f, r, a)),
+        Add(p, q) => {
+            let hp = inline_ok(p, s, NoNames, f, Nothing, r, a, ANone(r))
+            let hq = inline_ok(q, s, NoNames, f, Nothing, r, a, ANone(r))
+            let o = add_same(exec(compile(p, s, NoNames, count(r)), r), exec(compile(q, s, NoNames, count(r)), r), run(p, f, Nothing), run(q, f, Nothing), hp, hq)
+            pick_ok(known(Add(p, q), s), Sum(compile(p, s, NoNames, count(r)), compile(q, s, NoNames, count(r))), run(Add(p, q), f, g), r, known_ok(Add(p, q), s, f, g, r, a), o)
+        },
+        Mul(p, q) => {
+            let hp = inline_ok(p, s, NoNames, f, Nothing, r, a, ANone(r))
+            let hq = inline_ok(q, s, NoNames, f, Nothing, r, a, ANone(r))
+            let o = mul_same(exec(compile(p, s, NoNames, count(r)), r), exec(compile(q, s, NoNames, count(r)), r), run(p, f, Nothing), run(q, f, Nothing), hp, hq)
+            pick_ok(known(Mul(p, q), s), Product(compile(p, s, NoNames, count(r)), compile(q, s, NoNames, count(r))), run(Mul(p, q), f, g), r, known_ok(Mul(p, q), s, f, g, r, a), o)
+        },
+        If(c, yes, no) => {
+            let hc = inline_ok(c, s, NoNames, f, Nothing, r, a, ANone(r))
+            let hy = inline_ok(yes, s, NoNames, f, Nothing, r, a, ANone(r))
+            let hn = inline_ok(no, s, NoNames, f, Nothing, r, a, ANone(r))
+            choose_same(exec(compile(c, s, NoNames, count(r)), r), exec(compile(yes, s, NoNames, count(r)), r), exec(compile(no, s, NoNames, count(r)), r), run(c, f, Nothing), run(yes, f, Nothing), run(no, f, Nothing), hc, hy, hn)
+        },
+        Let(x, p, rest) => {
+            let hp = inline_ok(p, s, NoNames, f, Nothing, r, a, ANone(r))
+            let now = agree_name(x, No, run(p, f, Nothing), exec(compile(p, s, NoNames, count(r)), r), s, f, r, a, hp, RNo(run(p, f, Nothing)))
+            inline_ok(rest, Name(x, count(r), No, s), NoNames, Bind(x, run(p, f, Nothing), f), Nothing, Push(exec(compile(p, s, NoNames, count(r)), r), r), now, ANone(Push(exec(compile(p, s, NoNames, count(r)), r), r)))
+        },
+        Arg(x, p, rest) => {
+            let hp = inline_ok(p, s, NoNames, f, Nothing, r, a, ANone(r))
+            let now = agree_name(x, known(p, s), run(p, f, Nothing), exec(compile(p, s, NoNames, count(r)), r), t, g, r, b, hp, known_ok(p, s, f, Nothing, r, a))
+            let same = agree_push(exec(compile(p, s, NoNames, count(r)), r), s, f, r, a)
+            inline_ok(rest, s, Name(x, count(r), known(p, s), t), f, Bind(x, run(p, f, Nothing), g), Push(exec(compile(p, s, NoNames, count(r)), r), r), same, now)
+        },
+        Enter(body) => inline_ok(body, t, NoNames, g, Nothing, r, b, ANone(r))
+    }
+}
+
+/// A whole program starts without names and registers.
+proof program_ok(e: Code) : Eq(exec(compile(e, NoNames, NoNames, 0), Empty), run(e, Nothing, Nothing)) {
+    inline_ok(e, NoNames, NoNames, Nothing, Nothing, Empty, ANone(Empty), ANone(Empty))
+}
+
+// =============================================================================
+// 5. What was wrong before version 0.1.10
+// =============================================================================
+
+/// The old rule went on to an older name when the newest one had no known value.
+total fn skipping_var(s: Scope, x: Int) -> Known {
+    match s {
+        NoNames => No,
+        Name(y, _i, k, rest) => if x == y { match k { No => skipping_var(rest, x), Yes(v) => Yes(v) } } else { skipping_var(rest, x) }
+    }
+}
+
+/// `fn a(x) { let x = x + 1; return x }` with `a(3)`: the program gives 4, and the old rule knew 3.
+proof skipping_is_wrong() : And(Eq(skipping_var(Name(1, 1, No, Name(1, 0, Yes(3), NoNames)), 1), Yes(3)), Eq(run(Arg(1, Num(3), Enter(Let(1, Add(Var(1), Num(1)), Var(1)))), Nothing, Nothing), 4)) {
+    pair(refl, refl)
+}
+
+/// The same program with the rule above
+proof hiding_is_right() : Eq(exec(compile(Arg(1, Num(3), Enter(Let(1, Add(Var(1), Num(1)), Var(1)))), NoNames, NoNames, 0), Empty), 4) { refl }

@@ -1398,6 +1398,24 @@ static void cg_analyze_fns(Cg *cg) {
     }
 }
 
+// Is a name of the function `fnd` already in use, or used twice in it? What is known about a variable is kept by its name here,
+// so such a function is called, not expanded. Stage 1 keeps it by register and expands these too.
+static bool cg_names_clash(const Cg *cg, const Node *fnd, const uint32_t *more, uint32_t n_more) {
+    const Ast *ast = cg->ast;
+    const Node *body = &ast->nodes[fnd->a];
+    uint32_t names[64], n = 0;
+    for (uint32_t i = 0; i < fnd->kids_len + body->kids_len; i++) {
+        const Node *x = &ast->nodes[i < fnd->kids_len ? ast->kids[fnd->kids_off + i] : ast->kids[body->kids_off + i - fnd->kids_len]];
+        if (i >= fnd->kids_len && x->kind != ND_LET) continue;
+        for (uint32_t j = 0; j < n; j++) if (names[j] == x->sym) return true;
+        for (uint32_t j = 0; j < cg->local_count; j++) if (cg->locals[j].sym == x->sym) return true;
+        for (uint32_t j = 0; j < n_more; j++) if (more[j] == x->sym) return true;
+        if (n == 64) return true;
+        names[n++] = x->sym;
+    }
+    return false;
+}
+
 static bool cg_try_inline(Cg *cg, const Node *n) {
     if (!cg->can_inline || (n->op != 0 && n->op != 2) || !n->sym) return false;
     CgFn *fn = cg_find_fn(cg, n->sym);
@@ -1410,7 +1428,7 @@ static bool cg_try_inline(Cg *cg, const Node *n) {
         x_mov_ri64(&cg->code, RAX, fn->const_val);
         return true;
     }
-    if (!fn->inline_ok || cg->inline_depth >= 3 || cg->local_count + na >= 500) return false;
+    if (!fn->inline_ok || cg->inline_depth >= 3 || cg->local_count + na >= 500 || cg_names_clash(cg, fnd, NULL, 0)) return false;
     uint32_t saved_l = cg->local_count;
     uint32_t saved_sp = cg->cur_slots;
     int32_t arg_offs[4] = {0, 0, 0, 0};

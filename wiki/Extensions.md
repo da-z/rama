@@ -32,7 +32,6 @@ Code returned by `ext_dsl` is placed in the file of the caller, which may have f
 
 | Extension | Import | Role |
 | --- | --- | --- |
-| Prover | `use ext/prover@0.1.0` | `cubical! { ... }` paths and theorems, checked by the kernel of the compiler |
 | Clojure | `use ext/clj@0.1.0` | `clj! { ... }` with `defn`, `let`, `loop`, `->>`, `map`, `filter`, and `reduce` |
 | OCaml | `use ext/ml@0.1.0` | Functions, types with cases, records, `match`, and `\|>` in `ml! { .. }` |
 | JSON and jq | `use ext/json@0.1.0 as json` | `json!` with Rama expressions as values, `jq!(value) { ... }` queries, `json.read<T>` and `json.write` for types with `impl json.Data` |

@@ -6,6 +6,8 @@
 //! - No function takes memory. Where the system fills in something, the caller gives the place, `out`.
 //! - Texts end with a zero byte.
 
+pub const OS_NAME = "linux"
+
 // How `os_open` opens a file. Add them up.
 pub const OS_READ = 0
 pub const OS_WRITE = 1
@@ -313,7 +315,10 @@ const STACK_BYTES = 8 << 20 // only what a task really uses takes memory
 /// Runs `work(arg)` at the same time as the rest of the program. Returns its stack for `os_join_task`, or `OS_BAD_VALUE`.
 pub trusted fn os_start_task(work: ptr, arg: ptr) -> ptr {
     let stack = os_take_stack(STACK_BYTES)
-    if stack != OS_BAD_VALUE { rt_spawn(work, arg, stack + STACK_BYTES) }
+    if stack != OS_BAD_VALUE && rt_spawn(work, arg, stack + STACK_BYTES) < 0 {
+        os_give_back(stack, STACK_BYTES)
+        return OS_BAD_VALUE
+    }
     return stack
 }
 
@@ -377,6 +382,9 @@ pub trusted fn os_ask_host(question: ptr, n: i64) -> i64 = -38
 pub trusted fn os_take_reply(to: ptr) -> i64 = -38
 
 pub trusted fn os_accept(socket: i64, wait: bool) -> i64 = #syscall4(288, socket, 0, 0, OS_PRIVATE | (if wait { 0 } else { OS_NO_WAIT }))
+
+/// From now on, `os_connect` gives up after this time, a 64-bit number of seconds and one of microseconds
+pub trusted fn os_connect_time(socket: i64, time: ptr) -> i64 = os_socket_set(socket, OS_SEND_TIME, time, 16)
 
 pub trusted fn os_connect(socket: i64, address: ptr) -> i64 = #syscall3(42, socket, address, OS_ADDRESS_BYTES)
 

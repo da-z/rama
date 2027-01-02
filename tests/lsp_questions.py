@@ -577,21 +577,21 @@ def ask_all(compiler, folder, wide):
     for _ in range(100): # a busy computer needs longer until the last process has ended
         time.sleep(0.05)
         s.ask("textDocument/hover", {"textDocument": {"uri": u}, "position": {"line": 1, "character": 8}})
-        with open(f"/proc/{s.p.pid}/task/{s.p.pid}/children") as f: left = f.read()
-        if left == "": break
-    assert left == "", "a process stays behind"
-    with open(f"/proc/{s.p.pid}/status") as f: memory = int(f.read().split("VmRSS:")[1].split()[0])
+        left = processes(s)
+        if not left: break
+    assert not left, "a process stays behind"
+    memory = size(s)
     assert memory < 20000, f"the language server keeps {memory} KB"
     s.close()
     return memory, s.slowest
 
 
 def processes(s):
-    with open(f"/proc/{s.p.pid}/task/{s.p.pid}/children") as f: return [int(x) for x in f.read().split()]
+    return [int(x) for x in subprocess.run(["pgrep", "-P", str(s.p.pid)], capture_output=True, text=True).stdout.split()]
 
 
 def size(s):
-    with open(f"/proc/{s.p.pid}/status") as f: return int(f.read().split("VmRSS:")[1].split()[0])
+    return int(subprocess.run(["ps", "-o", "rss=", "-p", str(s.p.pid)], capture_output=True, text=True).stdout)
 
 
 def change(s, name, start, end, text):
@@ -633,7 +633,8 @@ def unusual(compiler, folder):
 
     # a question whose process ends without an answer, while no other message comes
     s.note("textDocument/didChange", {"textDocument": {"uri": u, "version": 2}, "contentChanges": [{"text": "fn main() {\n    let x = " + "(" * 200000 + "1" + ")" * 200000 + "\n}\n"}]})
-    assert s.ask("textDocument/inlayHint", {"textDocument": {"uri": u}, "range": lines}) is None
+    answer = s.ask("textDocument/inlayHint", {"textDocument": {"uri": u}, "range": lines})
+    assert answer is None or sys.platform != "linux" # FreeBSD gives programs a stack that is large enough
     time.sleep(0.3)
     assert processes(s) == []
 
@@ -675,7 +676,7 @@ def unusual(compiler, folder):
     s.note("exit", None)
     assert s.p.wait(5) == 0 and left != []
     time.sleep(0.1)
-    assert not any(os.path.exists(f"/proc/{pid}") for pid in left), "a process goes on after the end"
+    assert subprocess.run(["ps", "-o", "pid=", "-p", ",".join(map(str, left))], capture_output=True, text=True).stdout.strip() == "", "a process goes on after the end"
     return grown
 
 

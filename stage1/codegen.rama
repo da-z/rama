@@ -16,6 +16,7 @@ use stage1/link
 use stage1/output
 use stage1/parse
 use stage1/sema
+use stage1/systems
 use stage1/vector
 
 const R_RAX = 0
@@ -412,6 +413,8 @@ struct S1Cg {
     ext_nodes: ptr,
     c: CCode, // C libraries that become a part of the program
     has_c: bool,
+    on_freebsd: bool,
+    rt_mistake: i64, // where the code starts that turns a mistake of FreeBSD into that of Linux
     // Names inside of inlined functions, the newest last. `env_known` is 1 where `env_vals` is the value in every run.
     env_syms: Vec<i64>,
     env_known: Vec<i64>,
@@ -936,6 +939,7 @@ pub trusted fn cg1_find_srv_slot(g: S1Cg, srv: i64, meth: i64) -> i64 {
 }
 
 const ARENA_RESERVE = 68719476736 // addresses reserved at a time; only touched pages use memory
+const BSS_BYTES = 131072 // the program's own variables
 const ARENA_COMMIT = 1048576 // pages become usable in steps of this size
 
 // Rounds rsi up to a multiple of ARENA_COMMIT.
@@ -1032,6 +1036,25 @@ trusted fn emit1_marked_alloc(g: S1Cg, ptr_off: i64, end_off: i64, res_off: i64)
     x1_mov_rr(cb, R_RDX, R_R9)
 }
 
+/// A system call that the compiler itself writes, with its number in Linux. The values are in their registers. In FreeBSD, a
+/// mistake is a positive number, and the carry flag tells it apart.
+trusted fn x1_system(g: S1Cg, number: i64) {
+    x1_mov_ri(g.code, R_RAX, if g.on_freebsd { s1_freebsd_number(number) } else { number })
+    e2(g.code, 0x0F, 0x05)
+}
+
+/// The system call of a program: its number and values are in their registers.
+pub trusted fn x1_program_system(g: S1Cg) {
+    e2(g.code, 0x0F, 0x05)
+    if g.on_freebsd { e2(g.code, 0x73, 0x05); patch_rel(g.code, x1_call(g.code), g.rt_mistake) } // jnc after the call
+}
+
+/// The number that the system call `nd` really has, when `number` stands in the program: the files for other systems use
+/// their own numbers, and everything else those of Linux. -1 when there is none.
+pub trusted fn cg1_system_number(g: S1Cg, nd: i64, number: i64) -> i64 {
+    return if g.on_freebsd && !s1_line_file(g.ast, nd_line(g.ast, nd)).ends_with("std/os/freebsd.rama") { s1_freebsd_number(number) } else { number }
+}
+
 // Emit the position-independent bump allocator `rt_alloc(rdi = size) -> rax`.
 // It reserves one large address range and makes pages usable in steps, so the newest buffer can grow
 // without moving. Every major system offers these two steps (`VirtualAlloc` on Windows).
@@ -1068,8 +1091,7 @@ trusted fn emit1_rt_alloc(g: S1Cg, ptr_off: i64, end_off: i64, res_off: i64) -> 
     emit1_round_commit(cb)
     x1_push(cb, R_RSI)
     x1_mov_ri(cb, R_RDX, 3)
-    x1_mov_ri(cb, R_RAX, 10) // SYS_mprotect
-    e2(cb, 0x0F, 0x05)
+    x1_system(g, 10) // SYS_mprotect
     x1_pop(cb, R_RSI)
     x1_test_rr(cb, R_RAX, R_RAX)
     let oom_commit = x1_jcc(cb, 0x85)
@@ -1094,13 +1116,13 @@ trusted fn emit1_rt_alloc(g: S1Cg, ptr_off: i64, end_off: i64, res_off: i64) -> 
     patch_rel(cb, j_large, bytes_len(cb))
     let l_map = bytes_len(cb)
     x1_push(cb, R_RSI)
-    x1_mov_ri(cb, R_RAX, 9) // SYS_mmap
     x1_mov_ri(cb, R_RDI, 0)
     x1_mov_ri(cb, R_RDX, 0)
-    x1_mov_ri(cb, R_R10, 0x4022)
+    x1_mov_ri(cb, R_R10, if g.on_freebsd { 0x1002 } else { 0x4022 }) // it has no NORESERVE
     x1_mov_ri(cb, R_R8, -1)
     x1_mov_ri(cb, R_R9, 0)
-    e2(cb, 0x0F, 0x05)
+    x1_system(g, 9) // SYS_mmap
+    if g.on_freebsd { e2(cb, 0x73, 0x03); e3(cb, 0x48, 0xF7, 0xD8) } // jnc after neg rax
     x1_pop(cb, R_RSI)
     x1_pop(cb, R_RCX)
     x1_mov_ri(cb, R_RDX, -4095)
@@ -1115,7 +1137,7 @@ trusted fn emit1_rt_alloc(g: S1Cg, ptr_off: i64, end_off: i64, res_off: i64) -> 
     patch_rel(cb, j_mapped, bytes_len(cb))
     x1_push(cb, R_RAX)
     x1_push(cb, R_RSI)
-    if ptr_off == 32 {
+    if ptr_off == 32 && !g.on_freebsd {
         // Keep small data stacks small: a transparent huge page would use 2 MiB at once
         x1_mov_rr(cb, R_RDI, R_RAX)
         x1_mov_ri(cb, R_RDX, 15) // MADV_NOHUGEPAGE
@@ -1126,8 +1148,7 @@ trusted fn emit1_rt_alloc(g: S1Cg, ptr_off: i64, end_off: i64, res_off: i64) -> 
     x1_mov_rr(cb, R_RDI, R_RAX)
     x1_mov_ri(cb, R_RSI, ARENA_COMMIT)
     x1_mov_ri(cb, R_RDX, 3)
-    x1_mov_ri(cb, R_RAX, 10) // SYS_mprotect
-    e2(cb, 0x0F, 0x05)
+    x1_system(g, 10) // SYS_mprotect
     x1_pop(cb, R_RSI)
     x1_pop(cb, R_R8) // r8 = chunk base
     x1_test_rr(cb, R_RAX, R_RAX)
@@ -1154,8 +1175,7 @@ trusted fn emit1_rt_alloc(g: S1Cg, ptr_off: i64, end_off: i64, res_off: i64) -> 
 
     for j in [oom_size, oom_commit, oom_map, oom_first] { patch_rel(cb, j, bytes_len(cb)) }
     e1(cb, 0xBF); eu32(cb, 105) // mov edi, 105 (OOM / invalid alloc)
-    e1(cb, 0xB8); eu32(cb, 231) // mov eax, 231 (SYS_exit_group)
-    e2(cb, 0x0F, 0x05)
+    x1_system(g, 231)
     return start
 }
 
@@ -1255,25 +1275,43 @@ trusted fn emit1_call_import(g: S1Cg, index: i64) {
 // every thread, which a bare `clone` lacks. rdi = function, rsi = its argument, rdx = the thread's header.
 trusted fn emit1_spawn_pthread(g: S1Cg) {
     let cb = g.code
-    let create = cg1_import(g, "libc.so.6", "pthread_create")
-    let detach = cg1_import(g, "libc.so.6", "pthread_detach")
+    let library = if g.on_freebsd { "libthr.so.3" } else { "libc.so.6" }
+    let create = cg1_import(g, library, "pthread_create")
+    let detach = cg1_import(g, library, "pthread_detach")
+    let attributes = if g.on_freebsd { [cg1_import(g, library, "pthread_attr_init"), cg1_import(g, library, "pthread_attr_setstacksize"), cg1_import(g, library, "pthread_attr_destroy")] } else { [] }
     x1_store64(cb, R_RDX, -16, R_RDI)
     x1_store64(cb, R_RDX, -8, R_RSI)
     e1(cb, 0x53); x1_mov_rr(cb, R_RBX, R_RSP) // push rbx
     e4(cb, 0x48, 0x83, 0xE4, 0xF0) // and rsp, -16
     e2(cb, 0x52, 0x52) // push rdx, twice
+    if g.on_freebsd { // otherwise, a task has only 2 MB there
+        x1_lea_disp(cb, R_RDI, R_RDX, -32)
+        emit1_call_import(g, attributes[0])
+        x1_load64(cb, R_RDI, R_RSP, 0)
+        x1_sub_ri(cb, R_RDI, 32)
+        x1_mov_ri(cb, R_RSI, 8 << 20)
+        emit1_call_import(g, attributes[1])
+        x1_load64(cb, R_RDX, R_RSP, 0)
+    }
     x1_lea_disp(cb, R_RDI, R_RDX, -24)
-    e2(cb, 0x31, 0xF6)
+    if g.on_freebsd { x1_lea_disp(cb, R_RSI, R_RDX, -32) } else { e2(cb, 0x31, 0xF6) }
     x1_mov_rr(cb, R_RCX, R_RDX)
     let start_ref = x1_lea_rip(cb, R_RDX)
     emit1_call_import(g, create)
-    e2(cb, 0x5A, 0x5A) // pop rdx, twice
+    x1_store64(cb, R_RSP, 0, R_RAX)
+    if g.on_freebsd {
+        x1_load64(cb, R_RDI, R_RSP, 8)
+        x1_sub_ri(cb, R_RDI, 32)
+        emit1_call_import(g, attributes[2])
+    }
+    e2(cb, 0x58, 0x5A) // pop rax; pop rdx
     e2(cb, 0x85, 0xC0) // test eax, eax
-    let j_started = x1_jcc(cb, 0x84)
-    e2(cb, 0x0F, 0x0B) // the system has no room for another thread
-    patch_rel(cb, j_started, bytes_len(cb))
+    x1_mov_ri(cb, R_RAX, -11) // the system allows no further thread
+    let j_failed = x1_jcc(cb, 0x85)
     x1_load64(cb, R_RDI, R_RDX, -24)
     emit1_call_import(g, detach)
+    x1_mov_ri(cb, R_RAX, 0)
+    patch_rel(cb, j_failed, bytes_len(cb))
     x1_mov_rr(cb, R_RSP, R_RBX); e1(cb, 0x5B) // pop rbx
     let j_done = x1_jmp(cb)
 
@@ -1288,15 +1326,51 @@ trusted fn emit1_spawn_pthread(g: S1Cg) {
     emit1_thread_memory_give(cb, g.rt_alloc_off)
     // `clone` lets the kernel clear the flag at [header + 120] and wake the waiting thread; here the thread does both
     x1_lea_disp(cb, R_RDI, R_R15, 120)
-    x1_mov_ri(cb, R_RAX, 0)
+    x1_mov_ri(cb, R_RAX, if g.on_freebsd { 1 } else { 0 })
     e3(cb, 0x48, 0x87, 0x07) // xchg [rdi], rax
-    x1_mov_ri(cb, R_RSI, 1)
+    x1_mov_ri(cb, R_RSI, if g.on_freebsd { 16 } else { 1 })
     x1_mov_ri(cb, R_RDX, 0x7FFFFFFF)
-    x1_mov_ri(cb, R_RAX, 202)
+    x1_mov_ri(cb, R_RAX, if g.on_freebsd { 454 } else { 202 })
     e2(cb, 0x0F, 0x05)
     x1_add_ri(cb, R_RSP, 8)
     e4(cb, 0x41, 0x5F, 0x41, 0x5E); e4(cb, 0x41, 0x5D, 0x41, 0x5C); e2(cb, 0x5D, 0x5B)
     e3(cb, 0x31, 0xC0, 0xC3) // xor eax, eax; ret
+    patch_rel(cb, j_done, bytes_len(cb))
+}
+
+// The same with `thr_new` of FreeBSD. Its list of values is below the header, on the stack of the new task, which starts there
+// after the system has read it.
+trusted fn emit1_spawn_freebsd(g: S1Cg) {
+    let cb = g.code
+    x1_store64(cb, R_RDX, -16, R_RDI)
+    x1_store64(cb, R_RDX, -8, R_RSI)
+    x1_lea_disp(cb, R_RDI, R_RDX, -120) // `struct thr_param`
+    x1_mov_ri(cb, R_RAX, 0)
+    for i in 4..13 { x1_store64(cb, R_RDI, i * 8, R_RAX) }
+    let start_ref = x1_lea_rip(cb, R_RAX)
+    x1_store64(cb, R_RDI, 0, R_RAX)
+    x1_store64(cb, R_RDI, 8, R_RDX)
+    x1_lea_disp(cb, R_RAX, R_RDX, -4096)
+    x1_store64(cb, R_RDI, 16, R_RAX)
+    x1_mov_ri(cb, R_RAX, 4080)
+    x1_store64(cb, R_RDI, 24, R_RAX)
+    x1_mov_ri(cb, R_RSI, 104)
+    x1_mov_ri(cb, R_RAX, 455) // thr_new
+    x1_program_system(g)
+    let j_done = x1_jmp(cb)
+
+    patch_rel(cb, start_ref, bytes_len(cb)) // start(header in rdi)
+    x1_mov_rr(cb, R_R15, R_RDI)
+    x1_mov_rr(cb, R_RSP, R_RDI)
+    emit1_thread_memory_take(cb)
+    x1_load64(cb, R_RAX, R_R15, -16)
+    x1_load64(cb, R_RDI, R_R15, -8)
+    x1_sub_ri(cb, R_RSP, 16)
+    e2(cb, 0xFF, 0xD0)
+    emit1_thread_memory_give(cb, g.rt_alloc_off)
+    x1_lea_disp(cb, R_RDI, R_R15, 120)
+    x1_mov_ri(cb, R_RAX, 431) // thr_exit, which stores 1 there and wakes the waiting task
+    e2(cb, 0x0F, 0x05)
     patch_rel(cb, j_done, bytes_len(cb))
 }
 
@@ -1926,8 +2000,7 @@ trusted fn cg1_emit_assert_fail_call(g: S1Cg, ln: i64, op_s: str, oa: i64, ob: i
     let sym_fail = s1_intern(g.ast.pool, "__rama_assert_fail")
     if cg1_find_fn(g, sym_fail) < 0 {
         x1_mov_ri(cb, R_RDI, 103)
-        x1_mov_ri(cb, R_RAX, 231)
-        e2(cb, 0x0F, 0x05)
+        x1_system(g, 231)
         return 0
     }
     if msg_nd != 0 { cg1_expr(g, msg_nd) } else { cg1_emit_str_lit_reg(g, R_RAX, "") }
@@ -2520,9 +2593,10 @@ trusted fn cg1_try_builtin(g: S1Cg, nd: i64) -> i64 {
             x1_store64(cb, R_RDX, 104, R_RAX)
             x1_load64(cb, R_RAX, R_R15, 80)
             x1_store64(cb, R_RDX, 80, R_RAX)
-            x1_mov_ri(cb, R_RAX, 1)
-            x1_store64(cb, R_RDX, 120, R_RAX) // alive: the kernel clears it after the thread has exited
+            x1_mov_ri(cb, R_RAX, if g.on_freebsd { 2 } else { 1 })
+            x1_store64(cb, R_RDX, 120, R_RAX) // alive: the system writes 0, or FreeBSD 1, after the thread has exited
             if vec_len(g.ext_fns) > 0 && !g.has_c { emit1_spawn_pthread(g); return 1 }
+            if g.on_freebsd { emit1_spawn_freebsd(g); return 1 }
             e4(cb, 0x4C, 0x8D, 0x52, 120) // lea r10, [rdx + 120]
             e4(cb, 0x48, 0x83, 0xEA, 0x10)
             e3(cb, 0x48, 0x89, 0x3A)
@@ -2543,8 +2617,7 @@ trusted fn cg1_try_builtin(g: S1Cg, nd: i64) -> i64 {
             e2(cb, 0xFF, 0xD0)
             emit1_thread_memory_give(cb, g.rt_alloc_off)
             e2(cb, 0x31, 0xFF)
-            x1_mov_ri(cb, R_RAX, 60)
-            e2(cb, 0x0F, 0x05)
+            x1_system(g, 60)
             patch_rel(cb, j_par, bytes_len(cb))
             return 1
         }
@@ -2964,7 +3037,13 @@ trusted fn cg1_try_builtin(g: S1Cg, nd: i64) -> i64 {
                 mut j = k - 1
                 while j >= 0 { x1_pop_reg(cb, sys_reg(j)); j -= 1 }
                 x1_pop_reg(cb, R_RAX)
-                e2(cb, 0x0F, 0x05)
+                if g.on_freebsd {
+                    if cg1_eval_const_g(g, nd_kid(a, nd, 0), 0, g.const_box) == 0 { s1_err(a, nd_line(a, nd), "unsupported_on_target", "a system call needs a number that is known at compile time on FreeBSD") }
+                    let number = cg1_system_number(g, nd, load64(g.const_box, 0))
+                    x1_mov_ri(cb, R_RAX, if number < 0 { -38 } else { number })
+                    if number < 0 { return 1 } // FreeBSD has no such call
+                }
+                x1_program_system(g)
                 return 1
             }
         }
@@ -3388,6 +3467,17 @@ trusted fn cg1_expr_at(g: S1Cg, nd: i64) -> i64 {
                 if na > 0 { x1_add_ri(cb, R_RSP, na * 8) }
                 if nd_sym2(a, efn) == sym_f64 {
                     x1_movq_r_xmm(cb, R_RAX, 0)
+                } else {
+                    // C leaves anything above a small number
+                    match s1_sym_str(a.pool, nd_sym2(a, efn)) {
+                        "i32" => e3(cb, 0x48, 0x63, 0xC0) // movsxd rax, eax
+                        "u32" => e2(cb, 0x89, 0xC0) // mov eax, eax
+                        "i16" => e4(cb, 0x48, 0x0F, 0xBF, 0xC0) // movsx rax, ax
+                        "u16" => e3(cb, 0x0F, 0xB7, 0xC0) // movzx eax, ax
+                        "i8" => e4(cb, 0x48, 0x0F, 0xBE, 0xC0) // movsx rax, al
+                        "u8" | "bool" => e3(cb, 0x0F, 0xB6, 0xC0) // movzx eax, al
+                        _ => 0
+                    }
                 }
                 if saves { f_keep_all(cb, true) }
                 return 0
@@ -5189,6 +5279,8 @@ pub trusted fn s1_cg_new(ast: S1Ast, items: ptr, opt_lvl: i64, is_inc: i64) -> S
         ext_nodes: vec_new(),
         c: CCode { code: [], data: [], zeros: 0, places: Map.new(), problem: "" },
         has_c: false,
+        on_freebsd: ast.system == "freebsd",
+        rt_mistake: 0,
         env_syms: [],
         env_known: [],
         env_vals: [],
@@ -5301,15 +5393,25 @@ pub trusted fn s1_codegen_elf_inc(ast: S1Ast, items: ptr, out_path: str, opt_lvl
     }
 
     let cb = g.code
+    if g.on_freebsd && ast.is_static && vec_len(g.ext_fns) > 0 { s1_err(ast, nd_line(ast, vec_get(g.ext_nodes, 0)), "unsupported_on_target", "C libraries inside the program (`--static`) do not work on FreeBSD yet"); return 0 }
     // 1. Static ELF64 `_start`
     e2(cb, 0x49, 0xBF)
     let bss_imm_pos = bytes_len(cb)
     eu64(cb, 0)
     x1_store64(cb, R_R15, 80, R_R15)
-    x1_load64(cb, R_RAX, R_RSP, 0)
+    let given = if g.on_freebsd { R_RDI } else { R_RSP } // here are the number of arguments and then the arguments
+    x1_load64(cb, R_RAX, given, 0)
     x1_store64(cb, R_R15, 0, R_RAX)
-    e4(cb, 0x48, 0x8D, 0x44, 0x24); e1(cb, 8)
+    if g.on_freebsd { x1_lea_disp(cb, R_RAX, given, 8) } else { e4(cb, 0x48, 0x8D, 0x44, 0x24); e1(cb, 8) }
     x1_store64(cb, R_R15, 8, R_RAX)
+    if g.on_freebsd && vec_len(g.ext_fns) > 0 {
+        // The C library wants to find `__progname` and `environ` in the program
+        x1_load64(cb, R_RCX, R_RAX, 0)
+        x1_store64(cb, R_R15, BSS_BYTES, R_RCX)
+        x1_load64(cb, R_RCX, R_R15, 0)
+        e4(cb, 0x48, 0x8D, 0x44, 0xC8); e1(cb, 8) // lea rax, [rax + rcx * 8 + 8]
+        x1_store64(cb, R_R15, BSS_BYTES + 8, R_RAX)
+    }
     e4(cb, 0x48, 0x83, 0xE4, 0xF0)
     mut call_dl = 0
     if g.has_dl != 0 { call_dl = x1_call(cb) }
@@ -5321,8 +5423,14 @@ pub trusted fn s1_codegen_elf_inc(ast: S1Ast, items: ptr, out_path: str, opt_lvl
         x1_pop(cb, R_RAX); x1_pop(cb, R_RAX)
     }
     x1_mov_rr(cb, R_RDI, R_RAX)
-    x1_mov_ri(cb, R_RAX, 231)
-    e2(cb, 0x0F, 0x05)
+    x1_system(g, 231)
+
+    if g.on_freebsd {
+        g.rt_mistake = bytes_len(cb)
+        x1_mov_rr(cb, R_RDI, R_RAX)
+        vec_push(g.call_pos, x1_jmp(cb))
+        vec_push(g.call_sym, s1_intern(ast.pool, "os_mistake"))
+    }
 
     // 2. Allocators & optional Datalog runtime
     g.rt_alloc_off = emit1_rt_alloc(g, 16, 24, 96)
@@ -5413,7 +5521,7 @@ pub trusted fn s1_codegen_elf_inc(ast: S1Ast, items: ptr, out_path: str, opt_lvl
 
     let code_len = bytes_len(cb)
     let ro_len = bytes_len(g.rodata)
-    let elf_text_off = if g.has_c { 384 } else { 256 } // two more program headers for C
+    let elf_text_off = if g.has_c { 384 } else if g.on_freebsd { 320 } else { 256 } // two more program headers for C
     ast.marks.base = 0x400000 + elf_text_off
     ast.marks.code = cb
     let elf_ro_off = (elf_text_off + code_len + 15) & (0 - 16)
@@ -5478,6 +5586,7 @@ pub trusted fn s1_codegen_elf_inc(ast: S1Ast, items: ptr, out_path: str, opt_lvl
     // ELF64 header
     store8(ip, 0, 0x7F); store8(ip, 1, 69); store8(ip, 2, 76); store8(ip, 3, 70)
     store8(ip, 4, 2); store8(ip, 5, 1); store8(ip, 6, 1)
+    if g.on_freebsd { store8(ip, 7, 9) }
     store8(ip, 16, 2); store8(ip, 17, 0) // ET_EXEC
     store8(ip, 18, 62); store8(ip, 19, 0) // EM_X86_64
     store32(ip, 20, 1)
@@ -5493,9 +5602,10 @@ pub trusted fn s1_codegen_elf_inc(ast: S1Ast, items: ptr, out_path: str, opt_lvl
     // Program header 1: PT_LOAD RW (.bss 128 KB)
     store32(ip, 120, 1); store32(ip, 124, 6)
     store64(ip, 128, 0); store64(ip, 136, bss_vaddr); store64(ip, 144, bss_vaddr)
-    store64(ip, 152, 0); store64(ip, 160, 131072); store64(ip, 168, 4096)
+    store64(ip, 152, 0); store64(ip, 160, BSS_BYTES); store64(ip, 168, 4096)
     // Program header 2: PT_GNU_STACK (non-executable RW stack: PF_R|PF_W)
     elf1_put_phdr(ip, 176, 0x6474e551, 6, 0, 0, 0, 0, 16)
+    if g.on_freebsd { elf1_put_freebsd_note(ip, 232, 4) }
     if g.has_c {
         let data = g.c.data.len()
         store8(ip, 56, 5)
@@ -5595,6 +5705,17 @@ trusted fn elf1_put_phdr(dst: ptr, off: i64, p_type: i64, p_flags: i64, p_off: i
     store64(dst, off + 48, p_align)
 }
 
+// Without this note, FreeBSD takes the program for one of its first versions and treats it in old ways. It is the last of
+// `count` program headers, at byte `off`, with its text behind it.
+trusted fn elf1_put_freebsd_note(ip: ptr, off: i64, count: i64) {
+    let text = off + 56
+    store8(ip, 56, count)
+    elf1_put_phdr(ip, off, 4, 4, text, 0x400000 + text, 24, 24, 4)
+    store32(ip, text, 8); store32(ip, text + 4, 4); store32(ip, text + 8, 1)
+    for i in 0..7 { store8(ip, text + 12 + i, "FreeBSD"[i]) }
+    store32(ip, text + 20, 1301000) // written for version 13.1
+}
+
 trusted fn elf1_write_dynamic(g: S1Cg, out_path: str, bss_imm_pos: i64, fn_lens: ptr) -> i64 {
     let ast = g.ast
     let cb = g.code
@@ -5612,7 +5733,7 @@ trusted fn elf1_write_dynamic(g: S1Cg, out_path: str, bss_imm_pos: i64, fn_lens:
         si += 1
     }
 
-    let interp_s = "/lib64/ld-linux-x86-64.so.2"
+    let interp_s = if g.on_freebsd { "/libexec/ld-elf.so.1" } else { "/lib64/ld-linux-x86-64.so.2" }
     let interp_off = (ro_off + ro_len + 7) & (0 - 8)
     let interp_len = str_len(interp_s) + 1
 
@@ -5633,18 +5754,21 @@ trusted fn elf1_write_dynamic(g: S1Cg, out_path: str, bss_imm_pos: i64, fn_lens:
         }
         if found == 0 {
             vec_push(uniq_libs, lsym)
-            vec_push(uniq_lib_offs, elf1_strtab_add(dynstr, s1_sym_str(ast.pool, lsym)))
+            vec_push(uniq_lib_offs, elf1_strtab_add(dynstr, if g.on_freebsd { s1_freebsd_library(s1_sym_str(ast.pool, lsym)) } else { s1_sym_str(ast.pool, lsym) }))
         }
         vec_push(ext_name_offs, elf1_strtab_add(dynstr, s1_sym_str(ast.pool, vec_get(g.ext_fns, ei))))
         ei += 1
     }
 
+    let given = if g.on_freebsd { ["__progname", "environ"] } else { [] } // variables that libraries find in the program
+    let given_offs: Vec<i64> = []
+    for name in given { given_offs.push(elf1_strtab_add(dynstr, name)) }
     let dynstr_off = (interp_off + interp_len + 7) & (0 - 8)
     let dynstr_len = bytes_len(dynstr)
     let dynsym_off = (dynstr_off + dynstr_len + 7) & (0 - 8)
-    let dynsym_size = (1 + ext_cnt) * 24
+    let dynsym_size = (1 + ext_cnt + given.len()) * 24
     let hash_off = (dynsym_off + dynsym_size + 7) & (0 - 8)
-    let hash_size = (2 + 1 + 1 + ext_cnt) * 4
+    let hash_size = (2 + 1 + 1 + ext_cnt + given.len()) * 4
     let rela_off = (hash_off + hash_size + 7) & (0 - 8)
     let rela_size = ext_cnt * 24
     let rx_size = rela_off + rela_size
@@ -5702,6 +5826,7 @@ trusted fn elf1_write_dynamic(g: S1Cg, out_path: str, bss_imm_pos: i64, fn_lens:
     let ip = bytes_ptr(img)
     store8(ip, 0, 0x7F); store8(ip, 1, 69); store8(ip, 2, 76); store8(ip, 3, 70)
     store8(ip, 4, 2); store8(ip, 5, 1); store8(ip, 6, 1)
+    if g.on_freebsd { store8(ip, 7, 9) }
     store8(ip, 16, 2); store8(ip, 18, 62); store32(ip, 20, 1)
     store64(ip, 24, 0x400000 + text_off)
     store64(ip, 32, 64)
@@ -5711,9 +5836,10 @@ trusted fn elf1_write_dynamic(g: S1Cg, out_path: str, bss_imm_pos: i64, fn_lens:
 
     elf1_put_phdr(ip, 64, 3, 4, interp_off, 0x400000 + interp_off, interp_len, interp_len, 1)
     elf1_put_phdr(ip, 120, 1, 5, 0, 0x400000, rx_size, rx_size, 4096)
-    elf1_put_phdr(ip, 176, 1, 6, dyn_file_off, rw_vaddr, dyn_size, dyn_size_aligned + 131072, 4096)
+    elf1_put_phdr(ip, 176, 1, 6, dyn_file_off, rw_vaddr, dyn_size, dyn_size_aligned + BSS_BYTES + given.len() * 8, 4096)
     elf1_put_phdr(ip, 232, 2, 6, dyn_file_off, rw_vaddr, dyn_size, dyn_size, 8)
     elf1_put_phdr(ip, 288, 0x6474e551, 6, 0, 0, 0, 0, 16)
+    if g.on_freebsd { elf1_put_freebsd_note(ip, 344, 6) }
 
     let cp = bytes_ptr(cb)
     mut k1 = 0
@@ -5733,7 +5859,12 @@ trusted fn elf1_write_dynamic(g: S1Cg, out_path: str, bss_imm_pos: i64, fn_lens:
         di2 += 1
     }
     store32(ip, hash_off, 1)
-    store32(ip, hash_off + 4, 1 + ext_cnt)
+    store32(ip, hash_off + 4, 1 + ext_cnt + given.len())
+    for i in 0..given.len() { // one list of all names: it starts at byte 8, and each leads to the next
+        let at = 1 + ext_cnt + i
+        elf1_put_sym(ip, dynsym_off + at * 24, given_offs[i], 0x11, 1, bss_vaddr + BSS_BYTES + i * 8, 8)
+        store32(ip, if i == 0 { hash_off + 8 } else { hash_off + 12 + (at - 1) * 4 }, at)
+    }
     mut ri = 0
     while ri < ext_cnt {
         let ro2 = rela_off + ri * 24

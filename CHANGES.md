@@ -2,6 +2,17 @@
 
 Rama is an alpha project: every version can change the language. Updates count up the last number: 0.1.1, 0.1.2, and so on. Each version below lists what is new and, under "Upgrade", what to change in your code. `rama --version` prints the version you have.
 
+## 0.1.17
+
+- **FreeBSD on x86-64 (`--target x86_64-freebsd` / `freebsd`):** `rama build` and `rama check` now support FreeBSD on x86-64, writing static ELF binaries with zero libc (Hello world is 2,888 bytes). Cross-compiling from Linux needs nothing extra, and the compiler itself runs on FreeBSD, where FreeBSD is the default target and `--target x86_64-linux` builds for Linux. The compiler built on FreeBSD from the same source is byte-for-byte identical to the Linux build and compiles itself there in 0.23 s. Every release of the site hosts the FreeBSD binary at `https://da-z.github.io/rama/rama-freebsd`, and `std/os/freebsd.rama` holds only the functions that differ from `std/os/system.rama`. Windows and macOS come next.
+- **What works on FreeBSD:** files, folders, processes, threads, channels, locks, sockets, the web server (`kqueue` in place of `epoll`), `rama test`, `rama run`, `rama lsp`, extensions, and proofs work, with about 235 checks of the test suite passing. System C libraries work (`extern "libsqlite3.so.0"` after `pkg install sqlite3`), and `libc.so.6`, `libm.so.6`, and `libpthread.so.0` are translated to FreeBSD's own libraries so the same source works on both systems. Tested on FreeBSD 15.2 amd64 in a virtual machine; written for FreeBSD 13.1 or later, though 13.1 and 14 have not been tested.
+- **Not yet on FreeBSD:** `rama profile` (reports an error), `--static` with C libraries (`unsupported_on_target`), `--incremental` (builds everything instead), GPU, and the memory limit of `rama lsp` (only its 10-second processor time limit applies there).
+- **Fixes on all systems:** a C function returning `i32`, `i16`, `i8`, `u32`, `u16`, `u8`, or `bool` now gives the right value; previously `-1` from C became `4294967295` because C leaves the upper bits of the register undefined. Starting more tasks than the system allows now stops the program with the message `"the system has no room for another task"` and exit code 105 instead of waiting forever in `join`. Repeating a text past available memory, such as `"ab" * (1 << 62)`, now stops at once with exit code 105 and a message instead of filling memory. `rama run` and `rama profile` now report an error when given `--target` instead of ignoring it or failing later.
+
+### Upgrade
+
+- If your code compared an `i32` result from a C function with `4294967295` or used `& 4294967295` to work around the old register behavior, compare with the negative number instead.
+
 ## 0.1.16
 
 - **Faster floating-point code (`f64`):** at `-O2` on x86-64, the compiler now keeps up to the 8 most used `f64` variables of each function in floating-point registers (`xmm8` to `xmm15`), also across calls, and computes directly in `xmm0` to `xmm7`. Before, every step went through a general register or memory. These registers are saved around calls to C functions, which may overwrite them, and `@simd fn` saves the ones it uses. On this machine, n-body dropped from 457 ms to 105 ms (`gcc -O2` takes 98 ms), and multiplying two 300 by 300 matrices five times dropped from 302 ms to 107 ms (`gcc -O2` takes 24 ms, so a gap remains). Compiling the compiler itself still takes about 210 ms.

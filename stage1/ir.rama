@@ -344,7 +344,7 @@ trusted fn ir1_system_number(g: S1Cg, nd: i64) -> i64 {
     if nd_op(g.ast, nd) != 0 || na < 1 || na > 7 || nm.len() != 8 || !nm.starts_with("syscall") || nm[7] != '0' + na - 1 { return -1 }
     if cg1_eval_const_g(g, nd_kid(g.ast, nd, 0), 0, g.const_box) == 0 { return -1 }
     let number = load64(g.const_box, 0)
-    return if number < 0 || number > 65535 || number == 15 || number == 56 || number == 58 || number == 435 { -1 } else { number }
+    return if number < 0 || number > 65535 || number == 15 || number == 56 || number == 58 || number == 435 { -1 } else { cg1_system_number(g, nd, number) }
 }
 
 trusted fn ir1_all_eligible(g: S1Cg, nd: i64, from: i64) -> bool {
@@ -3043,7 +3043,7 @@ pub trusted fn cg1_try_compile_fn_ir(g: S1Cg, fnd: i64) -> i64 {
             if tsym < 0 {
                 if na > 3 { x1_mov_rr(cb, R_R10, R_RCX) } // the system takes its fourth value there
                 x1_mov_ri(cb, R_RAX, -1 - tsym)
-                e2(cb, 0x0F, 0x05)
+                x1_program_system(g)
             } else {
                 let pos = x1_call(cb)
                 vec_push(g.call_pos, pos)

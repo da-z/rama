@@ -1,0 +1,263 @@
+//! What is different in FreeBSD on x86-64 (13.1 or later). The functions and constants here replace those with the same name in
+//! `system.rama`. System calls there have the numbers of Linux, which the compiler translates when FreeBSD wants the same
+//! values; the numbers in this file are those of FreeBSD.
+
+pub const OS_NAME = "freebsd"
+
+/// The number that Linux has for a mistake. The compiler calls this after each system call that failed.
+pub fn os_mistake(code: i64) -> i64 {
+    if code <= 34 && code != 11 { return -code }
+    return match code {
+        11 => -35 // a deadlock
+        35 => OS_TRY_AGAIN
+        36 => -115 // has begun
+        37 => -114
+        38 => -88
+        45 => -95
+        48 => -98 // the address is in use
+        49 => -99
+        51 => -101
+        53 => -103
+        54 => -104 // the other side is gone
+        55 => -105
+        56 => -106
+        57 => -107
+        60 => -110 // took too long
+        61 => -111 // refused
+        62 => -40
+        63 => -36
+        65 => -113
+        66 => -39
+        69 => -122
+        70 => -116
+        77 => -37
+        78 => -38
+        84 => -75
+        85 => -125
+        92 => -71
+        _ => -1000 - code
+    }
+}
+
+// --- Files ---
+
+pub const OS_CREATE = 0x200
+pub const OS_NEW = 0x800
+pub const OS_EMPTY = 0x400
+pub const OS_APPEND = 8
+pub const OS_NO_WAIT = 4
+pub const OS_FOLDER = 0x20000
+pub const OS_NO_LINK = 0x100
+pub const OS_PRIVATE = 0x100000
+pub const OS_ONLY_PATH = 0x400000
+
+pub const OS_LOOK_BYTES = 320
+
+pub trusted fn os_look_done(out: ptr, result: i64) -> i64 {
+    if result != 0 { return result }
+    let st = out + OS_LOOK_SYSTEM
+    #store64(out, OS_LOOK_MODE, #load16(st, 24))
+    #store64(out, OS_LOOK_SIZE, #load64(st, 112))
+    #store64(out, OS_LOOK_CHANGED, #load64(st, 64))
+    #store64(out, OS_LOOK_CHANGED + 8, #load64(st, 72))
+    #store64(out, OS_LOOK_TOUCHED, #load64(st, 80))
+    #store64(out, OS_LOOK_TOUCHED + 8, #load64(st, 88))
+    #store64(out, OS_LOOK_DEVICE, #load64(st, 0))
+    #store64(out, OS_LOOK_NUMBER, #load64(st, 8))
+    #store64(out, OS_LOOK_USER, #load32(st, 28))
+    #store64(out, OS_LOOK_GROUP, #load32(st, 32))
+    return 0
+}
+
+pub trusted fn os_look(path: str, out: ptr) -> i64 = os_look_done(out, #syscall4(552, OS_HERE, path, out + OS_LOOK_SYSTEM, 0))
+
+pub trusted fn os_look_link(path: str, out: ptr) -> i64 = os_look_done(out, #syscall4(552, OS_HERE, path, out + OS_LOOK_SYSTEM, 0x200))
+
+pub trusted fn os_look_open(file: i64, out: ptr) -> i64 = os_look_done(out, #syscall2(551, file, out + OS_LOOK_SYSTEM))
+
+pub trusted fn os_names(folder: i64, out: ptr, most: i64) -> i64 = #syscall4(554, folder, out, most, 0)
+
+pub trusted fn os_name(out: ptr, at: i64) -> str = out + at + 24
+
+pub trusted fn os_path_of(file: i64, out: ptr, most: i64) -> i64 {
+    region {
+        let info = #ds_alloc(1392) // `struct kinfo_file`
+        #store64(info, 0, 1392)
+        let bad = #syscall3(92, file, 22, info)
+        return if bad < 0 { bad } else { os_keep_text(info + 368, out, most) }
+    }
+}
+
+/// Copies a text without its end, as far as there is room, and returns how long it is.
+trusted fn os_keep_text(text: ptr, out: ptr, most: i64) -> i64 {
+    mut n = 0
+    while n < most && #load8(text, n) != 0 { #store8(out, n, #load8(text, n)); n += 1 }
+    return n
+}
+
+// --- Processes ---
+
+pub trusted fn os_folder(out: ptr, most: i64) -> i64 {
+    let bad = #syscall2(326, out, most)
+    if bad < 0 { return bad }
+    mut n = 0
+    while #load8(out, n) != 0 { n += 1 }
+    return n + 1
+}
+
+pub trusted fn os_program(out: ptr, most: i64) -> i64 {
+    region {
+        let (asked, size, path) = (#ds_alloc(16), #ds_alloc(8), #ds_alloc(1024))
+        #store32(asked, 0, 1) // the system itself
+        #store32(asked, 4, 14) // its processes
+        #store32(asked, 8, 12) // the path of the program
+        #store32(asked, 12, -1) // of this one
+        #store64(size, 0, 1024)
+        let bad = #syscall6(202, asked, 4, path, size, 0, 0)
+        return if bad < 0 { bad } else { os_keep_text(path, out, most) }
+    }
+}
+
+pub trusted fn os_end_with_parent() -> i64 {
+    region {
+        let signal = #ds_alloc(8)
+        #store64(signal, 0, 9)
+        return #syscall4(544, 0, 0, 11, signal)
+    }
+}
+
+/// Turns work only with files on a disk here, so this is one without a name.
+pub trusted fn os_memory_file() -> i64 {
+    region {
+        let now = #ds_alloc(16)
+        os_clock(OS_CLOCK_STEADY, now)
+        let path = f"/tmp/rama-{os_process_id()}-{#load64(now, 0)}-{#load64(now, 8)}"
+        let file = os_open(path, OS_READ_WRITE | OS_CREATE | OS_NEW | OS_PRIVATE, 384)
+        if file >= 0 { os_remove(path) }
+        return file
+    }
+}
+
+pub trusted fn os_take_turn(file: i64, scratch: ptr) -> i64 = os_turn(file, 13, 3, scratch)
+
+pub trusted fn os_end_turn(file: i64, scratch: ptr) -> i64 = os_turn(file, 12, 2, scratch)
+
+pub trusted fn os_turn(file: i64, how: i64, kind: i64, scratch: ptr) -> i64 {
+    for i in 0..4 { #store64(scratch, i * 8, 0) }
+    #store16(scratch, 20, kind)
+    return #syscall3(92, file, how, scratch)
+}
+
+/// FreeBSD cannot limit the memory that a program really uses, only the addresses, and Rama reserves many more than it uses.
+pub trusted fn os_limit(what: i64, most: i64, scratch: ptr) -> i64 {
+    if what == OS_MOST_MEMORY { return -38 }
+    #store64(scratch, 0, most)
+    #store64(scratch, 8, most)
+    return #syscall2(195, what, scratch)
+}
+
+// --- Time, memory, and tasks ---
+
+pub const OS_CLOCK_STEADY = 4
+
+pub trusted fn os_take(bytes: i64) -> ptr = #syscall6(477, 0, bytes, 3, 0x1002, -1, 0)
+
+pub trusted fn os_take_stack(bytes: i64) -> ptr {
+    let stack = os_take(bytes)
+    if stack > -4096 && stack < 0 || #syscall3(74, stack, 65536, 0) != 0 { return OS_BAD_VALUE }
+    return stack
+}
+
+pub trusted fn os_take_shared(bytes: i64) -> ptr = #syscall6(477, 0, bytes, 3, 0x1001, -1, 0)
+
+pub trusted fn os_wait_while(at: ptr, value: i64) -> i64 = #syscall5(454, at, 15, value, 0, 0)
+
+/// The system writes 1 there, in place of 2, when the task ends.
+pub trusted fn os_join_task(stack: ptr) {
+    let alive = stack + STACK_BYTES - 8
+    while atomic_load(alive, 0) != 1 { os_wait_while(alive, 2) }
+    os_give_back(stack, STACK_BYTES)
+}
+
+pub trusted fn os_wake(at: ptr, tasks: i64) -> i64 = #syscall5(454, at, 16, tasks, 0, 0)
+
+// --- Network ---
+
+pub const OS_REUSE_ADDRESS = 0xffff00004
+pub const OS_REUSE_PORT = 0xffff10000
+pub const OS_KEEP_ALIVE = 0xffff00008
+pub const OS_READ_TIME = 0xffff01006
+pub const OS_SEND_TIME = 0xffff01005
+pub const OS_SEND_AT_ONCE = 0x600001
+const CONNECT_TIME = 0x600080 // whole seconds
+
+pub trusted fn os_socket_set(socket: i64, setting: i64, value: ptr, bytes: i64) -> i64 = #syscall5(105, socket, setting >> 20, setting & 0xfffff, value, bytes)
+
+pub trusted fn os_connect_time(socket: i64, time: ptr) -> i64 = os_socket_set(socket, CONNECT_TIME, time, 4)
+
+const SOCKET_PRIVATE = 0x10000000
+const SOCKET_NO_WAIT = 0x20000000
+
+pub trusted fn os_socket(wait: bool) -> i64 = #syscall3(97, 2, 1 | SOCKET_PRIVATE | (if wait { 0 } else { SOCKET_NO_WAIT }), 0)
+
+pub trusted fn os_address(out: ptr, ip: i64, port: i64) {
+    #store64(out, 8, 0)
+    #store8(out, 0, OS_ADDRESS_BYTES)
+    #store8(out, 1, 2)
+    #store8(out, 2, port >> 8)
+    #store8(out, 3, port)
+    for i in 0..4 { #store8(out, 4 + i, ip >> (24 - i * 8)) }
+}
+
+pub trusted fn os_accept(socket: i64, wait: bool) -> i64 = #syscall4(541, socket, 0, 0, SOCKET_PRIVATE | (if wait { 0 } else { SOCKET_NO_WAIT }))
+
+pub trusted fn os_send(socket: i64, from: ptr, n: i64) -> i64 = #syscall6(133, socket, from, n, 0x20000, 0, 0)
+
+pub trusted fn os_peek(socket: i64, to: ptr, most: i64) -> i64 = #syscall6(29, socket, to, most, 0x82, 0, 0)
+
+pub trusted fn os_socket_pair(out: ptr) -> i64 {
+    let bad = #syscall4(135, 1, 1 | SOCKET_PRIVATE, 0, out)
+    return if bad < 0 { bad } else { #syscall3(92, #load32(out, 0), 4, OS_NO_WAIT) }
+}
+
+// --- Waiting for many files at once: `kqueue`, which watches reading and writing apart ---
+
+pub trusted fn os_watcher() -> i64 {
+    let watcher = #syscall0(362)
+    if watcher >= 0 { #syscall3(92, watcher, 2, 1) } // programs started later do not get it
+    return watcher
+}
+
+pub trusted fn os_watch(watcher: i64, what: i64, file: i64, events: i64, scratch: ptr) -> i64 {
+    let wanted = if what == OS_WATCH_REMOVE { 0 } else { events }
+    let bad = os_watch_one(watcher, file, -1, (wanted & OS_CAN_READ) != 0, scratch)
+    return if bad < 0 { bad } else { os_watch_one(watcher, file, -2, (wanted & OS_CAN_WRITE) != 0, scratch) }
+}
+
+trusted fn os_watch_one(watcher: i64, file: i64, filter: i64, is_wanted: bool, scratch: ptr) -> i64 {
+    for i in 0..8 { #store64(scratch, i * 8, 0) }
+    #store64(scratch, 0, file)
+    #store16(scratch, 8, filter)
+    #store16(scratch, 10, if is_wanted { 1 } else { 2 })
+    let bad = #syscall6(560, watcher, scratch, 1, 0, 0, 0)
+    return if !is_wanted { 0 } else { bad } // it is fine to end a watch that is not there
+}
+
+pub const OS_EVENT_BYTES = 64
+
+pub trusted fn os_watch_wait(watcher: i64, out: ptr, most: i64, ms: i64) -> i64 {
+    region {
+        let time = #ds_alloc(16)
+        #store64(time, 0, ms / 1000)
+        #store64(time, 8, ms % 1000 * 1000000)
+        return #syscall6(560, watcher, 0, 0, out, most, if ms < 0 { 0 } else { time })
+    }
+}
+
+pub trusted fn os_event_file(out: ptr, i: i64) -> i64 = #load64(out, i * OS_EVENT_BYTES)
+
+pub trusted fn os_event_kind(out: ptr, i: i64) -> i64 {
+    let (filter, flags) = (#load16(out, i * OS_EVENT_BYTES + 8), #load16(out, i * OS_EVENT_BYTES + 10))
+    if (flags & 0x4000) != 0 { return OS_FAILED }
+    return if filter == 0xffff { OS_CAN_READ } else { OS_CAN_WRITE }
+}

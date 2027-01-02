@@ -23,6 +23,7 @@ import urllib.request
 RAMA_DIR = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 os.environ["RAMA_HOME"] = RAMA_DIR # compilers built into a temporary folder find `std` and `ext` here
 s1_bin = os.path.abspath(sys.argv[1]) if len(sys.argv) > 1 else os.path.join(RAMA_DIR, "stage1", "rama")
+ON_FREEBSD = sys.platform.startswith("freebsd")
 SEED = os.path.join(RAMA_DIR, "stage0", "rama") # the small C compiler, which only has to build `stage1/`
 
 passed = 0
@@ -1183,7 +1184,7 @@ trusted fn main() {
 
 def run_simd_tests(s1_bin, td):
     """`@simd fn`: results match the scalar code, and mistakes are errors."""
-    if "avx512_vnni" not in open("/proc/cpuinfo").read():
+    if os.path.exists("/proc/cpuinfo") and "avx512_vnni" not in open("/proc/cpuinfo").read():
         ok("@simd fn: skipped, this processor has no AVX-512 VNNI")
         return
     path = os.path.join(td, "simd.rama")
@@ -4673,10 +4674,7 @@ fn main() {
         r = subprocess.run([rama, "run", names], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
         assert r.stdout == "2 3 4 77 true\n", r.stdout + r.stderr
         shown = put("shown.rama", "fn main(args: Vec<str>) {\n    let text = read_file(args[0]) else { return }\n    print(text.to_str())\n}\n")
-        a, b = os.pipe()
-        os.write(b, b"through a pipe"); os.close(b)
-        r = subprocess.run([rama, "run", shown, "--", f"/dev/fd/{a}"], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL, pass_fds=[a])
-        os.close(a)
+        r = subprocess.run([rama, "run", shown, "--", "/dev/stdin"], capture_output=True, text=True, timeout=60, input="through a pipe")
         assert r.stdout == "through a pipe", r.stdout + r.stderr
         ends = put("ends.rama", 'use std/os/system\n\ntest "one" { exit_proc(130) }\ntest "two" { stop() }\ntrusted fn stop() { os_signal(getpid(), 9) }\n')
         r = subprocess.run([rama, "test", ends], capture_output=True, text=True, timeout=60, stdin=subprocess.DEVNULL)
@@ -5501,6 +5499,63 @@ def run_riscv_execution_tests(s1_bin, td):
             assert got == want, f"{target} {label} {name}: {got}, expected {want}"
     ok("RISC-V programs run correctly: scopes, shifts, more than 1,024 calls, large constants")
 
+
+def run_c_border_tests(s1_bin, td):
+    """Small numbers from C, the stack of a task next to C, and a pipe whose bytes come in parts."""
+    def build(name, text, level):
+        path = os.path.join(td, name)
+        with open(path + ".rama", "w") as f: f.write(text)
+        r = run([s1_bin, "build", level, "--allow-unformatted", path + ".rama", "-o", path], cwd=RAMA_DIR, env=dict(os.environ, RAMA_HOME=RAMA_DIR))
+        assert r.returncode == 0, r.stderr
+        return path
+    for level in ("-O0", "-O2"):
+        r = run([build("small", 'extern "libc.so.6" {\n    fn abs(x: i64) -> i32\n    fn labs(x: i64) -> u32\n    fn llabs(x: i64) -> u16\n    fn imaxabs(x: i64) -> i16\n    fn atoi(s: str) -> i8\n    fn atol(s: str) -> u8\n    fn atoll(s: str) -> bool\n    fn close(x: i32) -> i32\n}\n\ntrusted fn main() {\n    println(f"{abs(1 << 31)} {labs(-(1 << 40) - 7)} {llabs(70000)} {imaxabs(65535)} {atoi("255")} {atol("513")} {atoll("256")} {close(99)}")\n}\n', level)])
+        assert r.stdout == "-2147483648 7 4464 -1 -1 1 false -1\n", r.stdout
+        r = run([build("deep", 'use std/sync\n\nextern "libm.so.6" { fn cbrt(x: f64) -> f64 }\n\ntrusted fn down(n: i64) -> i64 = if n == 0 { to_i64(cbrt(27.0)) } else { down(n - 1) + n % 2 }\n\nfn main() { println(f"{Task.spawn(down, 60000).join()}") }\n', level)])
+        assert r.stdout == "30003\n", r.stdout + r.stderr
+    p = subprocess.Popen([build("parts", 'fn main() {\n    let text = read_file("/dev/stdin") else { println("bad"); return }\n    println(f"{text.len()}")\n}\n', "-O2")], stdin=subprocess.PIPE, stdout=subprocess.PIPE)
+    p.stdin.write(b"abc"); p.stdin.flush(); time.sleep(0.2)
+    assert p.communicate(b"x" * 300000, timeout=20)[0] == b"300003\n"
+    ok("C results of 8, 16, and 32 bits keep their sign, tasks next to C have a deep stack, and a pipe is read to its end")
+
+def run_freebsd_tests(s1_bin, td):
+    """`--target x86_64-freebsd`. With `RAMA_TEST_FREEBSD="ssh user@host"`, the programs also run there and must do what they do here."""
+    env = dict(os.environ, RAMA_HOME=RAMA_DIR)
+    build = lambda path, out, *more: run([s1_bin, "build", "-O2", "--allow-unformatted", *more, path, "-o", out], cwd=RAMA_DIR, env=env)
+    folder = os.path.join(td, "freebsd")
+    os.makedirs(folder)
+    names = ["compiler"] + sorted(n[:-5] for n in os.listdir(os.path.join(RAMA_DIR, "tests")) if n.startswith("test_") and n.endswith(".rama"))
+    here, n_refused = {}, 0
+    for name in names:
+        path = os.path.join(RAMA_DIR, "stage1" if name == "compiler" else "tests", name + ".rama")
+        if "fn main(" not in open(path).read() or name == "test_gpu_homoiconic": continue
+        r = build(path, os.path.join(folder, name), "--target", "x86_64-freebsd")
+        assert r.returncode == 0, name + r.stderr
+        with open(os.path.join(folder, name), "rb") as f: assert f.read(8)[4:] == b"\2\1\1\x09", f"{name} is no program for FreeBSD"
+        if name != "compiler":
+            assert build(path, os.path.join(td, "here")).returncode == 0
+            here[name] = run([os.path.join(td, "here")], cwd=RAMA_DIR, timeout=60)
+    for more, want in ((["run", "--target", "x86_64-freebsd"], "works with `rama build`"), (["build", "--static", "--target", "x86_64-freebsd"], "(`--static`)")):
+        out = ["-o", os.path.join(td, "no")] if more[0] == "build" else []
+        r = run([s1_bin, more[0], *more[1:], "tests/test_sql_tx.rama", *out], cwd=RAMA_DIR, env=env)
+        assert r.returncode != 0 and want in r.stderr, r.stderr
+    machine = os.environ.get("RAMA_TEST_FREEBSD", "").split()
+    if machine:
+        there = lambda command, data=None: subprocess.run([*machine, command], input=data, stdin=None if data else subprocess.DEVNULL, capture_output=True, timeout=900)
+        for path in run(["git", "ls-files", "-co", "--exclude-standard", "spec", "std", "stage1", "ext", "apps", "tests", "project.rama"], cwd=RAMA_DIR).stdout.split():
+            if not path.endswith(".rama"): continue
+            os.makedirs(os.path.join(folder, "src", os.path.dirname(path)), exist_ok=True)
+            shutil.copy(os.path.join(RAMA_DIR, path), os.path.join(folder, "src", path))
+        r = there("rm -rf rama-test && mkdir rama-test && tar xzf - -C rama-test", subprocess.run(["tar", "czf", "-", "-C", folder, "."], capture_output=True).stdout)
+        assert r.returncode == 0, r.stderr
+        r = there("cd rama-test/src && RAMA_HOME=$PWD ../compiler build -O2 stage1/compiler.rama -o ../again 2>/dev/null; cmp ../compiler ../again")
+        assert r.returncode == 0, f"the compiler that FreeBSD builds is another: {r.stdout}"
+        norm = lambda s: re.sub(r"\d+\.?\d* ?(ns|us|ms|s|MB|KB|µs)\b", "T", s)
+        for name, want in here.items():
+            r = there(f"cd rama-test/src && timeout 60 ../{name} 2>&1")
+            assert r.returncode == want.returncode and norm(r.stdout.decode()) == norm(want.stdout + want.stderr), f"{name}: {r.returncode} {r.stdout.decode()[-600:]}"
+        there("rm -rf rama-test")
+    ok(f"FreeBSD: the compiler and {len(here)} programs build" + (", run there as on Linux, and the compiler builds itself there, byte for byte" if machine else " (not run: no RAMA_TEST_FREEBSD)"))
 
 def run_wasm_tests(s1_bin, td):
     """Programs must do the same on WebAssembly as on x86-64, and a web service must work as a Cloudflare Worker."""
@@ -6531,7 +6586,7 @@ def run_main_args_tests(s1_bin):
 
 def run_profile_tests(s1_bin):
     """`rama profile` must find costs that are known, and name their lines."""
-    if int(open("/proc/sys/kernel/perf_event_paranoid").read()) > 2:
+    if ON_FREEBSD or int(open("/proc/sys/kernel/perf_event_paranoid").read()) > 2:
         print("  [skip] rama profile: this system does not allow to watch programs")
         return
     with tempfile.TemporaryDirectory() as td:
@@ -7311,6 +7366,8 @@ def main():
         run_str_ops_and_match_tests(s1_bin, td)
         run_memory_tests(s1_bin, td)
         run_wasm_tests(s1_bin, td)
+        run_freebsd_tests(s1_bin, td)
+        run_c_border_tests(s1_bin, td)
         run_unsupported_target_tests(s1_bin, td)
         run_riscv_execution_tests(s1_bin, td)
         run_simd_tests(s1_bin, td)
@@ -7780,6 +7837,7 @@ def main():
         busy_p, busy = os.path.join(td, "busy.rama"), os.path.join(td, "busy")
         with open(busy_p, "w") as f: f.write('fn main() { println("new") }\n')
         shutil.copy(shutil.which("sleep"), busy)
+        os.chmod(busy, 0o755)
         sleeper = subprocess.Popen([busy, "60"])
         try:
             time.sleep(0.05)

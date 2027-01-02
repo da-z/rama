@@ -68,7 +68,7 @@ This book teaches Rama from installation to verified systems code, parallel data
 | Formal correctness in proofs | Stratified universes, indexed families, `omega`, `ring`, 64-bit `bv_decide`, `simp`, `grind`, and independent `rama_core` replay | 109-theorem self-hosted QTT metatheory, 0 axioms, 0 holes |
 | Memory safety and effects without a GC | Bounds and range checks, `trusted fn` boundaries, deep-copied task values, `Mutex<T>`, linear ownership, regions, and algebraic `proto` / `with` effects | No GC pauses; [compared with Rust](/book/ch03-04-borrow-checker) |
 | Versioned extensions | File-scoped extensions (`use ext/flow@0.1.0`, `ext/html@0.1.0`, `ext/sql@0.1.0`) with zero core bloat | 18 self-documenting extensions, zero-axiom proofs |
-| Direct native compilation and self-hosting | Writes x86-64 machine code and WebAssembly (WASI preview 1 and Cloudflare Workers) directly, with no libc or LLVM; ARM64 and RISC-V are partial, and GPU kernels compile to SPIR-V and PTX | 2.6 ms compile, 4.58 ms Quicksort (200k `i64`), 5.4 KiB static ELF64 |
+| Direct native compilation and self-hosting | Writes x86-64 machine code (Linux and FreeBSD) and WebAssembly (WASI preview 1 and Cloudflare Workers) directly, with no libc or LLVM; ARM64 and RISC-V are partial, and GPU kernels compile to SPIR-V and PTX | 2.6 ms compile, 4.58 ms Quicksort (200k `i64`), 5.4 KiB static ELF64 |
 
 ## A quick taste of Rama
 
@@ -154,7 +154,7 @@ This chapter walks through building the Rama compiler from its small C23 bootstr
     "ch01-01-installation", "/book/ch01-01-installation", "1.1.", "Installation & bootstrap", 2, "", "",
     r#"# Installation and 3-stage bootstrap
 
-Rama runs on Linux x86-64, which is the only complete target today. The compiler is part of the repository, so getting the repository is enough:
+Rama runs on Linux x86-64 and FreeBSD x86-64 (written for FreeBSD 13.1 or later, tested on 15.2). On Linux, the compiler is part of the repository, so getting the repository is enough:
 
 ```sh
 git clone --depth 1 https://github.com/da-z/rama ~/.rama
@@ -162,9 +162,18 @@ mkdir -p ~/.local/bin && ln -sf ~/.rama/stage1/rama ~/.local/bin/rama
 rama version
 ```
 
-`~/.local/bin` must be in your `PATH`. The link is enough: `rama` finds `std` and `ext` next to the real file. `git -C ~/.rama pull` brings a new version.
+On FreeBSD x86-64, fetch the FreeBSD binary from the site (every release publishes it there):
 
-ARM64 and RISC-V on Linux compile integer code, loops, and system calls so far, and the compiler reports anything it cannot translate yet. GPU kernels compile to SPIR-V and PTX. macOS, the BSDs, and Windows are planned.
+```sh
+git clone --depth 1 https://github.com/da-z/rama ~/.rama
+fetch -o ~/.rama/stage1/rama-freebsd https://da-z.github.io/rama/rama-freebsd
+chmod +x ~/.rama/stage1/rama-freebsd
+mkdir -p ~/.local/bin && ln -sf ~/.rama/stage1/rama-freebsd ~/.local/bin/rama
+```
+
+`~/.local/bin` must be in your `PATH`. The link is enough: `rama` finds `std` and `ext` next to the real file. `git -C ~/.rama pull` brings a new version (on FreeBSD, fetch `rama-freebsd` again as well).
+
+On FreeBSD, `rama build` targets FreeBSD by default and `--target x86_64-linux` builds for Linux; on Linux, `--target x86_64-freebsd` (or `--target freebsd`) cross-compiles for FreeBSD with nothing extra. WebAssembly (`--target wasm32`) and Cloudflare Workers (`--target worker`) compile whole programs without C libraries, facts and rules, or `@simd fn`. ARM64 and RISC-V on Linux compile integer code, loops, and system calls so far, and the compiler reports anything it cannot translate yet. GPU kernels compile to SPIR-V and PTX. Windows and macOS come next.
 
 ## With a coding agent
 
@@ -502,7 +511,7 @@ rama profile --cpu -o report.html server.rama -- --port 8080
 ```
 
 > [!NOTE]
-> `rama profile` works on Linux so far. In containers, the system may forbid it; then `sysctl kernel.perf_event_paranoid=2` on the host allows it.
+> `rama profile` works on Linux so far; on FreeBSD, or when given `--target`, it reports an error. In Linux containers, the system may forbid it; then `sysctl kernel.perf_event_paranoid=2` on the host allows it.
 "##
     ))
 
@@ -1877,7 +1886,7 @@ Rama targets high-throughput systems and scientific computing directly. It combi
 
 The standard library provides zero-libc concurrency and immutable data modules:
 
-- `std/sync.rama`: OS-thread `Task<T>` (`Task.spawn`, `join`), `Scope`, `ThreadPool`, `Channel<T>` (`send`, `recv`, `recv_or`, `try_recv`, `close`), `Mutex<T>` (`new`, `with m.lock() as held`, `get`, `set`), `AtomicInt`, and `ParPool`/`par_for` (which need a `trusted fn` for now). Values sent to tasks, channels, or mutexes are deep-copied (`copy(x)`), while `Mutex<T>`, `Channel<T>`, and `AtomicInt` are shared. Linux only for now.
+- `std/sync.rama`: OS-thread `Task<T>` (`Task.spawn`, `join`), `Scope`, `ThreadPool`, `Channel<T>` (`send`, `recv`, `recv_or`, `try_recv`, `close`), `Mutex<T>` (`new`, `with m.lock() as held`, `get`, `set`), `AtomicInt`, and `ParPool`/`par_for` (which need a `trusted fn` for now). Values sent to tasks, channels, or mutexes are deep-copied (`copy(x)`), while `Mutex<T>`, `Channel<T>`, and `AtomicInt` are shared. Runs on Linux and FreeBSD x86-64 (on WebAssembly, tasks run one after the other).
 - `std/stm.rama`: Clojure-style Software Transactional Memory (`StmRef`, `stm_transfer`) with 10 formally proved conservation invariants.
 - `std/pds.rama`: Arena-backed persistent `PVec` and collision-chained `PMap` with structural sharing and 13 formal proofs.
 - `ext/flow@0.1.0`: Declarative `par N [chunk C]` pipelines with kernel-verified monoids and lock-free `mmap`-backed parallel `foldcat` (see [Section 7.1](/extensions/flow)).

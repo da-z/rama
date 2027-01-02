@@ -126,7 +126,7 @@ trusted fn s1_other_system(ast: S1Ast, path: str, linux: ptr) -> ptr {
     let own = vec_len(all)
     for nd in linux {
         mut is_there = false
-        for i in 0..own { if nd_kind(ast, nd) == ND1_FN && nd_kind(ast, vec_get(all, i)) == ND1_FN && nd_sym(ast, nd) == nd_sym(ast, vec_get(all, i)) { is_there = true } }
+        for i in 0..own { if (nd_kind(ast, nd) == ND1_FN || nd_kind(ast, nd) == ND1_CONST) && nd_kind(ast, vec_get(all, i)) == nd_kind(ast, nd) && nd_sym(ast, nd) == nd_sym(ast, vec_get(all, i)) { is_there = true } }
         if !is_there { vec_push(all, nd) }
     }
     return all
@@ -652,6 +652,15 @@ trusted fn main(args: Vec<str>) -> i64 {
     }
     if out_path == "" && is_profile == 0 { out_path = if target == "worker" { "worker" } else { "a.out" } }
 
+    if is_profile != 0 && OS_NAME != "linux" {
+        eprintln(f"error[unsupported_on_target]: `rama profile` measures only on Linux so far, not on {OS_NAME}")
+        return 2
+    }
+    if target != "" && (is_run != 0 || is_profile != 0) {
+        eprintln(f"error: programs run on this computer; `--target {target}` works with `rama build` and `rama check`")
+        return 2
+    }
+
     let user_fb = read_file(input_path) else {
         eprint("error: cannot read ")
         eprintln(input_path)
@@ -666,7 +675,12 @@ trusted fn main(args: Vec<str>) -> i64 {
     let ast = s1_ast_new(pool)
     ast.filename = input_path
     ast.is_static = is_static
-    if target == "wasm" || target == "wasm32" || target == "worker" { ast.system = "wasi" }
+    match target {
+        "wasm" | "wasm32" | "worker" => ast.system = "wasi"
+        "x86_64-freebsd" | "freebsd" => ast.system = "freebsd"
+        "" => {} // that of this machine
+        _ => ast.system = ""
+    }
     ast.marks.on = is_profile != 0
     if is_profile != 0 && watch.gpu { ast.marks.cupti = s1_find_cupti() }
     let items = vec_new()
@@ -701,14 +715,14 @@ trusted fn main(args: Vec<str>) -> i64 {
         print(int_to_str(load64(pstats, 16)))
         println(" hole(s)")
     } else if is_build != 0 {
-        if str_len(target) > 0 && target != "x86_64-linux" {
+        if target != "" && target != "x86_64-linux" && ast.system != "freebsd" {
             if target == "worker" {
                 out_path = s1_worker_folder(out_path, input_path)
                 if out_path == "" { return 1 }
             }
             if s1_codegen_target(ast, items, target, out_path, opt_lvl) == 0 { return 1 }
         } else {
-            if s1_codegen_elf_inc(ast, items, out_path, opt_lvl, if is_static || ast.embeds { 0 } else { is_inc }, show_stats) == 0 { return 1 }
+            if s1_codegen_elf_inc(ast, items, out_path, opt_lvl, if is_static || ast.embeds || ast.system != "" { 0 } else { is_inc }, show_stats) == 0 { return 1 }
         }
     } else if is_run != 0 {
         let pid_s = int_to_str(os_process_id())

@@ -77,7 +77,7 @@ fn main() { println(f"{factorial(10)}") }
 2. **Formal correctness in proofs.** Inductive types, indexed families, `total fn`, and `proof` declarations live beside production code and erase to zero bytes at compile time. The proof kernel provides structural induction, `refl`, `omega` (128-bit LIA with overflow checks), `ring`, 64-bit `bv_decide`, `simp`, and `grind`, exporting `.ramacert` certificates replayed by the independent checker in [tools/rama_core.rama](tools/rama_core.rama).
 3. **Memory safety and effects without a GC.** Outside of a `trusted fn`, a program cannot reach memory that does not belong to it: raw pointers and C calls stay in `trusted fn`, tasks receive deep copies of values, `Mutex<T>` owns its data, and indexes and small integers are checked. This combines with linear ownership (`own` and `move`), non-aliasing `mut` borrows, O(1) data-stack `region` arenas, `@checkfree` bounds-check elimination, and static capability services (`proto`, `needs`, `with`).
 4. **Versioned extensions.** They are written in Rama and apply per file. Domain tools such as `sql!`, `html!`, `xml!`, `json!`, and `flow!` live outside the core in `ext/<name>/<ver>/ext.rama`. Each extension is verified with zero axioms and zero holes before AST merge, and two files in one binary can pin different major versions (`@1.0.0` alongside `@2.0.0`).
-5. **Direct native compilation and self-hosting.** The compiler writes machine code itself, without LLVM. Linux on x86-64 is complete. WebAssembly (WASI preview 1, `--target wasm32`) compiles whole programs, still without C libraries, facts and rules, and `@simd fn`. `--target worker` packages `apps/web` services for Cloudflare Workers with D1, KV, and `fetch` (tested locally with `workerd` and miniflare, not yet deployed to Cloudflare). ARM64 and RISC-V on Linux compile integer code, loops, and system calls, and GPU kernels compile to SPIR-V and PTX. macOS, the BSDs, and Windows are planned. The self-hosted compiler (`stage1/rama`) compiles itself to a bit-identical 3-stage fixed point (`ramac2 == ramac3`) with zero libc dependency.
+5. **Direct native compilation and self-hosting.** The compiler writes machine code itself, without LLVM. Linux on x86-64 is complete. FreeBSD on x86-64 (13.1+, tested on 15.2) works except for `rama profile`, `--static` C libraries, `--incremental`, GPU, and the `rama lsp` memory limit. WebAssembly (WASI preview 1, `--target wasm32`) compiles whole programs, still without C libraries, facts and rules, and `@simd fn`. `--target worker` packages `apps/web` services for Cloudflare Workers with D1, KV, and `fetch` (tested locally with `workerd` and miniflare, not yet deployed to Cloudflare). ARM64 and RISC-V on Linux compile integer code, loops, and system calls, and GPU kernels compile to SPIR-V and PTX. Windows and macOS come next. The self-hosted compiler (`stage1/rama`) compiles itself to a bit-identical 3-stage fixed point (`ramac2 == ramac3`) with zero libc dependency.
 
 ## Measured baseline
 
@@ -99,12 +99,21 @@ Tell your coding agent:
 Set up Rama from https://github.com/da-z/rama and read its skill.
 ```
 
-Or do it yourself. The compiler is in the repository, for Linux on x86-64:
+Or do it yourself. On Linux x86-64, the compiler is in the repository:
 
 ```sh
 git clone --depth 1 https://github.com/da-z/rama ~/.rama
 mkdir -p ~/.local/bin && ln -sf ~/.rama/stage1/rama ~/.local/bin/rama
 rama new huts && cd huts && rama run
+```
+
+On FreeBSD x86-64 (13.1+, tested on 15.2), fetch the FreeBSD binary from the site:
+
+```sh
+git clone --depth 1 https://github.com/da-z/rama ~/.rama
+fetch -o ~/.rama/stage1/rama-freebsd https://da-z.github.io/rama/rama-freebsd
+chmod +x ~/.rama/stage1/rama-freebsd
+mkdir -p ~/.local/bin && ln -sf ~/.rama/stage1/rama-freebsd ~/.local/bin/rama
 ```
 
 To build the compiler from nothing and check everything:
@@ -143,7 +152,7 @@ python3 tests/run_tests.py
 
 ## Current limitations
 
-Memory safety outside of `trusted fn` is tested with about 200 attack programs and about 10,000 generated random programs, not formally proved or reviewed by outside auditors yet, and heap data is freed only when its thread ends. Non-proof frontend type checking is being upgraded to full bidirectional structural checking. Standalone proofs inside extensions verify inductive models of their invariants rather than equivalence against imperative byte-level parsers. Contracts (`requires` and `ensures`) are enforced at runtime with exit codes 101 and 102 while static contract elision expands. Native self-hosting currently targets x86-64 Linux; ARM64 and RISC-V 64 backends compile ahead of time.
+Memory safety outside of `trusted fn` is tested with about 200 attack programs and about 10,000 generated random programs, not formally proved or reviewed by outside auditors yet, and heap data is freed only when its thread ends. Non-proof frontend type checking is being upgraded to full bidirectional structural checking. Standalone proofs inside extensions verify inductive models of their invariants rather than equivalence against imperative byte-level parsers. Contracts (`requires` and `ensures`) are enforced at runtime with exit codes 101 and 102 while static contract elision expands. Native self-hosting currently targets x86-64 Linux and FreeBSD; ARM64 and RISC-V 64 backends compile ahead of time.
 
 ## License
 

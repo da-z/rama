@@ -2,6 +2,10 @@
 
 Rama is an alpha project: every version can change the language. Updates count up the last number: 0.1.1, 0.1.2, and so on. Each version below lists what is new and, under "Upgrade", what to change in your code. `rama --version` prints the version you have.
 
+## 0.1.6
+
+- **Long texts decode fast:** `base64_decode`, `hex_decode`, `pct_encode`, and `pct_decode` of `std/encoding`, and `url_decode` of `apps/web`, took time with the square of the length. A base64 text of 530 KB needs 2 milliseconds instead of 27 seconds.
+
 ## 0.1.5
 
 - **The profiler shows running programs:** `rama profile --live server.rama` renews its report every two seconds, in the terminal, or with `-o report.html` as a page that follows by itself. Use the program meanwhile and see what each step costs.

@@ -72,7 +72,8 @@ pub fn hex_encode(b: Vec<u8>) -> str {
 }
 
 /// Decodes a hexadecimal string into `Vec<u8>`. Returns an empty `Vec<u8>` on odd length or invalid hex.
-pub fn hex_decode(s: str) -> Vec<u8> {
+pub fn hex_decode(text: str) -> Vec<u8> {
+    let s = text.to_bytes()
     let n = s.len()
     if (n & 1) != 0 { return Vec<u8>.with_cap(0) }
     let out = Vec<u8>.with_cap(n / 2 + 1)
@@ -91,8 +92,9 @@ pub fn hex_decode(s: str) -> Vec<u8> {
 // 3. RFC 3986 Percent-Encoding (`pct_encode`, `pct_decode`)
 // =============================================================================
 
-/// Percent-encodes `s`, preserving RFC 3986 unreserved characters (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`).
-pub fn pct_encode(s: str) -> str {
+/// Percent-encodes `text`, preserving RFC 3986 unreserved characters (`A-Z`, `a-z`, `0-9`, `-`, `_`, `.`, `~`).
+pub fn pct_encode(text: str) -> str {
+    let s = text.to_bytes()
     let n = s.len()
     let out = Vec<u8>.with_cap(n * 3 + 4)
     for i in 0..n {
@@ -106,8 +108,9 @@ pub fn pct_encode(s: str) -> str {
     return out.to_str()
 }
 
-/// Decodes `%XX` sequences in `s`. Rejects `%00` (NUL byte smuggling) by returning `""`.
-pub fn pct_decode(s: str) -> str {
+/// Decodes `%XX` sequences in `text`. Rejects `%00` (NUL byte smuggling) by returning `""`.
+pub fn pct_decode(text: str) -> str {
+    let s = text.to_bytes()
     let n = s.len()
     let out = Vec<u8>.with_cap(n + 4)
     mut i = 0
@@ -178,7 +181,8 @@ fn enc_b64_val(c: i64, url_safe: bool) -> i64 {
     return -1
 }
 
-fn enc_b64_decode_impl(s: str, url_safe: bool) -> Vec<u8> {
+fn enc_b64_decode_impl(text: str, url_safe: bool) -> Vec<u8> {
+    let s = text.to_bytes() // `text[i]` walks from the start
     mut n = s.len()
     while n > 0 && s[n - 1] == '=' { n -= 1 }
     if (n % 4) == 1 { return Vec<u8>.with_cap(0) }

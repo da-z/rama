@@ -3206,6 +3206,13 @@ def run_process_tests(s1_bin):
     ok("std/process: arguments, environment, zero bytes, exit codes, signals, and a limit on the output")
 
 
+def run_long_text_tests(s1_bin):
+    """Decoding takes time with the length of a text, not with its square."""
+    r = run([s1_bin, "run", "-O2", "tests/long_texts.rama"], cwd=RAMA_DIR)
+    assert r.returncode == 0 and r.stdout == "true true true\ntrue true\ntrue\n", r.stdout + r.stderr
+    ok("std/encoding: texts of a million bytes decode fast, and give back what was encoded")
+
+
 def run_fraction_tests(s1_bin, td):
     """Fractions as text, from text, and in source code agree with Python digit for digit."""
     rng = random.Random(5)
@@ -6197,6 +6204,7 @@ def main():
         run_hash_tests(s1_bin, td)
         run_fraction_tests(s1_bin, td)
         run_process_tests(s1_bin)
+        run_long_text_tests(s1_bin)
         run_change_tests(s1_bin, td)
         run_library_threads_tests(s1_bin, td)
         run_field_tests(s1_bin, td)

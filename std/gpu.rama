@@ -32,7 +32,15 @@ extern "libcuda.so.1" {
     fn cuMemGetInfo_v2(free_out: ptr, all_out: ptr) -> i64
     fn cuMemAlloc_v2(dptr_out: ptr, nbytes: i64) -> i64
     fn cuMemFree_v2(dptr: i64) -> i64
+    fn cuMemFreeHost(host: ptr) -> i64
     fn cuMemHostAlloc(host_out: ptr, nbytes: i64, flags: i64) -> i64
+    fn cuMemAddressReserve(address_out: ptr, nbytes: i64, align: i64, hint: i64, flags: i64) -> i64
+    fn cuMemAddressFree(address: i64, nbytes: i64) -> i64
+    fn cuMemCreate(piece_out: ptr, nbytes: i64, kind: ptr, flags: i64) -> i64
+    fn cuMemMap(address: i64, nbytes: i64, offset: i64, piece: i64, flags: i64) -> i64
+    fn cuMemSetAccess(address: i64, nbytes: i64, who: ptr, count: i64) -> i64
+    fn cuMemUnmap(address: i64, nbytes: i64) -> i64
+    fn cuMemRelease(piece: i64) -> i64
     fn cuMemsetD8_v2(dptr: i64, byte: i64, nbytes: i64) -> i64
     fn cuMemcpyHtoD_v2(dst_dev: i64, src_host: ptr, nbytes: i64) -> i64
     fn cuMemcpyDtoH_v2(dst_host: ptr, src_dev: i64, nbytes: i64) -> i64
@@ -71,6 +79,17 @@ pub struct GpuKernel {
 pub struct GpuQueue {
     stream: ptr
 }
+
+/// GPU memory that can grow and shrink at its end. Its address never changes, so recorded work can use it at any size.
+pub struct GpuRange {
+    pub at: i64,
+    pub bytes: i64, // memory that it has now
+    pub piece: i64, // it grows and shrinks by this
+    most: i64,
+    dev: i64
+}
+
+pub const GPU_PIECE = 2097152 // the smallest piece of a range
 
 /// A point in a queue that another queue can wait for
 pub struct GpuMark {
@@ -148,6 +167,16 @@ impl Gpu {
         return #load64(box, 0)
     }
 
+    /// Reserves addresses for up to `most` bytes, without any memory. `resize` adds it in pieces of `piece` bytes, a multiple
+    /// of `GPU_PIECE`. Each takes the driver about 0.4 ms, whatever its size. Closing the GPU does not free this memory, so end
+    /// with `free`.
+    pub trusted fn range(self, most: i64, piece: i64) -> GpuRange {
+        gpu_check(if piece <= 0 || piece % GPU_PIECE != 0 { 1 } else { 0 }, f"reserve a range with pieces of {piece} bytes")
+        let (box, all) = (#alloc(8), (most + piece - 1) / piece * piece)
+        gpu_check(cuMemAddressReserve(box, all, 0, 0, 0), f"reserve addresses for {all} bytes")
+        return GpuRange { at: #load64(box, 0), bytes: 0, piece, most: all, dev: self.dev }
+    }
+
     /// Fills memory with zeros.
     pub trusted fn clear(self, address: i64, bytes: i64) { gpu_check(cuMemsetD8_v2(address, 0, bytes), "clear memory") }
 
@@ -164,11 +193,54 @@ impl Gpu {
         return #load64(box, 0)
     }
 
+    pub trusted fn free_host(self, host: ptr) {
+        #probe(2, host, 0)
+        gpu_check(cuMemFreeHost(host), "free host memory")
+    }
+
     /// Copies host memory to the GPU, and back with `read`. Both return when the copy is done.
     pub trusted fn write(self, address: i64, host: ptr, bytes: i64) { gpu_check(cuMemcpyHtoD_v2(address, host, bytes), "copy to the GPU") }
     pub trusted fn read(self, host: ptr, address: i64, bytes: i64) { gpu_check(cuMemcpyDtoH_v2(host, address, bytes), "copy from the GPU") }
 
     pub trusted fn close(self) { cuCtxDestroy_v2(self.ctx) }
+}
+
+impl GpuRange {
+    /// Gives the range at least `bytes` of memory, and frees what it has beyond that. New memory is filled with zeros. No
+    /// queue may be using the part that goes.
+    pub trusted fn resize(self, bytes: i64) {
+        let wanted = (bytes + self.piece - 1) / self.piece * self.piece
+        gpu_check(if wanted > self.most { 1 } else { 0 }, f"give {bytes} bytes to a range for {self.most}")
+        while self.bytes > wanted {
+            self.bytes = self.bytes - self.piece
+            #probe(2, self.at + self.bytes, 0)
+            gpu_check(cuMemUnmap(self.at + self.bytes, self.piece), "free a piece of a range")
+        }
+        if self.bytes == wanted { return }
+        let first = self.bytes
+        let (box, kind, who) = (#alloc(8), #alloc(32), #alloc(16))
+        for i in 0..4 { #store64(kind, i * 8, 0) }
+        #store32(kind, 0, 1) // ordinary memory
+        #store32(kind, 8, 1) // on a GPU
+        #store32(kind, 12, self.dev)
+        while self.bytes < wanted {
+            gpu_check(cuMemCreate(box, self.piece, kind, 0), f"reserve {wanted} bytes for a range")
+            gpu_check(cuMemMap(self.at + self.bytes, self.piece, 0, #load64(box, 0), 0), "add a piece to a range")
+            gpu_check(cuMemRelease(#load64(box, 0)), "add a piece to a range") // it lasts until its address is freed
+            #probe(1, self.at + self.bytes, self.piece)
+            self.bytes = self.bytes + self.piece
+        }
+        #store32(who, 0, 1)
+        #store32(who, 4, self.dev)
+        #store32(who, 8, 3) // read and write
+        gpu_check(cuMemSetAccess(self.at + first, wanted - first, who, 1), "open a range for kernels")
+        gpu_check(cuMemsetD8_v2(self.at + first, 0, wanted - first), "clear memory")
+    }
+
+    pub trusted fn free(self) {
+        self.resize(0)
+        gpu_check(cuMemAddressFree(self.at, self.most), "free the addresses of a range")
+    }
 }
 
 impl GpuModule {

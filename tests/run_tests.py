@@ -1262,6 +1262,8 @@ def run_gpu_kernel_tests(s1_bin, td):
         return
     r = run([s1_bin, "run", "tests/gpu_multiply.rama"], cwd=RAMA_DIR)
     assert r.returncode == 0 and "products agree" in r.stdout, r.stdout + r.stderr
+    r = run([s1_bin, "run", "tests/gpu_range.rama"], cwd=RAMA_DIR)
+    assert r.returncode == 0 and "kept its content" in r.stdout, r.stdout + r.stderr
     N=4096; rng=np.random.default_rng(1)
     a=rng.integers(-2000,2000,N,dtype=np.int32); b=rng.integers(-2000,2000,N,dtype=np.int32)
     a[:N//4]=rng.integers(-2**31,2**31,N//4); b[:N//8]=rng.integers(-2**31,2**31,N//8); a[5]=12; b[7]=0

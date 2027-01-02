@@ -16,7 +16,7 @@
                     h.classList.remove("sidebar-visible");
                 }
             })();
-            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.12</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
+            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.13</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
 <li class="chapter-item"><a href="/rama/whats-new/">What is new</a></li>
 <li class="chapter-item"><a href="/rama/book/ch00-00-introduction/">Introduction</a></li>
 <li class="chapter-item"><a href="/rama/tutorials/">Tutorials</a></li>
@@ -216,9 +216,9 @@
 <h3 id="pub-trusted-fn-fl-par-trampolineslot-ptr-i64"><a class="header" href="#pub-trusted-fn-fl-par-trampolineslot-ptr-i64"><code>pub trusted fn fl_par_trampoline(slot: ptr) -&gt; i64</code></a></h3>
 <p>Zero-libc OS-thread trampoline for <code>flow!</code> <code>par N</code> workers. Slot layout (64 bytes, cache-line aligned): [0] start, [8] end, [16] tid, [24] ctx, [32] fn_ptr, [48] stack_ptr</p>
 <h3 id="pub-trusted-fn-fl-pbuf-pushmeta-ptr-v-i64-i64"><a class="header" href="#pub-trusted-fn-fl-pbuf-pushmeta-ptr-v-i64-i64"><code>pub trusted fn fl_pbuf_push(meta: ptr, v: i64) -&gt; i64</code></a></h3>
-<p>Thread-safe per-worker <code>mmap</code>-backed buffer push for parallel <code>foldcat(expr)</code>. <code>meta</code> layout (cache-line padded 64B per worker): <code>[0] data_ptr, [8] len, [16] cap</code>. Uses ONLY kernel <code>mmap</code>/<code>munmap</code> syscalls — zero shared bump-allocator access from threads.</p>
+<p>Thread-safe per-worker <code>mmap</code>-backed buffer push for parallel <code>foldcat(expr)</code>. <code>meta</code> layout (cache-line padded 64B per worker): <code>[0] data_ptr, [8] len, [16] cap</code>. Takes memory from the system, since tasks must not share the memory of lists.</p>
 <h3 id="pub-trusted-fn-fl-pbuf-concat-freemeta-arr-ptr-nt-i64-ptr"><a class="header" href="#pub-trusted-fn-fl-pbuf-concat-freemeta-arr-ptr-nt-i64-ptr"><code>pub trusted fn fl_pbuf_concat_free(meta_arr: ptr, nt: i64) -&gt; ptr</code></a></h3>
-<p>Concatenate per-worker <code>foldcat</code> buffers in exact partition order <code>0..nt</code> into a Rama <code>Vec</code>, then <code>munmap</code> every temporary worker buffer cleanly on the parent thread.</p>
+<p>Concatenate per-worker <code>foldcat</code> buffers in exact partition order <code>0..nt</code> into a Rama <code>Vec</code>, then give back every buffer.</p>
 <h3 id="pub-trusted-fn-fl-par-run-chunkedn-i64-nt-in-i64-chunk-in-i64-worker-fn-i64-ctx-ptr-i64"><a class="header" href="#pub-trusted-fn-fl-par-run-chunkedn-i64-nt-in-i64-chunk-in-i64-worker-fn-i64-ctx-ptr-i64"><code>pub trusted fn fl_par_run_chunked(n: i64, nt_in: i64, chunk_in: i64, worker_fn: i64, ctx: ptr) -&gt; i64</code></a></h3>
 <p>Partition <code>0..n</code> across at most <code>nt_in</code> OS threads in parts of <code>chunk_in</code> granularity: when <code>n &lt;= chunk_in</code>, runs directly on the caller thread with zero thread spawns!</p>
 <h3 id="pub-fn-fl-par-runn-i64-nt-in-i64-worker-fn-i64-ctx-ptr-i64"><a class="header" href="#pub-fn-fl-par-runn-i64-nt-in-i64-worker-fn-i64-ctx-ptr-i64"><code>pub fn fl_par_run(n: i64, nt_in: i64, worker_fn: i64, ctx: ptr) -&gt; i64</code></a></h3>

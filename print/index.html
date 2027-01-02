@@ -142,6 +142,8 @@
 <li><strong><code>needs</code> through lists:</strong> calling a method on an item of a list (<code>files[0].close()</code>, <code>files.pop().close()</code>, or in a <code>for</code> loop) no longer fails with <code>missing_provider</code>. The message now names the function and the missing <code>proto</code>.</li>
 <li><strong>Web answers from another task:</strong> after <code>cx.later()</code>, a task answers the request with <code>cx.json(..).send()</code>, or piece by piece with <code>cx.stream(..)</code>, while the server goes on with other requests. <code>cx.waits()</code> tells whether the client is still there.</li>
 <li><strong><code>rama profile</code></strong> shows where time and memory go, without changes in the program: by function, line, and call, where threads wait, who uses memory, and the time of every kernel and the memory of the GPU. <code>-o report.html</code> writes a page with a time line, a flame graph, and the source with the cost of each line. See <a href="/rama/book/ch01-05-profile/">What makes a program slow</a>.</li>
+<li><strong><code>rama profile --against OLD.rama NEW.rama</code></strong> runs two versions in turns and shows which one is faster, and which functions changed. Differences that could be chance are marked.</li>
+<li><strong>A wrong index says where:</strong> <code>FAIL trips.rama:12: index 10 is outside of the list, which has 3 items</code>. Before, the program stopped with exit code 104 and no message. Functions whose <code>requires</code> or <code>ensures</code> does not hold are named too.</li>
 <li><strong>Faster compiler:</strong> it builds large programs in about a third of the time.</li>
 <li><strong>Smaller lists:</strong> <code>[a, b, c]</code> takes only the memory of its items, 48 bytes instead of 152, and <code>[]</code> takes none for items until the first <code>push</code>.</li>
 <li><strong>Waiting without heat:</strong> <code>sync_wait_change(p, off, old)</code> of <code>std/sync</code> waits a short time for another thread or the GPU, and lets the processor rest meanwhile.</li>
@@ -808,6 +810,11 @@ rama build --static main.rama -o main
 </code></pre></div>
 <h2 id="ch01-05-profile-a-page-to-explore"><a class="header" href="#ch01-05-profile-a-page-to-explore">A page to explore</a></h2>
 <p><code>rama profile -o report.html trips.rama</code> writes a page with the run over time, a flame graph of the calls, and the source with the cost of each line. It is one file that you can keep or send to others. <code>-o report.json</code> writes the same numbers for other tools.</p>
+<h2 id="ch01-05-profile-is-the-new-version-faster"><a class="header" href="#ch01-05-profile-is-the-new-version-faster">Is the new version faster?</a></h2>
+<p><code>--against</code> runs two versions in turns and says what changed. Here, <code>old/</code> holds an earlier copy of the project:</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">text</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-text">rama profile --against old/trips.rama trips.rama
+</code></pre></div>
+<p>Each version runs up to 15 times, or for 20 seconds together, and the middle value counts. A difference that could be chance is shown as <code>no clear difference</code>, so you can trust the others, even while other programs run. Below the totals stand the functions that got faster or slower. The number of instructions hardly depends on what else the computer does, which makes it the best number for small changes.</p>
 <h2 id="ch01-05-profile-measure-only-one-part"><a class="header" href="#ch01-05-profile-measure-only-one-part">Measure only one part</a></h2>
 <p>Watching costs a little time itself, about 2% for the processor. <code>--cpu</code>, <code>--memory</code>, and <code>--gpu</code> choose what to watch, and <code>--rate 500</code> takes fewer samples in a second. Arguments for the program follow after <code>--</code>:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">bash</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-bash">rama profile --cpu -o report.html server.rama -- --port 8080
@@ -1030,8 +1037,8 @@ count += <span class="tok-num">1</span>
 <div class="table-wrapper"><table><thead><tr><th>Error code</th><th>What it prevents</th></tr></thead><tbody><tr><td><code>unsafe_op</code></td><td>A raw operation outside of a <code>trusted fn</code></td></tr>
 <tr><td><code>slice_escape</code> (<code>@safe</code>)</td><td>Returning a borrowed slice <code>v[a..b]</code> beyond the lifetime of its owning vector</td></tr>
 <tr><td><code>slice_invalidation</code> (<code>@safe</code>)</td><td>Resizing or mutating <code>v</code> while a slice <code>v[a..b]</code> is still live</td></tr>
-<tr><td>Trap <code>104</code></td><td>Runtime out-of-bounds vector or string indexing (even under <code>-O2</code> LICM and SIMD)</td></tr>
-<tr><td>Trap <code>105</code></td><td>Allocator negative size, overflow, or <code>mmap</code> out-of-memory failure</td></tr>
+<tr><td>Exit code <code>104</code></td><td>An index outside of a list or a text. The program stops and says where: <code>FAIL trips.rama:12: index 10 is outside of the list, which has 3 items</code></td></tr>
+<tr><td>Exit code <code>105</code></td><td>Asking for memory of a negative size, or for more than there is</td></tr>
 </tbody></table></div>
 <hr>
 <h1 id="ch03-03-regions-arenas-regions-and-checkfree-fn"><a class="header" href="#ch03-03-regions-arenas-regions-and-checkfree-fn">Arenas, regions, and <code>checkfree fn</code></a></h1>

@@ -24,6 +24,7 @@ use std/sync
 extern "libcuda.so.1" {
     fn cuInit(flags: i64) -> i64
     fn cuDeviceGet(dev_out: ptr, ordinal: i64) -> i64
+    fn cuDeviceGetAttribute(value_out: ptr, what: i64, dev: i64) -> i64
     fn cuDeviceGetName(name_buf: ptr, max_len: i64, dev: i64) -> i64
     fn cuCtxCreate_v2(ctx_out: ptr, flags: i64, dev: i64) -> i64
     fn cuCtxDestroy_v2(ctx: ptr) -> i64
@@ -64,6 +65,7 @@ extern "libcuda.so.1" {
 pub struct Gpu {
     pub name: str,
     pub queue: GpuQueue, // runs work in the order it was given
+    pub generation: i64, // 86 for the RTX 30 series, 89 for 40, 90 for H100, 120 for 50
     dev: i64,
     ctx: ptr
 }
@@ -113,6 +115,24 @@ trusted fn gpu_check(result: i64, what: str) {
     exit_proc(1)
 }
 
+/// Kernels are written for `sm_90`, the H100, which newer GPUs run too. For an older one, this changes the text in its place:
+/// an instruction marked with `//90+` goes, and the first lines name the older GPU.
+trusted fn gpu_fit(text: ptr, n: i64, generation: i64) {
+    if generation >= 90 { return }
+    let at = str_find(text, 0, ".target sm_")
+    let older = if generation >= 80 { "80" } else if generation >= 75 { "75" } else { "70" }
+    if at < 0 || at > 64 || #load8(text, at + 11) * 256 + #load8(text, at + 12) < str_byte(older, 0) * 256 + str_byte(older, 1) { return }
+    for i in 0..2 { #store8(text, at + 11 + i, str_byte(older, i)) }
+    mut start = 0
+    for end in 0..n {
+        if #load8(text, end) != '\n' { continue }
+        if end - start > 5 && #load8(text, end - 1) == '+' && #load8(text, end - 2) == '0' && #load8(text, end - 3) == '9' && #load8(text, end - 4) == '/' {
+            for i in start..end { #store8(text, i, ' ') }
+        }
+        start = end + 1
+    }
+}
+
 impl Gpu {
     /// Opens a GPU by its number, starting at 0.
     pub trusted fn open(ordinal: i64) -> Gpu {
@@ -125,8 +145,15 @@ impl Gpu {
         gpu_check(cuDeviceGetName(name, 128, dev), "read the name of the GPU")
         gpu_check(cuCtxCreate_v2(box, 4, dev), "create a context") // 4: a waiting thread sleeps
         let ctx = #load64(box, 0)
+        gpu_check(cuDeviceGetAttribute(box, 75, dev), "read the generation of the GPU")
+        let major = #load32(box, 0)
+        gpu_check(cuDeviceGetAttribute(box, 76, dev), "read the generation of the GPU")
+        let generation = major * 10 + #load32(box, 0)
+        let test = env_get("RAMA_GPU_GENERATION") // tries the code for an older GPU, which also runs on this one
+        let asked = if test == "" { generation } else { str_to_int(test) }
+        if asked < 70 || (test != "" && test != f"{asked}") { eprintln("error[gpu]: RAMA_GPU_GENERATION is a number from 70 on, such as 86 for an RTX 30"); exit_proc(1) }
         gpu_check(cuStreamCreate(box, 0), "create a queue")
-        return Gpu { name, queue: GpuQueue { stream: #load64(box, 0) }, dev, ctx }
+        return Gpu { name, queue: GpuQueue { stream: #load64(box, 0) }, generation: min(generation, asked), dev, ctx }
     }
 
     /// Compiles PTX text, which is what `#gpu_code()` holds, for this GPU.
@@ -142,8 +169,10 @@ impl Gpu {
         let box = #alloc(8)
         let text = sync_mmap(code.len() + 1) // ends with a zero
         code.unpack_at(text)
+        gpu_fit(text, code.len(), self.generation)
         let result = cuModuleLoadDataEx(box, text, 2, options, values)
         sync_munmap(text, code.len() + 1)
+        if (result & 4294967295) != 0 && self.generation < 80 { eprintln("Products of matrices, if this program has any, need an A100, an RTX 30, or a newer GPU.") }
         if #load8(log, 0) != 0 { eprintln(log) }
         gpu_check(result, "compile the kernels")
         return GpuModule { mod_h: #load64(box, 0) }

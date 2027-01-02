@@ -1,0 +1,57 @@
+// Small things that kernels once got wrong. Prints only `done` when all of them are right.
+
+use std/gpu
+
+const BIG = 3000000000
+
+// The upper 16 bits of a number that was read as 16 bits are 0.
+@gpu fn high(a: Vec<i32>, out: Vec<i32>) { out[0] = Vec<u16>.of(a)[0].high_f16().bits() }
+
+// An index that counts up runs once.
+@gpu fn once(_a: Vec<i32>, out: Vec<i32>) {
+    let c = Vec<i32>.shared(1)
+    let s = Vec<i32>.shared(4)
+    if gpu.thread == 0 {
+        c[0] = 0
+        for i in 0..4 { s[i] = i }
+        s[c.atomic_add(0, 1)] += 5
+        s[c.atomic_add(0, 1) + 1] -= 7
+        out[0] = s[0] * 100 + s[2] * 10 + c[0]
+    }
+}
+
+@gpu fn squared(n: i64) -> bool {
+    mut s = n
+    s = s * s
+    return s > 2000000000
+}
+
+// Constants of 64 bits keep them.
+@gpu fn wide(_a: Vec<i32>, out: Vec<i32>) { out[0] = if squared(100000) && BIG.to_i64() > 2999999999 && BIG.to_f32() > 2.0 { 1 } else { 0 } }
+
+// The compiler takes no longer for every further branch.
+@gpu fn chain(a: Vec<i32>, out: Vec<i32>) {
+    let n = a[1]
+    let x = if n == 0 { 0.0 } else if n == 1 { 1.0 } else if n == 2 { 2.0 } else if n == 3 { 3.0 } else if n == 4 { 4.0 } else if n == 5 { 5.0 } else if n == 6 { 6.0 } else if n == 7 { 7.0 } else if n == 8 { 8.0 } else if n == 9 { 9.0 } else if n == 10 { 10.0 } else if n == 11 { 11.0 } else if n == 12 { 12.0 } else if n == 13 { 13.0 } else if n == 14 { 14.0 } else if n == 15 { 15.0 } else if n == 16 { 16.0 } else if n == 17 { 17.0 } else if n == 18 { 18.0 } else if n == 19 { 19.0 } else if n == 20 { 20.0 } else if n == 21 { 21.0 } else if n == 22 { 22.0 } else if n == 23 { 23.0 } else if n == 24 { 24.0 } else if n == 25 { 25.0 } else if n == 26 { 26.0 } else if n == 27 { 27.0 } else if n == 28 { 28.0 } else if n == 29 { 29.0 } else { 99.0 }
+    out[0] = (x * 2.0).to_i32()
+}
+
+trusted fn main() {
+    let gpu = Gpu.open(0)
+    let code = gpu.load(#gpu_code())
+    let (a, out) = (gpu.alloc(64), gpu.alloc(64))
+    let memory = #alloc(64)
+    #store32(memory, 0, 0x3C00) // 1.0 as a fraction of 16 bits
+    #store32(memory, 4, 29)
+    gpu.write(a, memory, 64)
+    let (names, wants) = (["high", "once", "wide", "chain"], [0, 452, 1, 58])
+    for i in 0..names.len() {
+        gpu.clear(out, 64)
+        gpu.queue.run(code.kernel(names[i]), 1, 64, [a, out])
+        gpu.queue.wait()
+        gpu.read(memory, out, 64)
+        if #load32(memory, 0) != wants[i] { println(f"{names[i]} gives {#load32(memory, 0)}, not {wants[i]}") }
+    }
+    gpu.close()
+    println("done")
+}

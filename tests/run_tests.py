@@ -1258,6 +1258,10 @@ def run_gpu_kernel_tests(s1_bin, td):
     assert r.returncode == 0 and "products agree" in r.stdout, r.stdout + r.stderr
     r = run([s1_bin, "run", "tests/gpu_range.rama"], cwd=RAMA_DIR)
     assert r.returncode == 0 and "kept its content" in r.stdout, r.stdout + r.stderr
+    r = run([s1_bin, "run", "--allow-unformatted", "tests/gpu_details.rama"], cwd=RAMA_DIR, timeout=30)
+    assert r.returncode == 0 and r.stdout == "done\n", r.stdout + r.stderr
+    r = run([s1_bin, "run", "--allow-unformatted", "tests/gpu_details.rama"], cwd=RAMA_DIR, env={**os.environ, "RAMA_GPU_GENERATION": "86x"}, timeout=30)
+    assert r.returncode != 0 and "a number from 70 on" in r.stderr, r.stdout + r.stderr
     N=4096; rng=np.random.default_rng(1)
     a=rng.integers(-2000,2000,N,dtype=np.int32); b=rng.integers(-2000,2000,N,dtype=np.int32)
     a[:N//4]=rng.integers(-2**31,2**31,N//4); b[:N//8]=rng.integers(-2**31,2**31,N//8); a[5]=12; b[7]=0
@@ -1267,6 +1271,12 @@ def run_gpu_kernel_tests(s1_bin, td):
     r=run([s1_bin,"run","-O2","--allow-unformatted","tests/gpu_kernels.rama",td],cwd=RAMA_DIR)
     assert r.returncode==0,(r.stdout+r.stderr)[-1500:]
     out=np.fromfile(f"{td}/out",np.uint8)
+    # The same results with the instructions of an A100, which has no early start
+    older={**os.environ,"RAMA_GPU_GENERATION":"80"}
+    r=run([s1_bin,"run","-O2","--allow-unformatted","tests/gpu_kernels.rama",td],cwd=RAMA_DIR,env=older)
+    assert r.returncode==0 and (np.fromfile(f"{td}/out",np.uint8)==out).all(),"as an A100: "+(r.stdout+r.stderr)[-1500:]
+    r=run([s1_bin,"run","tests/gpu_multiply.rama"],cwd=RAMA_DIR,env={**older,"RAMA_GPU_GENERATION":"75"})
+    assert r.returncode!=0 and "need an A100" in r.stdout+r.stderr,"as an RTX 20: "+(r.stdout+r.stderr)[-1500:]
     at=0
     def take(n,t):
         nonlocal at

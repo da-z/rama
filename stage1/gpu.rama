@@ -1,20 +1,17 @@
-//! GPU kernels: compiles the `@gpu` functions of a program to one PTX module.
+//! GPU kernels: turns the `@gpu` functions of a program into the operations of `stage1/kernel.rama`, and those into text for the GPU.
 //!
 //! `#gpu_code()` in the host program is the text of that module, packed by `std/deflate`. A `@gpu fn` without a result is a kernel
 //! that the host can launch; any `@gpu fn` can also be called from another one and is then expanded in place,
 //! so a fused kernel is a function that calls its stages.
 
 use stage1/codegen
+use stage1/gpu_ptx
+use stage1/kernel
 use stage1/lex
 use stage1/parse
 use stage1/targets
 
-// Types of values
-const GT_NONE = 0
-const GT_BOOL = 1
-const GT_I32 = 2
-const GT_I64 = 3
-const GT_F32 = 4
+// More types than `stage1/kernel.rama` has. They are gone when the operations are written.
 const GT_BUFFER = 5 // address of typed elements
 const GT_CONST = 6 // integer known at compile time; takes the type of its surroundings
 const GT_GROUP = 7 // a fixed number of registers: `i32x4`, `f32x4`, `[0.0, 0.0]`
@@ -32,34 +29,25 @@ struct GVal {
     moves: i64 = 0 // 1 when the register belongs to a variable that may change
 }
 
-// Types of elements in memory
-struct GMem {
-    name: str,
-    ptx: str, // type of the load and store instruction
-    bytes: i64,
-    ty: i64, // register type after loading
-    n: i64 // registers per element
-}
+// Where `continue` and `break` go: the end of a block, or the next round of a loop
+struct GLoop { next: i64, is_loop: bool, end: i64 }
 
 struct S1Gpu {
     g: S1Cg,
-    out: Vec<u8>, // instructions of the current kernel
-    vars: Vec<u8>, // shared memory of the current kernel
+    ops: Vec<GOp>, // operations of the current kernel
     counts: Vec<i64>, // registers used per type
     names: Vec<i64>,
     vals: Vec<GVal>,
     muts: Vec<i64>,
-    loop_next: Vec<i64>,
-    loop_end: Vec<i64>,
-    labels: i64,
-    nshared: i64,
+    loops: Vec<GLoop>,
+    labels: i64, // blocks so far
     scope: i64, // names below this index belong to the caller of an expanded function
     depth: i64,
     result_label: i64, // -1 in the kernel itself
     result: GVal, // where the function puts its value
     registers: i64, // most registers for a thread, or 0
-    waits: i64, // 1 when the kernel has `gpu.wait()`
-    arch: i64 // oldest GPU generation that has every instruction used
+    waits: bool, // the kernel has `gpu.wait()`
+    only_type: bool // only the type of the value is asked, and its operations are thrown away
 }
 
 fn gp_none() -> GVal = GVal { ty: GT_NONE, reg: -1, n: 0, elem: 0, shared: 0 }
@@ -93,24 +81,6 @@ fn gp_type_of(nm: str) -> i64 {
     }
 }
 
-fn gp_mem(i: i64) -> GMem {
-    return match i {
-        1 => GMem { name: "f32", ptx: "f32", bytes: 4, ty: GT_F32, n: 1 }
-        2 => GMem { name: "i32", ptx: "b32", bytes: 4, ty: GT_I32, n: 1 }
-        3 => GMem { name: "i64", ptx: "b64", bytes: 8, ty: GT_I64, n: 1 }
-        4 => GMem { name: "f16", ptx: "b16", bytes: 2, ty: GT_F32, n: 1 }
-        5 => GMem { name: "i16", ptx: "s16", bytes: 2, ty: GT_I32, n: 1 }
-        6 => GMem { name: "u16", ptx: "u16", bytes: 2, ty: GT_I32, n: 1 }
-        7 => GMem { name: "i8", ptx: "s8", bytes: 1, ty: GT_I32, n: 1 }
-        8 => GMem { name: "u8", ptx: "u8", bytes: 1, ty: GT_I32, n: 1 }
-        9 => GMem { name: "i32x2", ptx: "v2.b32", bytes: 8, ty: GT_I32, n: 2 }
-        10 => GMem { name: "i32x4", ptx: "v4.b32", bytes: 16, ty: GT_I32, n: 4 }
-        11 => GMem { name: "f32x2", ptx: "v2.f32", bytes: 8, ty: GT_F32, n: 2 }
-        12 => GMem { name: "f32x4", ptx: "v4.f32", bytes: 16, ty: GT_F32, n: 4 }
-        _ => GMem { name: "", ptx: "", bytes: 0, ty: GT_NONE, n: 0 }
-    }
-}
-
 // Memory type inside `Vec<T>`, or 0
 fn gp_buffer_of(ty: str) -> i64 {
     for i in 1..13 { if ty == f"Vec<{gp_mem(i).name}>" { return i } }
@@ -134,41 +104,52 @@ fn gp_within(x: GVal, most: i64) -> GVal {
 /// The largest value of an integer that cannot be negative, or -1
 fn gp_most(x: GVal) -> i64 = if x.ty == GT_CONST { if x.n >= 0 { x.n } else { -1 } } else { x.most }
 
-fn gp_name(ty: i64, r: i64) -> str {
-    return match ty {
-        1 => f"%p{r}"
-        2 => f"%r{r}"
-        4 => f"%f{r}"
-        _ => f"%d{r}"
-    }
+fn gp_op(v: S1Gpu, op: GOp) { v.ops.push(op) }
+
+/// A new value of type `to`, made from `a` and `b`
+fn gp_make(v: S1Gpu, op: i64, to: i64, a: GVal, b: GVal) -> GVal {
+    let d = gp_fresh(v, to)
+    gp_op(v, GOp { op, ty: a.ty, d: d.reg, a: a.reg, b: b.reg })
+    return d
 }
 
-fn gp_r(x: GVal) -> str = gp_name(x.ty, x.reg)
+fn gp_make_x(v: S1Gpu, op: i64, a: GVal, x: i64) -> GVal {
+    let d = gp_fresh(v, a.ty)
+    gp_op(v, GOp { op, ty: a.ty, d: d.reg, a: a.reg, x })
+    return d
+}
 
-fn gp_ins(v: S1Gpu, text: str) { v.out.append("    ").append(text).append(";\n") }
-fn gp_mark(v: S1Gpu, label: i64) { v.out.append(f"L{label}:\n") }
+fn gp_from(v: S1Gpu, op: i64, to: i64, a: GVal) -> GVal = gp_make(v, op, to, a, gp_none())
+
+fn gp_constant(v: S1Gpu, ty: i64, x: i64) -> GVal {
+    let d = gp_fresh(v, ty)
+    gp_op(v, GOp { op: K_CONST, ty, d: d.reg, x })
+    return d
+}
+
+fn gp_if(v: S1Gpu, c: i64, is: i64) -> i64 {
+    let id = gp_label(v)
+    gp_op(v, GOp { op: K_IF, a: c, b: is, x: id })
+    return id
+}
+
+fn gp_else(v: S1Gpu, id: i64) { gp_op(v, GOp { op: K_ELSE, x: id }) }
+fn gp_end_if(v: S1Gpu, id: i64, had_else: i64) { gp_op(v, GOp { op: K_END_IF, b: had_else, x: id }) }
+
+fn gp_block_start(v: S1Gpu) -> i64 {
+    let id = gp_label(v)
+    gp_op(v, GOp { op: K_BLOCK, x: id })
+    return id
+}
+
+fn gp_block_end(v: S1Gpu, id: i64) { gp_op(v, GOp { op: K_END_BLOCK, x: id }) }
 
 fn gp_label(v: S1Gpu) -> i64 {
     v.labels += 1
     return v.labels - 1
 }
 
-// Width suffix for moves and logic
-fn gp_bits(ty: i64) -> str {
-    return match ty { 1 => "pred", 3 => "b64", 5 => "b64", _ => "b32" }
-}
-
-fn gp_num(ty: i64) -> str {
-    return match ty { 2 => "s32", 3 => "s64", _ => "f32" }
-}
-
-fn gp_mov(v: S1Gpu, ty: i64, dst: i64, src: i64) { gp_ins(v, f"mov.{gp_bits(ty)} {gp_name(ty, dst)}, {gp_name(ty, src)}") }
-
-fn gp_f32_imm(bits: i64) -> str {
-    let t: Vec<u8> = []
-    t1_push_f32_hex(t, t1_f64_to_f32_bits(bits))
-    return t.to_str()
-}
+fn gp_mov(v: S1Gpu, ty: i64, d: i64, a: i64) { gp_op(v, GOp { op: K_COPY, ty, d, a }) }
 
 // The bits of a 64-bit float holding the integer x
 fn gp_int_as_f64(x: i64) -> i64 = f64_bits(to_f64(x))
@@ -177,14 +158,10 @@ fn gp_int_as_f64(x: i64) -> i64 = f64_bits(to_f64(x))
 fn gp_as(v: S1Gpu, nd: i64, x: GVal, ty: i64) -> GVal {
     if x.ty == ty && ty != GT_GROUP { return x }
     if x.ty == GT_CONST && ty >= GT_BOOL && ty <= GT_F32 {
-        let d = gp_fresh(v, ty)
-        if ty == GT_BOOL { gp_ins(v, f"setp.ne.s32 {gp_r(d)}, {if x.n != 0 { 1 } else { 0 }}, 0") }
-        else if ty == GT_F32 { gp_ins(v, f"mov.f32 {gp_r(d)}, {gp_f32_imm(gp_int_as_f64(x.n))}") }
-        else {
-            if ty == GT_I32 && (x.n < -2147483648 || x.n > 4294967295) { return gp_err(v, nd, f"{x.n} does not fit in an i32") }
-            gp_ins(v, f"mov.{gp_bits(ty)} {gp_r(d)}, {x.n}")
-        }
-        return d
+        if ty == GT_BOOL { return gp_constant(v, ty, if x.n != 0 { 1 } else { 0 }) }
+        if ty == GT_F32 { return gp_constant(v, ty, t1_f64_to_f32_bits(gp_int_as_f64(x.n))) }
+        if ty == GT_I32 && (x.n < -2147483648 || x.n > 4294967295) { return gp_err(v, nd, f"{x.n} does not fit in an i32") }
+        return gp_constant(v, ty, x.n)
     }
     if v.g.ast.had_err != 0 { return gp_none() }
     return gp_err(v, nd, f"expected {gp_type_name(ty)}, found {gp_type_name(x.ty)}")
@@ -238,11 +215,9 @@ fn gp_binary(v: S1Gpu, nd: i64) -> GVal {
         if l.ty == GT_CONST { return gp_expr(v, nd_b(a, nd)) }
         let d = gp_fresh(v, GT_BOOL)
         gp_mov(v, GT_BOOL, d.reg, gp_as(v, nd, l, GT_BOOL).reg)
-        let end = gp_label(v)
-        let unless = if op == TK_ANDAND { "!" } else { "" }
-        gp_ins(v, f"@{unless}{gp_r(d)} bra L{end}")
+        let id = gp_if(v, d.reg, if op == TK_ANDAND { 1 } else { 0 })
         gp_mov(v, GT_BOOL, d.reg, gp_as(v, nd, gp_expr(v, nd_b(a, nd)), GT_BOOL).reg)
-        gp_mark(v, end)
+        gp_end_if(v, id, 0)
         return d
     }
     mut r = if adds { gp_sum(v, nd_b(a, nd)) } else { gp_expr(v, nd_b(a, nd)) }
@@ -260,22 +235,13 @@ fn gp_binary(v: S1Gpu, nd: i64) -> GVal {
         if l.ty != GT_I32 && l.ty != GT_I64 { return gp_err(v, nd, "shifts need an i32 or i64 on the left") }
         if r.ty == GT_CONST && op == TK_SHR && l.ty == GT_I32 && l.most >= 0 && r.n >= 0 && r.n < 32 { return gp_shifted(v, l, r.n) }
         r = gp_as(v, nd, r, GT_I32)
-        let d = gp_fresh(v, l.ty)
-        let w = if l.ty == GT_I64 { "64" } else { "32" }
-        let how = if op == TK_SHL { "shl.b" } else { "shr.u" }
-        gp_ins(v, f"{how}{w} {gp_r(d)}, {gp_r(l)}, {gp_r(r)}")
-        return d
+        return gp_make(v, if op == TK_SHL { K_SHL } else { K_SHR }, l.ty, l, r)
     }
     if (op == TK_SLASH || op == TK_PERCENT) && l.ty == GT_I32 && l.most >= 0 && r.ty == GT_CONST && r.n > 0 {
         let bits = gp_power(r.n)
         if bits >= 0 && op == TK_SLASH { return gp_shifted(v, l, bits) }
         if l.most < r.n { return if op == TK_SLASH { gp_const_val(0) } else { l } }
-        let d = gp_fresh(v, GT_I32)
-        if bits >= 0 { gp_ins(v, f"and.b32 {gp_r(d)}, {gp_r(l)}, {r.n - 1}") }
-        else {
-            let how = if op == TK_SLASH { "div" } else { "rem" }
-            gp_ins(v, f"{how}.u32 {gp_r(d)}, {gp_r(l)}, {r.n}")
-        }
+        let d = if bits >= 0 { gp_make_x(v, K_AND, l, r.n - 1) } else { gp_make_x(v, if op == TK_SLASH { K_DIV_U } else { K_REM_U }, l, r.n) }
         return gp_within(d, limits)
     }
     if l.ty == GT_CONST { l = gp_as(v, nd, l, r.ty) } else { r = gp_as(v, nd, r, l.ty) }
@@ -283,35 +249,24 @@ fn gp_binary(v: S1Gpu, nd: i64) -> GVal {
     let ty = l.ty
     if ty == GT_BUFFER || ty == GT_GROUP || ty == GT_NONE { return gp_err(v, nd, f"no operators on {gp_type_name(ty)}") }
     if gp_is_compare(op) {
-        let d = gp_fresh(v, GT_BOOL)
-        if ty == GT_BOOL {
-            if op != TK_EQEQ && op != TK_NEQ { return gp_err(v, nd, "bool values can only be equal or different") }
-            gp_ins(v, f"xor.pred {gp_r(d)}, {gp_r(l)}, {gp_r(r)}")
-            if op == TK_EQEQ { gp_ins(v, f"not.pred {gp_r(d)}, {gp_r(d)}") }
-            return d
-        }
-        // A comparison with NaN is false, except `!=`
-        let c = if op == TK_LT { "lt" } else if op == TK_LE { "le" } else if op == TK_GT { "gt" } else if op == TK_GE { "ge" }
-        else if op == TK_EQEQ { "eq" } else if ty == GT_F32 { "neu" } else { "ne" }
-        gp_ins(v, f"setp.{c}.{gp_num(ty)} {gp_r(d)}, {gp_r(l)}, {gp_r(r)}")
-        return d
+        if ty == GT_BOOL && op != TK_EQEQ && op != TK_NEQ { return gp_err(v, nd, "bool values can only be equal or different") }
+        let how = match op { TK_LT => K_LT, TK_LE => K_LE, TK_GT => K_GT, TK_GE => K_GE, TK_EQEQ => K_EQ, _ => K_NE }
+        return gp_make(v, how, GT_BOOL, l, r)
     }
-    mut ins = ""
-    if ty == GT_F32 {
-        ins = if op == TK_PLUS { "add.rn.f32" } else if op == TK_MINUS { "sub.rn.f32" } else if op == TK_STAR { "mul.rn.f32" }
-        else if op == TK_SLASH { "div.rn.f32" } else { "" }
-    } else if ty != GT_BOOL {
-        let w = gp_num(ty)
-        ins = if op == TK_PLUS { f"add.{w}" } else if op == TK_MINUS { f"sub.{w}" } else if op == TK_STAR { f"mul.lo.{w}" }
-        else if op == TK_SLASH { f"div.{w}" } else if op == TK_PERCENT { f"rem.{w}" } else { "" }
+    let bits = op == TK_AMP || op == TK_PIPE || op == TK_CARET
+    let how = match op {
+        TK_PLUS => K_ADD
+        TK_MINUS => K_SUB
+        TK_STAR => K_MUL
+        TK_SLASH => K_DIV
+        TK_PERCENT => K_REM
+        TK_AMP => K_AND
+        TK_PIPE => K_OR
+        TK_CARET => K_XOR
+        _ => 0
     }
-    if ins == "" && ty != GT_F32 {
-        let w = gp_bits(ty)
-        ins = if op == TK_AMP { f"and.{w}" } else if op == TK_PIPE { f"or.{w}" } else if op == TK_CARET { f"xor.{w}" } else { "" }
-    }
-    if ins == "" { return gp_err(v, nd, f"this operator is not available for {gp_type_name(ty)}") }
-    let d = gp_fresh(v, ty)
-    gp_ins(v, f"{ins} {gp_r(d)}, {gp_r(l)}, {gp_r(r)}")
+    if how == 0 || ty == GT_BOOL && !bits || ty == GT_F32 && (bits || how == K_REM) { return gp_err(v, nd, f"this operator is not available for {gp_type_name(ty)}") }
+    let d = gp_make(v, how, ty, l, r)
     return if ty == GT_I32 { gp_within(d, limits) } else { d }
 }
 
@@ -325,9 +280,7 @@ fn gp_power(x: i64) -> i64 {
 fn gp_shifted(v: S1Gpu, x: GVal, bits: i64) -> GVal {
     if bits == 0 { return x }
     if x.most >> bits == 0 { return gp_const_val(0) }
-    let d = gp_fresh(v, GT_I32)
-    gp_ins(v, f"shr.u32 {gp_r(d)}, {gp_r(x)}, {bits}")
-    return gp_within(d, x.most >> bits)
+    return gp_within(gp_make_x(v, K_SHR, x, bits), x.most >> bits)
 }
 
 /// The largest result of an operator when both sides are at most `x` and `y`, or -1
@@ -359,62 +312,40 @@ fn gp_linear(v: S1Gpu, op: i64, l: GVal, r: GVal) -> GVal {
         if by == 0 { return gp_const_val(0) }
         d = value
         if by != 1 {
-            d = gp_fresh(v, ty)
             let bits = gp_power(by)
-            gp_ins(v, if bits >= 0 { f"shl.{gp_bits(ty)} {gp_r(d)}, {gp_r(value)}, {bits}" } else { f"mul.lo.{gp_num(ty)} {gp_r(d)}, {gp_r(value)}, {by}" })
+            d = if bits >= 0 { gp_make_x(v, K_SHL, value, bits) } else { gp_make_x(v, K_MUL, value, by) }
         }
     } else if r.ty == GT_CONST { d = l }
     else if l.ty == GT_CONST && op == TK_PLUS { d = r }
     else if l.ty == GT_CONST { return gp_none() }
     else {
         if add < least || add > -least { return gp_none() }
-        d = gp_fresh(v, ty)
-        let how = if op == TK_PLUS { "add" } else { "sub" }
-        gp_ins(v, f"{how}.{gp_num(ty)} {gp_r(d)}, {gp_r(l)}, {gp_r(r)}")
+        d = gp_make(v, if op == TK_PLUS { K_ADD } else { K_SUB }, ty, l, r)
     }
     let sum = GVal { ty, reg: d.reg, n: 1, elem: 0, shared: 0, add, most: -1, moves: d.moves }
     return if ty == GT_I32 { gp_within(sum, limits) } else { sum }
 }
 
-// Address of `buffer[index]` as written inside the brackets of a load or store
-fn gp_address(v: S1Gpu, buf: GVal, index: i64) -> str {
-    let size = gp_mem(buf.elem).bytes
+// An operation on `buffer[index]`, where `d` and `c` are still to be set
+fn gp_place(v: S1Gpu, op: i64, buf: GVal, index: i64) -> GOp {
     let i = gp_sum(v, index)
-    if v.g.ast.had_err != 0 { return "" }
-    let disp = (if i.ty == GT_CONST { i.n } else { i.add }) * size
-    if disp > 1073741824 || disp < -1073741824 { gp_err(v, index, "this constant index is too large"); return "" }
-    if i.ty == GT_CONST { return f"{gp_name(GT_I64, buf.reg)}+{disp}" }
-    if i.ty != GT_I32 && i.ty != GT_I64 { gp_err(v, index, f"an index is an integer, not {gp_type_name(i.ty)}"); return "" }
-    let t = gp_fresh(v, GT_I64)
-    let mul = if i.ty == GT_I32 { "mul.wide.s32" } else { "mul.lo.s64" }
-    gp_ins(v, f"{mul} {gp_r(t)}, {gp_r(i)}, {size}")
-    let p = gp_fresh(v, GT_I64)
-    gp_ins(v, f"add.s64 {gp_r(p)}, {gp_name(GT_I64, buf.reg)}, {gp_r(t)}")
-    return f"{gp_r(p)}+{disp}"
-}
-
-// `%r4` or `{%r4, %r5}`
-fn gp_list(ty: i64, reg: i64, n: i64) -> str {
-    if n == 1 { return gp_name(ty, reg) }
-    let t: Vec<u8> = []
-    for i in 0..n { t.append(if i == 0 { "{" } else { ", " }).append(gp_name(ty, reg + i)) }
-    return t.append("}").to_str()
+    let x = if i.ty == GT_CONST { i.n } else { i.add }
+    if v.g.ast.had_err == 0 {
+        let most = 1073741824 / gp_mem(buf.elem).bytes
+        if x > most || x < -most { gp_err(v, index, "this constant index is too large") }
+        else if i.ty != GT_CONST && i.ty != GT_I32 && i.ty != GT_I64 { gp_err(v, index, f"an index is an integer, not {gp_type_name(i.ty)}") }
+    }
+    let m = buf.elem + (if buf.shared != 0 { M_SHARED } else { 0 }) + (if i.ty == GT_I64 { M_WIDE } else { 0 })
+    return GOp { op, a: buf.reg, b: i.reg, x, m }
 }
 
 fn gp_load(v: S1Gpu, buf: GVal, index: i64) -> GVal {
     let m = gp_mem(buf.elem)
-    let at = gp_address(v, buf, index)
+    mut o = gp_place(v, K_LOAD, buf, index)
     if v.g.ast.had_err != 0 { return gp_none() }
-    let space = if buf.shared != 0 { "shared" } else { "global" }
-    let d = gp_reg(v, m.ty, m.n)
-    if m.name == "f16" {
-        let h = gp_reg(v, 0, 1)
-        gp_ins(v, f"ld.{space}.b16 %h{h}, [{at}]")
-        gp_ins(v, f"cvt.f32.f16 {gp_name(m.ty, d)}, %h{h}")
-    } else {
-        gp_ins(v, f"ld.{space}.{m.ptx} {gp_list(m.ty, d, m.n)}, [{at}]")
-    }
-    return if m.n == 1 { gp_value(m.ty, d) } else { GVal { ty: GT_GROUP, reg: d, n: m.n, elem: m.ty, shared: 0 } }
+    o.d = gp_reg(v, m.ty, m.n)
+    gp_op(v, o)
+    return if m.n == 1 { gp_value(m.ty, o.d) } else { GVal { ty: GT_GROUP, reg: o.d, n: m.n, elem: m.ty, shared: 0 } }
 }
 
 fn gp_store(v: S1Gpu, nd: i64, buf: GVal, index: i64, x: GVal) {
@@ -422,17 +353,10 @@ fn gp_store(v: S1Gpu, nd: i64, buf: GVal, index: i64, x: GVal) {
     mut reg = x.reg
     if m.n == 1 { reg = gp_as(v, nd, x, m.ty).reg }
     else if x.ty != GT_GROUP || x.n != m.n || x.elem != m.ty { gp_err(v, nd, f"expected {m.name}, found {gp_type_name(x.ty)}"); return }
-    let at = gp_address(v, buf, index)
+    mut o = gp_place(v, K_STORE, buf, index)
     if v.g.ast.had_err != 0 { return }
-    let space = if buf.shared != 0 { "shared" } else { "global" }
-    if m.name == "f16" {
-        let h = gp_reg(v, 0, 1)
-        gp_ins(v, f"cvt.rn.f16.f32 %h{h}, {gp_name(m.ty, reg)}")
-        gp_ins(v, f"st.{space}.b16 [{at}], %h{h}")
-        return
-    }
-    let ty = match m.ptx { "s16" => "b16", "u16" => "b16", "s8" => "b8", "u8" => "b8", _ => m.ptx }
-    gp_ins(v, f"st.{space}.{ty} [{at}], {gp_list(m.ty, reg, m.n)}")
+    o.c = reg
+    gp_op(v, o)
 }
 
 // Evaluates an expression only when it is a constant; otherwise emits nothing and returns no value.
@@ -464,33 +388,24 @@ trusted fn gp_known(v: S1Gpu, nd: i64) -> GVal {
 // `gpu.lane` and the other facts about the running thread
 fn gp_thread(v: S1Gpu, nd: i64, name: str) -> GVal {
     let d = gp_fresh(v, GT_I32)
-    let src = match name {
-        "lane" => "%laneid"
-        "thread" => "%tid.x"
-        "threads" => "%ntid.x"
-        "group" => "%ctaid.x"
-        "groups" => "%nctaid.x"
-        "warp" => "%tid.x"
-        _ => ""
+    let x = match name {
+        "lane" => AT_LANE
+        "thread" => AT_THREAD
+        "threads" => AT_THREADS
+        "group" => AT_GROUP
+        "groups" => AT_GROUPS
+        "warp" => AT_WARP
+        _ => -1
     }
-    if src == "" { return gp_err(v, nd, f"gpu has no value {name}; it has lane, warp, thread, threads, group, and groups") }
-    gp_ins(v, f"mov.u32 {gp_r(d)}, {src}")
-    if name == "warp" { gp_ins(v, f"shr.u32 {gp_r(d)}, {gp_r(d)}, 5") }
+    if x < 0 { return gp_err(v, nd, f"gpu has no value {name}; it has lane, warp, thread, threads, group, and groups") }
+    gp_op(v, GOp { op: K_THREAD, ty: GT_I32, d: d.reg, x })
     return gp_within(d, match name { "lane" => 31, "warp" => 31, "thread" => 1023, "threads" => 1024, _ => GPU_GROUPS })
 }
 
 // Combines a value over the 32 threads of a warp; every thread gets the result.
-fn gp_reduce(v: S1Gpu, nd: i64, x: GVal, ins: str) -> GVal {
+fn gp_reduce(v: S1Gpu, nd: i64, x: GVal, op: i64) -> GVal {
     if x.ty != GT_F32 && x.ty != GT_I32 { return gp_err(v, nd, "only f32 and i32 values can be combined over a warp") }
-    mut acc = x
-    for step in [16, 8, 4, 2, 1] {
-        let other = gp_fresh(v, x.ty)
-        gp_ins(v, f"shfl.sync.bfly.b32 {gp_r(other)}, {gp_r(acc)}, {step}, 31, -1")
-        let d = gp_fresh(v, x.ty)
-        gp_ins(v, f"{ins}.{gp_num(x.ty)} {gp_r(d)}, {gp_r(acc)}, {gp_r(other)}")
-        acc = d
-    }
-    return acc
+    return gp_from(v, op, x.ty, x)
 }
 
 fn gp_is_group(x: GVal, elem: i64, n: i64) -> bool = x.ty == GT_GROUP && x.elem == elem && x.n == n
@@ -502,24 +417,14 @@ fn gp_multiply(v: S1Gpu, nd: i64, x: GVal, n: i64) -> GVal {
     let a = v.g.ast
     let y = gp_expr(v, nd_kid(a, nd, 2))
     if !gp_is_group(x, GT_I32, 4) || !gp_is_group(y, GT_I32, 2) { return gp_err(v, nd, "gpu.multiply takes an i32x4 (two rows) and an i32x2 (one column)") }
-    let factors = f"{gp_list(GT_I32, x.reg, 4)}, {gp_list(GT_I32, y.reg, 2)}"
     let sums = if n == 3 { gp_expr(v, nd_kid(a, nd, 3)) } else { gp_none() }
-    if n == 2 || gp_is_group(sums, GT_I32, 4) {
-        let z = if n == 2 { gp_r(gp_as(v, nd, gp_const_val(0), GT_I32)) } else { "" }
-        let old = if n == 2 { f"{{{z}, {z}, {z}, {z}}}" } else { gp_list(GT_I32, sums.reg, 4) }
-        let d = gp_reg(v, GT_I32, 4)
-        gp_ins(v, f"mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {gp_list(GT_I32, d, 4)}, {factors}, {old}")
-        return GVal { ty: GT_GROUP, reg: d, n: 4, elem: GT_I32, shared: 0 }
-    }
-    if gp_is_group(sums, GT_I32, 2) {
-        let d = gp_reg(v, GT_I32, 2)
-        gp_ins(v, f"mma.sync.aligned.m16n8k16.row.col.f16.f16.f16.f16 {gp_list(GT_I32, d, 2)}, {factors}, {gp_list(GT_I32, sums.reg, 2)}")
-        return GVal { ty: GT_GROUP, reg: d, n: 2, elem: GT_I32, shared: 0 }
-    }
-    if !gp_is_group(sums, GT_F32, 4) { return gp_err(v, nd, "gpu.multiply adds bytes to an i32x4, and half floats to an f32x4 or to an i32x2 of packed half floats") }
-    let d = gp_reg(v, GT_F32, 4)
-    gp_ins(v, f"mma.sync.aligned.m16n8k16.row.col.f32.f16.f16.f32 {gp_list(GT_F32, d, 4)}, {factors}, {gp_list(GT_F32, sums.reg, 4)}")
-    return GVal { ty: GT_GROUP, reg: d, n: 4, elem: GT_F32, shared: 0 }
+    let bytes = n == 2 || gp_is_group(sums, GT_I32, 4)
+    let op = if bytes { K_MATRIX_I8 } else if gp_is_group(sums, GT_I32, 2) { K_MATRIX_F16 } else { K_MATRIX_F32 }
+    if op == K_MATRIX_F32 && !gp_is_group(sums, GT_F32, 4) { return gp_err(v, nd, "gpu.multiply adds bytes to an i32x4, and half floats to an f32x4 or to an i32x2 of packed half floats") }
+    let (ty, count) = (if op == K_MATRIX_F32 { GT_F32 } else { GT_I32 }, if op == K_MATRIX_F16 { 2 } else { 4 })
+    let d = gp_reg(v, ty, count)
+    gp_op(v, GOp { op, ty, d, a: x.reg, b: y.reg, c: sums.reg })
+    return GVal { ty: GT_GROUP, reg: d, n: count, elem: ty, shared: 0 }
 }
 
 // `gpu.pack_f16(low, high)`: two half floats in an i32, which `low_f16()` and `high_f16()` read
@@ -527,12 +432,7 @@ fn gp_pack_f16(v: S1Gpu, nd: i64, x: GVal) -> GVal {
     let low = gp_as(v, nd, x, GT_F32)
     let high = gp_as(v, nd, gp_expr(v, nd_kid(v.g.ast, nd, 2)), GT_F32)
     if v.g.ast.had_err != 0 { return gp_none() }
-    let h = gp_reg(v, 0, 2)
-    gp_ins(v, f"cvt.rn.f16.f32 %h{h}, {gp_r(low)}")
-    gp_ins(v, f"cvt.rn.f16.f32 %h{h + 1}, {gp_r(high)}")
-    let d = gp_fresh(v, GT_I32)
-    gp_ins(v, f"mov.b32 {gp_r(d)}, {{%h{h}, %h{h + 1}}}")
-    return d
+    return gp_make(v, K_PACK_F16, GT_I32, low, high)
 }
 
 // `gpu.barrier()`, `gpu.sum(x)`, `gpu.max(x)`, `gpu.shuffle(x, lane)`, `gpu.multiply(a, b)`, `gpu.pack_f16(x, y)`
@@ -545,31 +445,23 @@ fn gp_gpu_call(v: S1Gpu, nd: i64, name: str) -> GVal {
         v.registers = most.n
         return gp_none()
     }
-    if name == "wait" && n == 0 { v.waits = 1; gp_ins(v, "griddepcontrol.wait"); return gp_none() }
-    if name == "start_next" && n == 0 {
-        if v.waits != 0 { gp_ins(v, "fence.acq_rel.gpu") } // the next one may read all that this one waited for
-        gp_ins(v, "griddepcontrol.launch_dependents")
-        return gp_none()
-    }
-    if name == "barrier" && n == 0 { gp_ins(v, "bar.sync 0"); return gp_none() }
+    if name == "wait" && n == 0 { v.waits = true; gp_op(v, GOp { op: K_WAIT }); return gp_none() }
+    if name == "start_next" && n == 0 { gp_op(v, GOp { op: K_START_NEXT }); return gp_none() }
+    if name == "barrier" && n == 0 { gp_op(v, GOp { op: K_BARRIER }); return gp_none() }
     if n >= 1 {
         let x = gp_expr(v, nd_kid(a, nd, 1))
-        if name == "sum" && n == 1 { return gp_reduce(v, nd, x, "add") }
-        if name == "max" && n == 1 { return gp_reduce(v, nd, x, "max") }
+        if name == "sum" && n == 1 { return gp_reduce(v, nd, x, K_SUM) }
+        if name == "max" && n == 1 { return gp_reduce(v, nd, x, K_MOST) }
         if name == "multiply" && (n == 2 || n == 3) { return gp_multiply(v, nd, x, n) }
         if name == "pack_f16" && n == 2 { return gp_pack_f16(v, nd, x) }
         if name == "multiply_f16" && n == 2 { // both halves of two words
             let y = gp_as(v, nd, gp_expr(v, nd_kid(a, nd, 2)), GT_I32)
-            let d = gp_fresh(v, GT_I32)
-            gp_ins(v, f"mul.rn.f16x2 {gp_r(d)}, {gp_r(gp_as(v, nd, x, GT_I32))}, {gp_r(y)}")
-            return d
+            return gp_make(v, K_MUL_F16X2, GT_I32, gp_as(v, nd, x, GT_I32), y)
         }
         if name == "shuffle" && n == 2 {
             if x.ty != GT_F32 && x.ty != GT_I32 { return gp_err(v, nd, "only f32 and i32 values can be shuffled") }
             let from = gp_as(v, nd, gp_expr(v, nd_kid(a, nd, 2)), GT_I32)
-            let d = gp_fresh(v, x.ty)
-            gp_ins(v, f"shfl.sync.idx.b32 {gp_r(d)}, {gp_r(x)}, {gp_r(from)}, 31, -1")
-            return d
+            return gp_make(v, K_SHUFFLE, x.ty, x, from)
         }
     }
     return gp_err(v, nd, f"gpu has no function {name} with {n} arguments")
@@ -582,14 +474,12 @@ fn gp_atomic(v: S1Gpu, nd: i64, buf: GVal, name: str) -> GVal {
     let add = name == "atomic_add"
     if m.n != 1 || m.bytes < 4 || (m.ty == GT_F32 && !add) { return gp_err(v, nd, f"{name} is not available for {m.name}") }
     let x = gp_as(v, nd, gp_expr(v, nd_kid(a, nd, 2)), m.ty)
-    let at = gp_address(v, buf, nd_kid(a, nd, 1))
+    mut o = gp_place(v, if add { K_ATOMIC_ADD } else { K_ATOMIC_MAX }, buf, nd_kid(a, nd, 1))
     if a.had_err != 0 { return gp_none() }
-    let space = if buf.shared != 0 { "shared" } else { "global" }
-    let op = if add { "add" } else { "max" }
-    let ty = if m.ty == GT_I32 && add { "u32" } else if m.ty == GT_I64 && add { "u64" } else { gp_num(m.ty) }
-    let d = gp_fresh(v, m.ty)
-    gp_ins(v, f"atom.{space}.{op}.{ty} {gp_r(d)}, [{at}], {gp_r(x)}")
-    return d
+    o.c = x.reg
+    o.d = gp_reg(v, m.ty, 1)
+    gp_op(v, o)
+    return gp_value(m.ty, o.d)
 }
 
 // `flags.atomic_store(i, x)` and `flags.atomic_load(i)` hand work over between threads, kernels that run side by side, and the
@@ -599,13 +489,11 @@ fn gp_flag(v: S1Gpu, nd: i64, buf: GVal, is_store: bool) -> GVal {
     let m = gp_mem(buf.elem)
     if m.n != 1 || (m.ty != GT_I32 && m.ty != GT_I64) || m.bytes < 4 { return gp_err(v, nd, f"a flag is an i32 or an i64, not {m.name}") }
     let x = if is_store { gp_as(v, nd, gp_expr(v, nd_kid(a, nd, 2)), m.ty) } else { gp_none() }
-    let at = gp_address(v, buf, nd_kid(a, nd, 1))
+    mut o = gp_place(v, if is_store { K_STORE_FLAG } else { K_LOAD_FLAG }, buf, nd_kid(a, nd, 1))
     if a.had_err != 0 { return gp_none() }
-    let space = if buf.shared != 0 { "cta.shared" } else { "sys.global" }
-    if is_store { gp_ins(v, f"st.release.{space}.b{m.bytes * 8} [{at}], {gp_r(x)}"); return gp_none() }
-    let d = gp_fresh(v, m.ty)
-    gp_ins(v, f"ld.acquire.{space}.b{m.bytes * 8} {gp_r(d)}, [{at}]")
-    return d
+    if is_store { o.c = x.reg } else { o.d = gp_reg(v, m.ty, 1) }
+    gp_op(v, o)
+    return if is_store { gp_none() } else { gp_value(m.ty, o.d) }
 }
 
 fn gp_method(v: S1Gpu, nd: i64) -> GVal {
@@ -620,10 +508,8 @@ fn gp_method(v: S1Gpu, nd: i64) -> GVal {
         if m != 0 && name == "shared" && n == 1 {
             let len = gp_known(v, nd_kid(a, nd, 1))
             if len.ty != GT_CONST || len.n <= 0 { return gp_err(v, nd, "the size of shared memory is a constant") }
-            v.vars.append(f"    .shared .align 16 .b8 shared{v.nshared}[{len.n * gp_mem(m).bytes}];\n")
             let p = gp_fresh(v, GT_I64)
-            gp_ins(v, f"mov.u64 {gp_r(p)}, shared{v.nshared}")
-            v.nshared += 1
+            gp_op(v, GOp { op: K_SHARED, ty: GT_I64, d: p.reg, x: len.n * gp_mem(m).bytes })
             return GVal { ty: GT_BUFFER, reg: p.reg, n: 0, elem: m, shared: 1 }
         }
         if name == "zeros" && n == 1 && (rn == "Vec<f32>" || rn == "Vec<i32>") { // a group, kept in registers
@@ -631,7 +517,7 @@ fn gp_method(v: S1Gpu, nd: i64) -> GVal {
             if len.ty != GT_CONST || len.n <= 0 || len.n > 256 { return gp_err(v, nd, "the size of a group is a constant up to 256") }
             let ty = if rn == "Vec<f32>" { GT_F32 } else { GT_I32 }
             let d = gp_reg(v, ty, len.n)
-            for i in 0..len.n { gp_ins(v, f"mov.b32 {gp_name(ty, d + i)}, 0") }
+            for i in 0..len.n { gp_op(v, GOp { op: K_CONST, ty, d: d + i }) }
             return GVal { ty: GT_GROUP, reg: d, n: len.n, elem: ty, shared: 0 }
         }
         if m != 0 && name == "of" && n == 1 { // the same memory seen as other elements
@@ -641,7 +527,7 @@ fn gp_method(v: S1Gpu, nd: i64) -> GVal {
         }
     }
     mut x = gp_expr(v, recv)
-    if x.ty == GT_CONST { x = gp_as(v, nd, x, GT_I32) }
+    if x.ty == GT_CONST { x = gp_as(v, nd, x, if x.n < -2147483648 || x.n > 2147483647 { GT_I64 } else { GT_I32 }) }
     if a.had_err != 0 { return gp_none() }
     let ty = x.ty
     if ty == GT_BUFFER && n == 2 && (name == "atomic_add" || name == "atomic_max") { return gp_atomic(v, nd, x, name) }
@@ -649,68 +535,50 @@ fn gp_method(v: S1Gpu, nd: i64) -> GVal {
     let num = ty == GT_F32 || ty == GT_I32 || ty == GT_I64
     if num && n == 1 && (name == "max" || name == "min") {
         let y = gp_as(v, nd, gp_expr(v, nd_kid(a, nd, 1)), ty)
-        let d = gp_fresh(v, ty)
-        gp_ins(v, f"{name}.{gp_num(ty)} {gp_r(d)}, {gp_r(x)}, {gp_r(y)}")
-        return d
+        return gp_make(v, if name == "max" { K_MAX } else { K_MIN }, ty, x, y)
     }
     if n == 2 && ty == GT_F32 && (name == "add_mul" || name == "sub_mul") { // one rounding
         let p = gp_as(v, nd, gp_expr(v, nd_kid(a, nd, 1)), ty)
         let q = gp_as(v, nd, gp_expr(v, nd_kid(a, nd, 2)), ty)
+        let by = if name == "sub_mul" { gp_from(v, K_NEG, ty, p) } else { p }
         let d = gp_fresh(v, ty)
-        mut pr = gp_r(p)
-        if name == "sub_mul" {
-            let t = gp_fresh(v, ty)
-            gp_ins(v, f"neg.f32 {gp_r(t)}, {pr}")
-            pr = gp_r(t)
-        }
-        gp_ins(v, f"fma.rn.f32 {gp_r(d)}, {pr}, {gp_r(q)}, {gp_r(x)}")
+        gp_op(v, GOp { op: K_FMA, ty, d: d.reg, a: by.reg, b: q.reg, c: x.reg })
         return d
     }
     if n == 2 && ty == GT_I32 && name == "add_dot" { // adds the four products u8 * i8
         let p = gp_as(v, nd, gp_expr(v, nd_kid(a, nd, 1)), ty)
         let q = gp_as(v, nd, gp_expr(v, nd_kid(a, nd, 2)), ty)
         let d = gp_fresh(v, ty)
-        gp_ins(v, f"dp4a.u32.s32 {gp_r(d)}, {gp_r(p)}, {gp_r(q)}, {gp_r(x)}")
+        gp_op(v, GOp { op: K_DOT, ty, d: d.reg, a: p.reg, b: q.reg, c: x.reg })
         return d
     }
     if n == 0 {
         let one = match name {
-            "abs" => if num { f"abs.{gp_num(ty)}" } else { "" }
-            "sqrt" => "sqrt.rn.f32"
-            "round" => "cvt.rni.f32.f32"
-            "floor" => "cvt.rmi.f32.f32"
-            "fast_rsqrt" => "rsqrt.approx.f32"
-            "fast_exp2" => "ex2.approx.f32"
-            "fast_log2" => "lg2.approx.f32"
-            "fast_sin" => "sin.approx.f32"
-            "fast_cos" => "cos.approx.f32"
-            _ => ""
+            "abs" => K_ABS
+            "sqrt" => K_SQRT
+            "round" => K_ROUND
+            "floor" => K_FLOOR
+            "fast_rsqrt" => K_RSQRT
+            "fast_exp2" => K_EXP2
+            "fast_log2" => K_LOG2
+            "fast_sin" => K_SIN
+            "fast_cos" => K_COS
+            _ => 0
         }
-        if one != "" && (ty == GT_F32 || (name == "abs" && num)) {
-            let d = gp_fresh(v, ty)
-            gp_ins(v, f"{one} {gp_r(d)}, {gp_r(x)}")
-            return d
+        if one != 0 && (ty == GT_F32 || (one == K_ABS && num)) { return gp_from(v, one, ty, x) }
+        if ty == GT_F32 {
+            if name == "to_i32" { return gp_from(v, K_F32_TO_I32, GT_I32, x) } // nearest, and limited to the range
+            if name == "bits" { return gp_from(v, K_F32_BITS, GT_I32, x) }
         }
-        mut to = GT_NONE
-        mut how = ""
-        if ty == GT_F32 && name == "to_i32" { to = GT_I32; how = "cvt.rni.s32.f32" } // nearest, and limited to the range
-        if ty == GT_I32 && name == "to_f32" { to = GT_F32; how = "cvt.rn.f32.s32" }
-        if ty == GT_I32 && name == "to_i64" { to = GT_I64; how = "cvt.s64.s32" }
-        if ty == GT_I64 && name == "to_i32" { to = GT_I32; how = "cvt.u32.u64" }
-        if ty == GT_F32 && name == "bits" { to = GT_I32; how = "mov.b32" }
-        if ty == GT_I32 && (name == "low_f16" || name == "high_f16") { // the two half floats in an i32
-            let h = gp_reg(v, 0, 2)
-            let d = gp_fresh(v, GT_F32)
-            v.out.append("    mov.b32 {").append(f"%h{h}, %h{h + 1}").append("}, ").append(gp_r(x)).append(";\n")
-            let half = if name == "low_f16" { h } else { h + 1 }
-            gp_ins(v, f"cvt.f32.f16 {gp_r(d)}, %h{half}")
-            return d
-        }
-        if ty == GT_I32 && name == "as_f32" { to = GT_F32; how = "mov.b32" }
-        if to != GT_NONE {
-            let d = gp_fresh(v, to)
-            gp_ins(v, f"{how} {gp_r(d)}, {gp_r(x)}")
-            return d
+        if ty == GT_I64 && name == "to_i32" { return gp_from(v, K_I64_TO_I32, GT_I32, x) }
+        if ty == GT_I64 && name == "to_f32" { return gp_from(v, K_I64_TO_F32, GT_F32, x) }
+        if ty == GT_I64 && name == "to_i64" { return x }
+        if ty == GT_I32 {
+            if name == "to_f32" { return gp_from(v, K_I32_TO_F32, GT_F32, x) }
+            if name == "to_i64" { return gp_from(v, K_I32_TO_I64, GT_I64, x) }
+            if name == "as_f32" { return gp_from(v, K_BITS_F32, GT_F32, x) }
+            if name == "low_f16" { return gp_from(v, K_LOW_F16, GT_F32, x) } // the two half floats in an i32
+            if name == "high_f16" { return gp_from(v, K_HIGH_F16, GT_F32, x) }
         }
     }
     return gp_err(v, nd, f"{gp_type_name(ty)} has no method {name} with {n} arguments")
@@ -737,7 +605,7 @@ fn gp_call(v: S1Gpu, nd: i64) -> GVal {
             if x.ty != GT_BUFFER || x.elem != m { return gp_err(v, nd, f"argument {i + 1} of {name} is {want}") }
             args.push(x)
         } else if ty != GT_NONE {
-            args.push(if x.ty == GT_CONST && ty != GT_F32 { x } else { gp_as(v, nd, x, ty) })
+            args.push(if x.ty == GT_CONST && ty != GT_F32 && ty != GT_I64 { x } else { gp_as(v, nd, x, ty) })
         } else {
             return gp_err(v, fnd, f"{want} is not a parameter type of a @gpu function")
         }
@@ -749,17 +617,14 @@ fn gp_call(v: S1Gpu, nd: i64) -> GVal {
     for i in 0..n { gp_bind(v, nd_sym(a, nd_kid(a, fnd, i)), args[i], 0) }
     v.scope = outer
     v.depth += 1
-    v.result_label = gp_label(v)
+    v.result_label = gp_block_start(v)
     let result = gp_result(v, fnd)
     v.result = result
-    let loops = v.loop_end
-    let nexts = v.loop_next
-    v.loop_end = []
-    v.loop_next = []
+    let loops = v.loops
+    v.loops = []
     gp_stmt(v, nd_a(a, fnd))
-    gp_mark(v, v.result_label)
-    v.loop_end = loops
-    v.loop_next = nexts
+    gp_block_end(v, v.result_label)
+    v.loops = loops
     v.depth -= 1
     v.result_label = label
     v.result = outside
@@ -800,56 +665,54 @@ fn gp_if_value(v: S1Gpu, nd: i64) -> GVal {
     if nd_c(a, nd) == 0 { return gp_err(v, nd, "an `if` used as a value needs an `else`") }
     let c = gp_expr(v, nd_a(a, nd))
     if c.ty == GT_CONST { return gp_arm(v, if c.n != 0 { nd_b(a, nd) } else { nd_c(a, nd) }) }
-    let other = gp_label(v)
-    let end = gp_label(v)
-    gp_ins(v, f"@!{gp_r(gp_as(v, nd, c, GT_BOOL))} bra L{other}")
+    let id = gp_if(v, gp_as(v, nd, c, GT_BOOL).reg, 1)
     mut x = gp_arm(v, nd_b(a, nd))
     if x.ty == GT_CONST { // The type comes from the other branch when that one has it
-        let y = gp_arm_type(v, nd_c(a, nd))
+        let y = if v.only_type { gp_arm(v, nd_c(a, nd)).ty } else { gp_arm_type(v, nd_c(a, nd)) }
+        if v.only_type {
+            if y > GT_F32 && y != GT_CONST { return gp_err(v, nd, f"an `if` cannot have the value {gp_type_name(y)}") }
+            return GVal { ty: if y == GT_CONST || y < GT_BOOL { GT_I32 } else { y }, reg: 0, n: 0, elem: 0, shared: 0 }
+        }
         x = gp_as(v, nd, x, if y == GT_CONST || y == GT_NONE { GT_I32 } else { y })
     }
     if a.had_err != 0 { return gp_none() }
+    if v.only_type { return x }
     if x.ty == GT_BUFFER {
         let p = gp_reg(v, GT_I64, 1)
         gp_mov(v, GT_I64, p, x.reg)
-        gp_ins(v, f"bra L{end}")
-        gp_mark(v, other)
+        gp_else(v, id)
         let y = gp_arm(v, nd_c(a, nd))
         if y.ty != GT_BUFFER || y.elem != x.elem || y.shared != x.shared { return gp_err(v, nd, "both branches must be buffers of the same kind") }
         gp_mov(v, GT_I64, p, y.reg)
-        gp_mark(v, end)
+        gp_end_if(v, id, 1)
         return GVal { ty: GT_BUFFER, reg: p, n: 0, elem: x.elem, shared: x.shared }
     }
     if x.ty > GT_F32 || x.ty < GT_BOOL { return gp_err(v, nd, f"an `if` cannot have the value {gp_type_name(x.ty)}") }
     let d = gp_fresh(v, x.ty)
     gp_mov(v, x.ty, d.reg, x.reg)
-    gp_ins(v, f"bra L{end}")
-    gp_mark(v, other)
+    gp_else(v, id)
     gp_mov(v, x.ty, d.reg, gp_as(v, nd, gp_arm(v, nd_c(a, nd)), x.ty).reg)
-    gp_mark(v, end)
+    gp_end_if(v, id, 1)
     return d
 }
 
-// Type of a branch, found by compiling it into text that is thrown away
+// Type of a branch, found by compiling it into operations that are thrown away
 fn gp_arm_type(v: S1Gpu, nd: i64) -> i64 {
-    let out = v.out
-    let vars = v.vars
-    let shared = v.nshared
-    v.out = []
-    v.vars = []
+    let (ops, labels, waits) = (v.ops, v.labels, v.waits)
+    v.ops = []
+    v.only_type = true
     let ty = gp_arm(v, nd).ty
-    v.out = out
-    v.vars = vars
-    v.nshared = shared
+    v.only_type = false
+    v.ops = ops
+    v.labels = labels
+    v.waits = waits
     return ty
 }
 
 // Adds the constant that `gp_sum` left open.
 fn gp_whole(v: S1Gpu, x: GVal) -> GVal {
     if x.add == 0 { return x }
-    let d = gp_fresh(v, x.ty)
-    gp_ins(v, f"add.{gp_num(x.ty)} {gp_r(d)}, {gp_r(x)}, {x.add}")
-    return gp_within(d, x.most)
+    return gp_within(gp_make_x(v, K_ADD, x, x.add), x.most)
 }
 
 fn gp_expr(v: S1Gpu, nd: i64) -> GVal = gp_whole(v, gp_sum(v, nd))
@@ -869,16 +732,14 @@ fn gp_sum(v: S1Gpu, nd: i64) -> GVal {
         return if i >= 0 { v.vals[i] } else { gp_err(v, nd, f"unknown name {s1_sym_str(a.pool, nd_sym(a, nd))}") }
     }
     if k == ND1_FLOAT {
-        let d = gp_fresh(v, GT_F32)
-        gp_ins(v, f"mov.f32 {gp_r(d)}, {gp_f32_imm(nd_ival(a, nd))}")
-        return d
+        return gp_constant(v, GT_F32, t1_f64_to_f32_bits(nd_ival(a, nd)))
     }
     if k == ND1_BINOP { return gp_binary(v, nd) }
     if k == ND1_UNOP {
         let x = gp_expr(v, nd_a(a, nd))
-        let d = gp_fresh(v, x.ty)
-        if nd_op(a, nd) == TK_BANG && x.ty == GT_BOOL { gp_ins(v, f"not.pred {gp_r(d)}, {gp_r(x)}"); return d }
-        if nd_op(a, nd) == TK_MINUS && x.ty >= GT_I32 && x.ty <= GT_F32 { gp_ins(v, f"neg.{gp_num(x.ty)} {gp_r(d)}, {gp_r(x)}"); return d }
+        if nd_op(a, nd) == TK_BANG && x.ty == GT_BOOL { return gp_from(v, K_NOT, GT_BOOL, x) }
+        if nd_op(a, nd) == TK_MINUS && x.ty == GT_CONST { return gp_const_val(-x.n) }
+        if nd_op(a, nd) == TK_MINUS && x.ty >= GT_I32 && x.ty <= GT_F32 { return gp_from(v, K_NEG, x.ty, x) }
         return gp_err(v, nd, f"this operator is not available for {gp_type_name(x.ty)}")
     }
     if k == ND1_IF { return gp_if_value(v, nd) }
@@ -892,11 +753,10 @@ fn gp_sum(v: S1Gpu, nd: i64) -> GVal {
     if k == ND1_SLICE { // `buffer[from..]`
         let x = gp_expr(v, nd_a(a, nd))
         if x.ty != GT_BUFFER || nd_b(a, nd) == 0 || nd_op(a, nd) != 0 { return gp_err(v, nd, "a kernel has slices of buffers, written buffer[from..]") }
-        let p = gp_address(v, x, nd_b(a, nd))
-        let plus = str_find(p, 0, "+")
-        let d = gp_fresh(v, GT_I64)
-        gp_ins(v, f"add.s64 {gp_r(d)}, {p[..plus]}, {p[plus + 1..]}")
-        return GVal { ty: GT_BUFFER, reg: d.reg, n: 0, elem: x.elem, shared: x.shared }
+        mut o = gp_place(v, K_OFFSET, x, nd_b(a, nd))
+        o.d = gp_reg(v, GT_I64, 1)
+        gp_op(v, o)
+        return GVal { ty: GT_BUFFER, reg: o.d, n: 0, elem: x.elem, shared: x.shared }
     }
     if k == ND1_VEC_LIT {
         let n = nd_klen(a, nd)
@@ -945,6 +805,10 @@ fn gp_assign(v: S1Gpu, nd: i64) {
         nd_set_op(a, value, if op == TK_PLUS_EQ { TK_PLUS } else { TK_MINUS })
         nd_set_a(a, value, t)
         nd_set_b(a, value, nd_b(a, nd))
+        if nd_kind(a, t) == ND1_INDEX {
+            let b = gp_expr(v, nd_a(a, t))
+            if b.ty == GT_BUFFER { gp_change(v, nd, b, nd_b(a, t), value); return }
+        }
     }
     let x = gp_expr(v, value)
     if a.had_err != 0 { return }
@@ -975,6 +839,23 @@ fn gp_assign(v: S1Gpu, nd: i64) {
     gp_mov(v, d.ty, d.reg, gp_as(v, nd, x, d.ty).reg)
 }
 
+// `buf[index] += x`, where `sum` is `buf[index] + x`: the index runs only once, since it may do something, too.
+fn gp_change(v: S1Gpu, nd: i64, buf: GVal, index: i64, sum: i64) {
+    let (a, m) = (v.g.ast, gp_mem(buf.elem))
+    if m.n != 1 { gp_err(v, nd, f"no operators on {m.name}"); return }
+    mut o = gp_place(v, K_LOAD, buf, index)
+    if a.had_err != 0 { return }
+    o.d = gp_reg(v, m.ty, 1)
+    gp_op(v, o)
+    let (left, n) = (s1_nd_new(a, ND1_IDENT, nd_line(a, nd)), v.names.len())
+    nd_set_sym(a, left, s1_intern(a.pool, "(the element)"))
+    nd_set_a(a, sum, left)
+    gp_bind(v, nd_sym(a, left), gp_value(m.ty, o.d), 0)
+    let x = gp_as(v, nd, gp_expr(v, sum), m.ty)
+    gp_unbind(v, n)
+    gp_op(v, GOp { op: K_STORE, a: o.a, b: o.b, x: o.x, m: o.m, c: x.reg })
+}
+
 fn gp_block(v: S1Gpu, nd: i64) {
     let n = v.names.len()
     for i in 0..nd_klen(v.g.ast, nd) {
@@ -987,19 +868,17 @@ fn gp_block(v: S1Gpu, nd: i64) {
 // A `for` with at most 64 rounds, known at compile time, is repeated; its variable is a constant in every round.
 fn gp_unroll(v: S1Gpu, nd: i64, first: i64, last: i64) {
     let a = v.g.ast
-    let end = gp_label(v)
-    v.loop_end.push(end)
+    let end = gp_block_start(v)
     for i in first..last {
-        let next = gp_label(v)
-        v.loop_next.push(next)
+        let next = gp_block_start(v)
+        v.loops.push(GLoop { next, is_loop: false, end })
         gp_bind(v, nd_sym(a, nd), gp_const_val(i), 0)
         gp_stmt(v, nd_c(a, nd))
         gp_unbind(v, v.names.len() - 1)
-        v.loop_next.pop()
-        gp_mark(v, next)
+        v.loops.pop()
+        gp_block_end(v, next)
     }
-    v.loop_end.pop()
-    gp_mark(v, end)
+    gp_block_end(v, end)
 }
 
 fn gp_loop(v: S1Gpu, nd: i64, k: i64) {
@@ -1018,25 +897,16 @@ fn gp_loop(v: S1Gpu, nd: i64, k: i64) {
         limit = gp_copy(v, nd, gp_as(v, nd, to, ty))
         gp_bind(v, nd_sym(a, nd), i, 0)
     }
-    let top = gp_label(v)
-    let next = gp_label(v)
-    let end = gp_label(v)
-    gp_mark(v, top)
-    if k == ND1_FOR {
-        let c = gp_fresh(v, GT_BOOL)
-        gp_ins(v, f"setp.ge.{gp_num(i.ty)} {gp_r(c)}, {gp_r(i)}, {gp_r(limit)}")
-        gp_ins(v, f"@{gp_r(c)} bra L{end}")
-    } else if k == ND1_WHILE {
-        let c = gp_as(v, nd, gp_expr(v, nd_a(a, nd)), GT_BOOL)
-        gp_ins(v, f"@!{gp_r(c)} bra L{end}")
-    }
-    v.loop_next.push(next); v.loop_end.push(end)
+    let id = gp_label(v)
+    gp_op(v, GOp { op: K_LOOP, x: id })
+    if k == ND1_FOR { gp_op(v, GOp { op: K_JUMP, a: gp_make(v, K_GE, GT_BOOL, i, limit).reg, b: 1, x: id }) }
+    else if k == ND1_WHILE { gp_op(v, GOp { op: K_JUMP, a: gp_as(v, nd, gp_expr(v, nd_a(a, nd)), GT_BOOL).reg, b: 0, x: id }) }
+    v.loops.push(GLoop { next: id, is_loop: true, end: id })
     gp_stmt(v, match k { ND1_FOR => nd_c(a, nd), ND1_WHILE => nd_b(a, nd), _ => nd_a(a, nd) })
-    v.loop_next.pop(); v.loop_end.pop()
-    gp_mark(v, next)
-    if k == ND1_FOR { gp_ins(v, f"add.{gp_num(i.ty)} {gp_r(i)}, {gp_r(i)}, 1") }
-    gp_ins(v, f"bra L{top}")
-    gp_mark(v, end)
+    v.loops.pop()
+    gp_op(v, GOp { op: K_NEXT, x: id })
+    if k == ND1_FOR { gp_op(v, GOp { op: K_ADD, ty: i.ty, d: i.reg, a: i.reg, x: 1 }) }
+    gp_op(v, GOp { op: K_END_LOOP, x: id })
     gp_unbind(v, n)
 }
 
@@ -1089,15 +959,13 @@ fn gp_stmt(v: S1Gpu, nd: i64) {
             if c.n != 0 { gp_stmt(v, nd_b(a, nd)) } else if nd_c(a, nd) != 0 { gp_stmt(v, nd_c(a, nd)) }
             return
         }
-        let other = gp_label(v)
-        gp_ins(v, f"@!{gp_r(gp_as(v, nd, c, GT_BOOL))} bra L{other}")
+        let id = gp_if(v, gp_as(v, nd, c, GT_BOOL).reg, 1)
         gp_stmt(v, nd_b(a, nd))
-        if nd_c(a, nd) == 0 { gp_mark(v, other); return }
-        let end = gp_label(v)
-        gp_ins(v, f"bra L{end}")
-        gp_mark(v, other)
-        gp_stmt(v, nd_c(a, nd))
-        gp_mark(v, end)
+        if nd_c(a, nd) != 0 {
+            gp_else(v, id)
+            gp_stmt(v, nd_c(a, nd))
+        }
+        gp_end_if(v, id, if nd_c(a, nd) != 0 { 1 } else { 0 })
         return
     }
     if k == ND1_RETURN {
@@ -1111,52 +979,39 @@ fn gp_stmt(v: S1Gpu, nd: i64) {
                 for i in 0..to.n { gp_mov(v, to.elem, to.reg + i, x.reg + i) }
             } else { gp_mov(v, to.ty, to.reg, gp_as(v, nd, x, to.ty).reg) }
         } else if v.result.ty != GT_NONE { gp_err(v, nd, "this `return` needs a value"); return }
-        gp_ins(v, if v.result_label < 0 { "ret" } else { f"bra L{v.result_label}" })
+        gp_op(v, if v.result_label < 0 { GOp { op: K_RETURN } } else { GOp { op: K_JUMP, x: v.result_label } })
         return
     }
     if k == ND1_BREAK || k == ND1_CONTINUE {
-        if v.loop_end.len() == 0 { gp_err(v, nd, "not inside a loop"); return }
-        let n = v.loop_end.len() - 1
-        gp_ins(v, f"bra L{if k == ND1_BREAK { v.loop_end[n] } else { v.loop_next[n] }}")
+        if v.loops.len() == 0 { gp_err(v, nd, "not inside a loop"); return }
+        let at = v.loops[v.loops.len() - 1]
+        gp_op(v, if k == ND1_BREAK { GOp { op: K_JUMP, x: at.end } } else { GOp { op: K_JUMP, c: if at.is_loop { 1 } else { 0 }, x: at.next } })
         return
     }
     if k == ND1_WHILE || k == ND1_LOOP || (k == ND1_FOR && nd_op(a, nd) == 0) { gp_loop(v, nd, k); return }
     gp_err(v, nd, "this statement is not available in a kernel")
 }
 
-// Compiles one kernel and appends it to the module.
-fn gp_kernel(g: S1Cg, fnd: i64, module: Vec<u8>) {
+// Compiles one kernel.
+fn gp_kernel(g: S1Cg, fnd: i64, kernels: Vec<GKernel>) {
     let a = g.ast
     let v = S1Gpu {
-        g, out: [], vars: [], counts: [0, 0, 0, 0, 0], names: [], vals: [],
-        muts: [], loop_next: [], loop_end: [], labels: 0, nshared: 0, scope: 0, depth: 0,
-        result_label: -1, result: gp_none(), registers: 0, waits: 0, arch: 70
+        g, ops: [], counts: [0, 0, 0, 0, 0], names: [], vals: [], muts: [], loops: [], labels: 0, scope: 0, depth: 0,
+        result_label: -1, result: gp_none(), registers: 0, waits: false, only_type: false
     }
-    let name = s1_sym_str(a.pool, nd_sym(a, fnd))
-    module.append(f"\n.visible .entry {name}(")
+    let params: Vec<i64> = []
     for i in 0..nd_klen(a, fnd) {
         let p = nd_kid(a, fnd, i)
         let want = s1_sym_str(a.pool, nd_sym2(a, p))
         let m = gp_buffer_of(want)
         let ty = if m != 0 { GT_I64 } else { gp_type_of(want) }
         if ty == GT_NONE || ty == GT_BOOL { gp_err(v, fnd, f"{want} is not a parameter type of a kernel"); return }
-        module.append(if i == 0 { "\n    " } else { ",\n    " }).append(f".param .{gp_bits(ty)} {name}_{i}")
+        params.push(ty)
         let d = gp_fresh(v, ty)
-        gp_ins(v, f"ld.param.{gp_bits(ty)} {gp_r(d)}, [{name}_{i}]")
         gp_bind(v, nd_sym(a, p), if m != 0 { GVal { ty: GT_BUFFER, reg: d.reg, n: 0, elem: m, shared: 0 } } else { d }, 0)
     }
     gp_stmt(v, nd_a(a, fnd))
-    module.append(if v.registers > 0 { f"\n) .maxnreg {v.registers} {{\n" } else { "\n) {\n" }).append(f"    .reg .b16 %h<{v.counts[0] + 1}>;\n    .reg .pred %p<{v.counts[1] + 1}>;\n")
-    module.append(f"    .reg .b32 %r<{v.counts[2] + 1}>;\n    .reg .b64 %d<{v.counts[3] + 1}>;\n    .reg .f32 %f<{v.counts[4] + 1}>;\n")
-    gp_ins(v, "ret")
-    mut body = v.out.to_str()
-    if v.waits != 0 {
-        // A kernel that is done tells the next one that everything before it is done too, so no thread may leave early.
-        // The host looks for the name below and starts such a kernel before the one in front of it is done.
-        body = body.replace("    ret;\n", "    griddepcontrol.wait;\n    ret;\n")
-    }
-    module.append(v.vars.to_str()).append(body).append("}\n")
-    if v.waits != 0 { module.append(f".visible .global .align 1 .b8 {name}__waits[1];\n") }
+    kernels.push(GKernel { name: s1_sym_str(a.pool, nd_sym(a, fnd)), params, ops: v.ops, counts: v.counts, registers: v.registers, waits: v.waits })
 }
 
 // Collects the names of the functions that are called below a node.
@@ -1180,7 +1035,7 @@ pub fn cg1_gpu_code(g: S1Cg) -> str {
 
 fn gp_module(g: S1Cg) -> str {
     let a = g.ast
-    let module: Vec<u8> = []
+    let kernels: Vec<GKernel> = []
     let called: Vec<i64> = []
     for i in 0..vec_len(g.fn_nodes) {
         let fnd = vec_get(g.fn_nodes, i)
@@ -1191,11 +1046,8 @@ fn gp_module(g: S1Cg) -> str {
         if (nd_flags(a, fnd) & FN1_FLAG_GPU) == 0 { continue }
         let sm = nd_sym2(a, fnd)
         let result = if sm == 0 { "" } else { s1_sym_str(a.pool, sm) }
-        if (result == "" || result == "unit") && !gp_has(called, nd_sym(a, fnd)) { gp_kernel(g, fnd, module) }
+        if (result == "" || result == "unit") && !gp_has(called, nd_sym(a, fnd)) { gp_kernel(g, fnd, kernels) }
         if a.had_err != 0 { break }
     }
-    let body = module.to_str()
-    let target = if str_find(body, 0, "griddepcontrol.") >= 0 { "sm_90" } else if str_find(body, 0, "mma.sync.") >= 0 { "sm_80" } else { "sm_70" } // products of matrices need newer GPUs
-    let version = if target == "sm_90" { "7.8" } else { "7.0" }
-    return f".version {version}\n.target {target}\n.address_size 64\n{body}"
+    return if a.had_err == 0 { ptx_module(kernels) } else { "" }
 }

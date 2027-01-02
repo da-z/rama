@@ -1,0 +1,344 @@
+//! Writes kernels as PTX, the text that the driver of NVIDIA compiles for the GPU in the computer.
+
+use stage1/kernel
+use stage1/targets
+
+struct Ptx {
+    out: Vec<u8>, // instructions of the current kernel
+    vars: Vec<u8>, // its shared memory
+    counts: Vec<i64>, // registers by type; the first ones hold half floats
+    shared: i64, // pieces of shared memory
+    waited: bool, // it waited for the kernel before it
+    reads_16: bool, // it reads whole numbers of 16 bits
+    generation: i64 // oldest generation of GPUs that can run the module: 70, 80, or 90
+}
+
+const H = 0 // registers of half floats
+
+fn px_name(ty: i64, r: i64) -> str {
+    return match ty {
+        0 => f"%h{r}"
+        1 => f"%p{r}"
+        2 => f"%r{r}"
+        4 => f"%f{r}"
+        _ => f"%d{r}"
+    }
+}
+
+// `%r4` or `{%r4, %r5}`
+fn px_list(ty: i64, reg: i64, n: i64) -> str {
+    if n == 1 { return px_name(ty, reg) }
+    let t: Vec<u8> = []
+    for i in 0..n { t.append(if i == 0 { "{" } else { ", " }).append(px_name(ty, reg + i)) }
+    return t.append("}").to_str()
+}
+
+fn px_fresh(p: Ptx, ty: i64, n: i64) -> i64 {
+    let r = p.counts[ty]
+    p.counts[ty] = r + n
+    return r
+}
+
+fn px_ins(p: Ptx, text: str) { p.out.append("    ").append(text).append(";\n") }
+
+/// An instruction that only the H100 (`sm_90`) and newer GPUs have. `Gpu.load` takes it out for older ones, so a kernel must be right
+/// without it as well.
+fn px_ins_90(p: Ptx, text: str) {
+    p.generation = 90
+    p.out.append("    ").append(text).append("; //90+\n")
+}
+
+// Width suffix for moves and logic
+fn px_bits(ty: i64) -> str {
+    return match ty { 1 => "pred", 3 => "b64", _ => "b32" }
+}
+
+fn px_num(ty: i64) -> str {
+    return match ty { 2 => "s32", 3 => "s64", _ => "f32" }
+}
+
+fn px_binary(op: i64, ty: i64) -> str {
+    let (w, b) = (px_num(ty), px_bits(ty))
+    let real = ty == GT_F32
+    return match op {
+        K_ADD => if real { "add.rn.f32" } else { f"add.{w}" }
+        K_SUB => if real { "sub.rn.f32" } else { f"sub.{w}" }
+        K_MUL => if real { "mul.rn.f32" } else { f"mul.lo.{w}" }
+        K_DIV => if real { "div.rn.f32" } else { f"div.{w}" }
+        K_REM => f"rem.{w}"
+        K_DIV_U => "div.u32"
+        K_REM_U => "rem.u32"
+        K_AND => f"and.{b}"
+        K_OR => f"or.{b}"
+        K_XOR => f"xor.{b}"
+        K_SHL => f"shl.{b}"
+        K_SHR => if ty == GT_I64 { "shr.u64" } else { "shr.u32" }
+        K_MIN => f"min.{w}"
+        K_MAX => f"max.{w}"
+        K_LT => f"setp.lt.{w}"
+        K_LE => f"setp.le.{w}"
+        K_GT => f"setp.gt.{w}"
+        K_GE => f"setp.ge.{w}"
+        K_EQ => f"setp.eq.{w}"
+        _ => if real { "setp.neu.f32" } else { f"setp.ne.{w}" }
+    }
+}
+
+fn px_unary(op: i64, ty: i64) -> str {
+    return match op {
+        K_NOT => "not.pred"
+        K_NEG => f"neg.{px_num(ty)}"
+        K_ABS => f"abs.{px_num(ty)}"
+        K_SQRT => "sqrt.rn.f32"
+        K_ROUND => "cvt.rni.f32.f32"
+        K_FLOOR => "cvt.rmi.f32.f32"
+        K_RSQRT => "rsqrt.approx.f32"
+        K_EXP2 => "ex2.approx.f32"
+        K_LOG2 => "lg2.approx.f32"
+        K_SIN => "sin.approx.f32"
+        _ => "cos.approx.f32"
+    }
+}
+
+fn px_const(p: Ptx, o: GOp) {
+    let d = px_name(o.ty, o.d)
+    if o.ty == GT_BOOL { px_ins(p, f"setp.ne.s32 {d}, {o.x}, 0"); return }
+    if o.ty != GT_F32 { px_ins(p, f"mov.{px_bits(o.ty)} {d}, {o.x}"); return }
+    let t: Vec<u8> = []
+    t1_push_f32_hex(t, o.x)
+    px_ins(p, f"mov.f32 {d}, {t.to_str()}")
+}
+
+fn px_thread(p: Ptx, o: GOp) {
+    let d = px_name(GT_I32, o.d)
+    let from = match o.x {
+        AT_LANE => "%laneid"
+        AT_THREADS => "%ntid.x"
+        AT_GROUP => "%ctaid.x"
+        AT_GROUPS => "%nctaid.x"
+        _ => "%tid.x"
+    }
+    px_ins(p, f"mov.u32 {d}, {from}")
+    if o.x == AT_WARP { px_ins(p, f"shr.u32 {d}, {d}, 5") }
+}
+
+fn px_convert(p: Ptx, o: GOp) {
+    if o.op == K_PACK_F16 {
+        let h = px_fresh(p, H, 2)
+        px_ins(p, f"cvt.rn.f16.f32 %h{h}, {px_name(GT_F32, o.a)}")
+        px_ins(p, f"cvt.rn.f16.f32 %h{h + 1}, {px_name(GT_F32, o.b)}")
+        px_ins(p, f"mov.b32 {px_name(GT_I32, o.d)}, {px_list(H, h, 2)}")
+        return
+    }
+    if o.op == K_LOW_F16 || o.op == K_HIGH_F16 {
+        let h = px_fresh(p, H, 2)
+        let half = if o.op == K_LOW_F16 || p.reads_16 { h } else { h + 1 }
+        mut from = px_name(GT_I32, o.a)
+        if o.op == K_HIGH_F16 && p.reads_16 { // the driver would take the low half of a number that was read as 16 bits
+            from = px_name(GT_I32, px_fresh(p, GT_I32, 1))
+            px_ins(p, f"shr.u32 {from}, {px_name(GT_I32, o.a)}, 16")
+        }
+        px_ins(p, f"mov.b32 {px_list(H, h, 2)}, {from}")
+        px_ins(p, f"cvt.f32.f16 {px_name(GT_F32, o.d)}, %h{half}")
+        return
+    }
+    let (r, f) = (GT_I32, GT_F32)
+    px_ins(p, match o.op {
+        K_F32_TO_I32 => f"cvt.rni.s32.f32 {px_name(r, o.d)}, {px_name(f, o.a)}"
+        K_I32_TO_F32 => f"cvt.rn.f32.s32 {px_name(f, o.d)}, {px_name(r, o.a)}"
+        K_I64_TO_F32 => f"cvt.rn.f32.s64 {px_name(f, o.d)}, {px_name(GT_I64, o.a)}"
+        K_I32_TO_I64 => f"cvt.s64.s32 {px_name(GT_I64, o.d)}, {px_name(r, o.a)}"
+        K_I64_TO_I32 => f"cvt.u32.u64 {px_name(r, o.d)}, {px_name(GT_I64, o.a)}"
+        K_F32_BITS => f"mov.b32 {px_name(r, o.d)}, {px_name(f, o.a)}"
+        _ => f"mov.b32 {px_name(f, o.d)}, {px_name(r, o.a)}"
+    })
+}
+
+// Combines a value over the 32 threads of a warp
+fn px_reduce(p: Ptx, o: GOp) {
+    let how = if o.op == K_SUM { "add" } else { "max" }
+    mut sum = o.a
+    for step in [16, 8, 4, 2, 1] {
+        let other = px_fresh(p, o.ty, 1)
+        px_ins(p, f"shfl.sync.bfly.b32 {px_name(o.ty, other)}, {px_name(o.ty, sum)}, {step}, 31, -1")
+        let d = if step == 1 { o.d } else { px_fresh(p, o.ty, 1) }
+        px_ins(p, f"{how}.{px_num(o.ty)} {px_name(o.ty, d)}, {px_name(o.ty, sum)}, {px_name(o.ty, other)}")
+        sum = d
+    }
+}
+
+fn px_matrix(p: Ptx, o: GOp) {
+    if p.generation < 80 { p.generation = 80 }
+    let factors = f"{px_list(GT_I32, o.a, 4)}, {px_list(GT_I32, o.b, 2)}"
+    if o.op == K_MATRIX_I8 {
+        mut old = ""
+        if o.c < 0 {
+            let z = px_name(GT_I32, px_fresh(p, GT_I32, 1))
+            px_ins(p, f"mov.b32 {z}, 0")
+            old = f"{{{z}, {z}, {z}, {z}}}"
+        } else { old = px_list(GT_I32, o.c, 4) }
+        px_ins(p, f"mma.sync.aligned.m16n8k32.row.col.s32.s8.s8.s32 {px_list(GT_I32, o.d, 4)}, {factors}, {old}")
+        return
+    }
+    let (ty, n) = if o.op == K_MATRIX_F16 { (GT_I32, 2) } else { (GT_F32, 4) }
+    let w = if o.op == K_MATRIX_F16 { "f16" } else { "f32" }
+    px_ins(p, f"mma.sync.aligned.m16n8k16.row.col.{w}.f16.f16.{w} {px_list(ty, o.d, n)}, {factors}, {px_list(ty, o.c, n)}")
+}
+
+fn px_memory(p: Ptx, o: GOp) {
+    let m = gp_mem(o.m & 31)
+    let buffer = px_name(GT_I64, o.a)
+    mut base = buffer
+    if o.b >= 0 {
+        let t = px_name(GT_I64, px_fresh(p, GT_I64, 1))
+        px_ins(p, if (o.m & M_WIDE) != 0 { f"mul.lo.s64 {t}, {px_name(GT_I64, o.b)}, {m.bytes}" } else { f"mul.wide.s32 {t}, {px_name(GT_I32, o.b)}, {m.bytes}" })
+        base = px_name(GT_I64, px_fresh(p, GT_I64, 1))
+        px_ins(p, f"add.s64 {base}, {buffer}, {t}")
+    }
+    let add = o.x * m.bytes
+    if o.op == K_OFFSET { px_ins(p, f"add.s64 {px_name(GT_I64, o.d)}, {base}, {add}"); return }
+    let at = f"[{base}+{add}]"
+    let shared = (o.m & M_SHARED) != 0
+    let space = if shared { "shared" } else { "global" }
+    let bits = m.bytes * 8
+    if o.op == K_LOAD {
+        if m.name == "f16" {
+            let h = px_fresh(p, H, 1)
+            px_ins(p, f"ld.{space}.b16 %h{h}, {at}")
+            px_ins(p, f"cvt.f32.f16 {px_name(GT_F32, o.d)}, %h{h}")
+            return
+        }
+        let ty = match m.name {
+            "i16" => "s16"
+            "u16" => "u16"
+            "i8" => "s8"
+            "u8" => "u8"
+            _ => px_element(m)
+        }
+        px_ins(p, f"ld.{space}.{ty} {px_list(m.ty, o.d, m.n)}, {at}")
+    } else if o.op == K_STORE {
+        if m.name == "f16" {
+            let h = px_fresh(p, H, 1)
+            px_ins(p, f"cvt.rn.f16.f32 %h{h}, {px_name(GT_F32, o.c)}")
+            px_ins(p, f"st.{space}.b16 {at}, %h{h}")
+            return
+        }
+        px_ins(p, f"st.{space}.{px_element(m)} {at}, {px_list(m.ty, o.c, m.n)}")
+    } else if o.op == K_LOAD_FLAG || o.op == K_STORE_FLAG {
+        let all = if shared { "cta.shared" } else { "sys.global" }
+        px_ins(p, if o.op == K_LOAD_FLAG { f"ld.acquire.{all}.b{bits} {px_name(m.ty, o.d)}, {at}" } else { f"st.release.{all}.b{bits} {at}, {px_name(m.ty, o.c)}" })
+    } else {
+        let add = o.op == K_ATOMIC_ADD
+        let how = if add { "add" } else { "max" }
+        let ty = if m.ty == GT_F32 { "f32" } else if add { f"u{bits}" } else { f"s{bits}" }
+        px_ins(p, f"atom.{space}.{how}.{ty} {px_name(m.ty, o.d)}, {at}, {px_name(m.ty, o.c)}")
+    }
+}
+
+fn px_element(m: GMem) -> str {
+    if m.n == 1 { return if m.ty == GT_F32 { "f32" } else { f"b{m.bytes * 8}" } }
+    return if m.ty == GT_F32 { f"v{m.n}.f32" } else { f"v{m.n}.b32" }
+}
+
+// Labels of block 7: `L7` its end, `L7a` the `else` or the next round, `L7b` the start of a loop
+fn px_block(p: Ptx, o: GOp) {
+    let id = o.x
+    let only = if o.a < 0 { "" } else if o.b == 1 { f"@{px_name(GT_BOOL, o.a)} " } else { f"@!{px_name(GT_BOOL, o.a)} " }
+    if o.op == K_IF {
+        let skip = if o.b == 1 { f"@!{px_name(GT_BOOL, o.a)}" } else { f"@{px_name(GT_BOOL, o.a)}" }
+        px_ins(p, f"{skip} bra L{id}a")
+    }
+    else if o.op == K_JUMP { px_ins(p, if o.c == 1 { f"{only}bra L{id}a" } else { f"{only}bra L{id}" }) }
+    else if o.op == K_ELSE { px_ins(p, f"bra L{id}"); p.out.append(f"L{id}a:\n") }
+    else if o.op == K_END_IF { p.out.append(if o.b == 1 { f"L{id}:\n" } else { f"L{id}a:\n" }) }
+    else if o.op == K_NEXT { p.out.append(f"L{id}a:\n") }
+    else if o.op == K_LOOP { p.out.append(f"L{id}b:\n") }
+    else if o.op == K_END_LOOP { px_ins(p, f"bra L{id}b"); p.out.append(f"L{id}:\n") }
+    else if o.op == K_END_BLOCK { p.out.append(f"L{id}:\n") }
+}
+
+// A kernel that is done tells the next one that everything before it is done too, so no thread may leave early.
+fn px_return(p: Ptx, k: GKernel) {
+    if k.waits { px_ins_90(p, "griddepcontrol.wait") }
+    px_ins(p, "ret")
+}
+
+fn px_op(p: Ptx, k: GKernel, o: GOp) {
+    let op = o.op
+    if op >= K_IF { px_block(p, o); return }
+    if op >= K_LOAD && op < K_SHARED { px_memory(p, o); return }
+    if op >= K_ADD && op <= K_NE {
+        let d = px_name(if op >= K_LT { GT_BOOL } else { o.ty }, o.d)
+        let a = px_name(o.ty, o.a)
+        if op >= K_LT && o.ty == GT_BOOL {
+            px_ins(p, f"xor.pred {d}, {a}, {px_name(GT_BOOL, o.b)}")
+            if op == K_EQ { px_ins(p, f"not.pred {d}, {d}") }
+            return
+        }
+        let b = if o.b < 0 { f"{o.x}" } else { px_name(if op == K_SHL || op == K_SHR { GT_I32 } else { o.ty }, o.b) }
+        px_ins(p, f"{px_binary(op, o.ty)} {d}, {a}, {b}")
+        return
+    }
+    if op >= K_NOT && op <= K_COS { px_ins(p, f"{px_unary(op, o.ty)} {px_name(o.ty, o.d)}, {px_name(o.ty, o.a)}"); return }
+    if op >= K_F32_TO_I32 && op <= K_I64_TO_F32 { px_convert(p, o); return }
+    let (r, f) = (GT_I32, GT_F32)
+    if op == K_CONST { px_const(p, o) }
+    else if op == K_COPY { px_ins(p, f"mov.{px_bits(o.ty)} {px_name(o.ty, o.d)}, {px_name(o.ty, o.a)}") }
+    else if op == K_THREAD { px_thread(p, o) }
+    else if op == K_FMA { px_ins(p, f"fma.rn.f32 {px_name(f, o.d)}, {px_name(f, o.a)}, {px_name(f, o.b)}, {px_name(f, o.c)}") }
+    else if op == K_DOT { px_ins(p, f"dp4a.u32.s32 {px_name(r, o.d)}, {px_name(r, o.a)}, {px_name(r, o.b)}, {px_name(r, o.c)}") }
+    else if op == K_MUL_F16X2 { px_ins(p, f"mul.rn.f16x2 {px_name(r, o.d)}, {px_name(r, o.a)}, {px_name(r, o.b)}") }
+    else if op == K_SUM || op == K_MOST { px_reduce(p, o) }
+    else if op == K_SHUFFLE { px_ins(p, f"shfl.sync.idx.b32 {px_name(o.ty, o.d)}, {px_name(o.ty, o.a)}, {px_name(r, o.b)}, 31, -1") }
+    else if op >= K_MATRIX_I8 && op <= K_MATRIX_F32 { px_matrix(p, o) }
+    else if op == K_SHARED {
+        p.vars.append(f"    .shared .align 16 .b8 shared{p.shared}[{o.x}];\n")
+        px_ins(p, f"mov.u64 {px_name(GT_I64, o.d)}, shared{p.shared}")
+        p.shared += 1
+    }
+    else if op == K_BARRIER { px_ins(p, "bar.sync 0") }
+    else if op == K_WAIT { p.waited = true; px_ins_90(p, "griddepcontrol.wait") }
+    else if op == K_START_NEXT {
+        if p.waited { px_ins_90(p, "fence.acq_rel.gpu") } // the next one may read all that this one waited for
+        px_ins_90(p, "griddepcontrol.launch_dependents")
+    }
+    else if op == K_RETURN { px_return(p, k) }
+    else { px_ins(p, f"(operation {op} of `stage1/kernel.rama` is missing in `px_op`)") } // the driver refuses this line
+}
+
+fn px_kernel(p: Ptx, k: GKernel, module: Vec<u8>) {
+    p.out = []
+    p.vars = []
+    p.counts = k.counts
+    p.shared = 0
+    p.waited = false
+    p.reads_16 = false
+    for o in k.ops { if o.op == K_LOAD && gp_mem(o.m & 31).bytes == 2 && gp_mem(o.m & 31).ty == GT_I32 { p.reads_16 = true } }
+    module.append(f"\n.visible .entry {k.name}(")
+    let used = [0, 0, 0, 0, 0]
+    for i in 0..k.params.len() {
+        let ty = k.params[i]
+        module.append(if i == 0 { "\n    " } else { ",\n    " }).append(f".param .{px_bits(ty)} {k.name}_{i}")
+        px_ins(p, f"ld.param.{px_bits(ty)} {px_name(ty, used[ty])}, [{k.name}_{i}]")
+        used[ty] = used[ty] + 1
+    }
+    for o in k.ops { px_op(p, k, o) }
+    px_return(p, k)
+    module.append(if k.registers > 0 { f"\n) .maxnreg {k.registers} {{\n" } else { "\n) {\n" })
+    for r in [(H, ".b16 %h"), (GT_BOOL, ".pred %p"), (GT_I32, ".b32 %r"), (GT_I64, ".b64 %d"), (GT_F32, ".f32 %f")] {
+        let (ty, name) = r
+        module.append(f"    .reg {name}<{p.counts[ty] + 1}>;\n")
+    }
+    module.append(p.vars.to_str()).append(p.out.to_str()).append("}\n")
+    // The host looks for this name, and starts such a kernel before the one in front of it is done.
+    if k.waits { module.append(f".visible .global .align 1 .b8 {k.name}__waits[1]; //90+\n") }
+}
+
+/// The text of a module with these kernels
+pub fn ptx_module(kernels: Vec<GKernel>) -> str {
+    let p = Ptx { out: [], vars: [], counts: [], shared: 0, waited: false, reads_16: false, generation: 70 }
+    let module: Vec<u8> = []
+    for k in kernels { px_kernel(p, k, module) }
+    let version = if p.generation == 90 { "7.8" } else { "7.0" }
+    return f".version {version}\n.target sm_{p.generation}\n.address_size 64\n{module.to_str()}"
+}

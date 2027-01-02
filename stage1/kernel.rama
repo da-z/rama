@@ -1,0 +1,161 @@
+//! Kernels between Rama and the text for a GPU. `stage1/gpu.rama` turns every `@gpu fn` into a list of the operations below, and a
+//! generator for each kind of GPU, such as `stage1/gpu_ptx.rama`, writes its text from them.
+//!
+//! A value has a type and a number, and may be written more than once. Memory is a buffer and an index, not an address. Blocks are
+//! nested: a jump leaves a block around it or starts the next round of a loop around it, and goes nowhere else. So a generator for
+//! a language without `goto` can follow.
+
+// Types of values
+pub const GT_NONE = 0
+pub const GT_BOOL = 1
+pub const GT_I32 = 2
+pub const GT_I64 = 3
+pub const GT_F32 = 4
+
+pub const K_CONST = 1 // d = x; the bits of an f32
+pub const K_COPY = 2 // d = a
+pub const K_THREAD = 3 // d = a fact about the running thread: x is one of `AT_*`
+
+// d = a op b, or a op x when b is -1
+pub const K_ADD = 10
+pub const K_SUB = 11
+pub const K_MUL = 12
+pub const K_DIV = 13
+pub const K_REM = 14
+pub const K_DIV_U = 15 // for numbers that cannot be negative
+pub const K_REM_U = 16
+pub const K_AND = 17
+pub const K_OR = 18
+pub const K_XOR = 19
+pub const K_SHL = 20
+pub const K_SHR = 21 // fills with zeros
+pub const K_MIN = 22
+pub const K_MAX = 23
+
+// d, a bool, = a op b; `ty` is the type of a and b. A comparison with NaN is false, except `!=`.
+pub const K_LT = 30
+pub const K_LE = 31
+pub const K_GT = 32
+pub const K_GE = 33
+pub const K_EQ = 34
+pub const K_NE = 35
+
+// d = op a
+pub const K_NOT = 40
+pub const K_NEG = 41
+pub const K_ABS = 42
+pub const K_SQRT = 43
+pub const K_ROUND = 44
+pub const K_FLOOR = 45
+pub const K_RSQRT = 46 // from here to `K_COS`, fast and not exact
+pub const K_EXP2 = 47
+pub const K_LOG2 = 48
+pub const K_SIN = 49
+pub const K_COS = 50
+
+// d = a as another type
+pub const K_F32_TO_I32 = 60 // nearest, and limited to the range
+pub const K_I32_TO_F32 = 61
+pub const K_I32_TO_I64 = 62
+pub const K_I64_TO_I32 = 63
+pub const K_F32_BITS = 64
+pub const K_BITS_F32 = 65
+pub const K_LOW_F16 = 66 // the first of two half floats in an i32
+pub const K_HIGH_F16 = 67
+pub const K_PACK_F16 = 68 // the other way: d = (a, b)
+pub const K_I64_TO_F32 = 69
+
+pub const K_FMA = 70 // d = a * b + c with one rounding
+pub const K_DOT = 71 // d = c + the four products of u8 in a and i8 in b
+pub const K_MUL_F16X2 = 72 // the two halves of a and b
+
+// Work of a whole warp
+pub const K_SUM = 80 // d = the sum of a over the warp
+pub const K_MOST = 81
+pub const K_SHUFFLE = 82 // d = a of lane b
+pub const K_MATRIX_I8 = 83 // 16 rows a and 8 columns b of 32 bytes, added to the four sums at c, or to 0 when c is -1
+pub const K_MATRIX_F16 = 84 // 16 rows and 8 columns of 16 half floats, added to the two words at c that hold four half floats
+pub const K_MATRIX_F32 = 85 // the same, added to four f32
+
+// Memory: a is the buffer, b the index or -1, x is added to the index, and m says what the buffer holds
+pub const K_LOAD = 90 // d = a[b + x]
+pub const K_STORE = 91 // a[b + x] = c
+pub const K_OFFSET = 92 // d = a[b + x ..]
+pub const K_ATOMIC_ADD = 93 // d = the old a[b + x], which grows by c
+pub const K_ATOMIC_MAX = 94
+pub const K_LOAD_FLAG = 95 // who sees a new value also sees all that was written before it was stored
+pub const K_STORE_FLAG = 96
+pub const K_SHARED = 97 // d = a new buffer of x bytes in the memory of the group
+
+pub const K_BARRIER = 100
+pub const K_WAIT = 101 // until the kernel before this one is done
+pub const K_START_NEXT = 102
+pub const K_RETURN = 103 // from the kernel
+
+// Blocks with the number x
+pub const K_IF = 110 // runs when a is b (1 or 0)
+pub const K_ELSE = 111
+pub const K_END_IF = 112 // b is 1 when there was an `else`
+pub const K_BLOCK = 113
+pub const K_END_BLOCK = 114
+pub const K_LOOP = 115
+pub const K_NEXT = 116 // the next round goes on here
+pub const K_END_LOOP = 117
+pub const K_JUMP = 118 // to the end of x, or when c is 1 to its next round. Only when a is b, unless a is -1.
+
+pub const AT_LANE = 0
+pub const AT_THREAD = 1
+pub const AT_THREADS = 2
+pub const AT_GROUP = 3
+pub const AT_GROUPS = 4
+pub const AT_WARP = 5
+
+// What `m` holds, next to the number of the element for `gp_mem`
+pub const M_SHARED = 32 // memory of the group, not of the GPU
+pub const M_WIDE = 64 // the index is an i64
+
+pub struct GOp {
+    op: i64,
+    ty: i64 = 0,
+    d: i64 = -1,
+    a: i64 = -1,
+    b: i64 = -1,
+    c: i64 = -1,
+    x: i64 = 0,
+    m: i64 = 0
+}
+
+pub struct GKernel {
+    name: str,
+    params: Vec<i64>, // their types, `GT_I64` for a buffer. They are the first values of their types.
+    ops: Vec<GOp>,
+    counts: Vec<i64>, // values of each type
+    registers: i64, // most registers for a thread, or 0
+    waits: bool // it has `K_WAIT`
+}
+
+// Types of elements in memory
+pub struct GMem {
+    name: str,
+    bytes: i64,
+    ty: i64, // type of the value after loading
+    n: i64 // values per element
+}
+
+pub fn gp_mem(i: i64) -> GMem {
+    return match i {
+        1 => GMem { name: "f32", bytes: 4, ty: GT_F32, n: 1 }
+        2 => GMem { name: "i32", bytes: 4, ty: GT_I32, n: 1 }
+        3 => GMem { name: "i64", bytes: 8, ty: GT_I64, n: 1 }
+        4 => GMem { name: "f16", bytes: 2, ty: GT_F32, n: 1 }
+        5 => GMem { name: "i16", bytes: 2, ty: GT_I32, n: 1 }
+        6 => GMem { name: "u16", bytes: 2, ty: GT_I32, n: 1 }
+        7 => GMem { name: "i8", bytes: 1, ty: GT_I32, n: 1 }
+        8 => GMem { name: "u8", bytes: 1, ty: GT_I32, n: 1 }
+        9 => GMem { name: "i32x2", bytes: 8, ty: GT_I32, n: 2 }
+        10 => GMem { name: "i32x4", bytes: 16, ty: GT_I32, n: 4 }
+        11 => GMem { name: "f32x2", bytes: 8, ty: GT_F32, n: 2 }
+        12 => GMem { name: "f32x4", bytes: 16, ty: GT_F32, n: 4 }
+        _ => GMem { name: "", bytes: 0, ty: GT_NONE, n: 0 }
+    }
+}

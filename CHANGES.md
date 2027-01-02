@@ -2,6 +2,13 @@
 
 Rama is an alpha project: every version can change the language. Updates count up the last number: 0.1.1, 0.1.2, and so on. Each version below lists what is new and, under "Upgrade", what to change in your code. `rama --version` prints the version you have.
 
+## 0.1.12
+
+- **GPU programs run on older NVIDIA GPUs:** the same program works from the A100 and the RTX 30 series up to the newest models. `Gpu.load` removes the few instructions that an older GPU does not have. Without matrix products it also runs on the RTX 20 series. So far this is tested only on an RTX 5080 acting as an older card by setting `RAMA_GPU_GENERATION=86`. `gpu.generation` tells a program which generation it runs on.
+- **Groundwork for other GPUs:** the compiler turns kernels into a small form of their own (`stage1/kernel.rama`), and one file writes the NVIDIA code from it. AMD, Apple, and Vulkan will each need one more file like that.
+- **Correctness fixes in `@gpu fn`:** `+=` and `-=` on an element ran the index twice, so `s[c.atomic_add(0, 1)] += 5` counted up by 2; the index now runs once, as on the CPU. Constants passed to an `i64` parameter dropped to 32 bits after `mut s = n`, and large constants such as `3000000000.to_i64()` through a `const` turned negative; both now keep all 64 bits, and `i64` values also have `.to_f32()` in kernels. `high_f16()` on a number read from a `Vec<u16>` or `Vec<i16>` returned the low half because of a mistake in NVIDIA's compiler, which Rama now avoids while leaving other kernels unchanged.
+- **Long `if`/`else if` chains in `@gpu fn`:** a long chain such as `if n == 0 { 0.0 } else if n == 1 { 1.0 } else ..` used as a value doubled compiler work with every branch (18 branches took 392 MB); a chain of any length now compiles at once.
+
 ## 0.1.11
 
 - **SQL tables come from structs:** mark a struct with `@sql.Table`, and every `sql!` block that can see it knows its table and columns without repeating a `schema` line. `SELECT *`, `SELECT h.*`, and `INSERT .. RETURNING *` return `Vec<Hut>` directly, expanding `*` to the columns of the struct by name. `@sql.Table("TBL_HUT")` and `@sql.Column("PRICE_EUR")` set database names that differ from Rama names, `price: f64 | Missing` reads `NULL` as `Missing`, and `CREATE TABLE` is checked against the struct.

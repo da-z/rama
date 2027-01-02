@@ -458,7 +458,7 @@
 
     document.querySelectorAll(".copy-btn").forEach(function (btn) {
         btn.addEventListener("click", function () {
-            var block = btn.closest(".code-block");
+            var block = btn.closest(".code-block, .setup-panel");
             var code = block ? block.querySelector("pre code") : null;
             if (!code) return;
             var txt = code.textContent || "";
@@ -469,6 +469,26 @@
                 btn.textContent = "Copy failed";
                 setTimeout(function () { btn.textContent = "Copy"; }, 1600);
             });
+        });
+    });
+
+    // Tabs of the box for installing: click, or the arrow keys
+    var setupTabs = Array.prototype.slice.call(document.querySelectorAll(".setup-tabs [role=tab]"));
+    function showSetup(tab) {
+        setupTabs.forEach(function (t) {
+            var on = t === tab;
+            t.setAttribute("aria-selected", on ? "true" : "false");
+            t.tabIndex = on ? 0 : -1;
+            document.getElementById(t.getAttribute("aria-controls")).hidden = !on;
+        });
+    }
+    setupTabs.forEach(function (tab, i) {
+        tab.addEventListener("click", function () { showSetup(tab); });
+        tab.addEventListener("keydown", function (e) {
+            if (e.key !== "ArrowRight" && e.key !== "ArrowLeft") return;
+            var next = setupTabs[(i + 1) % setupTabs.length];
+            showSetup(next);
+            next.focus();
         });
     });
 

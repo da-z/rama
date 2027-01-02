@@ -129,6 +129,17 @@ pub trusted fn sys_send_slice(fd: i64, buf: Vec<u8>, off: i64, n: i64) -> i64 {
     return 0
 }
 
+/// Sends all of `bytes` and waits until they are on their way. False when the other side is gone.
+pub fn sys_send_all(fd: i64, bytes: Vec<u8>) -> bool {
+    mut at = 0
+    while at < bytes.len() {
+        let n = sys_send_slice(fd, bytes, at, bytes.len() - at)
+        if n <= 0 { return false }
+        at += n
+    }
+    return true
+}
+
 /// Blocking write-all of `s` with `MSG_NOSIGNAL` (retrying `EINTR`).
 pub trusted fn sys_send_all_str(fd: i64, s: str) -> bool {
     let n = s.len()

@@ -9,14 +9,14 @@
 //! - Fluent `Cx` with automatic `404`/`405`/`OPTIONS` handling, nested `scope`, MiniJinja,
 //!   static-fs, Inertia v3, SSE, CORS, security headers, and `Clock`-aware HS256/HS384 Bearer JWT.
 
-use apps/web/core
-use apps/web/radix
-use apps/web/static_fs
-use apps/web/minijinja
-use apps/web/inertia
-use apps/web/jwt
 use ext/html@0.1.0
 use ext/json@0.1.0 as json
+use apps/web/core
+use apps/web/inertia
+use apps/web/jwt
+use apps/web/minijinja
+use apps/web/radix
+use apps/web/static_fs
 
 pub const PARSE_NEED_MORE = 0
 pub const PARSE_OK = 1
@@ -791,7 +791,7 @@ impl Cx {
 
     /// Sends the answer after `later`.
     pub fn send(self) {
-        sys_send_all_str(self.sink, self.to_http_bytes().to_str())
+        sys_send_all(self.sink, self.to_http_bytes())
         sys_close(self.sink)
         self.sink = -1
     }
@@ -803,7 +803,7 @@ impl Cx {
         self.set_header("Cache-Control", "no-cache")
         self.streams = true
         let out = Stream { fd: self.sink, chunked: self.req.version == "HTTP/1.1" }
-        sys_send_all_str(self.sink, self.to_http_bytes().to_str())
+        sys_send_all(self.sink, self.to_http_bytes())
         if self.req.method == "HEAD" { out.chunked = false; out.close() }
         return out
     }

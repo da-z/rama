@@ -6,8 +6,8 @@
 //   - Deterministic and strictly idempotent: fmt(fmt(s)) == fmt(s)
 // =============================================================================
 
-use stage1/lex
 use std/source
+use stage1/lex
 
 fn s1_fmt_is_id(c: i64) -> bool {
     return (c >= 97 && c <= 122) || (c >= 65 && c <= 90) || (c >= 48 && c <= 57) || c == 95
@@ -549,6 +549,61 @@ pub trusted fn s1_format_source(src: ptr, n: i64) -> ptr {
     if bytes_len(out) > 0 && bytes_get(out, bytes_len(out) - 1) != 10 {
         bytes_push(out, 10)
     }
+    return s1_fmt_sort_imports(out)
+}
+
+/// What an import is sorted by: its group (`std`, `ext`, `apps`, then the files of the project), its path, and the line.
+/// Empty for other lines.
+fn s1_fmt_import_key(line: str) -> str {
+    let n = str_len(line)
+    let path = if str_starts_with(line, "pub use ") { str_slice(line, 8, n - 8) } else if str_starts_with(line, "use ") { str_slice(line, 4, n - 4) } else { "" }
+    if str_len(path) == 0 { return "" }
+    let group = if str_starts_with(path, "std/") { "0" } else if str_starts_with(path, "ext/") { "1" } else if str_starts_with(path, "apps/") { "2" } else { "3" }
+    return f"{group}{path}\n{line}"
+}
+
+/// Puts a line where it belongs among the sorted `block`, unless it is there already
+fn s1_fmt_add_import(block: Vec<str>, line: str) {
+    let key = s1_fmt_import_key(line)
+    mut at = block.len()
+    while at > 0 && str_cmp(s1_fmt_import_key(block[at - 1]), key) > 0 { at -= 1 }
+    if at > 0 && str_eq(block[at - 1], line) { return }
+    block.push(line)
+    mut i = block.len() - 1
+    while i > at {
+        block[i] = block[i - 1]
+        i -= 1
+    }
+    block[at] = line
+}
+
+/// Sorts the imports at the start of a file, so that two people who add the same one add the same line at the same place.
+/// A comment stays where it is and divides them into blocks. Within a block, empty lines and repeated imports go.
+trusted fn s1_fmt_sort_imports(text: ptr) -> ptr {
+    let all = bytes_to_str(text)
+    let n = str_len(all)
+    let out = bytes_new(n + 16)
+    mut block: Vec<str> = []
+    mut at = 0
+    mut kept = 0 // everything before it is in `out` or in `block`
+    while at < n {
+        mut end = at
+        while end < n && load8(all, end) != '\n' { end += 1 }
+        let line = str_slice(all, at, end - at)
+        if str_len(s1_fmt_import_key(line)) > 0 {
+            if block.len() == 0 { bytes_push_str(out, str_slice(all, kept, at - kept)) }
+            s1_fmt_add_import(block, line)
+            kept = end + 1
+        } else if str_starts_with(line, "//") {
+            for import in block { bytes_push_str(out, import); bytes_push(out, '\n') }
+            block = []
+            bytes_push_str(out, str_slice(all, kept, end + 1 - kept))
+            kept = end + 1
+        } else if str_len(line) > 0 { break }
+        at = end + 1
+    }
+    for import in block { bytes_push_str(out, import); bytes_push(out, '\n') }
+    if kept < n { bytes_push_str(out, str_slice(all, kept, n - kept)) }
     return out
 }
 

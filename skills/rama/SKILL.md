@@ -1,9 +1,9 @@
 ---
 name: rama
-description: Idiomatic Rama programming language reference (0.1.3), compiler CLI and targets, memory safety and effects, standard library modules, OpenCode oc-2 web UI shell, AVX2+FMA SIMD and Blackwell f32 PTX builtins, 51-package verified scientific suite, versioned extensions, dependent proofs, and testing workflow. Use whenever writing, reviewing, proving, testing, or formatting `.rama` files.
+description: Idiomatic Rama programming language reference (0.1.4), compiler CLI and targets, memory safety and effects, standard library modules, OpenCode oc-2 web UI shell, AVX2+FMA SIMD and Blackwell f32 PTX builtins, 51-package verified scientific suite, versioned extensions, dependent proofs, and testing workflow. Use whenever writing, reviewing, proving, testing, or formatting `.rama` files.
 ---
 
-# Rama language skill (0.1.3)
+# Rama language skill (0.1.4)
 
 Rama is a minimal-core, self-hosting, memory-safe, formally verified systems and scientific programming language. It compiles directly to native machine code without an external assembler, linker, or C compiler in the build loop. Keep this skill updated in lockstep whenever syntax, compiler flags, targets, standard library modules, or extensions change.
 
@@ -19,7 +19,7 @@ rama new hello && cd hello && rama check && rama test && rama run
 
 If `~/.rama` exists, update it with `git -C ~/.rama pull --ff-only`. On another system, say so and stop: there is no compiler for it yet. Rama is an alpha project, so do not use it in production. `CHANGES.md` in the repository lists what each version changes.
 
-After an edit, run `rama fmt`, `rama check`, and `rama test`; each works on the whole project without a file name.
+After an edit, run `rama fmt`, `rama check`, and `rama test`; each works on the whole project without a file name. `rama fmt` also sorts the `use` lines (`std`, `ext`, `apps`, own files).
 
 ## Compiler commands and targets
 
@@ -163,6 +163,7 @@ Import standard modules with `use std/name` (`std/prelude.rama` loads automatica
 | --- | --- |
 | `std/prelude.rama` | Core types (`Vec<T>`, `Vec<f64>`, `Vec<i32>`, `Vec<u8>`, `Map`), polymorphic `len(x)` / `.len()`, ASCII/scalar helpers (`hex_val`, `is_alnum`, `is_hex_digit`, `to_lower_ascii`, `min`, `max`, `abs`), `impl str` / `Vec<u8>` / `Vec` / `Map` methods, file/dir syscalls, subprocess capture |
 | `std/encoding.rama` | Pure-Rama zero-libc codecs (`hex_encode`, `hex_decode`, `pct_encode`, `pct_decode`, `base64_encode`, `base64_decode`, `base64url_encode`, `base64url_decode`) with 14 zero-axiom proofs |
+| `std/process.rama` | `process.run(path, args, most)` gives `Finished { code, printed }`; `process.find("git")` looks in `PATH` |
 | `std/hash.rama` | `sha256(bytes)`, `hmac_sha256(key, message)`, `pbkdf2_sha256(password, salt, rounds)`; `sys_random(n)` of `std/sys` gives random bytes |
 | `std/sync.rama` | Zero-libc Linux OS threads (`Task.spawn`, `join`), bounded MPMC `Channel`, structured `Scope`, `Mutex`, `AtomicInt`, `par_for` (with 1T inline fast-path), `ThreadPool`, reusable barrier `ParPool` |
 | `std/math.rama` | Pure-Rama zero-libc IEEE-754 scientific math (`fabs`, `fmin`, `fmax`, `floor_f64`, `exp_f64`, `log_f64`, `sin_f64`, `cos_f64`, `atan2_f64`, `tanh_f64`, `erfc_f64`, `pow_f64`, `f32_to_bits`, `bits_to_f32`) with 19 proofs |

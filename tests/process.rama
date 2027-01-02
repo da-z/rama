@@ -1,0 +1,15 @@
+use std/process as process
+
+fn main() {
+    let sh = process.find("sh")
+    let words = process.run(sh, ["-c", "printf '%s|' \"$@\"; printf 'a\\0b'; exit 3", "sh", "one two", "", "$HOME", "4", "5"], 1000)
+    println(f"{words.code} {words.printed.len()} {words.printed[..words.printed.len() - 3].to_str()}")
+    let home = process.run(sh, ["-c", "printf %s \"$HOME\"; cat"], 1000)
+    println(f"{home.code} {home.printed.to_str() == env_get("HOME")}")
+    println(f"{process.run(sh, ["-c", "kill -15 $$"], 10).code}")
+    println(f"{process.run(sh, ["-c", "while :; do echo more; done"], 100000).code}")
+    println(f"{process.run("/no/such/program", [], 10).code} {process.run(process.find("no such program"), [], 10).code}")
+    mut sum = 0
+    for i in 0..200 { sum += process.run(sh, ["-c", f"exit {i % 5}"], 10).code }
+    println(f"{sum}")
+}

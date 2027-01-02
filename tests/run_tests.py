@@ -3198,6 +3198,14 @@ fn main() {
     ok(f"--static: links C code into the program, reports 7 mistakes{', and runs SQLite in 8 tasks' if os.path.exists(sqlite) else ''}")
 
 
+def run_process_tests(s1_bin):
+    """`std/process` runs programs with any arguments, and tells how they ended."""
+    for o in ("-O0", "-O2"):
+        r = run([s1_bin, "run", o, "tests/process.rama"], cwd=RAMA_DIR)
+        assert r.returncode == 0 and r.stdout == "3 22 one two||$HOME|4|5|\n0 true\n143\n137\n127 127\n400\n", f"{o}: {r.stdout}{r.stderr}"
+    ok("std/process: arguments, environment, zero bytes, exit codes, signals, and a limit on the output")
+
+
 def run_fraction_tests(s1_bin, td):
     """Fractions as text, from text, and in source code agree with Python digit for digit."""
     rng = random.Random(5)
@@ -3242,8 +3250,8 @@ fn same(x: f64) -> bool = is_same(x, f"{x}")
 def run_text_in_braces_tests(s1_bin, td):
     """`f"{join(xs, ", ")}"`: code in the braces of a text has its own texts, in the compiler, formatter, and blocks."""
     path = os.path.join(td, "braces.rama")
-    code = r'''use ext/html/0.1.0
-use std/source
+    code = r'''use std/source
+use ext/html/0.1.0
 
 fn join(xs: Vec<str>, sep: str) -> str {
     mut out = ""
@@ -6094,6 +6102,12 @@ def main():
         assert run([s1_bin, "fmt", uf], cwd=RAMA_DIR).returncode == 0
         assert open(uf).read() == once, "fmt is not idempotent"
         assert run([s1_bin, "check", uf], cwd=RAMA_DIR).returncode == 0
+        with open(uf, "w") as f:
+            f.write("//! Top\n\nuse src/b\nuse std/web as w\n\nuse apps/x\nuse ext/sql\nuse src/b\npub use std/sync\n\n// apart\nuse std/math\nuse std/io\n\n/// Doc\nfn f() = 1\n")
+        sorted_text = "//! Top\n\npub use std/sync\nuse std/web as w\nuse ext/sql\nuse apps/x\nuse src/b\n\n// apart\nuse std/io\nuse std/math\n\n/// Doc\nfn f() = 1\n"
+        for _ in range(2):
+            assert run([s1_bin, "fmt", uf], cwd=RAMA_DIR).returncode == 0
+            assert open(uf).read() == sorted_text, f"imports not sorted:\n{open(uf).read()}"
     ok("canonical formatter enforced by default + preserves raw/multiline strings + idempotent")
 
     # 7. Instant-JIT scripting (`-e` including quoted strings, `#!` executable, zero-boilerplate top-level, ext/json, eval_code)
@@ -6153,6 +6167,7 @@ def main():
         run_postgres_tests(s1_bin, td)
         run_hash_tests(s1_bin, td)
         run_fraction_tests(s1_bin, td)
+        run_process_tests(s1_bin)
         run_change_tests(s1_bin, td)
         run_library_threads_tests(s1_bin, td)
         run_field_tests(s1_bin, td)

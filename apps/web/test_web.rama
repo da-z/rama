@@ -4,11 +4,11 @@
 //! - `./stage1/rama test apps/web/test_web.rama`
 //! - `./stage1/rama test apps/web/test_web.rama`
 
-use apps/web/web as web
-use std/sys
 use std/clock
 use std/sync
+use std/sys
 use ext/json@0.1.0 as json
+use apps/web/web as web
 
 fn bytes_to_hex(b: Vec<u8>) -> str {
     let hex = "0123456789abcdef"
@@ -454,6 +454,13 @@ fn tell_who_left(v: Visit) {
     v.cx.text("the client left").send()
 }
 
+/// A body with zero bytes, as in pictures
+fn picture(cx: web.Cx) {
+    let body: Vec<u8> = []
+    for i in 0..70000 { body.push(i % 7) }
+    cx.send_bytes("image/png", body).send()
+}
+
 struct StreamApp { left: Vec<i64> }
 
 impl web.HttpHandler for StreamApp {
@@ -461,6 +468,7 @@ impl web.HttpHandler for StreamApp {
         if cx.get("/count") { Task.spawn(count_up, cx.later()) }
         if cx.get("/forever") { Task.spawn(wait_for_client, Visit { app: self, cx: cx.later() }) }
         if cx.get("/left") { Task.spawn(tell_who_left, Visit { app: self, cx: cx.later() }) }
+        if cx.get("/picture") { Task.spawn(picture, cx.later()) }
         if cx.get("/slow") { Task.spawn(refuse, cx.later()) }
         if cx.get("/ping") { cx.text("pong") }
     }
@@ -486,7 +494,7 @@ fn join_chunks(raw: str) -> str {
 
 test "a response in pieces from another task" {
     let cfg = web.Config.loopback(0)
-    cfg.max_requests = 7
+    cfg.max_requests = 8
     let server = web.listen(cfg) else { assert(false); return }
     let port = server.port
     if fork() == 0 {
@@ -506,6 +514,13 @@ test "a response in pieces from another task" {
     // The other task decides the status.
     let refused = web.http_client_exchange(port, "GET /slow HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
     assert(refused.starts_with("HTTP/1.1 400 ") && refused.ends_with("\r\n\r\n{\"error\":\"too long\"}"))
+    // Zero bytes do not end a body.
+    let pictures = sys_tcp_connect(127, 0, 0, 1, port, 3)
+    sys_send_all_str(pictures, "GET /picture HTTP/1.1\r\nHost: a\r\nConnection: close\r\n\r\n")
+    let got: Vec<u8> = []
+    while sys_fd_read_into(pictures, got, 65536) > 0 { }
+    sys_close(pictures)
+    assert(got.len() > 70000 && got[got.len() - 1] == 69999 % 7 && got[got.len() - 70000] == 0)
     // A task notices that its client is gone.
     let fd = sys_tcp_connect(127, 0, 0, 1, port, 3)
     sys_send_all_str(fd, "GET /forever HTTP/1.1\r\nHost: a\r\n\r\n")

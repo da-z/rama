@@ -2,6 +2,14 @@
 
 Rama is an alpha project: every version can change the language. Updates count up the last number: 0.1.1, 0.1.2, and so on. Each version below lists what is new and, under "Upgrade", what to change in your code. `rama --version` prints the version you have.
 
+## 0.1.4
+
+- **Sorted imports:** `rama fmt` sorts the `use` lines at the start of a file: first `std`, then `ext`, then `apps`, then the files of the project, each by name. Two people who add the same import now add the same line at the same place. A comment stays where it is and divides the imports into blocks. Empty lines between imports and repeated imports go.
+- **Running other programs:** `process.run(path, args, most)` of `std/process` takes any number of arguments, which no shell reads, and returns what the program printed and its exit code. `process.find("git")` finds a program in the folders of `PATH`.
+- **Answers from another task keep zero bytes:** after `cx.later()`, a picture or another binary body was cut at its first zero byte.
+
+**Upgrade:** run `rama fmt` once, because `rama build` refuses files in the old order.
+
 ## 0.1.3
 
 - **GPU memory that grows:** `gpu.range(most, piece)` reserves addresses, and `range.resize(bytes)` gives them memory or takes it back at the end. The address stays the same, so kernels and recorded work can go on using it. `gpu.free_host` frees what `gpu.alloc_host` reserved.

@@ -16,7 +16,7 @@
                     h.classList.remove("sidebar-visible");
                 }
             })();
-            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.9</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
+            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.10</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
 <li class="chapter-item"><a href="/rama/whats-new/">What is new</a></li>
 <li class="chapter-item"><a href="/rama/book/ch00-00-introduction/">Introduction</a></li>
 <li class="chapter-item"><a href="/rama/tutorials/">Tutorials</a></li>
@@ -72,8 +72,7 @@
 <li class="chapter-item"><a href="/rama/extensions/html/"><strong>7.6.</strong> ext/html@0.1.0: HTML5 DSL (on xml!)</a></li>
 <li class="chapter-item"><a href="/rama/extensions/haml/"><strong>7.7.</strong> ext/haml@0.1.0: HTML as an outline (Haml)</a></li>
 <li class="chapter-item"><a href="/rama/extensions/pug/"><strong>7.8.</strong> ext/pug@0.1.0: HTML as an outline (Pug)</a></li>
-<li class="chapter-item"><a href="/rama/extensions/prover/"><strong>7.9.</strong> ext/prover@0.1.0: Cubical prover</a></li>
-<li class="chapter-item"><a href="/rama/book/ch07-06-data-and-languages/"><strong>7.10.</strong> XML, JSON, Clojure, ML &amp; checkers</a></li>
+<li class="chapter-item"><a href="/rama/book/ch07-06-data-and-languages/"><strong>7.9.</strong> XML, JSON, Clojure, and OCaml</a></li>
 </ol></li>
 <li class="chapter-item"><a href="/rama/book/ch08-00-rama-web/"><strong>8.</strong> Building web services with rama-web</a></li>
 <li class="part-title">Appendices</li>
@@ -86,7 +85,8 @@
 <tr><td><code>omega</code></td><td>Linear integer arithmetic over <code>Int</code> (or overflow-checked <code>i64</code>)</td><td>Exact 128-bit Farkas + GCD-cut certificate (<code>OC</code>)</td></tr>
 <tr><td><code>ring</code></td><td>Multivariate polynomial equalities over <code>Int</code></td><td>Ideal reduction witness (<code>RING</code>)</td></tr>
 <tr><td><code>bv_decide</code></td><td>Bit-exact 64-bit two's-complement arithmetic, shifts, and bitwise ops</td><td>CDCL SAT RUP refutation (<code>BV ... (RUP ...)</code>)</td></tr>
-<tr><td><code>simp</code> / <code>grind</code></td><td>Equational rewriting and first-order goal splitting</td><td>Primitive <code>(RW ...)</code>, <code>(INTRO ...)</code>, <code>(OMEGA ...)</code> terms</td></tr>
+<tr><td><code>simp</code> / <code>grind</code></td><td>Rewriting; <code>grind</code> also tries both cases of an <code>if</code> in a <code>total fn</code></td><td>Primitive <code>(RW ...)</code>, <code>(SPLIT ...)</code>, <code>(OMEGA ...)</code> terms</td></tr>
+<tr><td><code>if c { .. } else { .. }</code></td><td>The two cases by hand; each knows whether <code>c</code> is true</td><td><code>(SPLIT ...)</code> with one proof per case</td></tr>
 </tbody></table></div>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">proof</span> linear_bound(a: <span class="tok-ty">Int</span>, b: <span class="tok-ty">Int</span>, h1: <span class="tok-num">0</span> &lt;= a, h2: a &lt;= b) : a + a &lt;= b + b {
 <span class="guide"> </span>   <span class="tok-kw">omega</span>
@@ -100,6 +100,16 @@
 
 <span class="tok-kw">proof</span> xor_involution(x: <span class="tok-ty">i64</span>, k: <span class="tok-ty">i64</span>) : <span class="tok-kw">Eq</span>((x ^ k) ^ k, x) {
 <span class="guide"> </span>   bv_decide
+}
+</code></pre></div>
+<p>A function with an <code>if</code> needs a proof for each case. <code>grind</code> tries them all:</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">total</span> <span class="tok-kw">fn</span> limit(x: <span class="tok-ty">Int</span>, lo: <span class="tok-ty">Int</span>, hi: <span class="tok-ty">Int</span>) -&gt; <span class="tok-ty">Int</span> = <span class="tok-kw">if</span> x &lt; lo { lo } <span class="tok-kw">else</span> <span class="tok-kw">if</span> x &gt; hi { hi } <span class="tok-kw">else</span> { x }
+
+<span class="tok-kw">proof</span> never_above(x: <span class="tok-ty">Int</span>, lo: <span class="tok-ty">Int</span>, hi: <span class="tok-ty">Int</span>, order: lo &lt;= hi) : limit(x, lo, hi) &lt;= hi { <span class="tok-kw">grind</span> }
+
+<span class="tok-com">// The same by hand</span>
+<span class="tok-kw">proof</span> never_below(x: <span class="tok-ty">Int</span>, lo: <span class="tok-ty">Int</span>, hi: <span class="tok-ty">Int</span>, order: lo &lt;= hi) : lo &lt;= limit(x, lo, hi) {
+<span class="guide"> </span>   <span class="tok-kw">if</span> x &lt; lo { <span class="tok-kw">omega</span> } <span class="tok-kw">else</span> <span class="tok-kw">if</span> x &gt; hi { <span class="tok-kw">omega</span> } <span class="tok-kw">else</span> { <span class="tok-kw">omega</span> }
 }
 </code></pre></div>
 <nav class="chapter-footer-nav" aria-label="Chapter navigation"><a class="footer-nav-link prev" href="/rama/book/ch05-01-total-functions/"><span class="footer-nav-dir">← Previous</span><span class="footer-nav-title">Inductive types &amp; total functions</span></a><a class="footer-nav-link next" href="/rama/book/ch05-03-certificates/"><span class="footer-nav-dir">Next →</span><span class="footer-nav-title">Dependent families &amp; rama_core</span></a></nav></main><footer class="site-footer"><span>Built in pure Rama with <code>ext/html@0.1.0</code> and <code>rama-web</code></span><span><a href="/rama/tutorials/">Tutorials</a> · <a href="/rama/book/ch07-00-extensions/">Extensions</a> · <a href="/rama/spec/">Spec</a> · <a href="/rama/print/#print">Print Book</a></span></footer></div><nav class="nav-wide-wrapper" aria-label="Page navigation"><a rel="prev" href="/rama/book/ch05-01-total-functions/" class="nav-chapters previous" title="Previous: Inductive types &amp; total functions" aria-label="Previous: Inductive types &amp; total functions"><svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="15 18 9 12 15 6"/></svg></a><a rel="next" href="/rama/book/ch05-03-certificates/" class="nav-chapters next" title="Next: Dependent families &amp; rama_core" aria-label="Next: Dependent families &amp; rama_core"><svg viewBox="0 0 24 24" aria-hidden="true"><polyline points="9 18 15 12 9 6"/></svg></a></nav></div><div id="help-overlay" class="help-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="help-title"><div class="help-popup"><div class="help-header"><h2 id="help-title">Keyboard shortcuts</h2><button id="help-close" class="help-close" type="button" aria-label="Close keyboard shortcuts">Close</button></div><p><span>Previous / next page</span><span><kbd>←</kbd> <kbd>→</kbd></span></p><p><span>Search book, tutorials, and extensions</span><span><kbd>S</kbd> or <kbd>/</kbd></span></p><p><span>Show or hide this help</span><span><kbd>?</kbd></span></p><p><span>Close search, menu, or dialog</span><span><kbd>Esc</kbd></span></p></div></div><script src="/rama/assets/book.js"></script></body></html>

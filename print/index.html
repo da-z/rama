@@ -16,7 +16,7 @@
                     h.classList.remove("sidebar-visible");
                 }
             })();
-            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.9</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
+            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.10</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
 <li class="chapter-item"><a href="/rama/whats-new/">What is new</a></li>
 <li class="chapter-item"><a href="/rama/book/ch00-00-introduction/">Introduction</a></li>
 <li class="chapter-item"><a href="/rama/tutorials/">Tutorials</a></li>
@@ -72,8 +72,7 @@
 <li class="chapter-item"><a href="/rama/extensions/html/"><strong>7.6.</strong> ext/html@0.1.0: HTML5 DSL (on xml!)</a></li>
 <li class="chapter-item"><a href="/rama/extensions/haml/"><strong>7.7.</strong> ext/haml@0.1.0: HTML as an outline (Haml)</a></li>
 <li class="chapter-item"><a href="/rama/extensions/pug/"><strong>7.8.</strong> ext/pug@0.1.0: HTML as an outline (Pug)</a></li>
-<li class="chapter-item"><a href="/rama/extensions/prover/"><strong>7.9.</strong> ext/prover@0.1.0: Cubical prover</a></li>
-<li class="chapter-item"><a href="/rama/book/ch07-06-data-and-languages/"><strong>7.10.</strong> XML, JSON, Clojure, ML &amp; checkers</a></li>
+<li class="chapter-item"><a href="/rama/book/ch07-06-data-and-languages/"><strong>7.9.</strong> XML, JSON, Clojure, and OCaml</a></li>
 </ol></li>
 <li class="chapter-item"><a href="/rama/book/ch08-00-rama-web/"><strong>8.</strong> Building web services with rama-web</a></li>
 <li class="part-title">Appendices</li>
@@ -117,6 +116,18 @@ mkdir -p ~/.local/bin &amp;&amp; ln -s ~/.rama/stage1/rama ~/.local/bin/rama</co
 <hr>
 <h1 id="whats-new-what-is-new"><a class="header" href="#whats-new-what-is-new">What is new</a></h1>
 <p>Rama is an alpha project: every version can change the language. Updates count up the last number: 0.1.1, 0.1.2, and so on. Each version below lists what is new and, under &quot;Upgrade&quot;, what to change in your code. <code>rama --version</code> prints the version you have.</p>
+<h2 id="whats-new-0-1-10"><a class="header" href="#whats-new-0-1-10">0.1.10</a></h2>
+<ul><li><strong>Equal names in expanded functions:</strong> with <code>-O2</code>, the default, the compiler puts small functions in the place of their call. Names could mix up there. <code>fn a(x: i64) -&gt; i64 { let x = x + 1; return x }</code> gave 3 for <code>a(3)</code>, <code>inc(inc(10))</code> could use a value from the function around it, and in a loop <code>for i in ..</code>, the remainder of a negative number could come out positive when its name was also <code>i</code>. All earlier versions have this mistake, so please update. <code>spec-self/inliner.rama</code> proves the new rule for all programs of its model, and the test suite compares random programs at <code>-O0</code> and <code>-O2</code> with results from Python.</li>
+<li><strong>The type of a <code>mut</code> variable is known until the variable changes:</strong> <code>if !best || hut.price &lt; best.price { best = hut }</code> and <code>while node { sum += node.x; node = node.next }</code> compile. Before, such a variable needed a copy with <code>let</code>.</li>
+<li><strong>Proofs look into <code>if</code> and <code>match</code>:</strong> <code>grind</code> tries both cases of a condition, so <code>limit(x, lo, hi) &lt;= hi</code> is proved in one word. By hand it is <code>if x &lt; lo { omega } else { .. }</code> inside a proof. The independent checker <code>rama_core</code> knows the step too. <code>omega</code> and <code>bv_decide</code> now say when such a split is missing; <code>bv_decide</code> used to name a counterexample that was none.</li>
+<li><strong>A proof that never ends stops:</strong> some goals, such as <code>least</code> inside of itself 15 times, made <code>rama prove</code> take all memory of the computer. Now a proof may calculate 5,000,000 steps, 400 times as many as the longest one in this repository needs, and then fails with <code>proof_too_long</code>.</li>
+<li><strong>Numbers in a <code>total fn</code> must fit in 64 bits:</strong> <code>if (9223372036854775807 + 1) &lt; 0 { .. }</code> was calculated without limit in proofs, while the program wraps around, so a false statement about the program could be proved. It is an error now (<code>total_fn_literal</code>), and so is such a calculation with names without a type: write <code>let k: i64 = ..</code>.</li>
+<li><strong>Forged proof certificates are tested again:</strong> the 45 forgeries in the test suite had a wrong first line and were refused for that alone. With the right one, all are still refused, each for its own reason, and 21 new ones are too.</li>
+<li><strong>README:</strong> a quick taste of Rama, whose examples the test suite runs.</li>
+</ul>
+<h3 id="whats-new-upgrade"><a class="header" href="#whats-new-upgrade">Upgrade</a></h3>
+<ul><li><code>ext/prover</code> is gone, because <code>cubical! { theorem .. by ring }</code> only repeated what <code>proof</code> does: write <code>proof name(..) : .. { ring }</code>. Its proofs about an interval and about paths are in <code>examples/paths.rama</code>.</li>
+</ul>
 <h2 id="whats-new-0-1-9"><a class="header" href="#whats-new-0-1-9">0.1.9</a></h2>
 <ul><li><strong><code>@noheap</code>:</strong> a function with this annotation takes no memory, and neither does anything that it calls. The error shows the way: &quot;it calls <code>report</code>, which calls <code>table</code>, which has a new list&quot;. It replaces the extension <code>ext/noheap</code>, which read only the text of a function and missed most cases.</li>
 <li><strong><code>println</code>, <code>clock_ns</code>, and <code>unix_time_sec</code> take no memory:</strong> each call kept 16 bytes for good. <code>@noheap</code> found it. The smallest program went from 2,088 to 2,008 bytes.</li>
@@ -127,7 +138,7 @@ mkdir -p ~/.local/bin &amp;&amp; ln -s ~/.rama/stage1/rama ~/.local/bin/rama</co
 <li><strong><code>x.to_f64()</code> and <code>x.to_i64()</code></strong> work on every number. <code>to_f64</code> of a value that is an <code>f64</code> already is an error; it used to read the bits as a whole number.</li>
 <li>Messages of extensions no longer start with <code>ERR:</code>.</li>
 </ul>
-<h3 id="whats-new-upgrade"><a class="header" href="#whats-new-upgrade">Upgrade</a></h3>
+<h3 id="whats-new-upgrade-2"><a class="header" href="#whats-new-upgrade-2">Upgrade</a></h3>
 <ul><li>A <code>match</code> on numbers, texts, or truth values needs a last arm <code>_ =&gt; ..</code>.</li>
 <li>Write <code>return</code> before the last value of a function, or <code>fn name(..) -&gt; T = value</code> when it is the only one. <code>main</code> can still end without <code>return 0</code>.</li>
 <li><code>ml!</code>: comments are <code>(* .. *)</code>, not <code>--</code>. Compare with <code>=</code>, not <code>==</code>. Call a function with <code>f a b</code>, not <code>f(a, b)</code>. <code>let limit = 30</code> is a constant, and a function without parameters is <code>let limit () = 30</code>.</li>
@@ -140,7 +151,7 @@ mkdir -p ~/.local/bin &amp;&amp; ln -s ~/.rama/stage1/rama ~/.local/bin/rama</co
 <li><strong>An <code>impl</code> keeps the promise of its <code>proto</code>:</strong> when a method of a <code>proto</code> says <code>needs { Clock }</code>, an <code>impl</code> that also uses the network is an error, even if only its code shows it.</li>
 <li><strong><code>clj!</code>:</strong> in conditions, <code>0</code> and <code>&quot;&quot;</code> are true, as in Clojure. Only <code>false</code> and a missing value are not.</li>
 </ul>
-<h3 id="whats-new-upgrade-2"><a class="header" href="#whats-new-upgrade-2">Upgrade</a></h3>
+<h3 id="whats-new-upgrade-3"><a class="header" href="#whats-new-upgrade-3">Upgrade</a></h3>
 <ul><li><code>ext/blood_traits</code> is gone: delete its <code>use</code> line. The compiler checks the same: a missing method is <code>missing_method</code>, and needing more than the <code>proto</code> allows is <code>extra_need</code>.</li>
 <li><code>n += 1.5</code> for a whole number <code>n</code>, and <code>x += 1</code> for a fraction <code>x</code>, are errors. Before, they gave wrong numbers. Write <code>x += 1.0</code>.</li>
 <li>Conditions: write <code>n != 0</code> for <code>n</code>, <code>!text.is_empty()</code> for <code>text</code>, <code>list.len() &gt; 0</code> for <code>list</code>, and <code>(a &amp; b) == 0</code> for <code>a &amp; b == 0</code>.</li>
@@ -152,7 +163,7 @@ mkdir -p ~/.local/bin &amp;&amp; ln -s ~/.rama/stage1/rama ~/.local/bin/rama</co
 <li><strong><code>std/deflate</code>:</strong> <code>deflate</code> and <code>inflate</code>, the compression of gzip, zlib, and PNG, written in Rama. Packing runs at about 75 MB/s, unpacking at 400 MB/s.</li>
 <li><strong>Book:</strong> code in headings has the font and size of the heading, and only its own color.</li>
 </ul>
-<h3 id="whats-new-upgrade-3"><a class="header" href="#whats-new-upgrade-3">Upgrade</a></h3>
+<h3 id="whats-new-upgrade-4"><a class="header" href="#whats-new-upgrade-4">Upgrade</a></h3>
 <ul><li><code>#gpu_code()</code> gives a <code>PackedFile</code> instead of a text. <code>gpu.load(#gpu_code())</code> stays as it is. To see the text, add <code>use std/deflate</code> and write <code>#gpu_code().text()</code>.</li>
 </ul>
 <h2 id="whats-new-0-1-6"><a class="header" href="#whats-new-0-1-6">0.1.6</a></h2>
@@ -187,7 +198,7 @@ mkdir -p ~/.local/bin &amp;&amp; ln -s ~/.rama/stage1/rama ~/.local/bin/rama</co
 <ol><li>Direct native compilation: the self-hosted compiler (<code>stage1/rama</code>) compiles itself to a bit-identical 3-stage static ELF64 fixed point (<code>ramac2 == ramac3</code>) with zero libc dependency.</li>
 <li>Compile-time safety: ownership tracking, safe slices, <code>@safe</code> and <code>trusted fn</code> boundaries, and algebraic <code>proto</code> and <code>with</code> effects prevent data leaks and make side effects explicit.</li>
 <li>Built-in dependent verification: <code>inductive</code> types, <code>total fn</code>, and <code>proof</code> declarations live beside production functions and export standalone <code>.ramacert</code> certificates checked by the independent <code>tools/rama_core.rama</code> verifier.</li>
-<li>File-scoped, versioned DSL extensions: domain languages such as <code>flow!</code>, <code>atelier!</code>, <code>sql!</code>, <code>json!</code>, <code>xml!</code>, and <code>cubical!</code> are ordinary <code>.rama</code> modules. Two files in the same program can use different versions of an extension, and files that do not import an extension pay zero compile-time or runtime cost.</li>
+<li>File-scoped, versioned DSL extensions: domain languages such as <code>flow!</code>, <code>atelier!</code>, <code>sql!</code>, <code>json!</code>, and <code>xml!</code> are ordinary <code>.rama</code> modules. Two files in the same program can use different versions of an extension, and files that do not import an extension pay zero compile-time or runtime cost.</li>
 </ol>
 <h2 id="ch00-00-introduction-who-this-book-is-for"><a class="header" href="#ch00-00-introduction-who-this-book-is-for">Who this book is for</a></h2>
 <p>This book assumes you have programmed before in another language, though not necessarily a systems language or a proof assistant. Every chapter introduces one topic with small, complete programs that compile and run with <code>rama</code>.</p>
@@ -648,7 +659,7 @@ rama run
 <p>The file holds a few constants:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">const</span> <span class="tok-ty">NAME</span> = <span class="tok-str">&quot;huts&quot;</span>
 <span class="tok-kw">const</span> <span class="tok-ty">VERSION</span> = <span class="tok-str">&quot;0.1.0&quot;</span>
-<span class="tok-kw">const</span> <span class="tok-ty">RAMA</span> = <span class="tok-str">&quot;0.1.9&quot;</span>
+<span class="tok-kw">const</span> <span class="tok-ty">RAMA</span> = <span class="tok-str">&quot;0.1.10&quot;</span>
 </code></pre></div>
 <div class="table-wrapper"><table><thead><tr><th>Constant</th><th>Meaning</th></tr></thead><tbody><tr><td><code>NAME</code></td><td>The name of the program in <code>build/</code>. Without it, the name of the folder</td></tr>
 <tr><td><code>VERSION</code></td><td>The version of your program</td></tr>
@@ -707,16 +718,17 @@ rama build --static main.rama -o main
 <p>Run tests with <code>rama test file.rama</code>.</p>
 <hr>
 <h1 id="ch01-05-profile-what-makes-a-program-slow"><a class="header" href="#ch01-05-profile-what-makes-a-program-slow">What makes a program slow</a></h1>
-<p><code>rama profile</code> runs a program and shows where its time and memory go. The program needs no changes, and nothing has to be installed. This one counts the huts of a long trip and takes a quarter of a second, which is too much:</p>
+<p><code>rama profile</code> runs a program and shows where its time and memory go. The program needs no changes, and nothing has to be installed. This one counts the different huts of a long trip. It takes a tenth of a second, which is too much:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">fn</span> visited(huts: <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">i64</span>&gt;, hut: <span class="tok-ty">i64</span>) -&gt; <span class="tok-ty">bool</span> {
 <span class="guide"> </span>   <span class="tok-kw">for</span> h <span class="tok-kw">in</span> huts { <span class="tok-kw">if</span> h == hut { <span class="tok-kw">return</span> <span class="tok-kw">true</span> } }
 <span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-kw">false</span>
 }
 
+<span class="tok-com">// The trail is a circle with 20,000 huts, one for each night.</span>
 <span class="tok-kw">fn</span> different_huts(nights: <span class="tok-ty">i64</span>) -&gt; <span class="tok-ty">i64</span> {
 <span class="guide"> </span>   <span class="tok-kw">let</span> huts: <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">i64</span>&gt; = []
 <span class="guide"> </span>   <span class="tok-kw">for</span> night <span class="tok-kw">in</span> <span class="tok-num">0</span>..nights {
-<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> hut = night * <span class="tok-num">7919</span> % <span class="tok-num">20011</span>
+<span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">let</span> hut = night % <span class="tok-num">20000</span>
 <span class="guide"> </span>   <span class="guide"> </span>   <span class="tok-kw">if</span> !visited(huts, hut) { huts.push(hut) }
 <span class="guide"> </span>   }
 <span class="guide"> </span>   <span class="tok-kw">return</span> huts.len()
@@ -728,11 +740,11 @@ rama build --static main.rama -o main
 </code></pre></div>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">bash</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-bash">rama profile trips.rama
 </code></pre></div>
-<div class="code-block"><div class="code-toolbar"><span class="code-lang">text</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-text">  252.9 ms, 0.9 processors busy, 0.0% of it in the system
-  5.5 instructions per cycle, 0.0 cache misses and 0.0 wrong branches per 1,000 instructions
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">text</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-text">   97.1 ms, 0.9 processors busy, 0.0% of it in the system
+  4.8 instructions per cycle, 0.0 cache misses and 0.0 wrong branches per 1,000 instructions
 
      own  with calls  ins/cycle  misses  branches  function
-  100.0%      100.0%        5.5     0.0       0.0  visited                      trips.rama:1
+  100.0%      100.0%        4.8     0.0       0.0  visited                      trips.rama:1
 
      own  line
   100.0%  trips.rama:2                 for h in huts { if h == hut { return true } }
@@ -1604,7 +1616,8 @@ count += <span class="tok-num">1</span>
 <tr><td><code>omega</code></td><td>Linear integer arithmetic over <code>Int</code> (or overflow-checked <code>i64</code>)</td><td>Exact 128-bit Farkas + GCD-cut certificate (<code>OC</code>)</td></tr>
 <tr><td><code>ring</code></td><td>Multivariate polynomial equalities over <code>Int</code></td><td>Ideal reduction witness (<code>RING</code>)</td></tr>
 <tr><td><code>bv_decide</code></td><td>Bit-exact 64-bit two's-complement arithmetic, shifts, and bitwise ops</td><td>CDCL SAT RUP refutation (<code>BV ... (RUP ...)</code>)</td></tr>
-<tr><td><code>simp</code> / <code>grind</code></td><td>Equational rewriting and first-order goal splitting</td><td>Primitive <code>(RW ...)</code>, <code>(INTRO ...)</code>, <code>(OMEGA ...)</code> terms</td></tr>
+<tr><td><code>simp</code> / <code>grind</code></td><td>Rewriting; <code>grind</code> also tries both cases of an <code>if</code> in a <code>total fn</code></td><td>Primitive <code>(RW ...)</code>, <code>(SPLIT ...)</code>, <code>(OMEGA ...)</code> terms</td></tr>
+<tr><td><code>if c { .. } else { .. }</code></td><td>The two cases by hand; each knows whether <code>c</code> is true</td><td><code>(SPLIT ...)</code> with one proof per case</td></tr>
 </tbody></table></div>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">proof</span> linear_bound(a: <span class="tok-ty">Int</span>, b: <span class="tok-ty">Int</span>, h1: <span class="tok-num">0</span> &lt;= a, h2: a &lt;= b) : a + a &lt;= b + b {
 <span class="guide"> </span>   <span class="tok-kw">omega</span>
@@ -1618,6 +1631,16 @@ count += <span class="tok-num">1</span>
 
 <span class="tok-kw">proof</span> xor_involution(x: <span class="tok-ty">i64</span>, k: <span class="tok-ty">i64</span>) : <span class="tok-kw">Eq</span>((x ^ k) ^ k, x) {
 <span class="guide"> </span>   bv_decide
+}
+</code></pre></div>
+<p>A function with an <code>if</code> needs a proof for each case. <code>grind</code> tries them all:</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">total</span> <span class="tok-kw">fn</span> limit(x: <span class="tok-ty">Int</span>, lo: <span class="tok-ty">Int</span>, hi: <span class="tok-ty">Int</span>) -&gt; <span class="tok-ty">Int</span> = <span class="tok-kw">if</span> x &lt; lo { lo } <span class="tok-kw">else</span> <span class="tok-kw">if</span> x &gt; hi { hi } <span class="tok-kw">else</span> { x }
+
+<span class="tok-kw">proof</span> never_above(x: <span class="tok-ty">Int</span>, lo: <span class="tok-ty">Int</span>, hi: <span class="tok-ty">Int</span>, order: lo &lt;= hi) : limit(x, lo, hi) &lt;= hi { <span class="tok-kw">grind</span> }
+
+<span class="tok-com">// The same by hand</span>
+<span class="tok-kw">proof</span> never_below(x: <span class="tok-ty">Int</span>, lo: <span class="tok-ty">Int</span>, hi: <span class="tok-ty">Int</span>, order: lo &lt;= hi) : lo &lt;= limit(x, lo, hi) {
+<span class="guide"> </span>   <span class="tok-kw">if</span> x &lt; lo { <span class="tok-kw">omega</span> } <span class="tok-kw">else</span> <span class="tok-kw">if</span> x &gt; hi { <span class="tok-kw">omega</span> } <span class="tok-kw">else</span> { <span class="tok-kw">omega</span> }
 }
 </code></pre></div>
 <hr>
@@ -1679,7 +1702,7 @@ rama run tools/rama_core.rama -- --cert meta.ramacert
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">sh</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-sh">rama build --target ptx-sm120 kernel.rama -o kernel.ptx
 rama build --target spirv kernel.rama -o kernel.spv
 </code></pre></div>
-<p>The repository includes 51 formally verified scientific computing packages under <code>examples/verified/</code> spanning FlashAttention, 3D multigrid, molecular dynamics, quantum Chebyshev propagation, and alignment kernels.</p>
+<p>The folder <code>examples/verified/</code> has 51 scientific programs, from sequence alignment and molecular dynamics to attention and multigrid solvers. Their proofs cover the checks of sizes and ranges that the programs call, mostly for chosen values, and facts of arithmetic that the calculations rely on. The calculations themselves are tested against simple versions, not proved.</p>
 <hr>
 <h1 id="ch07-00-extensions-versioned-pure-rama-extensions"><a class="header" href="#ch07-00-extensions-versioned-pure-rama-extensions">Versioned pure-Rama extensions</a></h1>
 <p>Language extensions in Rama are ordinary pure-Rama modules imported per file with explicit semantic versions (<code>use ext/flow@0.1.0</code>, <code>use ext/atelier@0.1.0</code>, <code>use ext/sql@0.1.0</code>). Because extensions are file-scoped:</p>
@@ -1705,7 +1728,6 @@ rama build --target spirv kernel.rama -o kernel.spv
 <h2 id="ch07-00-extensions-literate-extensions"><a class="header" href="#ch07-00-extensions-literate-extensions">Literate extensions</a></h2>
 <div class="table-wrapper"><table><thead><tr><th>Extension</th><th>DSL / Hook</th><th>Purpose</th></tr></thead><tbody><tr><td><a href="/rama/extensions/flow/"><code>ext/flow@0.1.0</code></a></td><td><code>flow!</code></td><td>Streams in one loop, parallel <code>fold</code> and <code>foldcat</code>, proved <code>monoid</code>, event logs with <code>service</code></td></tr>
 <tr><td><a href="/rama/extensions/atelier/"><code>ext/atelier@0.1.0</code></a></td><td><code>atelier!</code></td><td>Declarative vector graphics, named palettes, scoped <code>layer</code>, cubic and quadratic Bézier paths</td></tr>
-<tr><td><a href="/rama/extensions/prover/"><code>ext/prover@0.1.0</code></a></td><td><code>cubical!</code></td><td>De Morgan interval lattice, <code>PathEq</code>, algebraic path normalizer, zero-trust theorem elaborator</td></tr>
 <tr><td><a href="/rama/extensions/sql/"><code>ext/sql@0.1.0</code></a></td><td><code>sql!(db)</code> / <code>sql!</code></td><td>SQL that the compiler checks, for code that works with any database</td></tr>
 <tr><td><a href="/rama/extensions/sqlite/"><code>ext/sqlite@0.1.0</code></a></td><td><code>sql!(db)</code> / <code>sql!</code></td><td>The same with the dialect and the driver of SQLite, and <code>with db.begin() as tx</code> transactions</td></tr>
 <tr><td><a href="/rama/extensions/postgres/"><code>ext/postgres@0.1.0</code></a></td><td><code>sql!(db)</code> / <code>sql!</code></td><td>PostgreSQL: its dialect, and a driver in Rama that needs no library</td></tr>
@@ -2545,75 +2567,8 @@ rama build --static huts.rama -o huts
 <h3 id="ext-pug-pub-comptime-fn-ext-dslname-str-body-str-str-return-outline-dslname-body-true"><a class="header" href="#ext-pug-pub-comptime-fn-ext-dslname-str-body-str-str-return-outline-dslname-body-true"><code>pub comptime fn ext_dsl(name: str, body: str) -&gt; str { return outline_dsl(name, body, true) }</code></a></h3>
 <p>Compiles a template to Rama code.</p>
 <hr>
-<h1 id="ext-prover-ext-prover0-1-0-de-morgan-interval-lattice-indexed-path-family-zero-trust-cubical-elaborator"><a class="header" href="#ext-prover-ext-prover0-1-0-de-morgan-interval-lattice-indexed-path-family-zero-trust-cubical-elaborator"><code>ext/prover@0.1.0</code> — De Morgan Interval Lattice, Indexed Path Family &amp; Zero-Trust <code>cubical!</code> Elaborator</a></h1>
-<p>Rama's file-scoped prover extension (<code>use ext/prover@0.1.0</code>). Files that do not import it pay nothing.</p>
-<h2 id="ext-prover-features-grammar-summary"><a class="header" href="#ext-prover-features-grammar-summary">Features &amp; Grammar Summary</a></h2>
-<div class="table-wrapper"><table><thead><tr><th>Feature</th><th>Syntax / Symbol</th><th>Verification Layer</th></tr></thead><tbody><tr><td>De Morgan interval lattice</td><td><code>CubeI { I0, I1 }</code>, <code>cube_neg</code>, <code>cube_and</code>, <code>cube_or</code></td><td>13 zero-axiom lattice &amp; De Morgan duality proofs</td></tr>
-<tr><td>Indexed path family</td><td><code>PathEq(a: Int, b: Int) : Prop</code>, <code>PathRefl</code>, <code>path_sym</code>, <code>path_trans</code>, <code>path_ap</code></td><td>5 zero-axiom equivalence &amp; congruence proofs</td></tr>
-<tr><td>Linear path normalizer</td><td><code>cubical! { path &lt;lhs&gt; == &lt;rhs&gt; }</code></td><td>Compile-time algebraic normalizer returning <code>1</code> iff provably equal</td></tr>
-<tr><td>Zero-trust theorem DSL</td><td><code>cubical! { theorem &lt;name&gt;(&lt;params&gt;) : &lt;goal&gt; by &lt;tactic&gt; }</code></td><td>Elaborates into a real <code>proof</code> checked by Rama's kernel &amp; <code>rama_core</code></td></tr>
-</tbody></table></div>
-<h2 id="ext-prover-examples"><a class="header" href="#ext-prover-examples">Examples</a></h2>
-<h3 id="ext-prover-example-1-zero-trust-cubical-theorem-checked-by-ramas-kernel"><a class="header" href="#ext-prover-example-1-zero-trust-cubical-theorem-checked-by-ramas-kernel">Example 1 — Zero-Trust <code>cubical! { theorem ... }</code> Checked by Rama's Kernel</a></h3>
-<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">use</span> ext/prover@<span class="tok-num">0.1.0</span>
-
-<span class="tok-mac">cubical!</span> {
-<span class="guide"> </span>   theorem add_swap(x: <span class="tok-ty">Int</span>, y: <span class="tok-ty">Int</span>) : <span class="tok-kw">Eq</span>(x + y, y + x) by <span class="tok-kw">ring</span>
-}
-
-<span class="tok-mac">cubical!</span> {
-<span class="guide"> </span>   theorem strict_inc(n: <span class="tok-ty">Int</span>) : n &lt; n + <span class="tok-num">1</span> by <span class="tok-kw">omega</span>
-}
-</code></pre></div>
-<h3 id="ext-prover-example-2-algebraic-path-normalization-and-a-theorem-used-in-another-proof"><a class="header" href="#ext-prover-example-2-algebraic-path-normalization-and-a-theorem-used-in-another-proof">Example 2 — Algebraic Path Normalization, and a Theorem Used in Another Proof</a></h3>
-<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">use</span> ext/prover@<span class="tok-num">0.1.0</span>
-
-<span class="tok-kw">fn</span> check_linear_path() -&gt; <span class="tok-ty">i64</span> {
-<span class="guide"> </span>   <span class="tok-com">// Checked at compile time by the recursive-descent linear path normalizer!</span>
-<span class="guide"> </span>   <span class="tok-kw">return</span> <span class="tok-mac">cubical!</span> { path <span class="tok-num">2</span> * (a + b) - a == a + <span class="tok-num">2</span> * b }
-}
-
-<span class="tok-mac">cubical!</span> {
-<span class="guide"> </span>   theorem double_sum(a: <span class="tok-ty">Int</span>, b: <span class="tok-ty">Int</span>) : <span class="tok-kw">Eq</span>(<span class="tok-num">2</span> * (a + b), <span class="tok-num">2</span> * a + <span class="tok-num">2</span> * b) by <span class="tok-kw">ring</span>
-}
-
-<span class="tok-kw">proof</span> sum_of_doubles(a: <span class="tok-ty">Int</span>, b: <span class="tok-ty">Int</span>) : <span class="tok-kw">Eq</span>(<span class="tok-num">2</span> * a + <span class="tok-num">2</span> * b, <span class="tok-num">2</span> * (a + b)) {
-<span class="guide"> </span>   <span class="tok-kw">sym</span>(double_sum(a, b))
-}
-</code></pre></div>
-<h2 id="ext-prover-section-1-de-morgan-interval-lattice-bidirectional-mode-proofs-14-theorems-0-axioms"><a class="header" href="#ext-prover-section-1-de-morgan-interval-lattice-bidirectional-mode-proofs-14-theorems-0-axioms">Section 1 — De Morgan Interval Lattice &amp; Bidirectional Mode Proofs (14 Theorems, 0 Axioms)</a></h2>
-<p>Defines the two-endpoint Boolean interval <code>CubeI { I0, I1 }</code> with reversal (<code>cube_neg</code>), meet (<code>cube_and</code>), and join (<code>cube_or</code>), proving involution, commutativity, associativity, De Morgan laws, and absorption directly inside Rama's proof kernel.</p>
-<h3 id="ext-prover-total-fn-cube-negi-cubei-cubei"><a class="header" href="#ext-prover-total-fn-cube-negi-cubei-cubei"><code>total fn cube_neg(i: CubeI) -&gt; CubeI</code></a></h3>
-<p>De Morgan interval reversal (<code>1 - i</code>).</p>
-<h3 id="ext-prover-total-fn-cube-anda-cubei-b-cubei-cubei"><a class="header" href="#ext-prover-total-fn-cube-anda-cubei-b-cubei-cubei"><code>total fn cube_and(a: CubeI, b: CubeI) -&gt; CubeI</code></a></h3>
-<p>Interval meet (<code>min(a, b)</code>).</p>
-<h3 id="ext-prover-total-fn-cube-ora-cubei-b-cubei-cubei"><a class="header" href="#ext-prover-total-fn-cube-ora-cubei-b-cubei-cubei"><code>total fn cube_or(a: CubeI, b: CubeI) -&gt; CubeI</code></a></h3>
-<p>Interval join (<code>max(a, b)</code>).</p>
-<h3 id="ext-prover-inductive-bidir"><a class="header" href="#ext-prover-inductive-bidir"><code>inductive BiDir</code></a></h3>
-<p>Bidirectional checking mode: <code>Synth</code> (infer) vs <code>Check</code> (against expected type).</p>
-<h2 id="ext-prover-section-2-indexed-path-type-family-higher-order-combinators-5-theorems-0-axioms"><a class="header" href="#ext-prover-section-2-indexed-path-type-family-higher-order-combinators-5-theorems-0-axioms">Section 2 — Indexed Path Type Family &amp; Higher-Order Combinators (5 Theorems, 0 Axioms)</a></h2>
-<p><code>PathEq(a, b) : Prop</code> models propositional paths with a single constructor <code>PathRefl(x)</code>, demonstrating indexed family elimination (<code>path_sym</code>, <code>path_trans</code>, <code>path_ap</code>) and bidirectional transport between <code>PathEq</code> and kernel <code>Eq</code>.</p>
-<h3 id="ext-prover-inductive-patheqa-int-b-int-prop"><a class="header" href="#ext-prover-inductive-patheqa-int-b-int-prop"><code>inductive PathEq(a: Int, b: Int) : Prop</code></a></h3>
-<p>Indexed propositional path family witnessed by reflexivity <code>PathRefl(x)</code>.</p>
-<h3 id="ext-prover-proof-path-syma-int-b-int-p-patheqa-b-patheqb-a"><a class="header" href="#ext-prover-proof-path-syma-int-b-int-p-patheqa-b-patheqb-a"><code>proof path_sym(a: Int, b: Int, p: PathEq(a, b)) : PathEq(b, a)</code></a></h3>
-<p>Symmetry of propositional paths by dependent inversion on <code>PathEq(a, b)</code>.</p>
-<h3 id="ext-prover-proof-path-transa-int-b-int-c-int-p-patheqa-b-q-patheqb-c-patheqa-c"><a class="header" href="#ext-prover-proof-path-transa-int-b-int-c-int-p-patheqa-b-q-patheqb-c-patheqa-c"><code>proof path_trans(a: Int, b: Int, c: Int, p: PathEq(a, b), q: PathEq(b, c)) : PathEq(a, c)</code></a></h3>
-<p>Transitivity of propositional paths (<code>p : PathEq(a, b)</code> composed with <code>q : PathEq(b, c)</code>).</p>
-<h3 id="ext-prover-proof-path-apf-fnint-int-a-int-b-int-p-patheqa-b-patheqappf-a-appf-b"><a class="header" href="#ext-prover-proof-path-apf-fnint-int-a-int-b-int-p-patheqa-b-patheqappf-a-appf-b"><code>proof path_ap(f: Fn&lt;Int, Int&gt;, a: Int, b: Int, p: PathEq(a, b)) : PathEq(app(f, a), app(f, b))</code></a></h3>
-<p>Higher-order congruence (<code>ap</code>): any total function <code>f : Fn&lt;Int, Int&gt;</code> preserves <code>PathEq</code>.</p>
-<h3 id="ext-prover-proof-path-to-eqa-int-b-int-p-patheqa-b-eqa-b"><a class="header" href="#ext-prover-proof-path-to-eqa-int-b-int-p-patheqa-b-eqa-b"><code>proof path_to_eq(a: Int, b: Int, p: PathEq(a, b)) : Eq(a, b)</code></a></h3>
-<p>Convert <code>PathEq(a, b)</code> into core kernel equality <code>Eq(a, b)</code>.</p>
-<h3 id="ext-prover-proof-eq-to-patha-int-b-int-e-eqa-b-patheqa-b"><a class="header" href="#ext-prover-proof-eq-to-patha-int-b-int-e-eqa-b-patheqa-b"><code>proof eq_to_path(a: Int, b: Int, e: Eq(a, b)) : PathEq(a, b)</code></a></h3>
-<p>Convert core kernel equality <code>Eq(a, b)</code> into <code>PathEq(a, b)</code>.</p>
-<h2 id="ext-prover-section-3-algebraic-path-normalizer-zero-trust-cubical-elaborator-comptime"><a class="header" href="#ext-prover-section-3-algebraic-path-normalizer-zero-trust-cubical-elaborator-comptime">Section 3 — Algebraic Path Normalizer &amp; Zero-Trust <code>cubical!</code> Elaborator (<code>comptime</code>)</a></h2>
-<p>Parses <code>cubical! { path ... == ... }</code> into canonical linear forms <code>c + Σ a_i * x_i</code> and compiles <code>cubical! { theorem ... by ... }</code> into ordinary <code>proof</code> declarations checked by the proof kernel of Rama.</p>
-<h3 id="ext-prover-pub-comptime-fn-ext-version-str-return-0-1-0"><a class="header" href="#ext-prover-pub-comptime-fn-ext-version-str-return-0-1-0"><code>pub comptime fn ext_version() -&gt; str { return &quot;0.1.0&quot; }</code></a></h3>
-<p>Extension semantic version (<code>0.1.0</code>).</p>
-<h3 id="ext-prover-pub-comptime-fn-ext-dsl-name-str-return-cubical"><a class="header" href="#ext-prover-pub-comptime-fn-ext-dsl-name-str-return-cubical"><code>pub comptime fn ext_dsl_name() -&gt; str { return &quot;cubical&quot; }</code></a></h3>
-<p>Registered DSL macro name (<code>cubical!</code>).</p>
-<hr>
-<h1 id="ch07-06-data-and-languages-data-dialect-and-static-checker-extensions"><a class="header" href="#ch07-06-data-and-languages-data-dialect-and-static-checker-extensions">Data, dialect, and static-checker extensions</a></h1>
-<p>Beyond <code>flow!</code>, <code>atelier!</code>, <code>sql!</code>, <code>html!</code>, and <code>cubical!</code>, Rama ships additional self-documenting extensions covering structured data, polyglot syntax, and static discipline. Click any link below to read its live literate documentation and runnable examples:</p>
+<h1 id="ch07-06-data-and-languages-data-and-other-languages"><a class="header" href="#ch07-06-data-and-languages-data-and-other-languages">Data and other languages</a></h1>
+<p>These extensions bring data formats and other languages into a Rama file. Each page has examples that you can run:</p>
 <ul><li><a href="/rama/extensions/xml/">ext/xml@0.1.0: Quasi-quoted XML DSL, auto-escaping <code>xml_str!</code>, and <code>xml_query!</code></a></li>
 <li><a href="/rama/extensions/json/">ext/json@0.1.0: JSON for your own types, <code>json!</code>, and <code>jq!</code></a></li>
 <li><a href="/rama/extensions/clj/">ext/clj@0.1.0: Clojure in Rama</a></li>
@@ -2699,7 +2654,7 @@ rama build --static huts.rama -o huts
 <div class="table-wrapper"><table><thead><tr><th>Directory</th><th>Contents</th></tr></thead><tbody><tr><td><code>stage0/</code></td><td>Small C compiler that only builds <code>stage1/</code></td></tr>
 <tr><td><code>stage1/</code></td><td>Self-hosted pure-Rama compiler, formatter, profiler, LSP, and <code>rama doc</code></td></tr>
 <tr><td><code>std/</code></td><td>Zero-libc standard library (<code>prelude</code>, <code>sys</code>, <code>encoding</code>, <code>math</code>, <code>linalg</code>, <code>sync</code>, <code>stm</code>, <code>pds</code>, <code>gpu</code>, <code>cli</code>, <code>clock</code>)</td></tr>
-<tr><td><code>ext/</code></td><td>16 self-documenting versioned pure-Rama extensions (<code>flow</code>, <code>atelier</code>, <code>prover</code>, <code>sql</code>, <code>html</code>, <code>haml</code>, <code>pug</code>, <code>xml</code>, <code>json</code>, <code>clj</code>, <code>ml</code>)</td></tr>
+<tr><td><code>ext/</code></td><td>15 self-documenting versioned pure-Rama extensions (<code>flow</code>, <code>atelier</code>, <code>sql</code>, <code>html</code>, <code>haml</code>, <code>pug</code>, <code>xml</code>, <code>json</code>, <code>clj</code>, <code>ml</code>)</td></tr>
 <tr><td><code>tools/</code></td><td>Independent <code>rama_core.rama</code> proof rechecker, <code>spec_fuzz.rama</code> mutation auditor, and <code>syntax_gen.rama</code> editor grammar generator</td></tr>
 <tr><td><code>spec/</code> &amp; <code>spec-self/</code></td><td>Literate language specification, canonical proofs, and 109-theorem self-hosted QTT metatheory</td></tr>
 <tr><td><code>examples/tutorials/</code></td><td>Runnable companion programs for the Tutorials section (<code>database_access</code>, <code>web_service</code>)</td></tr>

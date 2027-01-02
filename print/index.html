@@ -16,7 +16,7 @@
                     h.classList.remove("sidebar-visible");
                 }
             })();
-            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.19</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
+            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.20</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
 <li class="chapter-item"><a href="/rama/whats-new/">What is new</a></li>
 <li class="chapter-item"><a href="/rama/book/ch00-00-introduction/">Introduction</a></li>
 <li class="chapter-item"><a href="/rama/tutorials/">Tutorials</a></li>
@@ -117,13 +117,27 @@ mkdir -p ~/.local/bin &amp;&amp; ln -sf ~/.rama/stage1/rama ~/.local/bin/rama</c
 <hr>
 <h1 id="whats-new-what-is-new"><a class="header" href="#whats-new-what-is-new">What is new</a></h1>
 <p>Rama is an alpha project: every version can change the language. Updates count up the last number: 0.1.1, 0.1.2, and so on. Each version below lists what is new and, under &quot;Upgrade&quot;, what to change in your code. <code>rama --version</code> prints the version you have.</p>
+<h2 id="whats-new-0-1-20"><a class="header" href="#whats-new-0-1-20">0.1.20</a></h2>
+<ul><li><strong>JSON goes straight between your types and text:</strong> <code>json.write(x)</code> and <code>json.read&lt;T&gt;(text)</code> for types with <code>@json.Data</code> no longer build a <code>json.Value</code> in between, while keeping the same results and error messages; <code>json.parse</code> is faster too. In <code>benchmarks/json_suite/run.py</code> (200,000 records, 18 MB of text, MB/s, best of five), Rama writes at 870, reads records at 725, and reads any data at 350, up from 176, 88, and 120 in 0.1.19. On the same test, Rust with <code>serde_json</code> does 1,650, 640, and 230, and Node does 630 for writing and 335 for reading any data. Rama is faster than <code>serde_json</code> at reading and about half as fast at writing. JSON strictly follows RFC 8259, and the public JSONTestSuite is now a permanent test; the only known gap is that a text containing <code>\u0000</code> is refused because a Rama string cannot hold a zero byte yet.</li>
+<li><strong>Direct streaming formats (<code>std/data</code>):</strong> <code>std/data</code> now provides <code>proto Writer</code> and <code>proto Reader</code>, and <code>proto Data</code> gains <code>write_to</code> and <code>read_from</code> with default bodies so existing <code>impl Data</code> blocks need no changes. A new format such as CBOR or YAML can implement <code>Writer</code> and <code>Reader</code> so every <code>@data.Data</code> type works with it at full speed without building a <code>Value</code>.</li>
+<li><strong>Shared enum variant names:</strong> two enums can now share variant names in the same file or across modules, such as <code>Start</code> in both <code>Event</code> and <code>Trip</code>. The expected type picks the variant in variables (<code>let e: Event = Start</code>), arguments, return values, struct fields, list items, and <code>match</code> patterns, and <code>Event.Start</code> or <code>Event.Move(3)</code> works everywhere as a value or pattern. When no type decides, the compiler reports the ambiguity and names both qualified forms.</li>
+<li><strong>Passing type parameters on:</strong> calling <code>twice&lt;i64, W&gt;(a, b)</code> inside a generic function or method now works, and a generic method in an <code>impl</code> may name its type parameters differently from the <code>proto</code>.</li>
+<li><strong>Faster programs and compiler:</strong> the optimizer now runs on almost all functions (up from about a third), handling fields, struct literals, <code>match</code>, <code>loop</code>, and methods, and inlining small functions with early returns. Text length, comparison, and copying now process eight bytes at a time: joining 30 million short texts takes 200 ms instead of 416 ms. The compiler itself is 4% faster and uses 10% less memory than in 0.1.19, although it now does more.</li>
+</ul>
+<h3 id="whats-new-fixed"><a class="header" href="#whats-new-fixed">Fixed</a></h3>
+<ul><li>With <code>-O2</code>, a function call inside a comparison whose result was stored, such as <code>let is_done = step(x) == 2</code>, ran twice, repeating any side effects. Random test programs compared against Python caught the mistake.</li>
+<li><code>rama profile</code> counted time from a second thread under the function that spawned it, and reported a wrong status for some programs that ended through a signal.</li>
+</ul>
+<h3 id="whats-new-upgrade"><a class="header" href="#whats-new-upgrade">Upgrade</a></h3>
+<ul><li>Nothing needs to change in your code.</li>
+</ul>
 <h2 id="whats-new-0-1-19"><a class="header" href="#whats-new-0-1-19">0.1.19</a></h2>
 <ul><li><strong><code>@json.Data</code> replaces <code>impl json.Data for Hut</code> without a body:</strong> put <code>@json.Data</code> above a struct or enum to make it readable and writable with <code>json.write</code> and <code>json.read</code>. Annotations for names and fields can now use the format prefix too, such as <code>@json.Name(&quot;price_eur&quot;)</code>, <code>@json.Names(&quot;camelCase&quot;)</code>, and <code>@json.OmitEmpty</code>; they mean the same as <code>@data.Name</code> and the other <code>@data</code> annotations, which still work. Writing <code>impl json.Data for Hut</code> without a body is now an error (<code>missing_body</code>) whose message suggests <code>@json.Data</code>, except for a type from another module (<code>impl json.Data for m.Hut</code>), which stays valid because a file cannot annotate a type it does not define. For full control, write <code>impl json.Data for Hut { fn to_data(..) .. fn from_data(..) .. }</code>.</li>
 <li><strong>Small number types as data:</strong> <code>u8</code>, <code>i8</code>, <code>u16</code>, <code>i16</code>, <code>u32</code>, <code>i32</code>, and <code>Vec&lt;u8&gt;</code> now implement <code>Data</code>. A number outside its range fails with its place, such as <code>g[1]: expected a whole number from 0 to 255, found 300</code>.</li>
 <li><strong>Default function bodies in a <code>proto</code>:</strong> a function in a <code>proto</code> can now have a body, which an <code>impl</code> inherits unless it writes its own. This works for methods, functions without <code>self</code> (<code>fn free() -&gt; Self = Self.of(0)</code>), generic functions, and generic types (<code>impl&lt;T: Priced&gt; Priced for Box&lt;T&gt;</code>). A mistake inside a default body is reported at that body.</li>
 <li><strong>Multi-value and union results stay in registers:</strong> functions returning <code>(a, b)</code> or <code>Hut | NotFound</code> now return them in registers instead of taking 16 bytes of heap memory per call until the thread ends. In 200 million calls in a loop, memory dropped from 3 GB to 11 MB and time dropped from 850 ms to 280 ms.</li>
 </ul>
-<h3 id="whats-new-upgrade"><a class="header" href="#whats-new-upgrade">Upgrade</a></h3>
+<h3 id="whats-new-upgrade-2"><a class="header" href="#whats-new-upgrade-2">Upgrade</a></h3>
 <ul><li>Replace <code>impl json.Data for Hut</code> (without a body) with <code>@json.Data</code> above the struct or enum. Keep the short <code>impl json.Data for m.Hut</code> only for types from another module.</li>
 </ul>
 <h2 id="whats-new-0-1-18"><a class="header" href="#whats-new-0-1-18">0.1.18</a></h2>
@@ -139,7 +153,7 @@ mkdir -p ~/.local/bin &amp;&amp; ln -sf ~/.rama/stage1/rama ~/.local/bin/rama</c
 <li><strong>Not yet on FreeBSD:</strong> <code>rama profile</code> (reports an error), <code>--static</code> with C libraries (<code>unsupported_on_target</code>), <code>--incremental</code> (builds everything instead), GPU, and the memory limit of <code>rama lsp</code> (only its 10-second processor time limit applies there).</li>
 <li><strong>Fixes on all systems:</strong> a C function returning <code>i32</code>, <code>i16</code>, <code>i8</code>, <code>u32</code>, <code>u16</code>, <code>u8</code>, or <code>bool</code> now gives the right value; previously <code>-1</code> from C became <code>4294967295</code> because C leaves the upper bits of the register undefined. Starting more tasks than the system allows now stops the program with the message <code>&quot;the system has no room for another task&quot;</code> and exit code 105 instead of waiting forever in <code>join</code>. Repeating a text past available memory, such as <code>&quot;ab&quot; * (1 &lt;&lt; 62)</code>, now stops at once with exit code 105 and a message instead of filling memory. <code>rama run</code> and <code>rama profile</code> now report an error when given <code>--target</code> instead of ignoring it or failing later.</li>
 </ul>
-<h3 id="whats-new-upgrade-2"><a class="header" href="#whats-new-upgrade-2">Upgrade</a></h3>
+<h3 id="whats-new-upgrade-3"><a class="header" href="#whats-new-upgrade-3">Upgrade</a></h3>
 <ul><li>If your code compared an <code>i32</code> result from a C function with <code>4294967295</code> or used <code>&amp; 4294967295</code> to work around the old register behavior, compare with the negative number instead.</li>
 </ul>
 <h2 id="whats-new-0-1-16"><a class="header" href="#whats-new-0-1-16">0.1.16</a></h2>
@@ -161,7 +175,7 @@ mkdir -p ~/.local/bin &amp;&amp; ln -sf ~/.rama/stage1/rama ~/.local/bin/rama</c
 <li><strong>Generic structs and function values:</strong> structs and <code>impl</code> blocks can take type parameters (<code>struct Stack&lt;T&gt; { items: Vec&lt;T&gt; }</code>, <code>impl&lt;T&gt; Stack&lt;T&gt; { .. }</code>, <code>Stack&lt;str&gt; { .. }</code>, <code>Stack&lt;str&gt;.new(..)</code>), with types inferred from fields, arguments, or annotations. Function values have type <code>Fn&lt;A, B&gt;</code> and can be called from variables (<code>f(x)</code>), fields (<code>(point.f)(x)</code>), or lists (<code>list[0](x)</code>) for single-parameter functions.</li>
 <li><strong>Compile speed:</strong> compiling the compiler itself takes the same time as before; a tiny program takes about 4.4 ms instead of 3.9 ms because the prelude grew.</li>
 </ul>
-<h3 id="whats-new-upgrade-3"><a class="header" href="#whats-new-upgrade-3">Upgrade</a></h3>
+<h3 id="whats-new-upgrade-4"><a class="header" href="#whats-new-upgrade-4">Upgrade</a></h3>
 <ul><li><strong><code>read_file</code>, <code>write_file</code>, and <code>list_dir</code>:</strong> handle the <code>FileError</code> with <code>?</code>, <code>else { .. }</code>, or <code>match</code> (<code>unhandled_error</code>).</li>
 <li><strong>C calls and raw memory:</strong> wrap <code>extern</code> C calls and <code>ptr</code> code in a small <code>trusted fn</code> (or mark <code>trusted fn main</code>), and replace <code>vec_get</code>, <code>vec_len</code>, and <code>vec_push</code> on <code>ptr</code> with <code>list[i]</code>, <code>list.len()</code>, and <code>list.push(x)</code>.</li>
 <li><strong>Tasks, locks, and channels:</strong> move shared data inside <code>Mutex&lt;T&gt;</code> (<code>let visits = Mutex.new(0)</code>, <code>with visits.lock() as held { held.value += 1 }</code>) instead of keeping a <code>Mutex</code> next to data, give <code>Task&lt;T&gt;</code> and <code>Channel&lt;T&gt;</code> their type, remove <code>free()</code> calls on <code>Channel</code>, <code>AtomicInt</code>, and <code>StmRef</code>, and mark callers of <code>ParPool</code> and <code>par_for</code> as <code>trusted fn</code> for now.</li>
@@ -172,7 +186,7 @@ mkdir -p ~/.local/bin &amp;&amp; ln -sf ~/.rama/stage1/rama ~/.local/bin/rama</c
 <ul><li><strong>One file for the operating system (<code>std/os/system.rama</code>):</strong> everything Rama asks of the operating system now lives in <code>std/os/system.rama</code> and nowhere else, including <code>os_read</code>, <code>os_write</code>, <code>os_open</code>, <code>os_take</code> for memory, <code>os_start</code> for programs, <code>os_wait_while</code> and <code>os_wake</code>, sockets, and <code>os_watcher</code>. Errors are the same negative numbers on every system, such as <code>OS_MISSING</code> and <code>OS_TRY_AGAIN</code>. Programs started with <code>exec_status</code>, <code>exec_capture</code>, and <code>exec_capture_rc</code> no longer get the other open files of the program that starts them. This is groundwork for FreeBSD, Windows, and macOS, where each system will get a file with the same functions; Rama still builds for Linux x86-64 only. Programs normally use <code>std/prelude</code>, <code>std/sys</code>, <code>std/process</code>, <code>std/sync</code>, and the other standard modules rather than calling <code>std/os/system</code> directly.</li>
 <li><strong>Smaller programs:</strong> Hello world is now 1,824 bytes, down from 2,008 bytes. A system call with a fixed number now puts its values straight into registers, and a function is written into the program only when code that is itself written calls it.</li>
 </ul>
-<h3 id="whats-new-upgrade-4"><a class="header" href="#whats-new-upgrade-4">Upgrade</a></h3>
+<h3 id="whats-new-upgrade-5"><a class="header" href="#whats-new-upgrade-5">Upgrade</a></h3>
 <p>If your code uses <code>std/sys</code>, update the renamed constants, functions, and struct:</p>
 <div class="table-wrapper"><table><thead><tr><th>Old name</th><th>New name</th></tr></thead><tbody><tr><td><code>SYS_AT_FDCWD</code></td><td><code>OS_HERE</code></td></tr>
 <tr><td><code>SYS_O_NONBLOCK</code></td><td><code>OS_NO_WAIT</code></td></tr>
@@ -202,7 +216,7 @@ mkdir -p ~/.local/bin &amp;&amp; ln -sf ~/.rama/stage1/rama ~/.local/bin/rama</c
 <li><strong>Columns are right after characters such as <code>ü</code>:</strong> most editors count columns in UTF-16. The server answered in bytes, whatever the editor asked for.</li>
 <li><strong>Files for Sublime Text</strong> in <code>editors/sublime</code>, and setups of the language server for Neovim and Emacs.</li>
 </ul>
-<h3 id="whats-new-upgrade-5"><a class="header" href="#whats-new-upgrade-5">Upgrade</a></h3>
+<h3 id="whats-new-upgrade-6"><a class="header" href="#whats-new-upgrade-6">Upgrade</a></h3>
 <ul><li><code>schema</code> lines inside <code>sql!</code> blocks are gone. Replace each one with a <code>@sql.Table</code> struct that describes the table once, such as <code>@sql.Table struct Hut { id: i64, name: str }</code>, and import it with <code>use</code> in files that query it.</li>
 </ul>
 <h2 id="whats-new-0-1-10"><a class="header" href="#whats-new-0-1-10">0.1.10</a></h2>
@@ -214,7 +228,7 @@ mkdir -p ~/.local/bin &amp;&amp; ln -sf ~/.rama/stage1/rama ~/.local/bin/rama</c
 <li><strong>Forged proof certificates are tested again:</strong> the 45 forgeries in the test suite had a wrong first line and were refused for that alone. With the right one, all are still refused, each for its own reason, and 21 new ones are too.</li>
 <li><strong>README:</strong> a quick taste of Rama, whose examples the test suite runs.</li>
 </ul>
-<h3 id="whats-new-upgrade-6"><a class="header" href="#whats-new-upgrade-6">Upgrade</a></h3>
+<h3 id="whats-new-upgrade-7"><a class="header" href="#whats-new-upgrade-7">Upgrade</a></h3>
 <ul><li><code>ext/prover</code> is gone, because <code>cubical! { theorem .. by ring }</code> only repeated what <code>proof</code> does: write <code>proof name(..) : .. { ring }</code>. Its proofs about an interval and about paths are in <code>examples/paths.rama</code>.</li>
 </ul>
 <h2 id="whats-new-0-1-9"><a class="header" href="#whats-new-0-1-9">0.1.9</a></h2>
@@ -227,7 +241,7 @@ mkdir -p ~/.local/bin &amp;&amp; ln -sf ~/.rama/stage1/rama ~/.local/bin/rama</c
 <li><strong><code>x.to_f64()</code> and <code>x.to_i64()</code></strong> work on every number. <code>to_f64</code> of a value that is an <code>f64</code> already is an error; it used to read the bits as a whole number.</li>
 <li>Messages of extensions no longer start with <code>ERR:</code>.</li>
 </ul>
-<h3 id="whats-new-upgrade-7"><a class="header" href="#whats-new-upgrade-7">Upgrade</a></h3>
+<h3 id="whats-new-upgrade-8"><a class="header" href="#whats-new-upgrade-8">Upgrade</a></h3>
 <ul><li>A <code>match</code> on numbers, texts, or truth values needs a last arm <code>_ =&gt; ..</code>.</li>
 <li>Write <code>return</code> before the last value of a function, or <code>fn name(..) -&gt; T = value</code> when it is the only one. <code>main</code> can still end without <code>return 0</code>.</li>
 <li><code>ml!</code>: comments are <code>(* .. *)</code>, not <code>--</code>. Compare with <code>=</code>, not <code>==</code>. Call a function with <code>f a b</code>, not <code>f(a, b)</code>. <code>let limit = 30</code> is a constant, and a function without parameters is <code>let limit () = 30</code>.</li>
@@ -240,7 +254,7 @@ mkdir -p ~/.local/bin &amp;&amp; ln -sf ~/.rama/stage1/rama ~/.local/bin/rama</c
 <li><strong>An <code>impl</code> keeps the promise of its <code>proto</code>:</strong> when a method of a <code>proto</code> says <code>needs { Clock }</code>, an <code>impl</code> that also uses the network is an error, even if only its code shows it.</li>
 <li><strong><code>clj!</code>:</strong> in conditions, <code>0</code> and <code>&quot;&quot;</code> are true, as in Clojure. Only <code>false</code> and a missing value are not.</li>
 </ul>
-<h3 id="whats-new-upgrade-8"><a class="header" href="#whats-new-upgrade-8">Upgrade</a></h3>
+<h3 id="whats-new-upgrade-9"><a class="header" href="#whats-new-upgrade-9">Upgrade</a></h3>
 <ul><li><code>ext/blood_traits</code> is gone: delete its <code>use</code> line. The compiler checks the same: a missing method is <code>missing_method</code>, and needing more than the <code>proto</code> allows is <code>extra_need</code>.</li>
 <li><code>n += 1.5</code> for a whole number <code>n</code>, and <code>x += 1</code> for a fraction <code>x</code>, are errors. Before, they gave wrong numbers. Write <code>x += 1.0</code>.</li>
 <li>Conditions: write <code>n != 0</code> for <code>n</code>, <code>!text.is_empty()</code> for <code>text</code>, <code>list.len() &gt; 0</code> for <code>list</code>, and <code>(a &amp; b) == 0</code> for <code>a &amp; b == 0</code>.</li>
@@ -252,7 +266,7 @@ mkdir -p ~/.local/bin &amp;&amp; ln -sf ~/.rama/stage1/rama ~/.local/bin/rama</c
 <li><strong><code>std/deflate</code>:</strong> <code>deflate</code> and <code>inflate</code>, the compression of gzip, zlib, and PNG, written in Rama. Packing runs at about 75 MB/s, unpacking at 400 MB/s.</li>
 <li><strong>Book:</strong> code in headings has the font and size of the heading, and only its own color.</li>
 </ul>
-<h3 id="whats-new-upgrade-9"><a class="header" href="#whats-new-upgrade-9">Upgrade</a></h3>
+<h3 id="whats-new-upgrade-10"><a class="header" href="#whats-new-upgrade-10">Upgrade</a></h3>
 <ul><li><code>#gpu_code()</code> gives a <code>PackedFile</code> instead of a text. <code>gpu.load(#gpu_code())</code> stays as it is. To see the text, add <code>use std/deflate</code> and write <code>#gpu_code().text()</code>.</li>
 </ul>
 <h2 id="whats-new-0-1-6"><a class="header" href="#whats-new-0-1-6">0.1.6</a></h2>
@@ -859,7 +873,7 @@ rm -f ./b1 ./b2 ./b3
 <h2 id="ch01-02-hello-world-anatomy-of-a-rama-program"><a class="header" href="#ch01-02-hello-world-anatomy-of-a-rama-program">Anatomy of a Rama program</a></h2>
 <ul><li><code>fn main()</code> declares the entry point and implicitly returns exit code <code>0</code>. You can also write <code>fn main() -&gt; i64</code> and return an explicit status code when needed.</li>
 <li><code>fn main(args: Vec&lt;str&gt;)</code> gets the words of the command line: with <code>rama run hello.rama -- Ana</code>, <code>args[0]</code> is <code>&quot;Ana&quot;</code>, and <code>args.len()</code> is 1.</li>
-<li><code>println(...)</code> writes a line to standard output. Rama links against zero C libraries, and the resulting static binary is 1,824 bytes.</li>
+<li><code>println(...)</code> writes a line to standard output. Rama links against zero C libraries, and the resulting static binary is 1,920 bytes.</li>
 <li>String interpolation uses <code>f&quot;...&quot;</code> (for example <code>println(f&quot;count = {n}&quot;)</code>), <code>f&quot;{price:.2}&quot;</code> writes two digits after the point, <code>f&quot;{names.get(0, &quot;nobody&quot;)}&quot;</code> may hold texts of its own, and raw strings use <code>r#&quot;...&quot;#</code> or <code>rf#&quot;...&quot;#</code>.</li>
 <li>Strings know the escapes <code>\n</code>, <code>\r</code>, <code>\t</code>, <code>\0</code>, <code>\\</code>, <code>\&quot;</code>, <code>\&#39;</code>, <code>\x1B</code> for a byte up to <code>7F</code>, and <code>\u{1F600}</code> for any character. Any other escape is an error.</li>
 <li>A character in single quotes is its number: <code>&#39;A&#39;</code> is 65 and <code>&#39;€&#39;</code> is 8364.</li>
@@ -1593,6 +1607,25 @@ count += <span class="tok-num">1</span>
 }
 </code></pre></div>
 <p>For mathematical data structures reasoned about by Rama's proof kernel, declare <code>inductive</code> types (covered in <a href="/rama/book/ch05-00-verification/">Chapter 5</a>).</p>
+<h2 id="ch04-02-enums-shared-variant-names"><a class="header" href="#ch04-02-enums-shared-variant-names">Shared variant names</a></h2>
+<p>Two enums can have variants with the same name, in the same file or across different modules. The expected type picks the right variant in variable bindings, function arguments, return values, struct fields, list items, and <code>match</code> patterns. Qualifying a variant with its enum name (<code>Event.Start</code>, <code>Event.Move(3)</code>) always works as a value or a pattern:</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">enum</span> <span class="tok-ty">Event</span> { <span class="tok-ty">Start</span>, <span class="tok-ty">Move</span>(<span class="tok-ty">i64</span>) }
+<span class="tok-kw">enum</span> <span class="tok-ty">Trip</span> { <span class="tok-ty">Start</span>, <span class="tok-ty">Stop</span> }
+
+<span class="tok-kw">fn</span> describe(e: <span class="tok-ty">Event</span>) -&gt; <span class="tok-ty">str</span> = <span class="tok-kw">match</span> e {
+<span class="guide"> </span>   <span class="tok-ty">Start</span> =&gt; <span class="tok-str">&quot;event start&quot;</span>,
+<span class="guide"> </span>   <span class="tok-ty">Move</span>(steps) =&gt; <span class="tok-str">f&quot;move {steps}&quot;</span>
+}
+
+<span class="tok-kw">test</span> <span class="tok-str">&quot;shared variant names&quot;</span> {
+<span class="guide"> </span>   <span class="tok-kw">let</span> e: <span class="tok-ty">Event</span> = <span class="tok-ty">Start</span>
+<span class="guide"> </span>   <span class="tok-kw">let</span> t: <span class="tok-ty">Trip</span> = <span class="tok-ty">Start</span>
+<span class="guide"> </span>   assert_eq(describe(e), <span class="tok-str">&quot;event start&quot;</span>)
+<span class="guide"> </span>   assert_eq(describe(<span class="tok-ty">Event</span>.<span class="tok-ty">Move</span>(<span class="tok-num">3</span>)), <span class="tok-str">&quot;move 3&quot;</span>)
+<span class="guide"> </span>   assert(<span class="tok-kw">match</span> t { <span class="tok-ty">Trip</span>.<span class="tok-ty">Start</span> =&gt; <span class="tok-kw">true</span>, <span class="tok-ty">Stop</span> =&gt; <span class="tok-kw">false</span> })
+}
+</code></pre></div>
+<p>When no expected type decides, the compiler reports the ambiguity (<code>Start</code> is a variant of <code>Event</code> and of <code>Trip</code>, and suggests writing <code>Event.Start</code> or <code>Trip.Start</code>).</p>
 <hr>
 <h1 id="ch04-03-effects-protos-and-algebraic-effects"><a class="header" href="#ch04-03-effects-protos-and-algebraic-effects">Protos and algebraic effects</a></h1>
 <p>A <code>proto</code> lists functions, and an <code>impl</code> defines them for a type. The type can be one of yours, one from another module, or a built-in type:</p>
@@ -1696,6 +1729,35 @@ count += <span class="tok-num">1</span>
 }
 </code></pre></div>
 <p><a href="/rama/extensions/json/"><code>ext/json@0.1.0</code></a> lists all data annotations, including <code>@json.Name</code>, <code>@json.Alias</code>, <code>@json.Flatten</code>, <code>@json.Convert</code>, <code>@json.Strict</code>, and <code>@json.Tag</code>. Write <code>impl json.Data for Hut { fn to_data(..) .. fn from_data(..) .. }</code> yourself only when those are not enough.</p>
+<p><code>json.write</code> and <code>json.read</code> for <code>@json.Data</code> types go straight between your types and text without building an intermediate <code>json.Value</code>, strictly following RFC 8259 (refusing <code>\u0000</code> because a Rama string cannot hold a zero byte yet). On <code>benchmarks/json_suite/run.py</code> (200,000 records, 18 MB), Rama reads records at 725 MB/s and writes at 870 MB/s, faster than Rust's <code>serde_json</code> at reading and about half as fast at writing.</p>
+<p>To add a new format such as CBOR or YAML, implement <code>proto Writer</code> and <code>proto Reader</code> from <code>std/data</code>. <code>proto Data</code> already includes <code>write_to</code> and <code>read_from</code> with default bodies (and <code>@data.Data</code> generates direct implementations), so every <code>@data.Data</code> type works with your format without building a <code>Value</code>:</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">use</span> std/data <span class="tok-kw">as</span> data
+
+<span class="tok-kw">struct</span> <span class="tok-ty">LineWriter</span> { out: <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">u8</span>&gt; = [], sep: <span class="tok-ty">str</span> = <span class="tok-str">&quot;&quot;</span> }
+
+<span class="tok-kw">impl</span> data.<span class="tok-ty">Writer</span> <span class="tok-kw">for</span> <span class="tok-ty">LineWriter</span> {
+<span class="guide"> </span>   <span class="tok-kw">fn</span> null(<span class="tok-kw">mut</span> self) { self.out.append(<span class="tok-str">&quot;null&quot;</span>) }
+<span class="guide"> </span>   <span class="tok-kw">fn</span> truth(<span class="tok-kw">mut</span> self, b: <span class="tok-ty">bool</span>) { self.out.append(<span class="tok-kw">if</span> b { <span class="tok-str">&quot;true&quot;</span> } <span class="tok-kw">else</span> { <span class="tok-str">&quot;false&quot;</span> }) }
+<span class="guide"> </span>   <span class="tok-kw">fn</span> whole(<span class="tok-kw">mut</span> self, n: <span class="tok-ty">i64</span>) { self.out.append(<span class="tok-str">f&quot;{n}&quot;</span>) }
+<span class="guide"> </span>   <span class="tok-kw">fn</span> number(<span class="tok-kw">mut</span> self, digits: <span class="tok-ty">str</span>) { self.out.append(digits) }
+<span class="guide"> </span>   <span class="tok-kw">fn</span> text(<span class="tok-kw">mut</span> self, s: <span class="tok-ty">str</span>) { self.out.append(s) }
+<span class="guide"> </span>   <span class="tok-kw">fn</span> start_list(<span class="tok-kw">mut</span> self) { self.out.append(<span class="tok-str">&quot;[&quot;</span>); self.sep = <span class="tok-str">&quot;&quot;</span> }
+<span class="guide"> </span>   <span class="tok-kw">fn</span> item(<span class="tok-kw">mut</span> self) { self.out.append(self.sep); self.sep = <span class="tok-str">&quot;, &quot;</span> }
+<span class="guide"> </span>   <span class="tok-kw">fn</span> end_list(<span class="tok-kw">mut</span> self) { self.out.append(<span class="tok-str">&quot;]&quot;</span>) }
+<span class="guide"> </span>   <span class="tok-kw">fn</span> start_record(<span class="tok-kw">mut</span> self) { self.sep = <span class="tok-str">&quot;&quot;</span> }
+<span class="guide"> </span>   <span class="tok-kw">fn</span> name(<span class="tok-kw">mut</span> self, name: <span class="tok-ty">str</span>) { self.out.append(self.sep).append(name).append(<span class="tok-str">&quot;=&quot;</span>); self.sep = <span class="tok-str">&quot; &quot;</span> }
+<span class="guide"> </span>   <span class="tok-kw">fn</span> end_record(<span class="tok-kw">mut</span> self) { }
+}
+
+<span class="tok-attr">@data.Data</span>
+<span class="tok-kw">struct</span> <span class="tok-ty">Hut</span> { name: <span class="tok-ty">str</span>, price: <span class="tok-ty">f64</span>, open: <span class="tok-ty">bool</span> }
+
+<span class="tok-kw">test</span> <span class="tok-str">&quot;handwritten format&quot;</span> {
+<span class="guide"> </span>   <span class="tok-kw">mut</span> w = <span class="tok-ty">LineWriter</span> { }
+<span class="guide"> </span>   <span class="tok-ty">Hut</span> { name: <span class="tok-str">&quot;Reed&quot;</span>, price: <span class="tok-num">28.0</span>, open: <span class="tok-kw">true</span> }.write_to(<span class="tok-kw">mut</span> w)
+<span class="guide"> </span>   assert_eq(w.out.to_str(), <span class="tok-str">&quot;name=Reed price=28.0 open=true&quot;</span>)
+}
+</code></pre></div>
 <h2 id="ch04-03-effects-asking-for-a-type"><a class="header" href="#ch04-03-effects-asking-for-a-type">Asking for a type</a></h2>
 <p>Inside a generic function, <code>is_a</code> asks whether a value has a certain type or an <code>impl</code> of a proto, and <code>is_not_a</code> asks the opposite:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">proto</span> <span class="tok-ty">Show</span> {

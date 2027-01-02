@@ -16,7 +16,7 @@
                     h.classList.remove("sidebar-visible");
                 }
             })();
-            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.19</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
+            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.20</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
 <li class="chapter-item"><a href="/rama/whats-new/">What is new</a></li>
 <li class="chapter-item"><a href="/rama/book/ch00-00-introduction/">Introduction</a></li>
 <li class="chapter-item"><a href="/rama/tutorials/">Tutorials</a></li>
@@ -182,6 +182,35 @@
 }
 </code></pre></div>
 <p><a href="/rama/extensions/json/"><code>ext/json@0.1.0</code></a> lists all data annotations, including <code>@json.Name</code>, <code>@json.Alias</code>, <code>@json.Flatten</code>, <code>@json.Convert</code>, <code>@json.Strict</code>, and <code>@json.Tag</code>. Write <code>impl json.Data for Hut { fn to_data(..) .. fn from_data(..) .. }</code> yourself only when those are not enough.</p>
+<p><code>json.write</code> and <code>json.read</code> for <code>@json.Data</code> types go straight between your types and text without building an intermediate <code>json.Value</code>, strictly following RFC 8259 (refusing <code>\u0000</code> because a Rama string cannot hold a zero byte yet). On <code>benchmarks/json_suite/run.py</code> (200,000 records, 18 MB), Rama reads records at 725 MB/s and writes at 870 MB/s, faster than Rust's <code>serde_json</code> at reading and about half as fast at writing.</p>
+<p>To add a new format such as CBOR or YAML, implement <code>proto Writer</code> and <code>proto Reader</code> from <code>std/data</code>. <code>proto Data</code> already includes <code>write_to</code> and <code>read_from</code> with default bodies (and <code>@data.Data</code> generates direct implementations), so every <code>@data.Data</code> type works with your format without building a <code>Value</code>:</p>
+<div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">use</span> std/data <span class="tok-kw">as</span> data
+
+<span class="tok-kw">struct</span> <span class="tok-ty">LineWriter</span> { out: <span class="tok-ty">Vec</span>&lt;<span class="tok-ty">u8</span>&gt; = [], sep: <span class="tok-ty">str</span> = <span class="tok-str">&quot;&quot;</span> }
+
+<span class="tok-kw">impl</span> data.<span class="tok-ty">Writer</span> <span class="tok-kw">for</span> <span class="tok-ty">LineWriter</span> {
+<span class="guide"> </span>   <span class="tok-kw">fn</span> null(<span class="tok-kw">mut</span> self) { self.out.append(<span class="tok-str">&quot;null&quot;</span>) }
+<span class="guide"> </span>   <span class="tok-kw">fn</span> truth(<span class="tok-kw">mut</span> self, b: <span class="tok-ty">bool</span>) { self.out.append(<span class="tok-kw">if</span> b { <span class="tok-str">&quot;true&quot;</span> } <span class="tok-kw">else</span> { <span class="tok-str">&quot;false&quot;</span> }) }
+<span class="guide"> </span>   <span class="tok-kw">fn</span> whole(<span class="tok-kw">mut</span> self, n: <span class="tok-ty">i64</span>) { self.out.append(<span class="tok-str">f&quot;{n}&quot;</span>) }
+<span class="guide"> </span>   <span class="tok-kw">fn</span> number(<span class="tok-kw">mut</span> self, digits: <span class="tok-ty">str</span>) { self.out.append(digits) }
+<span class="guide"> </span>   <span class="tok-kw">fn</span> text(<span class="tok-kw">mut</span> self, s: <span class="tok-ty">str</span>) { self.out.append(s) }
+<span class="guide"> </span>   <span class="tok-kw">fn</span> start_list(<span class="tok-kw">mut</span> self) { self.out.append(<span class="tok-str">&quot;[&quot;</span>); self.sep = <span class="tok-str">&quot;&quot;</span> }
+<span class="guide"> </span>   <span class="tok-kw">fn</span> item(<span class="tok-kw">mut</span> self) { self.out.append(self.sep); self.sep = <span class="tok-str">&quot;, &quot;</span> }
+<span class="guide"> </span>   <span class="tok-kw">fn</span> end_list(<span class="tok-kw">mut</span> self) { self.out.append(<span class="tok-str">&quot;]&quot;</span>) }
+<span class="guide"> </span>   <span class="tok-kw">fn</span> start_record(<span class="tok-kw">mut</span> self) { self.sep = <span class="tok-str">&quot;&quot;</span> }
+<span class="guide"> </span>   <span class="tok-kw">fn</span> name(<span class="tok-kw">mut</span> self, name: <span class="tok-ty">str</span>) { self.out.append(self.sep).append(name).append(<span class="tok-str">&quot;=&quot;</span>); self.sep = <span class="tok-str">&quot; &quot;</span> }
+<span class="guide"> </span>   <span class="tok-kw">fn</span> end_record(<span class="tok-kw">mut</span> self) { }
+}
+
+<span class="tok-attr">@data.Data</span>
+<span class="tok-kw">struct</span> <span class="tok-ty">Hut</span> { name: <span class="tok-ty">str</span>, price: <span class="tok-ty">f64</span>, open: <span class="tok-ty">bool</span> }
+
+<span class="tok-kw">test</span> <span class="tok-str">&quot;handwritten format&quot;</span> {
+<span class="guide"> </span>   <span class="tok-kw">mut</span> w = <span class="tok-ty">LineWriter</span> { }
+<span class="guide"> </span>   <span class="tok-ty">Hut</span> { name: <span class="tok-str">&quot;Reed&quot;</span>, price: <span class="tok-num">28.0</span>, open: <span class="tok-kw">true</span> }.write_to(<span class="tok-kw">mut</span> w)
+<span class="guide"> </span>   assert_eq(w.out.to_str(), <span class="tok-str">&quot;name=Reed price=28.0 open=true&quot;</span>)
+}
+</code></pre></div>
 <h2 id="asking-for-a-type"><a class="header" href="#asking-for-a-type">Asking for a type</a></h2>
 <p>Inside a generic function, <code>is_a</code> asks whether a value has a certain type or an <code>impl</code> of a proto, and <code>is_not_a</code> asks the opposite:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">proto</span> <span class="tok-ty">Show</span> {

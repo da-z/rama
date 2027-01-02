@@ -16,7 +16,7 @@
                     h.classList.remove("sidebar-visible");
                 }
             })();
-            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.19</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
+            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.20</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
 <li class="chapter-item"><a href="/rama/whats-new/">What is new</a></li>
 <li class="chapter-item"><a href="/rama/book/ch00-00-introduction/">Introduction</a></li>
 <li class="chapter-item"><a href="/rama/tutorials/">Tutorials</a></li>
@@ -90,6 +90,7 @@
 <tr><td><code>json.read&lt;Hut&gt;(text)</code></td><td>A <code>Hut</code>, or a <code>json.DataError</code> that names the field. <code>json.read&lt;Vec&lt;Hut&gt;&gt;(text)</code> reads a list</td></tr>
 </tbody></table></div>
 <p>Mistakes inside of <code>json!</code> and <code>jq!</code> are compile errors. Text from your program is always escaped, so no name can break the JSON or add a field to it.</p>
+<p><code>json.write(x)</code> and <code>json.read&lt;T&gt;(text)</code> for <code>@json.Data</code> types go straight between your types and text without building a <code>json.Value</code> in between. The parser strictly follows RFC 8259 and passes the JSONTestSuite; a text with <code>\u0000</code> is refused because a Rama string cannot hold a zero byte yet. In <code>benchmarks/json_suite/run.py</code> (200,000 records, 18 MB), Rama writes at 870 MB/s, reads records at 725 MB/s, and reads any data at 350 MB/s (faster than Rust's <code>serde_json</code> at reading, and about half as fast at writing).</p>
 <h2 id="annotations-for-data"><a class="header" href="#annotations-for-data">Annotations for data</a></h2>
 <p>Put <code>@json.Data</code> above a struct or enum so the compiler writes <code>json.write</code> and <code>json.read</code> for it (for a type from another module, write <code>impl json.Data for m.Hut</code> without a body). Such a type can carry annotations on the struct, enum, fields, or variants using either the <code>@json.</code> prefix or <code>@data.</code> from <code>std/data</code>. Both mean the same, apply to every format, and need no extra <code>use</code> line beside <code>ext/json</code>. Small number types (<code>u8</code>, <code>i8</code>, <code>u16</code>, <code>i16</code>, <code>u32</code>, <code>i32</code>, and <code>Vec&lt;u8&gt;</code>) work as data too, reporting out-of-range values with their place (such as <code>g[1]: expected a whole number from 0 to 255, found 300</code>). Even without an annotation, a field such as <code>guide: str | Missing</code> (with your own <code>struct Missing</code>) is written as <code>null</code>, and <code>null</code> or a missing field reads back as <code>Missing</code>. On <code>stars: i64 | Missing = 3</code>, <code>null</code> still reads as <code>Missing</code> and only an absent field gets <code>3</code> (without <code>Missing</code>, both <code>null</code> and an absent field get the default).</p>
 <div class="table-wrapper"><table><thead><tr><th>Annotation</th><th>On</th><th>Effect</th></tr></thead><tbody><tr><td><code>@json.Name(&quot;PRICE_EUR&quot;)</code></td><td>field, variant</td><td>Sets its name in the data</td></tr>
@@ -202,22 +203,50 @@
 <span class="guide"> </span>   }
 }
 </code></pre></div>
-<h3 id="pub-fn-writet-datax-t-str"><a class="header" href="#pub-fn-writet-datax-t-str"><code>pub fn write&lt;T: Data&gt;(x: T) -&gt; str</code></a></h3>
+<h3 id="pub-trusted-fn-writet-datax-t-str"><a class="header" href="#pub-trusted-fn-writet-datax-t-str"><code>pub trusted fn write&lt;T: Data&gt;(x: T) -&gt; str</code></a></h3>
 <p>The JSON text of a value</p>
-<h3 id="fn-write-texttext-str-mut-out-vecu8"><a class="header" href="#fn-write-texttext-str-mut-out-vecu8"><code>fn write_text(text: str, mut out: Vec&lt;u8&gt;)</code></a></h3>
+<h3 id="trusted-fn-forwardmut-self-n-i64"><a class="header" href="#trusted-fn-forwardmut-self-n-i64"><code>trusted fn forward(mut self, n: i64)</code></a></h3>
+<p>Adds <code>n</code> bytes that stand there already, and makes sure that there is still room behind them.</p>
+<h3 id="trusted-fn-growmut-self-n-i64"><a class="header" href="#trusted-fn-growmut-self-n-i64"><code>trusted fn grow(mut self, n: i64)</code></a></h3>
+<p>Makes room for <code>n</code> bytes more than usual.</p>
+<h3 id="trusted-fn-rawmut-self-s-str"><a class="header" href="#trusted-fn-rawmut-self-s-str"><code>trusted fn raw(mut self, s: str)</code></a></h3>
+<p>Adds a text of any size as it is.</p>
+<h3 id="trusted-fn-needs-commaself-bool"><a class="header" href="#trusted-fn-needs-commaself-bool"><code>trusted fn needs_comma(self) -&gt; bool</code></a></h3>
+<p>Is this not the first value of its list or record?</p>
+<h3 id="trusted-fn-textmut-self-s-str"><a class="header" href="#trusted-fn-textmut-self-s-str"><code>trusted fn text(mut self, s: str)</code></a></h3>
 <p><code>&lt;</code>, <code>&gt;</code>, and <code>&amp;</code> are escaped too, so the text is also safe inside of an HTML page.</p>
-<h3 id="pub-fn-readt-datatext-str-t-dataerror-t-from-dataparsetext"><a class="header" href="#pub-fn-readt-datatext-str-t-dataerror-t-from-dataparsetext"><code>pub fn read&lt;T: Data&gt;(text: str) -&gt; T | DataError = T.from_data(parse(text)?)</code></a></h3>
+<h3 id="trusted-fn-put-wholep-ptr-n-i64-i64"><a class="header" href="#trusted-fn-put-wholep-ptr-n-i64-i64"><code>trusted fn put_whole(p: ptr, n: i64) -&gt; i64</code></a></h3>
+<p>Writes the digits of <code>n</code> to <code>p</code> and returns how many bytes that are, at most 20.</p>
+<h3 id="trusted-fn-put-digitsp-ptr-n-i64-size-i64"><a class="header" href="#trusted-fn-put-digitsp-ptr-n-i64-size-i64"><code>trusted fn put_digits(p: ptr, n: i64, size: i64)</code></a></h3>
+<p>Writes the last <code>size</code> digits of <code>n</code> to <code>p</code>.</p>
+<h3 id="fn-bytes-equalw-i64-byte-i64-i64"><a class="header" href="#fn-bytes-equalw-i64-byte-i64-i64"><code>fn bytes_equal(w: i64, byte: i64) -&gt; i64</code></a></h3>
+<p>The top bit of each of the eight bytes of <code>w</code> that is <code>byte</code></p>
+<h3 id="fn-bytes-loww-i64-i64-w-lows-96-each-w-tops-tops"><a class="header" href="#fn-bytes-loww-i64-i64-w-lows-96-each-w-tops-tops"><code>fn bytes_low(w: i64) -&gt; i64 = (((w &amp; LOWS) + 96 * EACH) | w) &amp; TOPS ^ TOPS</code></a></h3>
+<p>The top bit of each of the eight bytes of <code>w</code> that is below 32</p>
+<h3 id="trusted-fn-plain-bytesp-ptr-at-i64-html-bool-i64"><a class="header" href="#trusted-fn-plain-bytesp-ptr-at-i64-html-bool-i64"><code>trusted fn plain_bytes(p: ptr, at: i64, html: bool) -&gt; i64</code></a></h3>
+<p>How many bytes from <code>p + at</code> on stand in a JSON text as they are. Eight bytes that start at a multiple of 8 never reach into memory of somebody else, and the 0 at the end of a text stops the search. <code>html</code> stops at <code>&lt;</code>, <code>&gt;</code>, and <code>&amp;</code>, too.</p>
+<h3 id="pub-trusted-fn-readt-datatext-str-t-dataerror"><a class="header" href="#pub-trusted-fn-readt-datatext-str-t-dataerror"><code>pub trusted fn read&lt;T: Data&gt;(text: str) -&gt; T | DataError</code></a></h3>
 <p>Reads a JSON text as a <code>T</code>.</p>
-<h3 id="struct-reader-text-str-bytes-vecu8-at-i64-0-depth-i64-0-problem-str-is-many-bool-false"><a class="header" href="#struct-reader-text-str-bytes-vecu8-at-i64-0-depth-i64-0-problem-str-is-many-bool-false"><code>struct Reader { text: str, bytes: Vec&lt;u8&gt;, at: i64 = 0, depth: i64 = 0, problem: str = &quot;&quot;, is_many: bool = false }</code></a></h3>
-<p>Where the reader is, and the first problem it found</p>
-<h3 id="fn-is-nextr-reader-word-str-bool"><a class="header" href="#fn-is-nextr-reader-word-str-bool"><code>fn is_next(r: Reader, word: str) -&gt; bool</code></a></h3>
-<p>Whether <code>word</code> comes next</p>
-<h3 id="fn-takemut-r-reader-c-i64-bool"><a class="header" href="#fn-takemut-r-reader-c-i64-bool"><code>fn take(mut r: Reader, c: i64) -&gt; bool</code></a></h3>
-<p>Skips spaces and then <code>c</code>, if it is there.</p>
-<h3 id="fn-read-hex4mut-r-reader-i64"><a class="header" href="#fn-read-hex4mut-r-reader-i64"><code>fn read_hex4(mut r: Reader) -&gt; i64</code></a></h3>
+<h3 id="trusted-fn-nextmut-self-i64"><a class="header" href="#trusted-fn-nextmut-self-i64"><code>trusted fn next(mut self) -&gt; i64</code></a></h3>
+<p>Skips spaces, and returns the byte that follows.</p>
+<h3 id="trusted-fn-take-wordmut-self-word-str-bool"><a class="header" href="#trusted-fn-take-wordmut-self-word-str-bool"><code>trusted fn take_word(mut self, word: str) -&gt; bool</code></a></h3>
+<p>Takes <code>word</code>, if it comes next.</p>
+<h3 id="trusted-fn-openmut-self-c-i64"><a class="header" href="#trusted-fn-openmut-self-c-i64"><code>trusted fn open(mut self, c: i64)</code></a></h3>
+<p>Takes the start of a list or record, which is <code>c</code>.</p>
+<h3 id="trusted-fn-goes-onmut-self-close-i64-problem-str-bool"><a class="header" href="#trusted-fn-goes-onmut-self-close-i64-problem-str-bool"><code>trusted fn goes_on(mut self, close: i64, problem: str) -&gt; bool</code></a></h3>
+<p>Is there one more value before <code>close</code>?</p>
+<h3 id="trusted-fn-skip-numbermut-self-bool"><a class="header" href="#trusted-fn-skip-numbermut-self-bool"><code>trusted fn skip_number(mut self) -&gt; bool</code></a></h3>
+<p>Goes over a number, and returns whether it is one.</p>
+<h3 id="trusted-fn-escaped-textmut-self-from-i64-str-unfit"><a class="header" href="#trusted-fn-escaped-textmut-self-from-i64-str-unfit"><code>trusted fn escaped_text(mut self, from: i64) -&gt; str | Unfit</code></a></h3>
+<p>Reads a text with escapes, whose first byte is at <code>from</code>.</p>
+<h3 id="trusted-fn-hex4mut-self-i64"><a class="header" href="#trusted-fn-hex4mut-self-i64"><code>trusted fn hex4(mut self) -&gt; i64</code></a></h3>
 <p>The four digits after <code>\u</code>, or -1</p>
-<h3 id="fn-read-runemut-r-reader-i64"><a class="header" href="#fn-read-runemut-r-reader-i64"><code>fn read_rune(mut r: Reader) -&gt; i64</code></a></h3>
+<h3 id="trusted-fn-runemut-self-i64"><a class="header" href="#trusted-fn-runemut-self-i64"><code>trusted fn rune(mut self) -&gt; i64</code></a></h3>
 <p>Characters above 65535 are written as two halves; a half alone becomes the replacement character.</p>
+<h3 id="trusted-fn-take-namemut-self"><a class="header" href="#trusted-fn-take-namemut-self"><code>trusted fn take_name(mut self)</code></a></h3>
+<p>Takes the name of a field or variant, which starts here.</p>
+<h3 id="const-most-exact-22"><a class="header" href="#const-most-exact-22"><code>const MOST_EXACT = 22</code></a></h3>
+<p>Powers of ten that an <code>f64</code> holds exactly</p>
 <h3 id="pub-enum-step-fieldstr-itemi64-length-keys"><a class="header" href="#pub-enum-step-fieldstr-itemi64-length-keys"><code>pub enum Step { Field(str), Item(i64), Length, Keys }</code></a></h3>
 <p>A step of a filter that gives one value for each</p>
 <h3 id="fn-lengthv-value-i64"><a class="header" href="#fn-lengthv-value-i64"><code>fn length(v: Value) -&gt; i64</code></a></h3>
@@ -230,6 +259,12 @@
 <p>The values that fit, or <code>Null</code> when there is only one and it does not</p>
 <h3 id="fn-comparea-value-b-value-i64"><a class="header" href="#fn-comparea-value-b-value-i64"><code>fn compare(a: Value, b: Value) -&gt; i64</code></a></h3>
 <p>Below 0, 0, or above 0 as <code>a</code> is smaller, equal, or larger, or <code>DIFFERENT</code></p>
+<h3 id="struct-codereader-text-str-bytes-vecu8-at-i64-problem-str-is-many-bool"><a class="header" href="#struct-codereader-text-str-bytes-vecu8-at-i64-problem-str-is-many-bool"><code>struct CodeReader { text: str, bytes: Vec&lt;u8&gt;, at: i64, problem: str, is_many: bool }</code></a></h3>
+<p>Where the reader of a block is, and the first problem it found</p>
+<h3 id="fn-takemut-r-codereader-c-i64-bool"><a class="header" href="#fn-takemut-r-codereader-c-i64-bool"><code>fn take(mut r: CodeReader, c: i64) -&gt; bool</code></a></h3>
+<p>Skips spaces and then <code>c</code>, if it is there.</p>
 <h3 id="pub-comptime-fn-ext-dslname-str-body-str-str"><a class="header" href="#pub-comptime-fn-ext-dslname-str-body-str-str"><code>pub comptime fn ext_dsl(name: str, body: str) -&gt; str</code></a></h3>
 <p>Turns <code>json!</code> and <code>jq!</code> into calls of the functions above.</p>
+<h3 id="fn-read-textmut-r-codereader-str"><a class="header" href="#fn-read-textmut-r-codereader-str"><code>fn read_text(mut r: CodeReader) -&gt; str</code></a></h3>
+<p>Reads a text in double quotes, which starts here.</p>
 </main><footer class="site-footer"><span>Built in pure Rama with <code>ext/html@0.1.0</code> and <code>rama-web</code></span><span><a href="/rama/tutorials/">Tutorials</a> · <a href="/rama/book/ch07-00-extensions/">Extensions</a> · <a href="/rama/spec/">Spec</a> · <a href="/rama/print/#print">Print Book</a></span></footer></div><nav class="nav-wide-wrapper" aria-label="Page navigation"></nav></div><div id="help-overlay" class="help-overlay hidden" role="dialog" aria-modal="true" aria-labelledby="help-title"><div class="help-popup"><div class="help-header"><h2 id="help-title">Keyboard shortcuts</h2><button id="help-close" class="help-close" type="button" aria-label="Close keyboard shortcuts">Close</button></div><p><span>Previous / next page</span><span><kbd>←</kbd> <kbd>→</kbd></span></p><p><span>Search book, tutorials, and extensions</span><span><kbd>S</kbd> or <kbd>/</kbd></span></p><p><span>Show or hide this help</span><span><kbd>?</kbd></span></p><p><span>Close search, menu, or dialog</span><span><kbd>Esc</kbd></span></p></div></div><script src="/rama/assets/book.js"></script></body></html>

@@ -29,6 +29,8 @@ pub struct S1Sema {
     const_vals: Vec,
     enum_names: ptr,
     enum_nodes: ptr,
+    twins: Vec<u8>, // 1 for each name that variants of several enums have
+    unsure: Vec<i64>, // such names, until the type of their place is known
     struct_names: ptr,
     struct_nodes: ptr,
     loc_names: ptr,
@@ -737,6 +739,15 @@ fn s1_subst_ty(pool: S1Pool, ty: i64, tp: Vec, ta: Vec) -> i64 {
     return s1_intern(pool, out.to_str())
 }
 
+// The types in `f<i64, T>(..)`, with what `T` stands for
+fn s1_subst_type_args(pool: S1Pool, list: i64, tp: Vec, ta: Vec) -> i64 {
+    let parts = s1_split_csv_syms(pool, list)
+    if parts.len() < 2 { return s1_subst_ty(pool, list, tp, ta) }
+    let out = Vec<u8>.with_cap(64)
+    for part in parts { out.append(if out.len() > 0 { "," } else { "" }).append(s1_sym_str(pool, s1_subst_ty(pool, part, tp, ta))) }
+    return s1_intern(pool, out.to_str())
+}
+
 pub trusted fn s1_clone_ast_subst(a: S1Ast, nd: i64, tp: Vec, ta: Vec) -> i64 {
     if nd == 0 { return 0 }
     let k = nd_kind(a, nd)
@@ -747,9 +758,10 @@ pub trusted fn s1_clone_ast_subst(a: S1Ast, nd: i64, tp: Vec, ta: Vec) -> i64 {
     nd_set_sym2(a, cp, nd_sym2(a, nd))
     nd_set_ival(a, cp, nd_ival(a, nd))
     nd_set_c(a, cp, nd_c(a, nd))
-    if k == ND1_FN || k == ND1_PARAM || k == ND1_LET || k == ND1_CALL || k == ND1_IS_A {
+    if k == ND1_FN || k == ND1_PARAM || k == ND1_LET || k == ND1_IS_A {
         if nd_sym2(a, nd) != 0 { nd_set_sym2(a, cp, s1_subst_ty(a.pool, nd_sym2(a, nd), tp, ta)) }
     }
+    if k == ND1_CALL && nd_sym2(a, nd) != 0 { nd_set_sym2(a, cp, s1_subst_type_args(a.pool, nd_sym2(a, nd), tp, ta)) }
     if (k == ND1_IDENT || k == ND1_STRUCT_LIT) && nd_sym(a, nd) != 0 {
         nd_set_sym(a, cp, s1_subst_ty(a.pool, nd_sym(a, nd), tp, ta))
     }
@@ -836,6 +848,170 @@ trusted fn is_value_name(s: S1Sema, name: i64, method: i64, given: i64) -> bool 
     if fi < 0 { return false }
     let fnd: i64 = s.fn_nodes[fi]
     return nd_klen(a, fnd) == given && s1_sym_str(a.pool, nd_sym(a, nd_kid(a, fnd, 0))) == "self"
+}
+
+// --- Variants of several enums with the same name ---
+
+// `enum Event { Start }` and `enum Trip { Start }` may stand in one program. The variants then get names of their own, such
+// as `Event.Start`, and a plain `Start` becomes the one that fits the type of its place.
+trusted fn s1_find_twins(s: S1Sema) {
+    let a = s.ast
+    let (owners, all) = (Vec<i64>.with_cap(64), Vec<i64>.with_cap(64))
+    mut most = 0
+    for e in 0..vec_len(s.enum_nodes) {
+        let en = vec_get(s.enum_nodes, e)
+        if nd_kind(a, en) != ND1_ENUM { continue }
+        for i in 0..nd_klen(a, en) { let v = nd_kid(a, en, i); all.push(v); owners.push(en); most = max(most, nd_sym(a, v)) }
+    }
+    let count = Vec<u8>.zeros(most + 1)
+    mut has_any = false
+    for v in all { let sm = nd_sym(a, v); if count[sm] < 2 { count[sm] = count[sm] + 1 }; if count[sm] == 2 { has_any = true } }
+    if !has_any { return }
+    for i in 0..count.len() { count[i] = count[i] >> 1 }
+    s.twins = count
+    for i in 0..all.len() { if s1_is_twin(s, nd_sym(a, all[i])) { nd_set_sym(a, all[i], s1_twin_name(a, owners[i], nd_sym(a, all[i]))) } }
+}
+
+fn s1_twin_name(a: S1Ast, en: i64, sm: i64) -> i64 = s1_intern(a.pool, f"{s1_sym_str(a.pool, nd_sym(a, en))}.{s1_sym_str(a.pool, sm)}")
+
+fn s1_is_twin(s: S1Sema, sm: i64) -> bool = sm < s.twins.len() && s.twins[sm] != 0
+
+// The own name of variant `sm` of the one enum in the type `want` that has it, or 0
+fn s1_pick(s: S1Sema, want: i64, sm: i64) -> i64 {
+    let a = s.ast
+    if want == 0 || !s1_is_twin(s, sm) { return 0 }
+    mut found = 0
+    for part in s1_alts(a.pool, want) {
+        let en = s1_find_enum_by_name(s, part)
+        if en == 0 || !s1_has_variant(a, en, s1_twin_name(a, en, sm)) { continue }
+        if found != 0 { return 0 }
+        found = s1_twin_name(a, en, sm)
+    }
+    return found
+}
+
+fn s1_has_variant(a: S1Ast, en: i64, sm: i64) -> bool {
+    for i in 0..nd_klen(a, en) { if nd_sym(a, nd_kid(a, en, i)) == sm { return true } }
+    return false
+}
+
+// The module of the name says which one it is: `nm_keep_enum` left the enum there.
+fn s1_pick_hinted(s: S1Sema, nd: i64) -> bool {
+    let v = s1_pick(s, nd_sym2(s.ast, nd), nd_sym(s.ast, nd))
+    if v == 0 { return false }
+    nd_set_sym(s.ast, nd, v)
+    nd_set_sym2(s.ast, nd, 0)
+    return true
+}
+
+// Picks the variants in `nd`, which stands where the type `want` is asked for.
+fn s1_pick_in(s: S1Sema, want: i64, nd: i64) {
+    let a = s.ast
+    if s.twins.len() == 0 || want == 0 || nd == 0 { return }
+    let k = nd_kind(a, nd)
+    if k == ND1_IDENT || (k == ND1_CALL && nd_op(a, nd) == 0) {
+        if s1_is_twin(s, nd_sym(a, nd)) && s1_sema_find_loc(s, nd_sym(a, nd)) < 0 && s1_sema_find_fn(s, nd_sym(a, nd)) < 0 {
+            let v = s1_pick(s, want, nd_sym(a, nd))
+            if v != 0 {
+                nd_set_sym(a, nd, v)
+                nd_set_sym2(a, nd, 0)
+                for late in s.unsure { if late == nd && k == ND1_CALL { s1_pick_args(s, nd); s1_check_arg_count(s, nd, s1_sym_str(a.pool, v)); s1_check_arg_types(s, nd) } }
+            }
+        }
+        if k == ND1_CALL && nd_klen(a, nd) > 0 { s1_pick_args(s, nd) }
+    }
+    else if k == ND1_EXPR_STMT || k == ND1_MOVE { s1_pick_in(s, want, nd_a(a, nd)) }
+    else if k == ND1_IF { s1_pick_in(s, want, nd_b(a, nd)); s1_pick_in(s, want, nd_c(a, nd)) }
+    else if k == ND1_MATCH { for i in 0..nd_klen(a, nd) { s1_pick_in(s, want, nd_a(a, nd_kid(a, nd, i))) } }
+    else if k == ND1_BLOCK && nd_sym2(a, nd) == 0 && nd_klen(a, nd) > 0 { s1_pick_in(s, want, nd_kid(a, nd, nd_klen(a, nd) - 1)) }
+    else if k == ND1_VEC_LIT { for i in 0..nd_klen(a, nd) { s1_pick_in(s, s1_vec_elem_ty(a.pool, want), nd_kid(a, nd, i)) } }
+    else if k == ND1_TUPLE_LIT {
+        let types = s1_type_args(a.pool, want)
+        if types.len() == nd_klen(a, nd) { for i in 0..types.len() { s1_pick_in(s, types[i], nd_kid(a, nd, i)) } }
+    }
+}
+
+// The same for `event == Start`
+fn s1_pick_sides(s: S1Sema, x: i64, y: i64) {
+    if s.unsure.len() == 0 { return }
+    s1_pick_in(s, s1_infer_ty(s, x), y)
+    s1_pick_in(s, s1_infer_ty(s, y), x)
+}
+
+// The same for the values of a call, whose function says what their types are
+fn s1_pick_args(s: S1Sema, nd: i64) {
+    let a = s.ast
+    let target = if s.twins.len() > 0 { s1_call_target(s, nd) } else { 0 }
+    if target == 0 || (nd_flags(a, target) & FN1_FLAG_GENERIC) != 0 { return }
+    let skip = if nd_op(a, nd) == 2 || nd_op(a, nd) == 3 { 1 } else { 0 }
+    for i in 0..min(nd_klen(a, target), nd_klen(a, nd) - skip) { s1_pick_in(s, nd_sym2(a, nd_kid(a, target, i)), nd_kid(a, nd, i + skip)) }
+}
+
+// The patterns of the `match` on a value of type `want`. Without a known type, they belong to the one enum that has them all.
+trusted fn s1_pick_patterns(s: S1Sema, nd: i64, want: i64) {
+    let a = s.ast
+    if s.twins.len() == 0 { return }
+    mut ty = want
+    if ty == 0 {
+        for e in 0..vec_len(s.enum_nodes) {
+            let en = vec_get(s.enum_nodes, e)
+            mut fits = true
+            for i in 0..nd_klen(a, nd) {
+                let (pat, sm) = (nd_kid(a, nd, i), nd_sym(a, nd_kid(a, nd, i)))
+                if nd_op(a, pat) != 0 || s1_sym_str(a.pool, sm) == "_" { continue }
+                if !s1_has_variant(a, en, if s1_is_twin(s, sm) { s1_twin_name(a, en, sm) } else { sm }) { fits = false }
+            }
+            if fits { if ty != 0 { return }; ty = nd_sym(a, en) }
+        }
+    }
+    for i in 0..nd_klen(a, nd) {
+        mut pat = nd_kid(a, nd, i)
+        while pat != 0 {
+            if nd_op(a, pat) == 0 && s1_is_twin(s, nd_sym(a, pat)) {
+                let v = s1_pick(s, if nd_sym2(a, pat) != 0 { nd_sym2(a, pat) } else { ty }, nd_sym(a, pat))
+                if v != 0 { nd_set_sym(a, pat, v) } else if nd_sym2(a, pat) == 0 { s1_twin_err(s, pat) }
+            }
+            pat = nd_c(a, pat)
+        }
+    }
+}
+
+// `Event.Start` and `Event.Move(3)` for an enum of this program. Returns whether `nd` was one, and is a plain value now.
+trusted fn s1_enum_value(s: S1Sema, nd: i64) -> bool {
+    let a = s.ast
+    let on = nd_a(a, nd)
+    if on == 0 || nd_kind(a, on) != ND1_IDENT || (nd_kind(a, nd) == ND1_CALL && nd_op(a, nd) != 1 && nd_op(a, nd) != 2) || s1_sema_find_loc(s, nd_sym(a, on)) >= 0 { return false }
+    let en = s1_find_enum_by_name(s, nd_sym(a, on))
+    if en == 0 { return false }
+    let sm = if s1_is_twin(s, nd_sym(a, nd)) { s1_twin_name(a, en, nd_sym(a, nd)) } else { nd_sym(a, nd) }
+    if !s1_has_variant(a, en, sm) { return false }
+    nd_set_sym(a, nd, sm)
+    nd_set_sym2(a, nd, 0)
+    if nd_kind(a, nd) == ND1_FIELD_GET { nd_set_kind(a, nd, ND1_IDENT); nd_set_a(a, nd, 0); return true }
+    let args: Vec<i64> = []
+    for i in 0..nd_klen(a, nd) { if nd_kid(a, nd, i) != on { args.push(nd_kid(a, nd, i)) } }
+    nd_set_kids(a, nd, args)
+    nd_set_op(a, nd, 0)
+    nd_set_sym(a, on, sm)
+    return true
+}
+
+// Reports the names that no type has decided, at the end of a function.
+fn s1_check_unsure(s: S1Sema) {
+    let a = s.ast
+    for nd in s.unsure { if (nd_kind(a, nd) == ND1_IDENT || nd_kind(a, nd) == ND1_CALL) && s1_is_twin(s, nd_sym(a, nd)) { s1_twin_err(s, nd) } }
+    s.unsure.clear()
+}
+
+trusted fn s1_twin_err(s: S1Sema, nd: i64) {
+    let a = s.ast
+    let name = s1_sym_str(a.pool, nd_sym(a, nd))
+    let owners: Vec<str> = []
+    for e in 0..vec_len(s.enum_nodes) {
+        let en = vec_get(s.enum_nodes, e)
+        if s1_has_variant(a, en, s1_twin_name(a, en, nd_sym(a, nd))) { owners.push(s1_sym_str(a.pool, nd_sym(a, en))) }
+    }
+    s1_err(a, nd_line(a, nd), "ambiguous", f"`{name}` is a variant of `{owners[0]}` and of `{owners[1]}`: write `{owners[0]}.{name}` or `{owners[1]}.{name}`")
 }
 
 // The enum of the variant `name`, or 0
@@ -1621,6 +1797,11 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
                     return 0
                 }
             }
+            if s1_is_twin(s, sm) && s1_sema_find_fn(s, sm) < 0 {
+                if s1_pick_hinted(s, nd) { return s1_sema_expr(s, nd, is_ret) }
+                s.unsure.push(nd)
+                return 0
+            }
             let name = s1_sym_str(a.pool, sm)
             if s1_is_plain_struct(s, sm) {
                 let en = s1_find_enum_by_var(s, sm)
@@ -1677,7 +1858,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
         return 0
     }
     if k == ND1_FIELD_GET {
-        if s1_type_const(s, nd) { return s1_sema_expr(s, nd, 0) }
+        if s1_type_const(s, nd) || s1_enum_value(s, nd) { return s1_sema_expr(s, nd, 0) }
         if s1_lacks_member(s, nd_a(a, nd), nd_sym(a, nd), "constant") { return 0 }
         if nd_kind(a, nd_a(a, nd)) == ND1_IDENT { s.held_ok = nd_a(a, nd) }
         s1_sema_expr(s, nd_a(a, nd), 0)
@@ -1710,6 +1891,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
         let asks = op == TK_ANDAND || op == TK_OROR
         s1_sema_expr(s, orig_a, 0)
         s1_sema_expr(s, orig_b, 0)
+        s1_pick_sides(s, orig_a, orig_b)
         if asks { s1_check_condition(s, orig_a); s1_check_condition(s, orig_b); return 0 }
         if !s1_check_operands(s, op, orig_a, orig_b) { return 0 }
         let lt0 = s1_infer_ty(s, orig_a)
@@ -2049,6 +2231,9 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
             for f in 0..(if st_nd != 0 { nd_klen(a, st_nd) } else { 0 }) {
                 if nd_sym(a, nd_kid(a, st_nd, f)) == nd_sym(a, fld) { s1_name_open(s, nd_sym2(a, nd_kid(a, st_nd, f)), nd_a(a, fld)) }
             }
+            if !is_open && s.twins.len() > 0 {
+                for f in 0..nd_klen(a, st_nd) { if nd_sym(a, nd_kid(a, st_nd, f)) == nd_sym(a, fld) { s1_pick_in(s, nd_sym2(a, nd_kid(a, st_nd, f)), nd_a(a, fld)) } }
+            }
             if !is_open || nd_kind(a, nd_a(a, fld)) == ND1_IDENT { s1_sema_expr(s, nd_a(a, fld), 0) }
             for f in 0..(if st_nd != 0 { nd_klen(a, st_nd) } else { 0 }) {
                 let decl = nd_kid(a, st_nd, f)
@@ -2062,6 +2247,12 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
     }
     if k == ND1_CALL {
         if nd_op(a, nd) == 0 && s1_call_value(s, nd) { return 0 }
+        if nd_op(a, nd) == 0 && s1_is_twin(s, nd_sym(a, nd)) && s1_sema_find_fn(s, nd_sym(a, nd)) < 0 && !s1_pick_hinted(s, nd) {
+            for i in 0..nd_klen(a, nd) { s1_sema_expr(s, nd_kid(a, nd, i), 0) }
+            s.unsure.push(nd)
+            return 0
+        }
+        if nd_op(a, nd) == 0 { s1_pick_args(s, nd) }
         mut op = nd_op(a, nd)
         if op == 1 && s1_lacks_member(s, nd_kid(a, nd, 0), nd_sym(a, nd), "function") { return 0 }
         if op == 0 && (nd_sym(a, nd) == s.sym_assert || nd_sym(a, nd) == s.sym_assert_eq) {
@@ -2078,6 +2269,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
                 s1_sema_expr(s, a0, 0)
                 s1_sema_expr(s, a1, 0)
                 if na == 3 { s1_sema_expr(s, nd_kid(a, nd, 2), 0) }
+                s1_pick_sides(s, a0, a1)
                 if !s1_check_operands(s, TK_EQEQ, a0, a1) { return 0 }
                 let t0 = s1_infer_ty(s, a0)
                 let t1 = s1_infer_ty(s, a1)
@@ -2352,6 +2544,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
                     return 0
                 }
             }
+            if s1_enum_value(s, nd) { return s1_sema_expr(s, nd, is_ret) }
             if nd_kind(a, nd_a(a, nd)) == ND1_IDENT && !is_value_name(s, nd_sym(a, nd_a(a, nd)), m_s, nd_klen(a, nd)) {
                 let lhs_s = nd_sym(a, nd_a(a, nd))
                 let li = s1_sema_find_loc(s, lhs_s)
@@ -2451,14 +2644,17 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
                 let tps = s1_split_csv_syms(a.pool, nd_c(a, gnd))
                 let nt = tps.len()
                 let tas = Vec.zeros(nt)
+                mut is_open = nd_sym2(a, nd) == 0 || nt > 1 // the values may say what the types are
                 if nd_sym2(a, nd) != 0 {
                     let of = s1_type_args(a.pool, nd_sym2(a, nd)) // `Vec<T>.name(..)` and `Box<T>.name(..)`
-                    let is_type = op_now == 2 && of.len() > 0
-                    let ex = if is_type { of } else { s1_split_csv_syms(a.pool, nd_sym2(a, nd)) }
+                    let owner_of = s1_sym_str(a.pool, nd_sym(a, gnd))
+                    let is_type = op_now == 2 && of.len() > 0 && owner_of[..max(owner_of.find("__"), 0)].find("<") < 0 // `impl P for Vec<u8>` has no `T`
+                    let ex: Vec = if is_type { of } else if op_now == 2 { [] } else { s1_split_csv_syms(a.pool, nd_sym2(a, nd)) }
+                    if op_now == 2 && !is_type { is_open = true }
                     for ti in 0..nt { if ti < ex.len() { tas[ti] = ex[ti] } }
                     if is_type && s1_sym_str(a.pool, nd_sym(a, gnd)).starts_with("Vec__") { tas[0] = s1_vec_elem_ty(a.pool, nd_sym2(a, nd)) }
                 }
-                if nd_sym2(a, nd) == 0 || nt > 1 {
+                if is_open {
                     let gkl = nd_klen(a, gnd)
                     let sa = if op_now == 2 { 1 } else { 0 }
                     let na_c = nd_klen(a, nd)
@@ -2737,6 +2933,7 @@ trusted fn s1_sema_expr(s: S1Sema, nd: i64, is_ret: i64) -> i64 {
     if k == ND1_MATCH {
         s1_sema_expr(s, nd_a(a, nd), 0)
         let scrut_ty = s1_infer_ty(s, nd_a(a, nd))
+        s1_pick_patterns(s, nd, scrut_ty)
         if s1_is_alts(a.pool, scrut_ty) { s1_match_alts(s, nd, scrut_ty, is_ret); return 0 }
         mut matched_en = 0
         mut has_wild = 0
@@ -2934,6 +3131,7 @@ trusted fn s1_sema_stmt(s: S1Sema, nd: i64) -> i64 {
         if s.cur_trusted == 0 { nd_set_sym2(a, nd, s1_say_items(s, nd_sym2(a, nd))) }
         s1_check_type_name(s, nd_sym2(a, nd), ln)
         s1_name_open(s, nd_sym2(a, nd), init_nd)
+        s1_pick_in(s, nd_sym2(a, nd), init_nd)
         if s.has_locks && s1_sym_str(a.pool, nd_sym(a, nd)).starts_with("__with_") { s.with_ok = init_nd }
         s1_sema_expr(s, init_nd, 0)
         mut ty = nd_sym2(a, nd)
@@ -2976,6 +3174,7 @@ trusted fn s1_sema_stmt(s: S1Sema, nd: i64) -> i64 {
         let rhs_reg = s1_expr_is_reg_alloc(s, rhs)
         let rhs_fresh = if nd_op(a, nd) == TK_ASSIGN { s1_expr_is_fresh_container(s, rhs) } else { 0 }
         s1_mark_escaped(s, rhs)
+        if s.twins.len() > 0 { s1_pick_in(s, s1_infer_ty(s, lhs), rhs) }
         s1_sema_expr(s, rhs, 0)
         if lhs != 0 && nd_kind(a, lhs) == ND1_IDENT {
             let li = s1_sema_find_loc(s, nd_sym(a, lhs))
@@ -2996,6 +3195,7 @@ trusted fn s1_sema_stmt(s: S1Sema, nd: i64) -> i64 {
                     vec_set(s.loc_moved, li, 0)
                     vec_set(s.loc_fresh, li, rhs_fresh)
                     if s.reg_depth > 0 && rhs_reg != 0 { vec_set(s.loc_rown, li, 1) }
+                    if s.cur_trusted != 0 && vec_get(s.loc_tys, li) == 0 && nd_kind(a, rhs) == ND1_BINOP && s1_ty_kind(s, s1_value_ty(s, rhs)) == TY_KIND_INT { s.loc_is_int[li] = true } // `n = n * 10 + digit`
                 } else {
                     vec_set(s.loc_fresh, li, 0)
                     if vec_get(s.loc_tys, li) == 0 && s1_ty_kind(s, s1_value_ty(s, rhs)) == TY_KIND_INT { s.loc_is_int[li] = true } // `mut n = 0`, then `n += 1`
@@ -3166,6 +3366,7 @@ trusted fn s1_sema_stmt(s: S1Sema, nd: i64) -> i64 {
     }
     if k == ND1_RETURN {
         s1_name_open(s, s.cur_ret_ty, nd_a(a, nd))
+        s1_pick_in(s, s.cur_ret_ty, nd_a(a, nd))
         s1_sema_expr(s, nd_a(a, nd), 1)
         // `s1_check_try` has a clearer message for the `return` of `value?`
         if nd_a(a, nd) == 0 && s1_is_alts(a.pool, s.cur_ret_ty) { s1_return_unit(s, nd); return 0 }
@@ -3324,6 +3525,7 @@ pub trusted fn s1_value_ty(s: S1Sema, nd: i64) -> i64 {
     }
     let i64_ty = s1_intern(a.pool, "i64")
     if k == ND1_EXPR_STMT || k == ND1_MOVE { return s1_value_ty(s, nd_a(a, nd)) }
+    if k == ND1_CALL && nd_op(a, nd) == 0 && (nd_sym(a, nd) == s1_intern(a.pool, "load8") || nd_sym(a, nd) == s1_intern(a.pool, "load32")) { return i64_ty } // too small for an address
     if k == ND1_QUOTE { return s1_intern(a.pool, "Code") }
     if k == ND1_INDEX && s1_infer_ty(s, nd_a(a, nd)) == s.sym_str { return i64_ty }
     if k == ND1_UNOP {
@@ -3346,6 +3548,7 @@ pub trusted fn s1_value_ty(s: S1Sema, nd: i64) -> i64 {
         let left = s1_value_ty(s, nd_a(a, nd))
         let right = s1_value_ty(s, nd_b(a, nd))
         if s1_ty_kind(s, left) == TY_KIND_INT && s1_ty_kind(s, right) == TY_KIND_INT { return i64_ty } // also for two `u8`
+        if nd_op(a, nd) == TK_STAR && left + right == i64_ty { return i64_ty } // nobody multiplies an address
         if left == right { return left }
         return if left == s.sym_exact || right == s.sym_exact { s.sym_exact } else { 0 } // in a `total fn`
     }
@@ -4005,6 +4208,7 @@ fn s1_check_branches(s: S1Sema, want: i64, value: i64, what: str) -> bool {
 fn s1_check_type(s: S1Sema, want: i64, value: i64, what: str) {
     let a = s.ast
     if value == 0 { return }
+    if s.unsure.len() > 0 { s1_pick_in(s, want, value) }
     if want == 0 || (s1_ty_kind(s, want) == TY_KIND_UNKNOWN && !s1_sym_str(a.pool, want).starts_with("Tuple<") && !s1_sym_str(a.pool, want).starts_with("Fn<") && want != s.sym_code) {
         s1_check_same_type(s, value)
         if want != 0 && s.cur_trusted == 0 && !s1_has_branches(a, value) { s1_check_raw(s, want, value, what) }
@@ -5188,7 +5392,15 @@ trusted fn s1_check_impl(a: S1Ast, items: Vec<i64>, nd: i64, pre: str) {
             continue
         }
         found[at] = 1
-        let want = s1_clone_ast_subst(a, nd_kid(a, decl, at), [s1_intern(a.pool, "Self")], [nd_sym2(a, nd)])
+        let asked = nd_kid(a, decl, at)
+        let (from, to) = ([s1_intern(a.pool, "Self")], [nd_sym2(a, nd)])
+        if (nd_flags(a, asked) & FN1_FLAG_GENERIC) != 0 && (nd_flags(a, m) & FN1_FLAG_GENERIC) != 0 {
+            // `fn show<W>` may be `fn show<Out>` here. A generic `impl` has its own parameters in front.
+            let (theirs, ours) = (s1_sym_str(a.pool, nd_c(a, asked)).split(','), s1_sym_str(a.pool, nd_c(a, m)).split(','))
+            let skip = ours.len() - theirs.len()
+            for k in 0..theirs.len() { if skip >= 0 { from.push(s1_intern(a.pool, theirs[k].trim())); to.push(s1_intern(a.pool, ours[skip + k].trim())) } }
+        }
+        let want = s1_clone_ast_subst(a, asked, from, to)
         if !s1_same_types(a, want, m) {
             s1_err(a, nd_line(a, m), "method_mismatch", f"`{proto_name}` asks for `{s1_fn_head(a, want, name)}`, not `{s1_fn_head(a, m, name)}`")
         }
@@ -5729,7 +5941,7 @@ pub trusted fn s1_sema_run(ast: S1Ast, items: ptr) -> i64 {
         const_kinds: [],
         const_vals: [],
         enum_names: vec_new(),
-        enum_nodes: vec_new(),
+        enum_nodes: vec_new(), twins: [], unsure: [],
         struct_names: vec_new(),
         struct_nodes: vec_new(),
         loc_names: vec_new(),
@@ -5882,6 +6094,7 @@ pub trusted fn s1_sema_run(ast: S1Ast, items: ptr) -> i64 {
         }
         i += 1
     }
+    s1_find_twins(s)
 
     for i in 0..vec_len(s.fn_nodes) {
         let fnd = vec_get(s.fn_nodes, i)
@@ -5980,7 +6193,9 @@ pub trusted fn s1_sema_run(ast: S1Ast, items: ptr) -> i64 {
                 s1_sema_condition(s, nd_a(ast, cnd))
                 s1_sema_propagate_bounds(s, nd_a(ast, cnd))
             }
+            s1_pick_in(s, s.cur_ret_ty, nd_a(ast, nd))
             s1_sema_expr(s, nd_a(ast, nd), 1)
+            s1_check_unsure(s)
             if !s1_is_alts(ast.pool, s.cur_ret_ty) { s1_check_unused(s, nd_a(ast, nd)) }
             if cnd != 0 && nd_kind(ast, cnd) == ND1_CONTRACT && nd_b(ast, cnd) != 0 {
                 let saved_l = vec_len(s.loc_names)

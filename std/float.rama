@@ -111,21 +111,26 @@ pub fn f64_to_str(x: f64) -> str {
     }
 }
 
-/// The text of a number with at most 15 digits, or "". Up to 10^22, powers of ten are exact, so one division decides.
-fn short_text(x: f64) -> str {
-    if x < 0.001 || x >= 1.0e15 { return "" }
+/// `x` as a whole number and how many of its digits stand after the point, such as `(285, 1)` for 28.5. This is for numbers
+/// from 0.001 with at most 15 digits, and others give `(-1, 0)`. Up to 10^22, powers of ten are exact, so one division decides.
+pub fn f64_digits(x: f64) -> (i64, i64) {
+    if x < 0.001 || x >= 1.0e15 { return (-1, 0) }
     mut pow = 1.0
     for k in 0..19 {
         let digits = x * pow
-        if digits >= 1.0e15 { return "" }
+        if digits >= 1.0e15 { return (-1, 0) }
         let whole = to_i64(digits + 0.5)
-        if to_f64(whole) / pow == x {
-            let text = f"{whole}"
-            return place_point(text, text.len() - k)
-        }
+        if to_f64(whole) / pow == x { return (whole, k) }
         pow = pow * 10.0
     }
-    return ""
+    return (-1, 0)
+}
+
+fn short_text(x: f64) -> str {
+    let (whole, places) = f64_digits(x)
+    if whole < 0 { return "" }
+    let text = f"{whole}"
+    return place_point(text, text.len() - places)
 }
 
 /// The power of ten just above 2^n, or one less

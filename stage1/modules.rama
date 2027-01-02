@@ -697,9 +697,11 @@ fn nm_variant_of(r: S1Names, ty: i64, sm: i64) -> i64 {
     return 0
 }
 
-// The same for a value `Enum.Variant`. Two enums in one file can have variants with the same name, which stand for one
-// of them only, so the name of the enum would not choose the variant.
-fn nm_enum_value(r: S1Names, nd: i64, ty: i64, sm: i64) -> i64 {
+// The same for a value `Enum.Variant`. Two enums in one file can have variants with the same name: then `nm_keep_enum` leaves
+// the name of the enum in the node, for the semantic checks.
+fn nm_enum_value(r: S1Names, ty: i64, sm: i64) -> i64 = nm_variant_of(r, ty, sm)
+
+fn nm_keep_enum(r: S1Names, nd: i64, ty: i64, sm: i64) {
     let v = nm_variant_of(r, ty, sm)
     mut i = if v != 0 { nm_first(r, sm) } else { -1 }
     mut n = 0
@@ -708,8 +710,7 @@ fn nm_enum_value(r: S1Names, nd: i64, ty: i64, sm: i64) -> i64 {
         if d.kind == DEF_VARIANT && d.name == v && nm_owns_type(r, d.mi, ty) { n += 1 }
         i = d.next
     }
-    if n > 1 { nm_err(r, nd, "ambiguous", f"two enums in the file of `{nm_str(r, ty)}` have a variant `{nm_str(r, sm)}`; rename one of them") }
-    return v
+    if n > 1 { nd_set_sym2(r.ast, nd, ty) }
 }
 
 fn nm_owns_type(r: S1Names, mi: i64, name: i64) -> bool {
@@ -759,8 +760,9 @@ fn nm_field(r: S1Names, nd: i64, kinds: i64) {
     }
     nm_receiver(r, recv)
     if nd_kind(a, recv) != ND1_IDENT || nm_is_var(r, nd_sym(a, recv)) { return }
-    let v = nm_enum_value(r, nd, nd_sym(a, recv), nd_sym(a, nd))
-    if v != 0 { nd_set_sym(a, nd, v); nd_set_kind(a, nd, ND1_IDENT); nd_set_a(a, nd, 0) } // `m.Color.Red`
+    let (ty, sm) = (nd_sym(a, recv), nd_sym(a, nd))
+    let v = nm_enum_value(r, ty, sm)
+    if v != 0 { nm_keep_enum(r, nd, ty, sm); nd_set_sym(a, nd, v); nd_set_kind(a, nd, ND1_IDENT); nd_set_a(a, nd, 0) } // `m.Color.Red`
 }
 
 // Makes a call of a plain name: `m.f(x)` becomes `f(x)`.
@@ -789,8 +791,9 @@ fn nm_method_call(r: S1Names, nd: i64) {
     nm_receiver(r, recv)
     nm_kids(r, nd)
     if nd_kind(a, recv) == ND1_IDENT && !nm_is_var(r, nd_sym(a, recv)) {
-        let v = nm_enum_value(r, nd, nd_sym(a, recv), sm)
-        if v != 0 { nm_set_callee(r, nd, recv, v); return } // `m.Color.Mix(1, 2)`
+        let ty = nd_sym(a, recv)
+        let v = nm_enum_value(r, ty, sm)
+        if v != 0 { nm_set_callee(r, nd, recv, v); nm_keep_enum(r, nd, ty, sm); return } // `m.Color.Mix(1, 2)`
     }
     let d = nm_lookup(r, sm, DEF_FN, nm_ext(r, nd))
     if d >= 0 {

@@ -2,6 +2,23 @@
 
 Rama is an alpha project: every version can change the language. Updates count up the last number: 0.1.1, 0.1.2, and so on. Each version below lists what is new and, under "Upgrade", what to change in your code. `rama --version` prints the version you have.
 
+## 0.1.20
+
+- **JSON goes straight between your types and text:** `json.write(x)` and `json.read<T>(text)` for types with `@json.Data` no longer build a `json.Value` in between, while keeping the same results and error messages; `json.parse` is faster too. In `benchmarks/json_suite/run.py` (200,000 records, 18 MB of text, MB/s, best of five), Rama writes at 870, reads records at 725, and reads any data at 350, up from 176, 88, and 120 in 0.1.19. On the same test, Rust with `serde_json` does 1,650, 640, and 230, and Node does 630 for writing and 335 for reading any data. Rama is faster than `serde_json` at reading and about half as fast at writing. JSON strictly follows RFC 8259, and the public JSONTestSuite is now a permanent test; the only known gap is that a text containing `\u0000` is refused because a Rama string cannot hold a zero byte yet.
+- **Direct streaming formats (`std/data`):** `std/data` now provides `proto Writer` and `proto Reader`, and `proto Data` gains `write_to` and `read_from` with default bodies so existing `impl Data` blocks need no changes. A new format such as CBOR or YAML can implement `Writer` and `Reader` so every `@data.Data` type works with it at full speed without building a `Value`.
+- **Shared enum variant names:** two enums can now share variant names in the same file or across modules, such as `Start` in both `Event` and `Trip`. The expected type picks the variant in variables (`let e: Event = Start`), arguments, return values, struct fields, list items, and `match` patterns, and `Event.Start` or `Event.Move(3)` works everywhere as a value or pattern. When no type decides, the compiler reports the ambiguity and names both qualified forms.
+- **Passing type parameters on:** calling `twice<i64, W>(a, b)` inside a generic function or method now works, and a generic method in an `impl` may name its type parameters differently from the `proto`.
+- **Faster programs and compiler:** the optimizer now runs on almost all functions (up from about a third), handling fields, struct literals, `match`, `loop`, and methods, and inlining small functions with early returns. Text length, comparison, and copying now process eight bytes at a time: joining 30 million short texts takes 200 ms instead of 416 ms. The compiler itself is 4% faster and uses 10% less memory than in 0.1.19, although it now does more.
+
+### Fixed
+
+- With `-O2`, a function call inside a comparison whose result was stored, such as `let is_done = step(x) == 2`, ran twice, repeating any side effects. Random test programs compared against Python caught the mistake.
+- `rama profile` counted time from a second thread under the function that spawned it, and reported a wrong status for some programs that ended through a signal.
+
+### Upgrade
+
+- Nothing needs to change in your code.
+
 ## 0.1.19
 
 - **`@json.Data` replaces `impl json.Data for Hut` without a body:** put `@json.Data` above a struct or enum to make it readable and writable with `json.write` and `json.read`. Annotations for names and fields can now use the format prefix too, such as `@json.Name("price_eur")`, `@json.Names("camelCase")`, and `@json.OmitEmpty`; they mean the same as `@data.Name` and the other `@data` annotations, which still work. Writing `impl json.Data for Hut` without a body is now an error (`missing_body`) whose message suggests `@json.Data`, except for a type from another module (`impl json.Data for m.Hut`), which stays valid because a file cannot annotate a type it does not define. For full control, write `impl json.Data for Hut { fn to_data(..) .. fn from_data(..) .. }`.

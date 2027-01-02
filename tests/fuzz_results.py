@@ -10,6 +10,9 @@ struct Bad { code: i64 }
 
 impl Error for Bad { fn message(self) -> str = f"bad {self.code}" }
 
+// Shows how often and in which order things happen
+fn say(x: i64) -> i64 { println(f"say {x}"); return x }
+
 fn grow(mut list: Vec<i64>) -> i64 { list.push(1); return list.len() }
 
 // The compiler forgets which type it is.
@@ -23,6 +26,7 @@ class Bad(Exception):
     def __init__(self, code): self.code = code
 def is_a(v, t): return type(v) is t
 def any(x): return x
+def say(x): out.append(f"say {x}"); return x
 def grow(list): list.append(1); return len(list)
 out = []
 """
@@ -46,14 +50,16 @@ class Maker:
         """A whole number, in Rama and in Python"""
         r = self.r
         names = [v for v, t, _ in scope if t == INT]
-        k = r.randrange(7)
+        k = r.randrange(9)
         if depth == 0 or k < 2: return (str(r.randrange(9)),) * 2
         if k < 4 and names: return (r.choice(names),) * 2
         if k == 4 and self.fns:
             call = self.call(scope, PAIR, depth - 1)
             if call: v = self.name(); return f"{{ let ({v}, _b) = {call[0]}; {v} }}", f"({call[1]})[0]"
+        if k == 7: a = self.int(scope, depth - 1); return f"say({a[0]})", f"say({a[1]})"
         a, b = self.int(scope, depth - 1), self.int(scope, depth - 1)
-        op = r.choice(["+", "-"])
+        if k == 8: op, n = r.choice(["<", "==", ">=", "!=", ">", "<="]), r.randrange(9); return f"(if {a[0]} {op} {n} {{ {b[0]} }} else {{ {n} }})", f"({b[1]} if {a[1]} {op} {n} else {n})"
+        op = r.choice(["+", "-", "*", "&", "|", "^"])
         return f"({a[0]} {op} {b[0]})", f"({a[1]} {op} {b[1]})"
 
     def text(self, scope):
@@ -109,7 +115,7 @@ class Maker:
         """Statements; each is (lines in Rama, lines in Python)"""
         scope, rama, py = list(scope), [], []
         for _ in range(size):
-            k = self.r.randrange(11)
+            k = self.r.randrange(13)
             t = self.r.choice([INT, ONE, ONE, PAIR, TRIO])
             if k < 3:
                 v, m = self.name(), self.r.randrange(2)
@@ -148,6 +154,15 @@ class Maker:
                 rama.append(f"let ({', '.join(names)}) = {e[0]}"); py.append(f"{', '.join(names)} = {e[1]}")
                 if t == PAIR: rama.append(f'println(f"{{{names[0]}}} {{{names[1]}}}")'); py.append(f"out.append(f'{{{names[0]}}} {{{names[1]}}}')")
                 else: scope += [(names[0], INT, 0), (names[1], ONE, 0), (names[2], INT, 0)]
+            elif k == 11:
+                v, (c, _w), a = self.name("b"), self.cond(scope), self.int(scope, 0)
+                rama.append(f"let {v} = {c[0]}"); py.append(f"{v} = {c[1]}")
+                rama.append(f"if {v} {{ println(\"yes {a[0]}\") }}"); py.append(f"if {v}: out.append('yes {a[0]}')")
+            elif k == 12:
+                # A list, changed and read in a loop with an end in the middle
+                w, i, a, b = self.name(), self.name("i"), self.int(scope, 1), self.int(scope, 0)
+                rama += [f"mut {w} = [{b[0]}]", f"mut {i} = 0", "loop {", f"{i} += 1", f"if {i} == 4 {{ break }}", f"if {i} == 2 {{ continue }}", f"{w}.push({a[0]})", f"{w}[0] = {w}[0] + {i}", "}", f'println(f"{{{w}[0]}} {{{w}.len()}}")']
+                py += [f"{w} = [{b[1]}]", f"{i} = 0", "while True:", f"    {i} += 1", f"    if {i} == 4: break", f"    if {i} == 2: continue", f"    {w}.append({a[1]})", f"    {w}[0] = {w}[0] + {i}", f"out.append(f'{{{w}[0]}} {{len({w})}}')"]
             elif k == 9 and ty == TRY:
                 call = self.call(scope, TRY, 1)
                 if not call: continue

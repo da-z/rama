@@ -22,11 +22,38 @@ use std/os/system
 /// | `"rama"` | `4` |
 pub trusted fn str_len(s: str) -> i64 {
     if s == 0 { return 0 }
+    let p: ptr = s
+    // Eight bytes that start at a multiple of 8 never reach into memory of somebody else. The ones before the text do not count.
+    mut i = -(p & 7)
+    mut before = (1 << (-i * 8)) - 1
+    loop {
+        let end = zero_byte(load64(p, i) | before)
+        if end != 0 { return i + (ctz64(end) >> 3) }
+        before = 0
+        i += 8
+    }
+}
+
+/// Not 0 when one of the eight bytes of `word` is 0. The lowest bit that is set belongs to the first such byte.
+pub fn zero_byte(word: i64) -> i64 = (word - 72340172838076673) & (word ^ -1) & (128 * 72340172838076673)
+
+/// Copies `n` bytes from `from` to `to`, which are different places.
+pub trusted fn copy_bytes(to: ptr, from: ptr, n: i64) -> i64 {
     mut i = 0
-    while load8(s, i) != 0 {
+    if n >= 8 {
+        let last = load64(from, n - 8) // the last eight bytes may overlap the ones before
+        while i < n - 8 {
+            store64(to, i, load64(from, i))
+            i += 8
+        }
+        store64(to, n - 8, last)
+        return n
+    }
+    while i < n {
+        store8(to, i, load8(from, i))
         i += 1
     }
-    return i
+    return n
 }
 
 pub trusted fn str_byte(s: str, i: i64) -> i64 {
@@ -35,13 +62,23 @@ pub trusted fn str_byte(s: str, i: i64) -> i64 {
 
 pub trusted fn str_eq(a: str, b: str) -> bool {
     if #same(a, b) { return true }
-    if a == 0 || b == 0 { return false }
+    if a == 0 || b == 0 || load8(a, 0) != load8(b, 0) { return false }
+    let p: ptr = a
+    let q: ptr = b
     mut i = 0
     loop {
-        let ca = load8(a, i)
-        let cb = load8(b, i)
-        if ca != cb { return false }
-        if ca == 0 { return true }
+        if ((p + i) & 4095) <= 4088 && ((q + i) & 4095) <= 4088 { // eight bytes of the same page
+            let w = load64(p, i)
+            let differs = w ^ load64(q, i)
+            let end = zero_byte(w)
+            if differs != 0 { return end != 0 && ctz64(end) < (ctz64(differs) & -8) }
+            if end != 0 { return true }
+            i += 8
+            continue
+        }
+        let c = load8(p, i)
+        if c != load8(q, i) { return false }
+        if c == 0 { return true }
         i += 1
     }
     return true
@@ -77,16 +114,8 @@ pub trusted fn str_concat(a: str, b: str) -> str {
     let la = str_len(a)
     let lb = str_len(b)
     let p = alloc(la + lb + 1)
-    mut i = 0
-    while i < la {
-        store8(p, i, load8(a, i))
-        i += 1
-    }
-    mut j = 0
-    while j < lb {
-        store8(p, la + j, load8(b, j))
-        j += 1
-    }
+    copy_bytes(p, a, la)
+    copy_bytes(p + la, b, lb)
     store8(p, la + lb, 0)
     return p
 }
@@ -99,11 +128,8 @@ pub trusted fn str_slice(s: str, start: i64, n: i64) -> str {
     let st = if start < 0 { 0 } else { start }
     let cnt = if n <= 0 { 0 } else { n }
     let p = alloc(cnt + 1)
-    mut i = 0
-    while i < cnt {
-        store8(p, i, load8(s, st + i))
-        i += 1
-    }
+    let from: ptr = s
+    copy_bytes(p, from + st, cnt)
     store8(p, cnt, 0)
     return p
 }
@@ -246,7 +272,7 @@ pub trusted fn bytes_slice_str(b: Vec<u8>, off: i64, n: i64) -> str {
     let cnt = if n > rem { rem } else { n }
     let p = alloc(cnt + 1)
     let sp = load64(b, 0)
-    for i in 0..cnt { store8(p, i, load8(sp, off + i)) }
+    copy_bytes(p, sp + off, cnt)
     store8(p, cnt, 0)
     return p
 }
@@ -258,7 +284,7 @@ pub trusted fn bytes_slice(b: Vec<u8>, off: i64, n: i64) -> Vec<u8> {
     let cnt = if n > rem { rem } else { n }
     let out = bytes_new(cnt + 1)
     let sp = load64(b, 0)
-    for i in 0..cnt { store8(out.data, i, load8(sp, off + i)) }
+    copy_bytes(out.data, sp + off, cnt)
     out.len = cnt
     return out
 }
@@ -273,15 +299,7 @@ trusted fn buf_grow(old: ptr, used: i64, cap: i64, ncap: i64) -> ptr {
     let end = old + have
     if cap > 0 && #alloc(0) == end && #alloc(ncap - have) == end { return old }
     let nw = #alloc(ncap)
-    mut i = 0
-    while i + 8 <= used {
-        #store64(nw, i, #load64(old, i))
-        i += 8
-    }
-    while i < used {
-        #store8(nw, i, #load8(old, i))
-        i += 1
-    }
+    copy_bytes(nw, old, used)
     return nw
 }
 
@@ -298,8 +316,8 @@ pub trusted fn bytes_ensure(b: Vec<u8>, extra: i64) -> i64 {
 }
 
 pub trusted fn bytes_push(b: Vec<u8>, v: i64) -> i64 {
-    bytes_ensure(b, 1)
     let n = load64(b, 8)
+    if n >= load64(b, 16) { bytes_ensure(b, 1) }
     let p = load64(b, 0)
     store8(p, n, v & 255)
     store64(b, 8, n + 1)
@@ -338,11 +356,7 @@ pub trusted fn bytes_push_str(b: Vec<u8>, s: str) -> i64 {
     bytes_ensure(b, sl)
     let n = load64(b, 8)
     let p = load64(b, 0)
-    mut i = 0
-    while i < sl {
-        store8(p, n + i, load8(s, i))
-        i += 1
-    }
+    copy_bytes(p + n, s, sl)
     store64(b, 8, n + sl)
     return sl
 }
@@ -353,11 +367,7 @@ pub trusted fn bytes_push_bytes(dst: Vec<u8>, src: Vec<u8>) -> i64 {
     let n = load64(dst, 8)
     let dp = load64(dst, 0)
     let sp = load64(src, 0)
-    mut i = 0
-    while i < sl {
-        store8(dp, n + i, load8(sp, i))
-        i += 1
-    }
+    copy_bytes(dp + n, sp, sl)
     store64(dst, 8, n + sl)
     return sl
 }
@@ -366,11 +376,7 @@ pub trusted fn bytes_to_str(b: Vec<u8>) -> str {
     let n = bytes_len(b)
     let p = alloc(n + 1)
     let sp = bytes_ptr(b)
-    mut i = 0
-    while i < n {
-        store8(p, i, load8(sp, i))
-        i += 1
-    }
+    copy_bytes(p, sp, n)
     store8(p, n, 0)
     return p
 }

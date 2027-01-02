@@ -3654,6 +3654,38 @@ BODIES_MISTAKES = [
 ]
 
 
+def run_same_variants_tests(s1_bin):
+    """Enums may share the names of variants: the type of a place picks the one that is meant, and `Event.Start` always works."""
+    env = dict(os.environ, RAMA_HOME=RAMA_DIR)
+    want = """{"first":"Start","last":{"kind":"Start"},"more":["Start",{"Move":3},{"Text":"a"}],"maybe":{"kind":"Stop"}}
+1
+["Start",{"Text":"t"},{"Move":9},"Start"]
+trip starts
+trip 4
+trip starts
+trip stops x
+trip 3
+{"Text":"many"}
+true true true
+new
+new
+"""
+    plain = "start move_3 move_x start 1_x_2 stop start start move_4 start start move_y 3_x_4".replace(" ", "\n").replace("_", " ") + "\n"
+    with tempfile.TemporaryDirectory() as tmp:
+        home = os.path.join(tmp, "same")
+        shutil.copytree(os.path.join(RAMA_DIR, "tests", "same_variants"), home)
+        for opt in ("-O0", "-O2"):
+            r = run([s1_bin, "run", opt, "main.rama"], cwd=home, env=env)
+            assert r.stdout == want, r.stdout + r.stderr
+            r = run([s1_bin, "run", opt, "plain.rama"], cwd=home, env=env)
+            assert r.stdout == plain, r.stdout + r.stderr
+        r = run([s1_bin, "check", "bad.rama"], cwd=home, env=env)
+        for line, text in ((6, "`Start` is a variant of `Event` and of `Told`: write `Event.Start` or `Told.Start`"), (8, "value 1 of `Event.Move` is `i64`, not `str`"),
+                           (9, "value 1 of `Told.Move` is `str`, not `i64`"), (10, "`Event.Move` takes 1 value, not 2"), (11, "`e` of `Box.add` is `Event`, not `Told`")):
+            assert re.search(rf"bad.rama:{line}: error\[\w+\]: {re.escape(text)}", r.stdout + r.stderr), (line, r.stdout + r.stderr)
+    print("  [PASS] enums with the same names of variants")
+
+
 def run_result_words_tests(s1_bin):
     """Results with several parts need no memory, and functions in a `proto` can have a body."""
     env = dict(os.environ, RAMA_HOME=RAMA_DIR)
@@ -4801,6 +4833,36 @@ def run_data_annotation_tests(s1_bin, td):
     ok(f"annotations of data: names, empty fields, converters, tags, and {len(DATA_NOTES_MISTAKES)} mistakes")
 
 
+# Type parameters go on to other functions, a method may name its own ones as it likes, and `impl P for Vec<u8>` has none
+TYPES_PASSED_ON = """proto Show { fn show(self) -> str; fn show_with<A: Show>(self, a: A) -> str }
+
+impl Show for i64 {
+    fn show(self) -> str = f"{self}"
+    fn show_with<Other: Show>(self, a: Other) -> str = twice<i64, Other>(self, a)
+}
+
+impl Show for Vec<u8> {
+    fn show(self) -> str = f"[{self[0]}]"
+    fn show_with<B: Show>(self, a: B) -> str = twice<Vec<u8>, B>(self, a)
+}
+
+fn twice<A: Show, B: Show>(a: A, b: B) -> str = f"{a.show()} {b.show()}"
+
+struct Hut { id: i64 }
+
+impl Hut { fn both<W: Show>(self, w: W) -> str = twice<i64, W>(self.id, w) }
+
+fn outer<W: Show>(w: W) -> str = twice<i64, W>(3, w)
+
+fn main() {
+    println(outer(4))
+    println(Hut { id: 1 }.both(2))
+    let six: Vec<u8> = []
+    six.push(6)
+    println(5.show_with<Vec<u8>>(six))
+}
+"""
+
 def run_data_and_json_tests(s1_bin, td):
     """`impl Data` without a body, `json!` with Rama values, generic `impl` blocks and methods, and exact `f64` text."""
     import struct
@@ -4823,6 +4885,11 @@ def run_data_and_json_tests(s1_bin, td):
         got = run([exe, nums], timeout=60).stdout.splitlines()
         wrong = [(s, g, w) for s, g, w in zip(cases, got, want) if g != w]
         assert len(got) == len(want) and not wrong, f"{b} {opt}: {len(wrong)} wrong, {wrong[:3]}"
+        r = run([b, "test", opt, "tests/test_json_direct.rama"], cwd=RAMA_DIR, env=env, timeout=100)
+        assert r.returncode == 0 and "6 passed, 0 failed" in r.stdout, f"{b} {opt}: {r.stdout}{r.stderr}"
+    with open(path, "w") as f: f.write(TYPES_PASSED_ON)
+    r = run([b, "run", "--allow-unformatted", path], env=env, timeout=30)
+    assert r.stdout == "3 4\n1 2\n5 [6]\n", f"{b}: {r.stdout}{r.stderr}"
     two = os.path.join(td, "data_two"); os.makedirs(two, exist_ok=True)
     with open(os.path.join(two, "home.rama"), "w") as f: f.write(DATA_HOME)
     with open(os.path.join(two, "main.rama"), "w") as f: f.write(DATA_USER)
@@ -6789,9 +6856,9 @@ fn main() {
         "main.rama": 'use ku\nuse util\n\nfn main() { println(f"{eu(1)} {up(2)}") }\n'}, ["2 3"])
     fails("main of an imported file", {"m.rama": "pub fn main() { println(1) }\n", "main.rama": 'use m as m\n\nfn main() { m.main() }\n'},
           "main.rama:3: error[not_visible]", "`main` of")
-    fails("a variant of two enums", {
-        "m.rama": "pub enum A { X(i64), Y(i64) }\n\npub enum B { Y(i64), X(i64) }\n",
-        "main.rama": 'use m as m\n\nfn main() {\n    let _x = m.B.X(1)\n}\n'}, "main.rama:4: error[ambiguous]", "have a variant `X`")
+    prints("a variant of two enums", {
+        "m.rama": "pub enum A { X(i64), Y(i64) }\n\npub enum B { Y(i64), X(i64) }\n\npub fn of_a(a: A) -> i64 = match a { X(n) => n, Y(n) => 10 * n }\n\npub fn of_b(b: B) -> i64 = match b { X(n) => 100 * n, Y(n) => 1000 * n }\n",
+        "main.rama": 'use m as m\n\nfn main() {\n    println(f"{m.of_b(m.B.X(1))} {m.of_a(m.A.X(1))} {m.of_b(m.B.Y(1))} {m.of_a(m.Y(1))}")\n}\n'}, ["100 1 1000 10"])
     fails("a false proof about a constant with a prefix", {**cap, "main.rama": 'use m as m\n\nproof wrong(top: i64) : Eq(m.top, top) { refl }\n\nfn main() {}\n'}, "error[")
     fails("hidden type", 'use json as json\nfn f(p: Page) {}\nfn main() {}', "error[not_visible]", "write `json.Page`")
     fails("hidden constant", 'use json as json\nfn main() { println(f"{LIMIT}") }', "error[not_visible]", "write `json.LIMIT`")
@@ -7695,6 +7762,7 @@ def main():
         run_no_value_tests(s1_bin)
         run_mut_fact_tests(s1_bin)
         run_result_words_tests(s1_bin)
+        run_same_variants_tests(s1_bin)
         run_case_split_tests(s1_bin)
         run_name_tests(s1_bin)
         run_readme_tests(s1_bin)

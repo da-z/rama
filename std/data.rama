@@ -29,6 +29,105 @@ impl Error for DataError {
 pub proto Data {
     fn to_data(self) -> Value
     fn from_data(v: Value) -> Self | DataError
+
+    /// Gives the same data to a format, piece by piece. `@json.Data` writes this, so that no `Value` is needed.
+    fn write_to<W: Writer>(self, mut w: W) { write_value_to(self.to_data(), mut w) }
+
+    /// Reads the same data from a format. For `Unfit`, the format starts again with `from_data`, which says what is wrong.
+    fn read_from<R: Reader>(mut r: R) -> Self | Unfit {
+        let v = r.value()?
+        let x = Self.from_data(v) else { return Unfit }
+        return x
+    }
+}
+
+/// A format that takes data piece by piece, such as the JSON text that `json.write` fills
+pub proto Writer {
+    fn null(mut self)
+    fn truth(mut self, b: bool)
+    fn whole(mut self, n: i64)
+
+    /// A number as its digits
+    fn number(mut self, digits: str)
+    fn text(mut self, s: str)
+
+    fn start_list(mut self)
+
+    /// Comes before every item.
+    fn item(mut self)
+    fn end_list(mut self)
+
+    fn start_record(mut self)
+
+    /// The name of the value that comes next
+    fn name(mut self, name: str)
+
+    /// The same for a name of only letters, digits, and `_`, which no format has to write in a special way
+    fn plain_name(mut self, name: str) { self.name(name) }
+    fn end_record(mut self)
+
+    fn fraction(mut self, x: f64) {
+        let text = f64_to_str(x)
+        if text.contains("n") { self.null() } else { self.number(text) } // `nan` and `inf` have no digits
+    }
+}
+
+/// A format that gives data piece by piece. After the first piece that is not as expected, nothing fits any more.
+pub proto Reader {
+    /// Takes `null`, if it comes next.
+    fn null(mut self) -> bool
+    fn truth(mut self) -> bool | Unfit
+    fn whole(mut self) -> i64 | Unfit
+    fn fraction(mut self) -> f64 | Unfit
+    fn text(mut self) -> str | Unfit
+
+    /// Data of any kind
+    fn value(mut self) -> Value | Unfit
+
+    /// Skips data of any kind.
+    fn skip(mut self)
+
+    /// Starts a list. `item` then says before each item whether there is one more.
+    fn start_list(mut self)
+    fn item(mut self) -> bool
+
+    /// Starts a record. `field` then says before each value whether there is one more, and `is_name` compares its name.
+    fn start_record(mut self)
+    fn field(mut self) -> bool
+    fn is_name(self, name: str) -> bool
+
+    /// Starts the next field if it is `name`, which is quicker than `field` and `is_name`. A format may always say no.
+    fn next_field(mut self, _name: str) -> bool = false
+
+    /// Starts a variant of an enum, whose name `is_name` compares. Does it have values?
+    fn start_variant(mut self) -> bool
+
+    /// Was everything as expected so far?
+    fn fits(self) -> bool
+}
+
+/// Returned by a `Reader` for data that is not as expected.
+pub struct Unfit
+
+impl Error for Unfit { fn message(self) -> str = "the data does not fit the type" }
+
+fn write_value_to<W: Writer>(v: Value, mut w: W) {
+    match v {
+        Null => { w.null() },
+        Bool(b) => { w.truth(b) },
+        Number(n) => { w.number(n) },
+        Text(t) => { w.text(t) },
+        List(items) => {
+            w.start_list()
+            for x in items { w.item(); write_value_to(x, mut w) }
+            w.end_list()
+        },
+        Record(names, values) => {
+            w.start_record()
+            for i in 0..names.len() { w.name(names[i]); write_value_to(values[i], mut w) }
+            w.end_record()
+        }
+    }
 }
 
 pub fn wrong(wanted: str, found: Value) -> DataError {
@@ -48,6 +147,8 @@ impl Data for str {
     fn from_data(v: Value) -> str | DataError {
         return match v { Text(t) => t, _ => wrong("text", v) }
     }
+    fn write_to<W: Writer>(self, mut w: W) { w.text(self) }
+    fn read_from<R: Reader>(mut r: R) -> str | Unfit = r.text()
 }
 
 impl Data for bool {
@@ -55,6 +156,8 @@ impl Data for bool {
     fn from_data(v: Value) -> bool | DataError {
         return match v { Bool(b) => b, _ => wrong("true or false", v) }
     }
+    fn write_to<W: Writer>(self, mut w: W) { w.truth(self) }
+    fn read_from<R: Reader>(mut r: R) -> bool | Unfit = r.truth()
 }
 
 impl Data for i64 {
@@ -64,6 +167,8 @@ impl Data for i64 {
         if !is_whole(text) { return wrong("a whole number", v) }
         return text.to_int()
     }
+    fn write_to<W: Writer>(self, mut w: W) { w.whole(self) }
+    fn read_from<R: Reader>(mut r: R) -> i64 | Unfit = r.whole()
 }
 
 fn whole_between(v: Value, least: i64, most: i64) -> i64 | DataError {
@@ -71,34 +176,51 @@ fn whole_between(v: Value, least: i64, most: i64) -> i64 | DataError {
     return if n < least || n > most { wrong(f"a whole number from {least} to {most}", v) } else { n }
 }
 
+fn next_between<R: Reader>(mut r: R, least: i64, most: i64) -> i64 | Unfit {
+    let n = r.whole()?
+    return if n < least || n > most { Unfit } else { n }
+}
+
 impl Data for u8 {
     fn to_data(self) -> Value = Number(f"{self}")
     fn from_data(v: Value) -> u8 | DataError = whole_between(v, 0, 255)?
+    fn write_to<W: Writer>(self, mut w: W) { w.whole(self) }
+    fn read_from<R: Reader>(mut r: R) -> u8 | Unfit = next_between(mut r, 0, 255)?
 }
 
 impl Data for i8 {
     fn to_data(self) -> Value = Number(f"{self}")
     fn from_data(v: Value) -> i8 | DataError = whole_between(v, -128, 127)?
+    fn write_to<W: Writer>(self, mut w: W) { w.whole(self) }
+    fn read_from<R: Reader>(mut r: R) -> i8 | Unfit = next_between(mut r, -128, 127)?
 }
 
 impl Data for u16 {
     fn to_data(self) -> Value = Number(f"{self}")
     fn from_data(v: Value) -> u16 | DataError = whole_between(v, 0, 65535)?
+    fn write_to<W: Writer>(self, mut w: W) { w.whole(self) }
+    fn read_from<R: Reader>(mut r: R) -> u16 | Unfit = next_between(mut r, 0, 65535)?
 }
 
 impl Data for i16 {
     fn to_data(self) -> Value = Number(f"{self}")
     fn from_data(v: Value) -> i16 | DataError = whole_between(v, -32768, 32767)?
+    fn write_to<W: Writer>(self, mut w: W) { w.whole(self) }
+    fn read_from<R: Reader>(mut r: R) -> i16 | Unfit = next_between(mut r, -32768, 32767)?
 }
 
 impl Data for u32 {
     fn to_data(self) -> Value = Number(f"{self}")
     fn from_data(v: Value) -> u32 | DataError = whole_between(v, 0, 4294967295)?
+    fn write_to<W: Writer>(self, mut w: W) { w.whole(self) }
+    fn read_from<R: Reader>(mut r: R) -> u32 | Unfit = next_between(mut r, 0, 4294967295)?
 }
 
 impl Data for i32 {
     fn to_data(self) -> Value = Number(f"{self}")
     fn from_data(v: Value) -> i32 | DataError = whole_between(v, -2147483648, 2147483647)?
+    fn write_to<W: Writer>(self, mut w: W) { w.whole(self) }
+    fn read_from<R: Reader>(mut r: R) -> i32 | Unfit = next_between(mut r, -2147483648, 2147483647)?
 }
 
 impl Data for f64 {
@@ -111,11 +233,15 @@ impl Data for f64 {
         let x = f64_read(text) else { return wrong("a number", v) }
         return x
     }
+    fn write_to<W: Writer>(self, mut w: W) { w.fraction(self) }
+    fn read_from<R: Reader>(mut r: R) -> f64 | Unfit = r.fraction()
 }
 
 impl Data for Value {
     fn to_data(self) -> Value = self
     fn from_data(v: Value) -> Value | DataError = v
+    fn write_to<W: Writer>(self, mut w: W) { write_value_to(self, mut w) }
+    fn read_from<R: Reader>(mut r: R) -> Value | Unfit = r.value()
 }
 
 fn is_whole(text: str) -> bool {
@@ -142,6 +268,17 @@ impl<T: Data> Data for Vec<T> {
         }
         return out
     }
+    fn write_to<W: Writer>(self, mut w: W) {
+        w.start_list()
+        for x in self { w.item(); x.write_to(mut w) }
+        w.end_list()
+    }
+    fn read_from<R: Reader>(mut r: R) -> Vec<T> | Unfit {
+        let out: Vec<T> = []
+        r.start_list()
+        while r.item() { out.push(T.read_from(mut r)?) }
+        return if r.fits() { out } else { Unfit }
+    }
 }
 
 /// A list of numbers, as for every other list
@@ -161,6 +298,17 @@ impl Data for Vec<u8> {
         }
         return out
     }
+    fn write_to<W: Writer>(self, mut w: W) {
+        w.start_list()
+        for b in self { w.item(); w.whole(b) }
+        w.end_list()
+    }
+    fn read_from<R: Reader>(mut r: R) -> Vec<u8> | Unfit {
+        let out: Vec<u8> = []
+        r.start_list()
+        while r.item() { out.push(next_between(mut r, 0, 255)?) }
+        return if r.fits() { out } else { Unfit }
+    }
 }
 
 /// The field `name` of a record as a `T`
@@ -174,6 +322,9 @@ pub fn read_field<T: Data>(v: Value, name: str) -> T | DataError {
 pub fn read_field_or<T: Data>(v: Value, name: str, fallback: T) -> T | DataError {
     return match v.get(name) { Null => fallback, _ => read_field<T>(v, name) }
 }
+
+/// The next data of a format as a `T`
+pub fn next_as<T: Data, R: Reader>(mut r: R) -> T | Unfit = T.read_from(mut r)
 
 pub fn read_as<T: Data>(v: Value) -> T | DataError = T.from_data(v)
 

@@ -245,7 +245,7 @@ rama build -O2 hello.rama -o hello
 
 - `fn main()` declares the entry point and implicitly returns exit code `0`. You can also write `fn main() -> i64` and return an explicit status code when needed.
 - `fn main(args: Vec<str>)` gets the words of the command line: with `rama run hello.rama -- Ana`, `args[0]` is `"Ana"`, and `args.len()` is 1.
-- `println(...)` writes a line to standard output. Rama links against zero C libraries, and the resulting static binary is 1,824 bytes.
+- `println(...)` writes a line to standard output. Rama links against zero C libraries, and the resulting static binary is 1,920 bytes.
 - String interpolation uses `f"..."` (for example `println(f"count = {n}")`), `f"{price:.2}"` writes two digits after the point, `f"{names.get(0, "nobody")}"` may hold texts of its own, and raw strings use `r#"..."#` or `rf#"..."#`.
 - Strings know the escapes `\n`, `\r`, `\t`, `\0`, `\\`, `\"`, `\'`, `\x1B` for a byte up to `7F`, and `\u{1F600}` for any character. Any other escape is an error.
 - A character in single quotes is its number: `'A'` is 65 and `'€'` is 8364.
@@ -1359,6 +1359,30 @@ fn area_approx(s: Shape) -> i64 {
 ```
 
 For mathematical data structures reasoned about by Rama's proof kernel, declare `inductive` types (covered in [Chapter 5](/book/ch05-00-verification)).
+
+## Shared variant names
+
+Two enums can have variants with the same name, in the same file or across different modules. The expected type picks the right variant in variable bindings, function arguments, return values, struct fields, list items, and `match` patterns. Qualifying a variant with its enum name (`Event.Start`, `Event.Move(3)`) always works as a value or a pattern:
+
+```rama
+enum Event { Start, Move(i64) }
+enum Trip { Start, Stop }
+
+fn describe(e: Event) -> str = match e {
+    Start => "event start",
+    Move(steps) => f"move {steps}"
+}
+
+test "shared variant names" {
+    let e: Event = Start
+    let t: Trip = Start
+    assert_eq(describe(e), "event start")
+    assert_eq(describe(Event.Move(3)), "move 3")
+    assert(match t { Trip.Start => true, Stop => false })
+}
+```
+
+When no expected type decides, the compiler reports the ambiguity (`Start` is a variant of `Event` and of `Trip`, and suggests writing `Event.Start` or `Trip.Start`).
 "#
     ))
 
@@ -1490,6 +1514,39 @@ test "annotated hut" {
 ```
 
 [`ext/json@0.1.0`](/extensions/json) lists all data annotations, including `@json.Name`, `@json.Alias`, `@json.Flatten`, `@json.Convert`, `@json.Strict`, and `@json.Tag`. Write `impl json.Data for Hut { fn to_data(..) .. fn from_data(..) .. }` yourself only when those are not enough.
+
+`json.write` and `json.read` for `@json.Data` types go straight between your types and text without building an intermediate `json.Value`, strictly following RFC 8259 (refusing `\u0000` because a Rama string cannot hold a zero byte yet). On `benchmarks/json_suite/run.py` (200,000 records, 18 MB), Rama reads records at 725 MB/s and writes at 870 MB/s, faster than Rust's `serde_json` at reading and about half as fast at writing.
+
+To add a new format such as CBOR or YAML, implement `proto Writer` and `proto Reader` from `std/data`. `proto Data` already includes `write_to` and `read_from` with default bodies (and `@data.Data` generates direct implementations), so every `@data.Data` type works with your format without building a `Value`:
+
+```rama
+use std/data as data
+
+struct LineWriter { out: Vec<u8> = [], sep: str = "" }
+
+impl data.Writer for LineWriter {
+    fn null(mut self) { self.out.append("null") }
+    fn truth(mut self, b: bool) { self.out.append(if b { "true" } else { "false" }) }
+    fn whole(mut self, n: i64) { self.out.append(f"{n}") }
+    fn number(mut self, digits: str) { self.out.append(digits) }
+    fn text(mut self, s: str) { self.out.append(s) }
+    fn start_list(mut self) { self.out.append("["); self.sep = "" }
+    fn item(mut self) { self.out.append(self.sep); self.sep = ", " }
+    fn end_list(mut self) { self.out.append("]") }
+    fn start_record(mut self) { self.sep = "" }
+    fn name(mut self, name: str) { self.out.append(self.sep).append(name).append("="); self.sep = " " }
+    fn end_record(mut self) { }
+}
+
+@data.Data
+struct Hut { name: str, price: f64, open: bool }
+
+test "handwritten format" {
+    mut w = LineWriter { }
+    Hut { name: "Reed", price: 28.0, open: true }.write_to(mut w)
+    assert_eq(w.out.to_str(), "name=Reed price=28.0 open=true")
+}
+```
 
 ## Asking for a type
 

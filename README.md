@@ -91,6 +91,8 @@ fn main() { println(f"{factorial(10)}") }
 | Blood (`-O3`) | 437.1 | 8.99 | 3,636 | 138.3 | 46 |
 | Rust (`rustc -O`) | 148.7 | 9.26 | 4,048 | 4,397.1 | 31 |
 
+JSON (`python3 benchmarks/json_suite/run.py`, 200,000 records, 18 MB, best of five, MB/s): Rama writes at 870, reads records at 725, and reads any data at 350; Rust with `serde_json` does 1,650, 640, and 230, and Node does 630 for writing and 335 for reading any data.
+
 ## Quick start
 
 Tell your coding agent:

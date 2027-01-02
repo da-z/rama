@@ -392,6 +392,7 @@ struct S1Cg {
     fn_const_ok: ptr,
     fn_const_val: ptr,
     fn_inline_ok: ptr,
+    fn_small: Vec<u8>, // by function: 2 when the optimizer may put its body in place of a call, 1 when not, 0 when unknown
     cstack: ptr,
     str_ht: ptr,
     str_hmask: i64,
@@ -2636,6 +2637,7 @@ trusted fn cg1_try_builtin(g: S1Cg, nd: i64) -> i64 {
             x1_test_rr(cb, R_RAX, R_RAX)
             let j_par = x1_jcc(cb, 0x85)
             e4(cb, 0x4C, 0x8D, 0x7C, 0x24); e1(cb, 0x10) // lea r15, [rsp + 16]
+            e2(cb, 0x31, 0xED) // xor ebp, ebp: its calls do not belong to the function that started it
             emit1_thread_memory_take(cb)
             e4(cb, 0x48, 0x8B, 0x04, 0x24)
             e4(cb, 0x48, 0x8B, 0x7C, 0x24); e1(cb, 0x08)
@@ -5290,7 +5292,7 @@ pub trusted fn s1_cg_new(ast: S1Ast, items: ptr, opt_lvl: i64, is_inc: i64) -> S
         inline_depth: 0,
         fn_const_ok: vec_new(),
         fn_const_val: vec_new(),
-        fn_inline_ok: vec_new(),
+        fn_inline_ok: vec_new(), fn_small: [],
         cstack: alloc(640),
         str_ht: sht,
         str_hmask: sht_n - 1,

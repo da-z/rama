@@ -66,6 +66,7 @@ const IR1_LOAD_PART = 53 // 1, 2, or 4 bytes at a + imm; the size is in aux
 const IR1_STORE_PART = 54
 const IR1_WORD_GET = 55 // a word of a result, in the context of the thread at imm
 const IR1_WORD_SET = 56
+const IR1_BITS = 57 // counts bits; imm is the last byte of the instruction
 
 fn ir1_idx_load(index_op: i64) -> i64 = match index_op { 2 => IR1_IDX_LD8, 4 => IR1_IDX_LD32, _ => IR1_IDX_LD64 }
 fn ir1_idx_store(index_op: i64) -> i64 = match index_op { 2 => IR1_IDX_ST8, 4 => IR1_IDX_ST32, _ => IR1_IDX_ST64 }
@@ -76,10 +77,10 @@ fn ir1_part_size(name: str, is_store: bool) -> i64 {
     return match name { "load8" => 1, "load16" => 2, "load32" => 4, _ => 0 }
 }
 
-const IR1_MAX_INSTS = 2048
-const IR1_MAX_VREGS = 512
-const IR1_MAX_LABELS = 256
-const IR1_MAX_CALLS = 128
+const IR1_MAX_INSTS = 4096
+const IR1_MAX_VREGS = 1024
+const IR1_MAX_LABELS = 512
+const IR1_MAX_CALLS = 256
 
 struct S1Ir {
     g: S1Cg,
@@ -94,6 +95,8 @@ struct S1Ir {
     var_syms: ptr,
     var_vregs: ptr,
     n_vars: i64,
+    ret_to: i64, // inside of an inlined function: the place of its result, and the label behind it, or -1
+    ret_end: i64,
     var_base: i64, // where the variables of the innermost inlined function start; the ones before are not visible in it
     // What is known about a variable belongs to its register, never to its name: another variable may have the same one.
     licm_of: ptr, // register of a list
@@ -132,7 +135,7 @@ trusted fn ir1_new(g: S1Cg) -> S1Ir {
     for i in 0..ir.n_calls * 8 { store64(ir.calls, i * 8, 0) }
     for i in 0..ir.n_vregs { store64(ir.v_reg, i * 8, 0); store64(ir.v_spill, i * 8, 0) }
     for i in 0..4 { store64(ir.used_cs, i * 8, 0) }
-    ir.n_insts = 0; ir.n_calls = 0; ir.n_vregs = 0; ir.n_labels = 0; ir.overflow = 0; ir.n_vars = 0; ir.var_base = 0
+    ir.n_insts = 0; ir.n_calls = 0; ir.n_vregs = 0; ir.n_labels = 0; ir.overflow = 0; ir.n_vars = 0; ir.var_base = 0; ir.ret_to = -1; ir.ret_end = -1
     ir.n_licm = 0; ir.n_fvec = 0; ir.n_ph = 0; ir.n_nonneg = 0; ir.loop_depth = 0
     ir.has_call = 0; ir.rdx_used = 0; ir.n_spills = 0
     return ir
@@ -152,7 +155,7 @@ trusted fn ir1_make(g: S1Cg) -> S1Ir {
         var_syms: alloc(128 * 8),
         var_vregs: alloc(128 * 8),
         n_vars: 0,
-        var_base: 0,
+        var_base: 0, ret_to: -1, ret_end: -1,
         licm_of: alloc(16 * 8),
         licm_vregs: alloc(16 * 8),
         n_licm: 0,
@@ -354,6 +357,16 @@ trusted fn ir1_all_eligible(g: S1Cg, nd: i64, from: i64) -> bool {
     return true
 }
 
+// The memory of the struct that `nd` makes, or a large number when it is not known
+trusted fn ir1_struct_bytes(g: S1Cg, nd: i64) -> i64 {
+    let at = cg1_find_struct_idx(g, nd_sym(g.ast, nd))
+    if at < 0 { return 1 << 20 }
+    let n = nd_klen(g.ast, g.st_nodes[at])
+    return if n == 0 { 8 } else { n * 8 }
+}
+
+fn ir1_bit_count(name: str) -> i64 = match name { "popcnt64" => 0xB8, "clz64" => 0xBD, "ctz64" => 0xBC, _ => 0 }
+
 trusted fn ir1_node_eligible(g: S1Cg, nd: i64) -> bool {
     if nd == 0 { return true }
     let ast = g.ast
@@ -389,6 +402,7 @@ trusted fn ir1_node_eligible(g: S1Cg, nd: i64) -> bool {
         let b = nd_b(ast, nd)
         if a == 0 || b == 0 { return false }
         if nd_kind(ast, a) == ND1_IDENT { return ir1_node_eligible(g, b) }
+        if nd_kind(ast, a) == ND1_FIELD_GET { return ir1_node_eligible(g, a) && ir1_node_eligible(g, b) }
         if nd_kind(ast, a) == ND1_INDEX && op == TK_ASSIGN {
             let ixop = nd_op(ast, a)
             if ixop != 0 && ixop != 2 && ixop != 4 { return false }
@@ -404,8 +418,22 @@ trusted fn ir1_node_eligible(g: S1Cg, nd: i64) -> bool {
     if k == ND1_IF {
         return ir1_node_eligible(g, nd_a(ast, nd)) && ir1_node_eligible(g, nd_b(ast, nd)) && ir1_node_eligible(g, nd_c(ast, nd))
     }
-    if k == ND1_WHILE {
+    if k == ND1_WHILE || k == ND1_LOOP {
         return ir1_node_eligible(g, nd_a(ast, nd)) && ir1_node_eligible(g, nd_b(ast, nd))
+    }
+    if k == ND1_MATCH {
+        if !ir1_node_eligible(g, nd_a(ast, nd)) { return false }
+        for i in 0..nd_klen(ast, nd) {
+            let arm = nd_kid(ast, nd, i)
+            if !ir1_node_eligible(g, nd_a(ast, arm)) || !ir1_node_eligible(g, nd_b(ast, arm)) { return false }
+        }
+        return true
+    }
+    if k == ND1_FIELD_GET { return cg1_find_struct_idx(g, nd_sym2(ast, nd)) >= 0 && ir1_node_eligible(g, nd_a(ast, nd)) }
+    if k == ND1_STRUCT_LIT {
+        if ir1_struct_bytes(g, nd) > 4096 { return false }
+        for i in 0..nd_klen(ast, nd) { if !ir1_node_eligible(g, nd_a(ast, nd_kid(ast, nd, i))) { return false } }
+        return true
     }
     if k == ND1_FOR {
         if (nd_flags(ast, nd) & 1) != 0 { return false }
@@ -428,9 +456,10 @@ trusted fn ir1_node_eligible(g: S1Cg, nd: i64) -> bool {
         }
         let nm = s1_sym_str(ast.pool, sm)
         if str_eq(nm, "load64") && na == 2 || nm == "__word_get" || nm == "__word_set" { return true }
-        if str_eq(nm, "store64") && na == 3 { return true }
+        if str_eq(nm, "store64") && na == 3 || ir1_bit_count(nm) != 0 { return true }
         if (na == 2 && ir1_part_size(nm, false) != 0) || (na == 3 && ir1_part_size(nm, true) != 0) { return true }
-        if (str_eq(nm, "ds_alloc") || str_eq(nm, "alloc")) && na == 1 {
+        if str_eq(nm, "alloc") && na == 1 { return true }
+        if str_eq(nm, "ds_alloc") && na == 1 {
             if cg1_eval_const_g(g, nd_kid(ast, nd, st_i), 0, g.const_box) != 0 {
                 let cv = load64(g.const_box, 0)
                 return cv > 0 && cv <= 4096
@@ -570,7 +599,7 @@ trusted fn ir1_scan_vec_push_uses(g: S1Cg, nd: i64, sm: i64, box_po: ptr) {
             }
         }
     }
-    if k == ND1_WHILE || k == ND1_FOR {
+    if k == ND1_WHILE || k == ND1_FOR || k == ND1_LOOP {
         let b2 = alloc(16)
         store64(b2, 0, 0)
         store64(b2, 8, 0)
@@ -823,6 +852,23 @@ trusted fn ir1_lower_expr_at(ir: S1Ir, nd: i64) -> i64 {
         return 0
     }
     if k == ND1_MOVE { return ir1_lower_expr(ir, nd_a(ast, nd)) }
+    if k == ND1_FIELD_GET {
+        let base = ir1_lower_expr(ir, nd_a(ast, nd))
+        let d = ir1_new_vreg(ir)
+        ir1_emit(ir, IR1_LOAD64, d, base, -1, -1, cg1_field_off(g, nd_sym2(ast, nd), nd_sym(ast, nd), nd_line(ast, nd)), 0)
+        return d
+    }
+    if k == ND1_MATCH { return ir1_lower_match(ir, nd) }
+    if k == ND1_STRUCT_LIT {
+        let d = ir1_new_vreg(ir)
+        ir1_emit(ir, IR1_ALLOC_C, d, -1, -1, -1, ir1_struct_bytes(g, nd), 0)
+        for i in 0..nd_klen(ast, nd) {
+            let field = nd_kid(ast, nd, i)
+            let value = ir1_lower_expr(ir, nd_a(ast, field))
+            ir1_emit(ir, IR1_STORE64, -1, d, value, -1, cg1_field_off(g, nd_sym(ast, nd), nd_sym(ast, field), nd_line(ast, nd)), 0)
+        }
+        return d
+    }
     if k == ND1_UNOP {
         let va = ir1_lower_expr(ir, nd_a(ast, nd))
         let d = ir1_new_vreg(ir)
@@ -872,6 +918,7 @@ trusted fn ir1_lower_expr_at(ir: S1Ir, nd: i64) -> i64 {
                 }
             }
         }
+        mut va = -1 // the left side has a place once; its calls must not run again
         if cg1_eval_const_g(g, nd_b(ast, nd), 0, g.const_box) != 0 {
             let imm = load64(g.const_box, 0)
             if op == TK_PERCENT && imm >= 2 && imm <= 1000000000 {
@@ -884,7 +931,7 @@ trusted fn ir1_lower_expr_at(ir: S1Ir, nd: i64) -> i64 {
                     return d
                 }
             }
-            let va = ir1_lower_expr(ir, nd_a(ast, nd))
+            va = ir1_lower_expr(ir, nd_a(ast, nd))
             if op == TK_PLUS && x1_is_i32(imm) {
                 if imm == 0 { return va }
                 let d = ir1_new_vreg(ir); ir1_emit(ir, IR1_ADD_IMM, d, va, -1, -1, imm, 0); return d
@@ -931,7 +978,7 @@ trusted fn ir1_lower_expr_at(ir: S1Ir, nd: i64) -> i64 {
                 return d
             }
         }
-        let va = ir1_lower_expr(ir, nd_a(ast, nd))
+        if va < 0 { va = ir1_lower_expr(ir, nd_a(ast, nd)) }
         let vb = ir1_lower_expr(ir, nd_b(ast, nd))
         let d = ir1_new_vreg(ir)
         if op == TK_PLUS { ir1_emit(ir, IR1_ADD, d, va, vb, -1, 0, 0) }
@@ -1014,6 +1061,12 @@ trusted fn ir1_lower_expr_at(ir: S1Ir, nd: i64) -> i64 {
         let na = if kl > st_i { kl - st_i } else { 0 }
         let sm = nd_sym(ast, nd)
         let nm = s1_sym_str(ast.pool, sm)
+        if ir1_bit_count(nm) != 0 {
+            let v = ir1_lower_expr(ir, nd_kid(ast, nd, 0))
+            let d = ir1_new_vreg(ir)
+            ir1_emit(ir, IR1_BITS, d, v, -1, -1, ir1_bit_count(nm), 0)
+            return d
+        }
         if nm == "__word_get" {
             let d = ir1_new_vreg(ir)
             ir1_emit(ir, IR1_WORD_GET, d, -1, -1, -1, cg1_word_place(nd_ival(ast, nd_kid(ast, nd, 0))), 0)
@@ -1091,8 +1144,9 @@ trusted fn ir1_lower_expr_at(ir: S1Ir, nd: i64) -> i64 {
             return val
         }
         if (str_eq(nm, "ds_alloc") || str_eq(nm, "alloc")) && na == 1 {
-            mut imm = 16
+            mut imm = 0
             if cg1_eval_const_g(g, nd_kid(ast, nd, st_i), 0, g.const_box) != 0 { imm = load64(g.const_box, 0) }
+            if str_eq(nm, "alloc") && (imm <= 0 || imm > 4096) { return ir1_call(ir, 0, [ir1_lower_expr(ir, nd_kid(ast, nd, st_i))]) }
             let d = ir1_new_vreg(ir)
             ir1_emit(ir, if str_eq(nm, "ds_alloc") { IR1_DS_ALLOC_C } else { IR1_ALLOC_C }, d, -1, -1, -1, (imm + 7) & (-8), 0)
             return d
@@ -1191,6 +1245,7 @@ trusted fn ir1_lower_expr_at(ir: S1Ir, nd: i64) -> i64 {
                 return res
             }
         }
+        if fid >= 0 && g.can_inline != 0 && g.inline_depth < 3 && ir.n_insts < IR1_MAX_INSTS / 2 && ir1_is_small(g, fid) && na == nd_klen(ast, vec_get(g.fn_nodes, fid)) { return ir1_lower_inside(ir, nd, fid, st_i) }
         if ir.n_calls >= IR1_MAX_CALLS - 1 { ir.overflow = 1; return 0 }
         let cid = ir.n_calls
         ir.n_calls = cid + 1
@@ -1210,6 +1265,155 @@ trusted fn ir1_lower_expr_at(ir: S1Ir, nd: i64) -> i64 {
     }
     ir.overflow = 1
     return 0
+}
+
+// How many nodes a function may have to take the place of its calls
+const IR1_SMALL = 28
+
+// Can the body of function `fid` stand where it is called? That needs no loops, which keep more than registers, and no call of itself.
+trusted fn ir1_is_small(g: S1Cg, fid: i64) -> bool {
+    while g.fn_small.len() < vec_len(g.fn_nodes) { g.fn_small.push(0) }
+    if g.fn_small[fid] == 0 {
+        let (a, fnd) = (g.ast, vec_get(g.fn_nodes, fid))
+        let fits = (nd_flags(a, fnd) & (FN1_FLAG_SIMD | FN1_FLAG_GPU | FN1_FLAG_EXTERN)) == 0 && nd_b(a, fnd) == 0 && nd_ival(a, fnd) == 0 && nd_klen(a, fnd) <= 6 &&
+        nd_a(a, fnd) != 0 && nd_kind(a, nd_a(a, fnd)) == ND1_BLOCK && cg1_lookup_bi(g, nd_sym(a, fnd)) == 0
+        g.fn_small[fid] = if fits && ir1_small_size(a, nd_a(a, fnd), nd_sym(a, fnd)) <= IR1_SMALL && ir1_node_eligible(g, nd_a(a, fnd)) { 2 } else { 1 }
+    }
+    return g.fn_small[fid] == 2
+}
+
+// The number of nodes, or more than `IR1_SMALL` when something may not be inside
+fn ir1_small_size(a: S1Ast, nd: i64, own: i64) -> i64 {
+    if nd == 0 { return 0 }
+    let k = nd_kind(a, nd)
+    if k == ND1_WHILE || k == ND1_LOOP || k == ND1_FOR || k == ND1_BREAK || k == ND1_CONTINUE || (k == ND1_CALL && nd_sym(a, nd) == own) { return IR1_SMALL + 1 }
+    mut n = 1 + ir1_small_size(a, nd_a(a, nd), own) + ir1_small_size(a, nd_b(a, nd), own) + ir1_small_size(a, nd_c(a, nd), own)
+    for i in 0..nd_klen(a, nd) { if n <= IR1_SMALL && nd_kid(a, nd, i) != nd_a(a, nd) { n += ir1_small_size(a, nd_kid(a, nd, i), own) } }
+    return n
+}
+
+fn ir1_sets_names(a: S1Ast, nd: i64) -> bool {
+    if nd == 0 { return false }
+    if nd_kind(a, nd) == ND1_ASSIGN && nd_kind(a, nd_a(a, nd)) == ND1_IDENT { return true }
+    if ir1_sets_names(a, nd_a(a, nd)) || ir1_sets_names(a, nd_b(a, nd)) || ir1_sets_names(a, nd_c(a, nd)) { return true }
+    for i in 0..nd_klen(a, nd) { if ir1_sets_names(a, nd_kid(a, nd, i)) { return true } }
+    return false
+}
+
+// Writes the body of function `fid` in place of its call `nd`. A `return` jumps behind it.
+trusted fn ir1_lower_inside(ir: S1Ir, nd: i64, fid: i64, first: i64) -> i64 {
+    let g = ir.g
+    let a = g.ast
+    let fnd = vec_get(g.fn_nodes, fid)
+    let body = nd_a(a, fnd)
+    let changes = ir1_sets_names(a, body) // then a parameter needs a place of its own
+    let args: Vec<i64> = []
+    for i in 0..nd_klen(a, fnd) { args.push(ir1_lower_expr(ir, nd_kid(a, nd, first + i))) }
+    let (saved_v, saved_base, saved_env) = (ir.n_vars, ir.var_base, g.env_syms.len())
+    for i in 0..args.len() {
+        mut place = args[i]
+        if changes { place = ir1_new_vreg(ir); ir1_emit(ir, IR1_MOV, place, args[i], -1, -1, 0, 0) }
+        ir1_bind(ir, nd_sym(a, nd_kid(a, fnd, i)), place)
+        cg1_env_push(g, nd_sym(a, nd_kid(a, fnd, i)), 0, 0)
+    }
+    ir.var_base = saved_v
+    let prev_env = cg1_env_enter(g, saved_env)
+    let (before, saved_to, saved_end) = (a.marks.now, ir.ret_to, ir.ret_end)
+    if a.marks.on { a.marks.enter(nd_sym(a, fnd), nd_line(a, fnd)) }
+    let (to, end) = (ir1_new_vreg(ir), ir1_new_label(ir))
+    ir.ret_to = to
+    ir.ret_end = end
+    let count = nd_klen(a, body)
+    for i in 0..count {
+        let st = nd_kid(a, body, i)
+        if i == count - 1 && nd_kind(a, st) == ND1_RETURN && nd_a(a, st) != 0 { ir1_emit(ir, IR1_MOV, to, ir1_lower_expr(ir, nd_a(a, st)), -1, -1, 0, 0) }
+        else { ir1_lower_stmt(ir, st); if i == count - 1 { ir1_emit(ir, IR1_IMM, to, -1, -1, -1, 0, 0) } }
+    }
+    ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, end, 0)
+    ir.ret_to = saved_to
+    ir.ret_end = saved_end
+    a.marks.now = before
+    cg1_env_leave(g, saved_env, prev_env)
+    ir.n_vars = saved_v
+    ir.var_base = saved_base
+    return to
+}
+
+// A call of the function `sm`, or of the allocator when it is 0
+trusted fn ir1_call(ir: S1Ir, sm: i64, args: Vec<i64>) -> i64 {
+    if ir.n_calls >= IR1_MAX_CALLS - 1 { ir.overflow = 1; return 0 }
+    let id = ir.n_calls
+    ir.n_calls = id + 1
+    store64(ir.calls, id * 64, sm)
+    store64(ir.calls, id * 64 + 8, args.len())
+    for i in 0..args.len() { store64(ir.calls, id * 64 + 16 + i * 8, args[i]) }
+    let d = ir1_new_vreg(ir)
+    ir1_emit(ir, IR1_CALL, d, -1, -1, -1, id, 0)
+    return d
+}
+
+// Jumps to `to` when `value` fits the pattern `pat`, or when it does not. Returns false for a pattern that fits everything.
+trusted fn ir1_lower_pattern(ir: S1Ir, pat: i64, value: i64, to: i64, on_match: bool) -> bool {
+    let g = ir.g
+    let a = g.ast
+    if nd_op(a, pat) == 2 { // a text
+        let text = ir1_new_vreg(ir)
+        ir1_emit(ir, IR1_STR_LIT, text, -1, -1, -1, nd_sym(a, pat), 0)
+        let same = ir1_call(ir, g.sym_str_eq, [text, value])
+        ir1_emit(ir, if on_match { IR1_JNZ } else { IR1_JZ }, -1, same, -1, -1, to, 0)
+        return true
+    }
+    if nd_op(a, pat) != 1 && nd_sym2(a, pat) == 0 && nd_sym(a, pat) != 0 && s1_sym_str(a.pool, nd_sym(a, pat)) == "_" { return false }
+    mut (have, want) = (value, nd_ival(a, pat))
+    if nd_op(a, pat) != 1 {
+        have = ir1_new_vreg(ir)
+        ir1_emit(ir, IR1_LOAD64, have, value, -1, -1, 0, 0)
+        want = max(cg1_find_var_in(g, nd_sym2(a, pat), nd_sym(a, pat)), 0)
+    }
+    let cc = if on_match { 0x84 } else { 0x85 }
+    if x1_is_i32(want) { ir1_emit(ir, IR1_JCC_IMM, -1, have, to, -1, want, cc); return true }
+    let wide = ir1_new_vreg(ir)
+    ir1_emit(ir, IR1_IMM, wide, -1, -1, -1, want, 0)
+    ir1_emit(ir, IR1_JCC, -1, have, wide, -1, to, cc)
+    return true
+}
+
+trusted fn ir1_lower_match(ir: S1Ir, nd: i64) -> i64 {
+    let a = ir.g.ast
+    let value = ir1_new_vreg(ir)
+    ir1_emit(ir, IR1_MOV, value, ir1_lower_expr(ir, nd_a(a, nd)), -1, -1, 0, 0)
+    let out = ir1_new_vreg(ir)
+    let end = ir1_new_label(ir)
+    for i in 0..nd_klen(a, nd) {
+        let arm = nd_kid(a, nd, i)
+        let next = ir1_new_label(ir)
+        mut is_open = true // no test so far that can fail
+        if nd_c(a, arm) == 0 { is_open = !ir1_lower_pattern(ir, arm, value, next, false) } else {
+            let fits = ir1_new_label(ir)
+            mut pat = arm
+            is_open = false
+            while pat != 0 && !is_open {
+                is_open = !ir1_lower_pattern(ir, pat, value, fits, true)
+                pat = nd_c(a, pat)
+            }
+            if !is_open { ir1_emit(ir, IR1_JMP, -1, -1, -1, -1, next, 0) }
+            ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, fits, 0)
+        }
+        let saved = ir.n_vars
+        for b in 0..nd_klen(a, arm) {
+            let part = ir1_new_vreg(ir)
+            ir1_emit(ir, IR1_LOAD64, part, value, -1, -1, (b + 1) * 8, 0)
+            ir1_bind(ir, nd_sym(a, nd_kid(a, arm, b)), part)
+        }
+        if nd_b(a, arm) != 0 { ir1_lower_branch(ir, nd_b(a, arm), next, false) }
+        ir1_emit(ir, IR1_MOV, out, ir1_lower_expr(ir, nd_a(a, arm)), -1, -1, 0, 0)
+        ir.n_vars = saved
+        ir1_emit(ir, IR1_JMP, -1, -1, -1, -1, end, 0)
+        ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, next, 0)
+    }
+    ir1_emit(ir, IR1_IMM, out, -1, -1, -1, 0, 0)
+    ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, end, 0)
+    return out
 }
 
 // Brings the values of a call, listed at `from` in `ir.calls`, to their registers. A value moves once nobody needs what is
@@ -1305,6 +1509,19 @@ trusted fn ir1_lower_stmt_at(ir: S1Ir, nd: i64) {
             }
             return
         }
+        if nd_kind(ast, lhs) == ND1_FIELD_GET {
+            let base = ir1_lower_expr(ir, nd_a(ast, lhs))
+            let off = cg1_field_off(g, nd_sym2(ast, lhs), nd_sym(ast, lhs), nd_line(ast, lhs))
+            mut val = ir1_lower_expr(ir, nd_b(ast, nd))
+            if op != TK_ASSIGN {
+                let sum = ir1_new_vreg(ir)
+                ir1_emit(ir, IR1_LOAD64, sum, base, -1, -1, off, 0)
+                ir1_emit(ir, if op == TK_PLUS_EQ { IR1_ADD } else { IR1_SUB }, sum, sum, val, -1, 0, 0)
+                val = sum
+            }
+            ir1_emit(ir, IR1_STORE64, -1, base, val, -1, off, 0)
+            return
+        }
         if nd_kind(ast, lhs) == ND1_INDEX {
             mut dp = 0
             mut iv = 0
@@ -1339,18 +1556,19 @@ trusted fn ir1_lower_stmt_at(ir: S1Ir, nd: i64) {
         }
         return
     }
-    if k == ND1_WHILE {
+    if k == ND1_WHILE || k == ND1_LOOP {
         let saved_licm = ir.n_licm
-        ir1_read_lists_ahead(ir, nd_b(ast, nd), nd_a(ast, nd), 0)
+        let (cond, body) = if k == ND1_WHILE { (nd_a(ast, nd), nd_b(ast, nd)) } else { (0, nd_a(ast, nd)) }
+        ir1_read_lists_ahead(ir, body, cond, 0)
         let l_top = ir1_new_label(ir)
         let l_end = ir1_new_label(ir)
         ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, l_top, 1)
-        ir1_lower_branch(ir, nd_a(ast, nd), l_end, false)
+        if cond != 0 { ir1_lower_branch(ir, cond, l_end, false) }
         let d = ir.loop_depth
         ir.loop_depth = d + 1
         store64(ir.loop_cont, d * 8, l_top)
         store64(ir.loop_brk, d * 8, l_end)
-        ir1_lower_stmt(ir, nd_b(ast, nd))
+        ir1_lower_stmt(ir, body)
         ir.loop_depth = d
         ir1_emit(ir, IR1_JMP, -1, -1, -1, -1, l_top, 0)
         ir1_emit(ir, IR1_LABEL, -1, -1, -1, -1, l_end, 0)
@@ -1595,6 +1813,7 @@ trusted fn ir1_lower_stmt_at(ir: S1Ir, nd: i64) {
     if k == ND1_RETURN {
         mut rv = if nd_a(ast, nd) != 0 { ir1_lower_expr(ir, nd_a(ast, nd)) } else { -1 }
         if rv < 0 { rv = ir1_new_vreg(ir); ir1_emit(ir, IR1_IMM, rv, -1, -1, -1, 0, 0) }
+        if ir.ret_end >= 0 { ir1_emit(ir, IR1_MOV, ir.ret_to, rv, -1, -1, 0, 0); ir1_emit(ir, IR1_JMP, -1, -1, -1, -1, ir.ret_end, 0); return }
         ir1_emit(ir, IR1_RET, -1, rv, -1, -1, 0, 0)
         return
     }
@@ -1615,9 +1834,9 @@ fn ir1_is_pure_op(op: i64) -> bool {
 }
 
 trusted fn ir1_opt_copy_dce(ir: S1Ir, nparams: i64) {
-    let defs = alloc(IR1_MAX_VREGS * 8)
-    let uses = alloc(IR1_MAX_VREGS * 8)
-    let repl = alloc(IR1_MAX_VREGS * 8)
+    let defs = ds_alloc(IR1_MAX_VREGS * 8)
+    let uses = ds_alloc(IR1_MAX_VREGS * 8)
+    let repl = ds_alloc(IR1_MAX_VREGS * 8)
     mut pass = 0
     while pass < 2 {
         mut v = 0
@@ -1749,8 +1968,8 @@ trusted fn ir1_opt_tre_add(ir: S1Ir, fn_sym: i64, nparams: i64) -> i64 {
     let acc_v = ir1_new_vreg(ir)
     let l_tre = ir1_new_label(ir)
     if ir.overflow != 0 { return -1 }
-    let buf = alloc(IR1_MAX_INSTS * 56)
-    let places = if ir.places != 0 { alloc(IR1_MAX_INSTS * 8) } else { 0 }
+    let buf = ds_alloc(IR1_MAX_INSTS * 56)
+    let places = if ir.places != 0 { ds_alloc(IR1_MAX_INSTS * 8) } else { 0 }
     if ir.places != 0 { for p in 0..IR1_MAX_INSTS { store64(places, p * 8, load64(ir.places, i_call * 8)) } }
     mut nb = 0
     store64(buf, 0, IR1_IMM); store64(buf, 8, 0); store64(buf, 16, acc_v); store64(buf, 24, -1); store64(buf, 32, -1); store64(buf, 40, -1); store64(buf, 48, 0); nb += 1
@@ -1775,7 +1994,7 @@ trusted fn ir1_opt_tre_add(ir: S1Ir, fn_sym: i64, nparams: i64) -> i64 {
     }
     let oa = nb * 56
     store64(buf, oa, IR1_ADD); store64(buf, oa + 8, 0); store64(buf, oa + 16, acc_v); store64(buf, oa + 24, acc_v); store64(buf, oa + 32, other_v); store64(buf, oa + 40, -1); store64(buf, oa + 48, 0); nb += 1
-    let tmp_args = alloc(48)
+    let tmp_args = ds_alloc(48)
     mut k = 0
     while k < nparams {
         let ak = load64(ir.calls, coff + 16 + k * 8)
@@ -1800,8 +2019,8 @@ trusted fn ir1_opt_tre_add(ir: S1Ir, fn_sym: i64, nparams: i64) -> i64 {
     }
     let oj = nb * 56
     store64(buf, oj, IR1_JMP); store64(buf, oj + 8, 0); store64(buf, oj + 16, -1); store64(buf, oj + 24, -1); store64(buf, oj + 32, -1); store64(buf, oj + 40, -1); store64(buf, oj + 48, l_tre); nb += 1
-    ir.insts = buf
-    ir.places = places
+    copy_bytes(ir.insts, buf, nb * 56)
+    if places != 0 { copy_bytes(ir.places, places, nb * 8) }
     ir.n_insts = nb
     return acc_v
 }
@@ -1811,10 +2030,10 @@ fn ir1_callee_reg(idx: i64) -> i64 = match idx { 0 => R_RBX, 1 => R_R12, 2 => R_
 fn ir1_is_cs_reg(r: i64) -> bool = r == R_RBX || r == R_R12 || r == R_R13 || r == R_R14
 
 trusted fn ir1_regalloc(ir: S1Ir, nparams: i64) {
-    let v_start = alloc(IR1_MAX_VREGS * 8)
-    let v_end = alloc(IR1_MAX_VREGS * 8)
-    let v_call = alloc(IR1_MAX_VREGS * 8)
-    let lbl_pos = alloc(IR1_MAX_LABELS * 8)
+    let v_start = ds_alloc(IR1_MAX_VREGS * 8)
+    let v_end = ds_alloc(IR1_MAX_VREGS * 8)
+    let v_call = ds_alloc(IR1_MAX_VREGS * 8)
+    let lbl_pos = ds_alloc(IR1_MAX_LABELS * 8)
     mut i = 0
     while i < ir.n_vregs {
         store64(v_start, i * 8, if i < nparams { -1 } else { 1000000 })
@@ -1939,7 +2158,7 @@ trusted fn ir1_regalloc(ir: S1Ir, nparams: i64) {
         i += 1
     }
     // Sort vregs by v_start ascending
-    let order = alloc(IR1_MAX_VREGS * 8)
+    let order = ds_alloc(IR1_MAX_VREGS * 8)
     mut n_ord = 0
     mut v = 0
     while v < ir.n_vregs {
@@ -1961,9 +2180,9 @@ trusted fn ir1_regalloc(ir: S1Ir, nparams: i64) {
         store64(order, (j + 1) * 8, key)
         i += 1
     }
-    let active = alloc(128)
+    let active = ds_alloc(128)
     mut n_act = 0
-    let reg_busy = alloc(128)
+    let reg_busy = ds_alloc(128)
     i = 0
     while i < 16 { store64(reg_busy, i * 8, 0); i += 1 }
     i = 0
@@ -2169,7 +2388,7 @@ trusted fn ir1_try_shrinkwrap(ir: S1Ir, cb: ptr, nparams: i64, tre_acc_v: i64) -
     let i_lbl = k2
     let l_slow = ir1_imm(ir, k2)
     // Free scratch regs excluding incoming ARG_REGS[0..nparams-1]
-    let free_r = alloc(56)
+    let free_r = ds_alloc(56)
     mut n_free = 0
     mut pi = 0
     while pi < 7 {
@@ -2180,8 +2399,8 @@ trusted fn ir1_try_shrinkwrap(ir: S1Ir, cb: ptr, nparams: i64, tre_acc_v: i64) -
         if in_arg == 0 { store64(free_r, n_free * 8, pr); n_free += 1 }
         pi += 1
     }
-    let sw_last = alloc(IR1_MAX_VREGS * 8)
-    let sw_reg = alloc(IR1_MAX_VREGS * 8)
+    let sw_last = ds_alloc(IR1_MAX_VREGS * 8)
+    let sw_reg = ds_alloc(IR1_MAX_VREGS * 8)
     mut v = 0
     while v < ir.n_vregs { store64(sw_last, v * 8, -1); store64(sw_reg, v * 8, -1); v += 1 }
     mut a = 0
@@ -2200,8 +2419,8 @@ trusted fn ir1_try_shrinkwrap(ir: S1Ir, cb: ptr, nparams: i64, tre_acc_v: i64) -
         }
         k += 1
     }
-    let free_busy = alloc(56)
-    let free_owner = alloc(56)
+    let free_busy = ds_alloc(56)
+    let free_owner = ds_alloc(56)
     pi = 0
     while pi < 7 { store64(free_busy, pi * 8, 0); store64(free_owner, pi * 8, -1); pi += 1 }
     mut sw_ok = 1
@@ -2225,7 +2444,7 @@ trusted fn ir1_try_shrinkwrap(ir: S1Ir, cb: ptr, nparams: i64, tre_acc_v: i64) -
             op == IR1_MUL || op == IR1_MUL_IMM || op == IR1_SHL || op == IR1_SHR ||
             op == IR1_NEG || op == IR1_NOT || op == IR1_CMP_SET || op == IR1_STR_LIT ||
             op == IR1_IDX_ST32 || op == IR1_IDX_ST64 || op == IR1_IDX_ST8 || op == IR1_LOAD_PART || op == IR1_STORE_PART ||
-            op == IR1_IDX_CHK || op == IR1_RANGE_CHK || op == IR1_WORD_GET || op == IR1_WORD_SET {
+            op == IR1_IDX_CHK || op == IR1_RANGE_CHK || op == IR1_WORD_GET || op == IR1_WORD_SET || op == IR1_BITS {
                 sw_ok = 0; break
             }
             if op == IR1_JCC || op == IR1_JCC_IMM || op == IR1_JZ || op == IR1_JNZ {
@@ -2284,10 +2503,10 @@ trusted fn ir1_try_shrinkwrap(ir: S1Ir, cb: ptr, nparams: i64, tre_acc_v: i64) -
         k += 1
     }
     if sw_ok == 0 || i_jmp < 0 { return 0 }
-    let sw_jp = alloc(128)
+    let sw_jp = ds_alloc(128)
     mut n_sw_jp = 0
     mut tre_ret_v = -1
-    let mbox = alloc(16)
+    let mbox = ds_alloc(16)
     k = sw_s
     while k <= i_ret {
         let op = ir1_op(ir, k)
@@ -2420,7 +2639,7 @@ trusted fn ir1_try_shrinkwrap(ir: S1Ir, cb: ptr, nparams: i64, tre_acc_v: i64) -
 pub trusted fn cg1_try_compile_fn_ir(g: S1Cg, fnd: i64) -> i64 {
     if g.opt_lvl < 2 { return 0 }
     let ast = g.ast
-    if nd_b(ast, fnd) != 0 || nd_c(ast, fnd) != 0 || nd_klen(ast, fnd) > 6 || nd_a(ast, fnd) == 0 { return 0 }
+    if nd_b(ast, fnd) != 0 || nd_klen(ast, fnd) > 6 || nd_a(ast, fnd) == 0 { return 0 }
     if !ir1_node_eligible(g, nd_a(ast, fnd)) { return 0 }
 
     let ir = ir1_new(g)
@@ -2437,6 +2656,7 @@ pub trusted fn cg1_try_compile_fn_ir(g: S1Cg, fnd: i64) -> i64 {
     ir1_lower_stmt(ir, nd_a(ast, fnd))
     if ir.overflow != 0 || ir.n_insts == 0 { return 0 }
 
+    let mark = ds_mark() // room for the steps that follow
     ir1_opt_copy_dce(ir, nparams)
     let tre_acc_v = ir1_opt_tre_add(ir, nd_sym(ast, fnd), nparams)
     if tre_acc_v >= 0 { ir1_opt_copy_dce(ir, nparams) }
@@ -2448,7 +2668,7 @@ pub trusted fn cg1_try_compile_fn_ir(g: S1Cg, fnd: i64) -> i64 {
     while i < 4 { if load64(ir.used_cs, i * 8) != 0 { n_cs += 1 }; i += 1 }
     let frameless = ir.has_call == 0 && ir.n_spills == 0 && n_cs == 0
 
-    let cs_offs = alloc(32)
+    let cs_offs = ds_alloc(32)
     mut cur_slot = 0
     i = 0
     while i < 4 {
@@ -2519,14 +2739,14 @@ pub trusted fn cg1_try_compile_fn_ir(g: S1Cg, fnd: i64) -> i64 {
         }
     }
 
-    let lbl_off = alloc(IR1_MAX_LABELS * 8)
+    let lbl_off = ds_alloc(IR1_MAX_LABELS * 8)
     i = 0
     while i < ir.n_labels { store64(lbl_off, i * 8, -1); i += 1 }
-    let jp_pos = alloc(IR1_MAX_INSTS * 8)
-    let jp_lbl = alloc(IR1_MAX_INSTS * 8)
+    let jp_pos = ds_alloc(IR1_MAX_INSTS * 8)
+    let jp_lbl = ds_alloc(IR1_MAX_INSTS * 8)
     mut n_jp = 0
     mut cached_rcx_magic = 0
-    let mbox = alloc(32)
+    let mbox = ds_alloc(32)
 
     i = body_start_idx
     while i < ir.n_insts {
@@ -2943,6 +3163,14 @@ pub trusted fn cg1_try_compile_fn_ir(g: S1Cg, fnd: i64) -> i64 {
             let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
             let rb = ir1_load_v(ir, cb, ir1_b(ir, i), R_RCX)
             x1_store64(cb, ra, ir1_imm(ir, i), rb)
+        } else if op == IR1_BITS {
+            let dst = ir1_dst(ir, i)
+            let ra = ir1_load_v(ir, cb, ir1_a(ir, i), R_RAX)
+            let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { R_RAX }
+            e1(cb, 0xF3)
+            e3(cb, rex_b(1, dr, 0, ra), 0x0F, ir1_imm(ir, i))
+            e1(cb, 0xC0 | ((dr & 7) << 3) | (ra & 7))
+            if load64(ir.v_reg, dst * 8) < 0 { x1_store64(cb, R_RBP, load64(ir.v_spill, dst * 8), dr) }
         } else if op == IR1_WORD_GET {
             let dst = ir1_dst(ir, i)
             let dr = if load64(ir.v_reg, dst * 8) >= 0 { load64(ir.v_reg, dst * 8) } else { R_RAX }
@@ -3064,7 +3292,8 @@ pub trusted fn cg1_try_compile_fn_ir(g: S1Cg, fnd: i64) -> i64 {
                 if na > 3 { x1_mov_rr(cb, R_R10, R_RCX) } // the system takes its fourth value there
                 x1_mov_ri(cb, R_RAX, -1 - tsym)
                 x1_program_system(g)
-            } else {
+            } else if tsym == 0 { patch_rel(cb, x1_call(cb), g.rt_alloc_off) }
+            else {
                 let pos = x1_call(cb)
                 vec_push(g.call_pos, pos)
                 vec_push(g.call_sym, tsym)
@@ -3134,5 +3363,6 @@ pub trusted fn cg1_try_compile_fn_ir(g: S1Cg, fnd: i64) -> i64 {
         if lo >= 0 { patch_rel(cb, load64(jp_pos, i * 8), lo) }
         i += 1
     }
+    ds_reset(mark)
     return 1
 }

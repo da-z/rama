@@ -1,0 +1,35 @@
+//! # JSON (`benchmarks/json_suite/huts.rama`)
+//!
+//! Writes 200,000 records as JSON text, about 18 MB, and reads the text into records again and into data of any kind. Each
+//! line is the best of five rounds, in MB/s.
+
+use ext/json@0.1.0 as json
+
+@json.Data
+struct Hut { id: i64, name: str, price: f64, open: bool, tags: Vec<str> }
+
+const ROUNDS = 5
+
+// The speed in MB/s for a text of `size` bytes in `ns` nanoseconds
+fn speed(size: i64, ns: i64) -> i64 = size * 1000 / ns
+
+fn main() {
+    let huts: Vec<Hut> = []
+    for i in 0..200000 { huts.push(Hut { id: i, name: f"Hut number {i}", price: to_f64(i % 1000) / 4.0, open: i % 2 == 0, tags: ["sauna", "view"] }) }
+    let text = json.write(huts)
+    mut (write, read, parse) = (0, 0, 0)
+    for _ in 0..ROUNDS {
+        let a = clock_ns()
+        let out = json.write(huts)
+        let b = clock_ns()
+        let back = json.read<Vec<Hut>>(text) else { return }
+        let c = clock_ns()
+        let doc = json.parse(text) else { return }
+        let d = clock_ns()
+        assert(out == text && back.len() == huts.len() && doc.len() == huts.len())
+        write = max(write, speed(text.len(), b - a))
+        read = max(read, speed(text.len(), c - b))
+        parse = max(parse, speed(text.len(), d - c))
+    }
+    println(f"{text.len()} {write} {read} {parse}")
+}

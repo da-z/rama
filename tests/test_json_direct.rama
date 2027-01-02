@@ -1,0 +1,236 @@
+//! # JSON Without a `Value` (`tests/test_json_direct.rama`)
+//!
+//! `@json.Data` writes two ways into and out of a type: through a `json.Value`, and directly. Both must always agree, also on
+//! texts with mistakes. The test changes good texts at random places and reads each in both ways.
+
+use std/data
+use std/math
+use ext/json@0.1.0 as json
+
+struct Missing
+
+struct BadDay
+
+impl Error for BadDay { fn message(self) -> str = "no such day" }
+
+fn day_text(d: i64) -> str = f"day {d}"
+
+fn day_read(s: str) -> i64 | BadDay {
+    if !s.starts_with("day ") { return BadDay }
+    let n = s[4..].to_int()
+    return if n > 31 { BadDay } else { n }
+}
+
+@json.Data
+struct Inner { a: i64, b: str = "x", c: bool = true }
+
+@json.Data
+enum Shape { Dot, Circle(f64), Box(i64, str), Deep(Vec<Inner>) }
+
+@json.Data
+@json.Names("camelCase")
+struct Big {
+    small_one: u8,
+    small_two: i16,
+    big_one: u32,
+    price: f64,
+    word: str,
+    is_open: bool,
+    shape: Shape,
+    shapes: Vec<Shape>,
+    inner: Inner,
+    any: json.Value,
+    bytes: Vec<u8>,
+    grid: Vec<Vec<i64>>,
+    maybe: f64 | Missing,
+    maybe_inner: Inner | Missing = Missing,
+    @json.OmitEmpty
+    note: str,
+    @json.OmitEmpty
+    many: Vec<i64>,
+    @json.OmitEmpty
+    some: i64 = 7,
+    @json.OmitEmpty
+    pair: Vec<i64> = [1, 2],
+    @json.Skip
+    secret: i64,
+    @json.Name("odd name \"<&>\" ä")
+    odd: i64,
+    @json.Convert(day_text, day_read)
+    day: i64,
+    list: Vec<str> = ["a"],
+    flag: bool = true
+}
+
+@json.Data
+@json.Strict
+struct Tight { a: i64, b: Inner }
+
+@json.Data
+struct Old { @json.Alias("former") name: str, @json.Flatten inner: Inner }
+
+@json.Data
+@json.Tag("type")
+enum Event { Start, Move(Inner) }
+
+@json.Data
+@json.Tag("type", "value")
+enum Told { Begin, Shift(Inner), Size(i64, i64) }
+
+@json.Data
+struct Empty
+
+@json.Data
+struct Rest { old: Old, events: Vec<Event>, told: Vec<Told>, tight: Tight, empty: Empty, tail: i64 }
+
+// Both ways into `T` and back give the same, or the same mistake.
+fn both<T: json.Data>(text: str) -> bool {
+    let slow: T | json.DataError = slowly<T>(text)
+    let fast = json.read<T>(text)
+    if fast is_a json.DataError {
+        assert(slow is_a json.DataError)
+        if slow is_a json.DataError { assert_eq(fast.message(), slow.message()) }
+        return false
+    }
+    if slow is_a json.DataError { println(f"only the direct way reads {text}"); assert(false); return false }
+    let out = json.write(fast)
+    assert_eq(out, json.write(slow))
+    assert_eq(out, json.write(fast.to_data()))
+    let back = json.read<T>(out) else { assert(false); return false }
+    assert_eq(json.write(back), out)
+    return true
+}
+
+fn slowly<T: json.Data>(text: str) -> T | json.DataError = T.from_data(json.parse(text)?)
+
+fn random(mut state: Vec<i64>, n: i64) -> i64 {
+    let a = state[0] ^ (state[0] << 13)
+    let b = a ^ ((a >> 7) & 144115188075855871)
+    state[0] = b ^ (b << 17)
+    return (state[0] & 1152921504606846975) % n
+}
+
+fn parts() -> Vec<str> = ["null", "true", "false", "0", "-1", "255", "256", "1e3", "1.5", "-0", "9223372036854775807", "9223372036854775808", "-9223372036854775808", "00", "\"\"", "\"a\"", "\"\\u0041\"", "\"\\ud83d\\ude00\"", "[]", "{}", "[1]", "{\"a\":1}", ",", ":", "{", "}", "[", "]", "\"", "\\", " ", "\n", "\"a\":2,", "\"b\":\"z\",", "\"Dot\"", "{\"Circle\":1}", "\"former\":\"f\",", "0.1", "1e-7", "123456789012345678901"]
+
+fn one_byte(c: i64) -> str {
+    let b: Vec<u8> = []
+    b.push(c)
+    return b.to_str()
+}
+
+// `text` with one or two places changed
+fn changed(mut state: Vec<i64>, parts: Vec<str>, text: str) -> str {
+    mut b = text.to_bytes()
+    for _ in 0..1 + random(mut state, 2) {
+        let at = random(mut state, b.len())
+        let size = min(random(mut state, 6), b.len() - at)
+        let out: Vec<u8> = []
+        out.append_bytes(b[..at])
+        let kind = random(mut state, 4)
+        if kind == 0 { out.append(parts[random(mut state, parts.len())]) }
+        else if kind == 1 { out.push(1 + random(mut state, 255)) }
+        else if kind == 2 { out.append_bytes(b[at..at + size]).append_bytes(b[at..at + size]) }
+        out.append_bytes(b[at + size..])
+        if out.len() > 0 { b = out }
+    }
+    return b.to_str()
+}
+
+const BIG = "{\"smallOne\": 1, \"smallTwo\": -5, \"bigOne\": 4000000000, \"price\": 2.50, \"word\": \"Hüt <b>\\n\\u00e4\", \"isOpen\": true, \"shape\": \"Dot\", \"shapes\": [{\"Circle\": 1.5}, {\"Box\": [1, \"b\"]}, {\"Deep\": [{\"a\": 1}]}, \"Dot\"], \"inner\": {\"a\": 3, \"b\": \"y\", \"c\": false}, \"any\": {\"x\": [1, null, 1.10]}, \"bytes\": [0, 255], \"grid\": [[1, 2], [], [3]], \"maybe\": null, \"maybeInner\": {\"a\": 9}, \"many\": [1], \"odd name \\\"<&>\\\" ä\": 4, \"day\": \"day 12\", \"flag\": false}"
+const REST = "{\"old\": {\"former\": \"n\", \"a\": 1, \"b\": \"q\"}, \"events\": [{\"type\": \"Start\"}, {\"type\": \"Move\", \"a\": 5}], \"told\": [{\"type\": \"Begin\"}, {\"type\": \"Shift\", \"value\": {\"a\": 5}}, {\"type\": \"Size\", \"value\": [1, 2]}], \"tight\": {\"a\": 1, \"b\": {\"a\": 2}}, \"empty\": {}, \"tail\": 8}"
+
+test "the direct way and the way through a value agree" {
+    assert(both<Big>(BIG))
+    assert(both<Rest>(REST))
+    mut state = [88172645463325252]
+    mut (good, bad) = (0, 0)
+    let all = parts()
+    for _ in 0..6000 {
+        if both<Big>(changed(mut state, all, BIG)) { good += 1 } else { bad += 1 }
+        if both<Rest>(changed(mut state, all, REST)) { good += 1 } else { bad += 1 }
+    }
+    assert(good > 500)
+    assert(bad > 500)
+}
+
+test "numbers keep their value" {
+    for n in [0, 9, 10, 99, 100, -1, -10, 999999999999999999, 1000000000000000000, 9223372036854775807, -9223372036854775807, 1 << 63] {
+        let text = json.write(n)
+        assert_eq(text, f"{n}")
+        let back = json.read<i64>(text) else { -2 }
+        assert_eq(back, n)
+    }
+    for x in [0.0, 0.5, 28.5, 0.1, 1.0, 100.0, 0.001, 0.0009, 123456.789, 999999999999999.0, 1.0e15, 1.0e16, 1.0e22, 1.5e300, 5.0e-324, 0.000123, 2.0 / 3.0, 1.0 / 3.0, 72057594037927945.0] {
+        for y in [x, -x] {
+            let text = json.write(y)
+            assert_eq(text, f64_to_str(y))
+            let back = json.read<f64>(text) else { 77.0 }
+            assert_eq(f64_bits(back), f64_bits(y))
+        }
+    }
+    assert_eq(json.write([0.0 / 0.0, 1.0 / 0.0]), "[null,null]")
+}
+
+test "random fractions are read exactly" {
+    mut state = [1181783497276652981]
+    for _ in 0..40000 {
+        let digits = f"{random(mut state, 1152921504606846975)}"
+        let text = digits[..1 + random(mut state, digits.len())]
+        let zeros = str_repeat("0", random(mut state, 24))
+        let shown = if random(mut state, 2) == 0 { f"{text}.{zeros}{text}" } else { f"0.{zeros}{text}" }
+        let want = f64_read(shown) else { assert(false); return }
+        let have = json.read<f64>(shown) else { assert(false); return }
+        if f64_bits(want) != f64_bits(have) { println(shown); assert(false) }
+        let back = json.read<f64>(json.write(want)) else { assert(false); return }
+        assert_eq(f64_bits(back), f64_bits(want))
+    }
+}
+
+test "texts of all lengths and with every byte" {
+    for n in 0..70 {
+        let b: Vec<u8> = []
+        for i in 0..n { b.push('a' + i % 26) }
+        let plain = b.to_str()
+        assert_eq(json.write(plain), f"\"{plain}\"")
+        for c in 1..256 {
+            if n % 7 != 0 { continue }
+            let text = f"{plain}{one_byte(c)}{plain}"
+            let back = json.read<str>(json.write(text)) else { "?" }
+            assert_eq(back, text)
+        }
+    }
+}
+
+test "nesting has a limit" {
+    let (open, close) = (str_repeat("[", 200), str_repeat("]", 200))
+    assert(both<json.Value>(f"{open}{close}"))
+    assert(!both<json.Value>(f"[{open}{close}]"))
+    assert(!both<json.Value>(str_repeat("[", 100000)))
+}
+
+// Texts with a byte 0, which a text of Rama cannot hold yet
+const ZEROS = " multidigit_number_then_00 object_escaped_null_in_key string_null_escape "
+
+fn from_hex(text: str) -> str {
+    let b = text.to_bytes()
+    let out: Vec<u8> = []
+    for i in 0..b.len() / 2 { out.push(hex_digit(b[2 * i]) * 16 + hex_digit(b[2 * i + 1])) }
+    return out.to_str()
+}
+
+fn hex_digit(c: i64) -> i64 = if c >= 'a' { c - 'a' + 10 } else { c - '0' }
+
+test "the public JSONTestSuite" {
+    let bytes = read_file("tests/json_suite.txt") else { assert(false); return }
+    mut n = 0
+    for line in bytes.to_str().split('\n') {
+        if line == "" || line.starts_with("#") { continue }
+        let parts = line.split(' ')
+        let (want, name) = (parts[0], parts[1])
+        if ZEROS.contains(f" {name} ") { continue }
+        let is_read = both<json.Value>(from_hex(parts[2]))
+        if want != "i" && is_read != (want == "y") { println(f"{name}: {is_read}"); assert(false) }
+        n += 1
+    }
+    assert(n > 300)
+}

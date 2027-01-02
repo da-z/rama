@@ -1,9 +1,9 @@
 ---
 name: rama
-description: Idiomatic Rama programming language reference (0.1.19), compiler CLI and targets, memory safety and effects, standard library modules, OpenCode oc-2 web UI shell, AVX2+FMA SIMD and Blackwell f32 PTX builtins, 51-package verified scientific suite, versioned extensions, dependent proofs, and testing workflow. Use whenever writing, reviewing, proving, testing, or formatting `.rama` files.
+description: Idiomatic Rama programming language reference (0.1.20), compiler CLI and targets, memory safety and effects, standard library modules, OpenCode oc-2 web UI shell, AVX2+FMA SIMD and Blackwell f32 PTX builtins, 51-package verified scientific suite, versioned extensions, dependent proofs, and testing workflow. Use whenever writing, reviewing, proving, testing, or formatting `.rama` files.
 ---
 
-# Rama language skill (0.1.19)
+# Rama language skill (0.1.20)
 
 Rama is a minimal-core, self-hosting, memory-safe, formally verified systems and scientific programming language. It compiles directly to native machine code without an external assembler, linker, or C compiler in the build loop. Keep this skill updated in lockstep whenever syntax, compiler flags, targets, standard library modules, or extensions change.
 
@@ -114,6 +114,7 @@ Rama uses minimal syntax with inferred local types and one canonical formatter (
 - In-place swaps and parallel assignment: `a[i] <-> a[j]`, `lo, hi = hi, lo`
 - Struct values and generic structs: `Point { x, y, z: 5 }` (a field `x` takes the variable `x`, and `rama fmt` shortens `x: x`); generic structs use `struct Stack<T> { items: Vec<T> }`, `impl<T> Stack<T> { .. }`, `Stack<str> { .. }`, `Stack<str>.new(..)` (inferred from fields, arguments, or annotations)
 - Default values of fields: `struct Retry { times: i64, wait_ms: i64 = 100 }`, then `Retry { times: 3 }`. They must be known while compiling (`default_value`). Leaving out a field without one is an error (`missing_field`)
+- Enum variants: two enums can share variant names (in one file or across modules); the expected type picks the variant in bindings, calls, returns, fields, lists, and `match`, and `Event.Start` or `Event.Move(3)` always work as values and patterns
 - Tuples and destructuring: `let (l, r) = a.split_at(i)` (checks that the count matches)
 - Function values: `Fn<i64, i64>` takes one parameter and returns a result; call via `f(x)`, `(point.f)(x)`, or `list[0](x)` (only single-parameter functions so far)
 - `Result`, `Option`, `Ok`, `Err`, `Some`, and `None` are not in the prelude: return union types such as `i64 | FileError` or `i64 | Missing` (your own `enum` with those names still works; `value?` also unwraps the first variant of an enum)
@@ -208,7 +209,7 @@ Import standard modules with `use std/name` (`std/prelude.rama` loads automatica
 | `std/gpu.rama` | Runs `@gpu fn` kernels on NVIDIA GPUs through the driver (`libcuda.so.1`), without C: `Gpu.open`, `load(#gpu_code())`, `kernel(name)`, `queue.run`, recorded graphs (`record`, `finish`, `replay`), copies between host and GPU memory (`queue.write`, `queue.read`, `queue.copy`), pinned host memory |
 | `std/linalg.rama` | Row-major `Mat` over packed `Vec<f64>` (`zeros`, `eye`, `add`, `scale`, `transpose`, `matmul`, `matvec`, `frobenius`, `solve_linear`) with 13 proofs |
 | `std/df.rama` | Columnar SoA `DataFrame` (`add_col`, `col`, `sum`, `mean`, `min_val`, `max_val`, `filter_gt`) with 9 proofs |
-| `std/data.rama` | `proto Data` (with `u8`..`i32`, `Vec<u8>`), `Value` (`Null`, `Bool`, `Number`, `Text`, `List`, `Record`), `DataError`, and `@json.` / `@data.` annotations (`Name`, `Names`, `Alias`, `OmitEmpty`, `Skip`, `Flatten`, `Convert`, `Strict`, `Tag`) for JSON and other formats |
+| `std/data.rama` | `proto Data` (with `write_to`, `read_from`, `u8`..`i32`, `Vec<u8>`), `proto Writer`, `proto Reader`, `Value` (`Null`, `Bool`, `Number`, `Text`, `List`, `Record`), `DataError`, and `@json.` / `@data.` annotations (`Name`, `Names`, `Alias`, `OmitEmpty`, `Skip`, `Flatten`, `Convert`, `Strict`, `Tag`) for JSON and other formats |
 | `std/float.rama` | `f64_read(text) -> f64 \| NotANumber`, exact. `f"{x}"` writes the shortest exact text of an `f64` (`0.1`, `5.0`, `1e+300`), `f"{x:.2}"` two digits after the point, and `text.to_float()` reads a number from the start of a text. Loaded without `use` |
 | `std/clock.rama` | `Clock` proto with `SystemClock` and deterministic `MockClock` |
 | `std/cli.rama` | Command-line flag parsing, `.env` loading, and `CliError`-based validation |

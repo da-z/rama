@@ -5,6 +5,9 @@
 //! fields say everything that is needed: each is written and read under its own name, and one with a default value may
 //! be missing. The body is generated as text before names are resolved, and its names mean what they mean in the file that
 //! declares the type, so `impl Data for m.Hut` works too.
+//!
+//! `to_data` and `from_data` go through a `Value`. `write_to` and `read_from` work directly with the text of a format, which
+//! is several times faster. What they cannot do is left to their bodies in the `proto`, which use the first two.
 
 use stage1/lex
 use stage1/modules
@@ -331,14 +334,16 @@ fn derive_struct(d: Derive, name: str) -> str {
     let (lets, puts, reads) = (Vec<u8>.with_cap(64), Vec<u8>.with_cap(256), Vec<u8>.with_cap(256))
     let (names, values, fields) = (Vec<u8>.with_cap(128), Vec<u8>.with_cap(128), Vec<u8>.with_cap(128))
     mut is_plain = true // every field is always written
+    let fast = Fast { writes: Vec<u8>.with_cap(256), vars: Vec<u8>.with_cap(128), steps: Vec<u8>.with_cap(256), reads: Vec<u8>.with_cap(256), rest: Vec<u8>.with_cap(64), values: Vec<u8>.with_cap(64), needed: 0, can_write: true, can_read: nd_klen(a, decl) < 63 }
     for i in 0..nd_klen(a, decl) {
         let f = nd_kid(a, decl, i)
         let s = derive_shape(d, f, i, style, omits_all)
         let sep = if i > 0 { ", " } else { "" }
         fields.append(f"{sep}{s.field}: __f{i}")
         if s.omits || s.skips || s.flattens { is_plain = false }
+        fast.values.append(f"{sep}{s.field}: ").append(if s.skips { s.empty } else { f"__v{i}" })
         if s.skips { reads.append(f"let __f{i}: {s.whole} = {s.empty}\n"); continue }
-        if s.flattens { derive_flattened(d, f, s, is_strict, keys, puts, reads); continue }
+        if s.flattens { fast.can_write = false; fast.can_read = false; derive_flattened(d, f, s, is_strict, keys, puts, reads); continue }
         derive_add_keys(a, f, s.keys, keys)
         let c = derive_converters(d, f, s)
         if s.missing != "" { lets.append(f"let __m{i} = self.{s.field}\n") }
@@ -347,13 +352,91 @@ fn derive_struct(d: Derive, name: str) -> str {
         values.append(sep).append(data)
         puts.append(derive_put(s, c, key, data)).push('\n')
         derive_read(s, c, key, reads)
+        derive_fast_write(s, c, key, fast)
+        derive_fast_read(s, c, key, fast)
     }
     let value = if fields.len() == 0 { name } else { f"{name} {{ {fields.to_str()} }}" }
     let write = if is_plain { f"return __ext.Record([{names.to_str()}], [{values.to_str()}])" }
     else { f"let (__n, __v) = (Vec<str>.with_cap(8), Vec<__ext.Value>.with_cap(8))\n{puts.to_str()}return __ext.Record(__n, __v)" }
     let check = if is_strict { f"__ext.check_names(__r, {derive_list(keys)})?\n" } else { "" }
     let head = f"impl __ext.Data for {name} {{\nfn to_data(self) -> __ext.Value {{\n{lets.to_str()}{write}\n}}"
-    return f"{head}\nfn from_data(__r: __ext.Value) -> {name} | __ext.DataError {{\n__ext.check_record(__r)?\n{check}{reads.to_str()}return {value}\n}}\n}}"
+    return f"{head}\nfn from_data(__r: __ext.Value) -> {name} | __ext.DataError {{\n__ext.check_record(__r)?\n{check}{reads.to_str()}return {value}\n}}\n{derive_fast_struct(name, fast, is_strict)}}}"
+}
+
+// The bodies of `write_to` and `read_from` for a struct, piece by piece
+struct Fast {
+    writes: Vec<u8>,
+    vars: Vec<u8>, // a variable for each field
+    steps: Vec<u8>, // reads the fields that come in the order of the struct
+    reads: Vec<u8>, // `if __r.is_name("id") { .. } else if ..`
+    rest: Vec<u8>, // fills fields that were not in the data
+    values: Vec<u8>,
+    needed: i64, // one bit for each field that must be there
+    can_write: bool,
+    can_read: bool
+}
+
+fn derive_fast_struct(name: str, f: Fast, is_strict: bool) -> str {
+    let write = if f.can_write { f"fn write_to<__W: __ext.Writer>(self, mut __w: __W) {{\n__w.start_record()\n{f.writes.to_str()}__w.end_record()\n}}\n" } else { "" }
+    if !f.can_read { return write }
+    let other = if is_strict { "return __ext.Unfit" } else { "__r.skip()" }
+    let take = if f.reads.len() == 0 { other } else { f"{f.reads.to_str()}else {{ {other} }}" }
+    let value = if f.values.len() == 0 { name } else { f"{name} {{ {f.values.to_str()} }}" }
+    // A field without a value yet is an address 0, which nobody reads: without all needed fields, there is no struct.
+    let head = f"trusted fn read_from<__R: __ext.Reader>(mut __r: __R) -> {name} | __ext.Unfit {{\nlet __none: ptr = 0\nmut __seen = 0\n{f.vars.to_str()}"
+    let body = f"__r.start_record()\n{f.steps.to_str()}while __r.field() {{ {take} }}\nif !__r.fits() || (__seen & {f.needed}) != {f.needed} {{ return __ext.Unfit }}\n"
+    return f"{write}{head}{body}{f.rest.to_str()}return {value}\n}}\n"
+}
+
+// Writes the value in `from` directly.
+fn derive_fast_piece(s: Shape, c: Converters, from: str) -> str {
+    let value = if s.write == "" { f"{from}.write_to(mut __w)" } else { f"{s.write}({from}).write_to(mut __w)" }
+    return if s.missing == "" || c.takes_missing { value } else { f"if {from} is_a {s.missing} {{ __w.null() }} else {{ {value} }}" }
+}
+
+// Writes the name `key`, which stands in quotes.
+fn derive_fast_name(key: str) -> str {
+    for i in 1..key.len() - 1 { if !is_ident_char(key[i]) { return f"__w.name({key})" } }
+    return f"__w.plain_name({key})"
+}
+
+fn derive_fast_write(s: Shape, c: Converters, key: str, fast: Fast) {
+    let (i, own) = (s.i, f"self.{s.field}")
+    let (from, name) = (if s.missing == "" { own } else { f"__o{i}" }, derive_fast_name(key))
+    let put = f"{name}; {derive_fast_piece(s, c, from)}"
+    if s.missing != "" { fast.writes.append(f"let __o{i} = {own}\n") }
+    if !s.omits { fast.writes.append(put).push('\n'); return }
+    if s.default == "" {
+        fast.writes.append(if s.missing != "" { f"if {from} is_a {s.missing} {{ }} else {{ {put} }}\n" }
+        else if s.ty == "bool" { f"if {own} {{ {put} }}\n" } else if s.empty == "[]" { f"if {own}.len() > 0 {{ {put} }}\n" } else { f"if {own} != {s.empty} {{ {put} }}\n" })
+        return
+    }
+    if s.missing == "" && derive_empty(s.ty) != "" && derive_empty(s.ty) != "[]" { fast.writes.append(f"if {own} != {s.default} {{ {put} }}\n"); return }
+    let (empty, data) = (derive_data(s, c, "__d"), derive_data(s, c, from))
+    fast.writes.append(f"{{ let __d: {s.whole} = {s.default}\nlet __x = {empty}\nlet __y = {data}\nif !__ext.same(__y, __x) {{ {name}; __y.write_to(mut __w) }} }}\n")
+}
+
+// Reads the field into `__v0`, `__v1`, ..
+fn derive_fast_read(s: Shape, c: Converters, key: str, fast: Fast) {
+    if s.keys.len() > 1 { fast.can_read = false }
+    if !fast.can_read { return }
+    let (i, bit) = (s.i, 1 << s.i)
+    let basic = derive_empty(s.ty)
+    let first = if s.missing != "" { s.missing } else if basic != "" && basic != "[]" { basic } else { "__none" }
+    fast.vars.append(f"mut __v{i}: {s.whole} = {first}\n")
+    let text = Vec<u8>.with_cap(128)
+    let between = if s.write == "" { s.ty } else { c.between }
+    text.append(f"let __c{i} = __ext.next_as<{between}, __R>(mut __r)?\n")
+    if s.write == "" { text.append(f"__v{i} = __c{i}\n") } else {
+        text.append(f"let __b{i} = {s.read}(__c{i})\n")
+        for e in c.errors { text.append(f"if __b{i} is_a {e} {{ return __ext.Unfit }}\n") }
+        text.append(f"__v{i} = __b{i}\n")
+    }
+    let read = if s.missing == "" { text.to_str() } else { f"if __r.null() {{ __v{i} = {s.missing} }} else {{ {text.to_str()}}}\n" }
+    let other = if fast.reads.len() == 0 { "" } else { "else " }
+    if !s.omits && derive_fast_name(key).contains("plain") { fast.steps.append(f"if __r.next_field({key}) {{ {read}__seen = __seen | {bit} }}\n") }
+    fast.reads.append(f"{other}if __r.is_name({key}) {{ {read}__seen = __seen | {bit} }}\n")
+    if s.empty == "" { fast.needed = fast.needed | bit } else { fast.rest.append(f"if (__seen & {bit}) == 0 {{ __v{i} = {s.empty} }}\n") }
 }
 
 // The names as a list in Rama
@@ -502,6 +585,8 @@ fn derive_enum(d: Derive, name: str) -> str {
     let (has_tag, tag, content) = (derive_has(a, all, "Tag"), derive_arg(a, all, "Tag", 0), derive_arg(a, all, "Tag", 1))
     let (is_beside, tag_text, content_text) = (has_tag && content == "", derive_quote(tag), derive_quote(content)) // beside: the fields of a struct stand beside the tag
     if has_tag && (tag == "" || tag == content) { derive_fail(a, decl, "`@data.Tag` needs a name for the field with the variant, and another one for its values") }
+    let (puts, takes) = (Vec<u8>.with_cap(256), Vec<u8>.with_cap(256)) // for `write_to` and `read_from`
+    mut can_write = true
     let (arms, reads, wanted) = (Vec<u8>.with_cap(256), Vec<u8>.with_cap(256), Vec<u8>.with_cap(64))
     for i in 0..nd_klen(a, decl) {
         let v = nd_kid(a, decl, i)
@@ -529,13 +614,41 @@ fn derive_enum(d: Derive, name: str) -> str {
         let asks = if own.len() == 1 { f"__name == {word}" } else { f"__name == {word} || __name == {derive_quote(own[1])}" }
         let check = if is_beside { "" } else { f"__ext.check_variant(__r, __name, {n})?; " }
         reads.append(f"if {asks} {{ {check}return {value} }}\n")
+        if is_beside && n > 0 { can_write = false }
+        let put = derive_fast_variant(n, word, if has_tag { tag_text } else { "" }, content_text)
+        puts.append(f"{pat} => {{ {put} }},\n")
+        let (gets, vals) = (Vec<u8>.with_cap(64), Vec<u8>.with_cap(64))
+        for j in 0..n {
+            let ty = s1_sym_str(a.pool, nd_sym2(a, nd_kid(a, v, j)))
+            if n > 1 { gets.append("if !__r.item() { return __ext.Unfit }\n") }
+            gets.append(f"let __c{j} = __ext.next_as<{ty}, __R>(mut __r)?\n")
+            vals.append(if j > 0 { ", " } else { "" }).append(f"__c{j}")
+        }
+        let (open, close) = if n > 1 { ("__r.start_list()\n", "if __r.item() { return __ext.Unfit }\n") } else { ("", "") }
+        let end = if n > 0 { f"{open}{gets.to_str()}{close}if __r.field() || !__r.fits() {{ return __ext.Unfit }}\n" } else { "" }
+        let is_it = if own.len() == 1 { f"__r.is_name({word})" } else { f"(__r.is_name({word}) || __r.is_name({derive_quote(own[1])}))" }
+        let (is_wrong, made) = (if n > 0 { "!__has" } else { "__has" }, if n == 0 { variant } else { f"{variant}({vals.to_str()})" })
+        takes.append(f"if {is_it} {{ if {is_wrong} {{ return __ext.Unfit }}\n{end}return {made} }}\n")
         wanted.append(if i == 0 { "" } else if i + 1 == nd_klen(a, decl) { " or " } else { ", " }).append(f"`{own[0]}`")
     }
     let head = f"impl __ext.Data for {name} {{ fn to_data(self) -> __ext.Value {{ return match self {{ {arms.to_str()} }} }}"
     let list = derive_quote(wanted.to_str())
     let untag = if has_tag { f"let __r = __ext.untag(__all, {tag_text}, {content_text})\n" } else { "let __r = __all\n" }
     let wrong = if has_tag { f"__ext.wrong_tag({list}, __all, {tag_text})" } else { f"__ext.wrong({list}, __r)" }
-    return f"{head}\nfn from_data(__all: __ext.Value) -> {name} | __ext.DataError {{ {untag}let __name = __ext.variant_name(__r)\n{reads.to_str()}return {wrong} }} }}"
+    let write = if can_write { f"fn write_to<__W: __ext.Writer>(self, mut __w: __W) {{ match self {{ {puts.to_str()} }} }}\n" } else { "" }
+    let start = "let __has = __r.start_variant()\nif !__r.fits() { return __ext.Unfit }\n"
+    let read = if has_tag { "" } else { f"fn read_from<__R: __ext.Reader>(mut __r: __R) -> {name} | __ext.Unfit {{\n{start}{takes.to_str()}return __ext.Unfit\n}}\n" }
+    return f"{head}\nfn from_data(__all: __ext.Value) -> {name} | __ext.DataError {{ {untag}let __name = __ext.variant_name(__r)\n{reads.to_str()}return {wrong} }}\n{write}{read}}}"
+}
+
+// Writes a variant with `n` values in `__a0`, `__a1`, ..
+fn derive_fast_variant(n: i64, word: str, tag: str, content: str) -> str {
+    if n == 0 { return if tag == "" { f"__w.text({word})" } else { f"__w.start_record(); {derive_fast_name(tag)}; __w.text({word}); __w.end_record()" } }
+    let out = Vec<u8>.with_cap(128)
+    out.append("__w.start_record(); ").append(if tag == "" { f"{derive_fast_name(word)}; " } else { f"{derive_fast_name(tag)}; __w.text({word}); {derive_fast_name(content)}; " })
+    if n > 1 { out.append("__w.start_list(); ") }
+    for j in 0..n { out.append(if n > 1 { "__w.item(); " } else { "" }).append(f"__a{j}.write_to(mut __w); ") }
+    return out.append(if n > 1 { "__w.end_list(); " } else { "" }).append("__w.end_record()").to_str()
 }
 
 // Puts the default values of the fields where the generated text says `__default_0`, `__default_1`, ..

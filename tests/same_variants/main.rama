@@ -1,0 +1,55 @@
+use std/data
+use ext/json@0.1.0 as json
+use trip
+
+struct Missing
+
+@json.Data
+enum Event { Start, Move(i64), Text(str) }
+
+@json.Data
+@json.Tag("kind")
+enum Told { Start, Stop }
+
+@json.Data
+struct Log { first: Event, last: Told, more: Vec<Event>, maybe: Told | Missing }
+
+enum Tree { Leaf, Node(Tree, Event, Tree) }
+
+fn count(t: Tree) -> i64 = match t { Leaf => 0, Node(a, e, b) => count(a) + count(b) + if e == Start { 1 } else { 0 } }
+
+struct Box { items: Vec<Event> }
+
+impl Box {
+    fn add(mut self, e: Event) { self.items.push(e) }
+}
+
+fn maybe(n: i64) -> Event | Missing = if n > 0 { Text("many") } else { Missing }
+
+fn group() -> (Event, Told) = (Start, Stop)
+
+fn main() {
+    let log = Log { first: Start, last: Told.Start, more: [Start, Move(3), Text("a")], maybe: Stop }
+    let text = json.write(log)
+    println(text)
+    let back = json.read<Log>(text) else { println("bad"); return }
+    assert(back == log)
+    println(f"{count(Node(Leaf, Start, Node(Leaf, Move(1), Leaf)))}")
+    mut b = Box { items: [] }
+    b.add(Start)
+    b.add(Text("t"))
+    b.items.push(Event.Move(9))
+    b.items.push(Start)
+    println(json.write(b.items))
+    println(shown(first()))
+    println(shown(Trip.Text(4)))
+    for t in all() { println(shown(t)) }
+    let m = maybe(1)
+    if m is_a Event { println(json.write(m)) }
+    let (e, t) = group()
+    println(f"{e == Event.Start} {t == Stop} {Start == e}")
+    mut x: Event = Start
+    x = Text("new")
+    println(match x { Text(s) => s, _ => "?" })
+    match x { Event.Start => { println("s") }, Event.Text(s) => { println(s) }, Move(_n) => { } }
+}

@@ -16,6 +16,12 @@
 //! Mistakes inside of `json!` and `jq!` are compile errors. Text from your program is always escaped, so no name can
 //! break the JSON or add a field to it.
 //!
+//! `json.write(x)` and `json.read<T>(text)` for `@json.Data` types go straight between your types and text without
+//! building a `json.Value` in between. The parser strictly follows RFC 8259 and passes the JSONTestSuite; a text with
+//! `\u0000` is refused because a Rama string cannot hold a zero byte yet. In `benchmarks/json_suite/run.py` (200,000
+//! records, 18 MB), Rama writes at 870 MB/s, reads records at 725 MB/s, and reads any data at 350 MB/s (faster than
+//! Rust's `serde_json` at reading, and about half as fast at writing).
+//!
 //! ## Annotations for data
 //!
 //! Put `@json.Data` above a struct or enum so the compiler writes `json.write` and `json.read` for it (for a type from
@@ -177,240 +183,598 @@ use std/float
 // --- Write ---
 
 /// The JSON text of a value
-pub fn write<T: Data>(x: T) -> str {
-    mut out = Vec<u8>.with_cap(256)
-    write_value(x.to_data(), out)
-    return out.to_str()
+pub trusted fn write<T: Data>(x: T) -> str {
+    mut w = TextWriter { p: alloc(256), at: 0, size: 256 }
+    x.write_to(mut w)
+    store8(w.p, w.at, 0)
+    return w.p
 }
 
-fn write_value(v: Value, mut out: Vec<u8>) {
-    match v {
-        Null => { out.append("null") },
-        Bool(b) => { out.append(if b { "true" } else { "false" }) },
-        Number(n) => { out.append(n) },
-        Text(t) => { write_text(t, mut out) },
-        List(items) => {
-            out.push('[')
-            for i in 0..items.len() {
-                if i > 0 { out.push(',') }
-                write_value(items[i], mut out)
-            }
-            out.push(']')
-        },
-        Record(names, values) => {
-            out.push('{')
-            for i in 0..names.len() {
-                if i > 0 { out.push(',') }
-                write_text(names[i], mut out)
-                out.push(':')
-                write_value(values[i], mut out)
-            }
-            out.push('}')
-        }
+/// A text that grows. There is always room for 32 more bytes, so single characters, small words, and numbers need no check.
+trusted struct TextWriter { p: ptr, at: i64, size: i64 }
+
+const SPARE = 32
+
+impl TextWriter {
+    /// Adds `n` bytes that stand there already, and makes sure that there is still room behind them.
+    trusted fn forward(mut self, n: i64) {
+        let at = self.at + n
+        self.at = at
+        if at + SPARE > self.size { self.grow(0) }
     }
-}
 
-/// `<`, `>`, and `&` are escaped too, so the text is also safe inside of an HTML page.
-fn write_text(text: str, mut out: Vec<u8>) {
-    out.push('"')
-    for c in text {
+    /// Makes room for `n` bytes more than usual.
+    trusted fn grow(mut self, n: i64) {
+        mut size = self.size
+        while size - self.at < n + SPARE { size = size * 2 }
+        let (end, more) = (self.p + self.size, size - self.size)
+        if alloc(0) != end || alloc(more) != end { // otherwise the text is the newest memory and grows where it is
+            let p = alloc(size)
+            copy_bytes(p, self.p, self.at)
+            self.p = p
+        }
+        self.size = size
+    }
+
+    trusted fn byte(mut self, c: i64) {
+        store8(self.p, self.at, c)
+        self.forward(1)
+    }
+
+    /// Adds a text of any size as it is.
+    trusted fn raw(mut self, s: str) {
+        let n = s.len()
+        if self.at + n + SPARE > self.size { self.grow(n) }
+        copy_bytes(self.p + self.at, s, n)
+        self.at += n
+    }
+
+    fn escape(mut self, c: i64) {
+        self.byte('\\')
         match c {
-            '"' => { out.append("\\\"") },
-            '\\' => { out.append("\\\\") },
-            '\n' => { out.append("\\n") },
-            '\r' => { out.append("\\r") },
-            '\t' => { out.append("\\t") },
-            '<' => { out.append("\\u003c") },
-            '>' => { out.append("\\u003e") },
-            '&' => { out.append("\\u0026") },
-            _ => {
-                if c < 32 { out.append("\\u00").push(HEX[c >> 4]).push(HEX[c & 15]) } else { out.push(c) }
-            }
+            '"' | '\\' => { self.byte(c) },
+            '\n' => { self.byte('n') },
+            '\r' => { self.byte('r') },
+            '\t' => { self.byte('t') },
+            _ => { self.raw("u00"); self.byte(HEX[c >> 4]); self.byte(HEX[c & 15]) }
         }
     }
-    out.push('"')
+
+    /// Is this not the first value of its list or record?
+    trusted fn needs_comma(self) -> bool {
+        let c = load8(self.p, self.at - 1)
+        return c != '[' && c != '{'
+    }
+}
+
+impl Writer for TextWriter {
+    fn null(mut self) { self.raw("null") }
+    fn truth(mut self, b: bool) { self.raw(if b { "true" } else { "false" }) }
+    trusted fn whole(mut self, n: i64) { self.forward(put_whole(self.p + self.at, n)) }
+    fn number(mut self, digits: str) { self.raw(digits) }
+
+    trusted fn fraction(mut self, x: f64) {
+        let size = if x < 0.0 { -x } else { x }
+        let (whole, places) = f64_digits(size)
+        if whole < 0 {
+            let text = f64_to_str(x)
+            self.raw(if text.contains("n") { "null" } else { text }) // `nan` and `inf` have no digits
+            return
+        }
+        if x < 0.0 { self.byte('-') }
+        mut pow = 1
+        for _ in 0..places { pow = pow * 10 }
+        let front = whole / pow
+        mut at = self.p + self.at
+        at = at + put_whole(at, front)
+        store8(at, 0, '.')
+        let digits = max(places, 1)
+        put_digits(at + 1, whole - front * pow, digits)
+        self.forward(at + 1 + digits - (self.p + self.at))
+    }
+
+    /// `<`, `>`, and `&` are escaped too, so the text is also safe inside of an HTML page.
+    trusted fn text(mut self, s: str) {
+        let p: ptr = s
+        mut from = 0
+        mut c = '"'
+        store8(self.p, self.at, c)
+        self.at += 1
+        loop {
+            let n = plain_bytes(p, from, true)
+            if self.at + n + SPARE > self.size { self.grow(n) }
+            let to = self.p + self.at
+            copy_bytes(to, p + from, n)
+            from += n
+            c = load8(p, from)
+            self.at += n
+            if c == 0 { break }
+            self.escape(c)
+            from += 1
+        }
+        self.byte('"')
+    }
+
+    fn start_list(mut self) { self.byte('[') }
+    fn item(mut self) { if self.needs_comma() { self.byte(',') } }
+    fn end_list(mut self) { self.byte(']') }
+
+    fn start_record(mut self) { self.byte('{') }
+    fn name(mut self, name: str) {
+        self.item()
+        self.text(name)
+        self.byte(':')
+    }
+
+    trusted fn plain_name(mut self, name: str) {
+        let n = name.len()
+        if self.at + n + SPARE > self.size { self.grow(n) }
+        mut at = self.p + self.at
+        if self.needs_comma() { store8(at, 0, ','); at = at + 1 }
+        store8(at, 0, '"')
+        copy_bytes(at + 1, name, n)
+        store8(at, n + 1, '"')
+        store8(at, n + 2, ':')
+        self.forward(at + n + 3 - (self.p + self.at))
+    }
+
+    fn end_record(mut self) { self.byte('}') }
 }
 
 const HEX = "0123456789abcdef"
 
+/// Writes the digits of `n` to `p` and returns how many bytes that are, at most 20.
+trusted fn put_whole(p: ptr, n: i64) -> i64 {
+    if n < 0 {
+        store8(p, 0, '-')
+        if n != -n { return 1 + put_whole(p + 1, -n) }
+        copy_bytes(p + 1, "9223372036854775808", 19) // it has no positive number
+        return 20
+    }
+    mut size = 1
+    mut above = 10
+    while size < 19 && n >= above { size += 1; above = above * 10 }
+    put_digits(p, n, size)
+    return size
+}
+
+/// Writes the last `size` digits of `n` to `p`.
+trusted fn put_digits(p: ptr, n: i64, size: i64) {
+    mut left = n
+    mut at = size
+    while at > 0 {
+        at -= 1
+        let rest = left / 10
+        store8(p, at, '0' + left - rest * 10)
+        left = rest
+    }
+}
+
+// The same byte eight times
+const EACH = 72340172838076673
+const TOPS = 128 * EACH
+const LOWS = 127 * EACH
+
+/// The top bit of each of the eight bytes of `w` that is `byte`
+@pure
+fn bytes_equal(w: i64, byte: i64) -> i64 {
+    let x = w ^ (byte * EACH)
+    return (((x & LOWS) + LOWS) | x) & TOPS ^ TOPS
+}
+
+/// The top bit of each of the eight bytes of `w` that is below 32
+@pure
+fn bytes_low(w: i64) -> i64 = (((w & LOWS) + 96 * EACH) | w) & TOPS ^ TOPS
+
+/// How many bytes from `p + at` on stand in a JSON text as they are. Eight bytes that start at a multiple of 8 never reach into
+/// memory of somebody else, and the 0 at the end of a text stops the search. `html` stops at `<`, `>`, and `&`, too.
+trusted fn plain_bytes(p: ptr, at: i64, html: bool) -> i64 {
+    let over = (p + at) & 7
+    mut from = at - over
+    mut stop = 0
+    mut seen = -1 << (over * 8) // without the bytes before `at`
+    while stop == 0 {
+        let w = load64(p, from)
+        stop = bytes_equal(w, '"') | bytes_equal(w, '\\') | bytes_low(w)
+        if html { stop = stop | bytes_equal(w, '&') | bytes_equal(w | 2 * EACH, '>') } // `<` is `>` without one bit
+        stop = stop & seen
+        seen = -1
+        from += 8
+    }
+    return from - 8 + (ctz64(stop) >> 3) - at
+}
+
 // --- Read ---
 
 /// Reads a JSON text as a `T`.
-pub fn read<T: Data>(text: str) -> T | DataError = T.from_data(parse(text)?)
+pub trusted fn read<T: Data>(text: str) -> T | DataError {
+    mut r = reader(text)
+    let x = T.read_from(mut r)
+    if !(x is_a Unfit) && r.ends() { return x }
+    return T.from_data(parse(text)?) // once more, for a message with the place of the mistake
+}
 
-/// Where the reader is, and the first problem it found
-// `bytes` is `text` again: a list knows its length, while every `text.len()` and `text[i]` walks the whole text.
-struct Reader { text: str, bytes: Vec<u8>, at: i64 = 0, depth: i64 = 0, problem: str = "", is_many: bool = false }
-
-pub fn parse(text: str) -> Value | DataError {
-    mut r = Reader { text, bytes: text.to_bytes() }
-    let v = read_value(mut r)
-    skip_space(mut r)
-    if r.problem.len() == 0 && r.at < r.bytes.len() { fail(mut r, "there is more text after the value") }
-    if r.problem.len() == 0 { return v }
+pub trusted fn parse(text: str) -> Value | DataError {
+    mut r = reader(text)
+    let v = r.value()
+    if !(v is_a Unfit) && r.ends() { return v }
     mut (line, column) = (1, 1)
-    for i in 0..r.at { if r.bytes[i] == '\n' { line += 1; column = 1 } else { column += 1 } }
+    for i in 0..r.at { if r.byte(i) == '\n' { line += 1; column = 1 } else { column += 1 } }
     return DataError { place: f"line {line}, column {column}", problem: r.problem }
 }
 
-fn fail(mut r: Reader, problem: str) -> Value {
-    if r.problem.len() == 0 { r.problem = problem }
-    return Null
+/// Where the reader is, and the first problem it found
+trusted struct TextReader {
+    p: ptr, // the text, which has a 0 at its end
+    at: i64,
+    name: i64, // where the last name starts
+    name_size: i64, // and how long it is, or -1 when it has escapes and stands in `name_text`
+    name_text: str,
+    depth: i64,
+    is_new: bool, // a list or record has just started
+    fails: bool,
+    problem: str
 }
 
-fn peek(r: Reader) -> i64 = if r.at < r.bytes.len() { r.bytes[r.at] } else { -1 }
+trusted fn reader(text: str) -> TextReader = TextReader { p: text, at: 0, name: 0, name_size: 0, name_text: "", depth: 0, is_new: false, fails: false, problem: "" }
 
-/// Whether `word` comes next
-fn is_next(r: Reader, word: str) -> bool {
-    for i in 0..word.len() { if r.at + i >= r.bytes.len() || r.bytes[r.at + i] != word[i] { return false } }
-    return true
-}
+const MOST_DEPTH = 200
 
-fn skip_space(mut r: Reader) {
-    loop {
-        let c = peek(r)
-        if c != ' ' && c != '\n' && c != '\t' && c != '\r' { return }
-        r.at += 1
+impl TextReader {
+    trusted fn byte(self, i: i64) -> i64 = load8(self.p, i)
+
+    trusted fn fail(mut self, problem: str) {
+        if self.fails { return }
+        self.fails = true
+        self.problem = problem
     }
-}
 
-/// Skips spaces and then `c`, if it is there.
-fn take(mut r: Reader, c: i64) -> bool {
-    skip_space(mut r)
-    if peek(r) != c { return false }
-    r.at += 1
-    return true
-}
-
-fn read_value(mut r: Reader) -> Value {
-    skip_space(mut r)
-    let c = peek(r)
-    if c == '"' { return Text(read_text(mut r)) }
-    if c == '{' || c == '[' {
-        if r.depth == 200 { return fail(mut r, "too many values inside of each other") }
-        r.depth += 1
-        let v = if c == '{' { read_record(mut r) } else { read_items(mut r) }
-        r.depth -= 1
-        return v
+    /// Skips spaces, and returns the byte that follows.
+    trusted fn next(mut self) -> i64 {
+        let c = load8(self.p, self.at)
+        return if c > ' ' { c } else { self.skip_space() }
     }
-    if c == '-' || (c >= '0' && c <= '9') { return read_number(mut r) }
-    for word in ["null", "true", "false"] {
-        if is_next(r, word) {
-            r.at += word.len()
-            return match word { "null" => Null, "true" => Bool(true), _ => Bool(false) }
+
+    trusted fn skip_space(mut self) -> i64 {
+        mut at = self.at
+        mut c = load8(self.p, at)
+        while c == ' ' || c == '\n' || c == '\t' || c == '\r' {
+            at += 1
+            c = load8(self.p, at)
+        }
+        self.at = at
+        return c
+    }
+
+    /// Takes `word`, if it comes next.
+    trusted fn take_word(mut self, word: str) -> bool {
+        mut i = 0
+        while load8(word, i) != 0 {
+            if load8(self.p, self.at + i) != load8(word, i) { return false }
+            i += 1
+        }
+        self.at += i
+        return true
+    }
+
+    /// Takes the start of a list or record, which is `c`.
+    trusted fn open(mut self, c: i64) {
+        if self.next() != c { self.fail("this is not as expected"); return }
+        if self.depth == MOST_DEPTH { self.fail("too many values inside of each other"); return }
+        self.depth += 1
+        self.at += 1
+        self.is_new = true
+    }
+
+    /// Is there one more value before `close`?
+    trusted fn goes_on(mut self, close: i64, problem: str) -> bool {
+        if self.fails { return false }
+        let c = self.next()
+        if c == close {
+            self.at += 1
+            self.depth -= 1
+            self.is_new = false
+            return false
+        }
+        if self.is_new { self.is_new = false; return true }
+        if c != ',' { self.fail(problem); return false }
+        self.at += 1
+        return true
+    }
+
+    trusted fn ends(mut self) -> bool {
+        if self.next() != 0 { self.fail("there is more text after the value") }
+        return !self.fails
+    }
+
+    /// Goes over a number, and returns whether it is one.
+    trusted fn skip_number(mut self) -> bool {
+        let p = self.p
+        mut at = self.at
+        if load8(p, at) == '-' { at += 1 }
+        let start = at
+        at = after_digits(p, at)
+        mut ok = at > start && (load8(p, start) != '0' || at == start + 1)
+        if load8(p, at) == '.' {
+            let from = at + 1
+            at = after_digits(p, from)
+            ok = ok && at > from
+        }
+        if load8(p, at) == 'e' || load8(p, at) == 'E' {
+            at += 1
+            if load8(p, at) == '-' || load8(p, at) == '+' { at += 1 }
+            let from = at
+            at = after_digits(p, from)
+            ok = ok && at > from
+        }
+        self.at = at
+        if !ok { self.fail("this is not a JSON number") }
+        return ok
+    }
+
+    trusted fn slice(self, from: i64, to: i64) -> str {
+        let n = to - from
+        let out = alloc(n + 1)
+        copy_bytes(out, self.p + from, n)
+        store8(out, n, 0)
+        return out
+    }
+
+    /// Reads a text with escapes, whose first byte is at `from`.
+    trusted fn escaped_text(mut self, from: i64) -> str | Unfit {
+        mut out = Vec<u8>.with_cap(32)
+        self.at = from
+        loop {
+            let n = plain_bytes(self.p, self.at, false)
+            bytes_ensure(out, n)
+            copy_bytes(out.ptr() + out.len(), self.p + self.at, n)
+            out.len = out.len() + n
+            self.at += n
+            let c = self.byte(self.at)
+            if c == '"' { self.at += 1; return out.to_str() }
+            if c != '\\' { self.fail(if c == 0 { "a text has no end" } else { "a text has a line break or control character" }); return Unfit }
+            let e = self.byte(self.at + 1)
+            self.at += 2
+            match e {
+                'n' => { out.push('\n') },
+                't' => { out.push('\t') },
+                'r' => { out.push('\r') },
+                'b' => { out.push(8) },
+                'f' => { out.push(12) },
+                'u' => {
+                    let rune = self.rune()
+                    if rune == 0 { self.fail("a text cannot contain `\\u0000`") }
+                    if rune <= 0 { return Unfit }
+                    push_rune(mut out, rune)
+                },
+                '"' | '\\' | '/' => { out.push(e) },
+                _ => { self.at -= 1; self.fail("unknown escape after `\\`"); return Unfit }
+            }
         }
     }
-    return fail(mut r, if c < 0 { "the text ends where a value should be" } else { "this is not a JSON value" })
-}
 
-fn read_items(mut r: Reader) -> Value {
-    let items: Vec<Value> = []
-    r.at += 1
-    if take(mut r, ']') { return List(items) }
-    while r.problem.len() == 0 {
-        items.push(read_value(mut r))
-        if take(mut r, ']') { break }
-        if !take(mut r, ',') { fail(mut r, "expected `,` or `]`") }
-    }
-    return List(items)
-}
-
-fn read_record(mut r: Reader) -> Value {
-    let names: Vec<str> = []
-    let values: Vec<Value> = []
-    r.at += 1
-    if take(mut r, '}') { return Record(names, values) }
-    while r.problem.len() == 0 {
-        skip_space(mut r)
-        if peek(r) != '"' { return fail(mut r, "expected a name in double quotes") }
-        names.push(read_text(mut r))
-        if !take(mut r, ':') { return fail(mut r, "expected `:`") }
-        values.push(read_value(mut r))
-        if take(mut r, '}') { break }
-        if !take(mut r, ',') { fail(mut r, "expected `,` or `}`") }
-    }
-    return Record(names, values)
-}
-
-fn skip_digits(mut r: Reader) -> bool {
-    let from = r.at
-    while peek(r) >= '0' && peek(r) <= '9' { r.at += 1 }
-    return r.at > from
-}
-
-fn read_number(mut r: Reader) -> Value {
-    let from = r.at
-    if peek(r) == '-' { r.at += 1 }
-    let has_zero = peek(r) == '0'
-    let start = r.at
-    mut ok = skip_digits(mut r) && (!has_zero || r.at == start + 1)
-    if peek(r) == '.' { r.at += 1; ok = skip_digits(mut r) && ok }
-    if peek(r) == 'e' || peek(r) == 'E' {
-        r.at += 1
-        if peek(r) == '-' || peek(r) == '+' { r.at += 1 }
-        ok = skip_digits(mut r) && ok
-    }
-    return if ok { Number(r.bytes[from..r.at].to_str()) } else { fail(mut r, "this is not a JSON number") }
-}
-
-fn read_text(mut r: Reader) -> str {
-    mut out = Vec<u8>.with_cap(32)
-    r.at += 1
-    loop {
-        let c = peek(r)
-        r.at += 1
-        if c == '"' { return out.to_str() }
-        if c < 32 { r.at -= 1; fail(mut r, if c < 0 { "a text has no end" } else { "a text has a line break or control character" }); return "" }
-        if c != '\\' { out.push(c); continue }
-        let e = peek(r)
-        r.at += 1
-        match e {
-            'n' => { out.push('\n') },
-            't' => { out.push('\t') },
-            'r' => { out.push('\r') },
-            'b' => { out.push(8) },
-            'f' => { out.push(12) },
-            'u' => {
-                let rune = read_rune(mut r)
-                if rune == 0 { fail(mut r, "a text cannot contain `\\u0000`"); return "" }
-                push_rune(mut out, rune)
-            },
-            '"' => { out.push(e) },
-            '\\' => { out.push(e) },
-            '/' => { out.push(e) },
-            _ => { r.at -= 1; fail(mut r, "unknown escape after `\\`"); return "" }
+    /// The four digits after `\u`, or -1
+    trusted fn hex4(mut self) -> i64 {
+        mut n = 0
+        for _ in 0..4 {
+            let c = self.byte(self.at)
+            let digit = if c == 0 { -1 } else { HEX.find_byte(if c >= 'A' && c <= 'F' { c + 32 } else { c }) }
+            if digit < 0 { self.fail("expected four hexadecimal digits after `\\u`"); return -1 }
+            n = n * 16 + digit
+            self.at += 1
         }
+        return n
+    }
+
+    /// Characters above 65535 are written as two halves; a half alone becomes the replacement character.
+    trusted fn rune(mut self) -> i64 {
+        let n = self.hex4()
+        if n < 55296 || n > 57343 { return n }
+        let back = self.at
+        if n > 56319 || !self.take_word("\\u") { return 65533 }
+        let low = self.hex4()
+        if low >= 56320 && low <= 57343 { return 65536 + (n - 55296) * 1024 + low - 56320 }
+        if low >= 0 { self.at = back }
+        return if low < 0 { -1 } else { 65533 }
+    }
+
+    /// Takes the name of a field or variant, which starts here.
+    trusted fn take_name(mut self) {
+        let from = self.at + 1
+        let n = plain_bytes(self.p, from, false)
+        if load8(self.p, from + n) == '"' {
+            self.name = from
+            self.name_size = n
+            self.at = from + n + 1
+            return
+        }
+        let text = self.escaped_text(from) else { return }
+        self.name_text = text
+        self.name_size = -1
     }
 }
 
-/// The four digits after `\u`, or -1
-fn read_hex4(mut r: Reader) -> i64 {
-    mut n = 0
-    for _ in 0..4 {
-        let c = peek(r)
-        let digit = HEX.find_byte(if c >= 'A' && c <= 'F' { c + 32 } else { c })
-        if digit < 0 { fail(mut r, "expected four hexadecimal digits after `\\u`"); return -1 }
-        n = n * 16 + digit
-        r.at += 1
-    }
-    return n
+trusted fn after_digits(p: ptr, from: i64) -> i64 {
+    mut at = from
+    while load8(p, at) >= '0' && load8(p, at) <= '9' { at += 1 }
+    return at
 }
 
-/// Characters above 65535 are written as two halves; a half alone becomes the replacement character.
-fn read_rune(mut r: Reader) -> i64 {
-    let n = read_hex4(mut r)
-    if n < 55296 || n > 57343 { return n }
-    if n > 56319 || !is_next(r, "\\u") { return 65533 }
-    let back = r.at
-    r.at += 2
-    let low = read_hex4(mut r)
-    if low >= 56320 && low <= 57343 { return 65536 + (n - 55296) * 1024 + low - 56320 }
-    r.at = back
-    return 65533
+/// Powers of ten that an `f64` holds exactly
+const MOST_EXACT = 22
+
+impl Reader for TextReader {
+    trusted fn null(mut self) -> bool = self.next() == 'n' && self.take_word("null")
+
+    trusted fn truth(mut self) -> bool | Unfit {
+        self.next()
+        if self.take_word("true") { return true }
+        if self.take_word("false") { return false }
+        self.fail("this is not as expected")
+        return Unfit
+    }
+
+    trusted fn whole(mut self) -> i64 | Unfit {
+        let is_negative = self.next() == '-'
+        let p = self.p
+        let start = if is_negative { self.at + 1 } else { self.at }
+        mut at = start
+        mut n = 0
+        mut digit = load8(p, at) - '0'
+        while digit >= 0 && digit <= 9 {
+            n = n * 10 + digit
+            at += 1
+            digit = load8(p, at) - '0'
+        }
+        let size = at - start
+        let c = digit + '0'
+        // 19 digits may be too many: then the number became negative, which only fits -2^63
+        if size == 0 || size > 19 || (size > 1 && load8(p, start) == '0') || c == '.' || c == 'e' || c == 'E' || (n < 0 && !(is_negative && n == -n)) {
+            self.fail("this is not as expected")
+            return Unfit
+        }
+        self.at = at
+        if is_negative { n = -n }
+        return n
+    }
+
+    trusted fn fraction(mut self) -> f64 | Unfit {
+        self.next()
+        let from = self.at
+        if !self.skip_number() { return Unfit }
+        // Up to 15 digits and a small power of ten are both exact, so one step gives the nearest number.
+        let p = self.p
+        mut at = if load8(p, from) == '-' { from + 1 } else { from }
+        mut n = 0
+        mut count = 0
+        mut places = 0
+        mut after_point = 0
+        while at < self.at && count < 16 {
+            let c = load8(p, at)
+            if c == '.' { after_point = 1 } else if c == 'e' || c == 'E' { count = 16 } else {
+                n = n * 10 + c - '0'
+                places += after_point
+                if n > 0 { count += 1 }
+            }
+            at += 1
+        }
+        if count < 16 && places <= MOST_EXACT {
+            let x = divided(n, places)
+            return if load8(p, from) == '-' { -x } else { x }
+        }
+        let x = f64_read(self.slice(from, self.at)) else { self.fail("this is not as expected"); return Unfit }
+        return x
+    }
+
+    trusted fn text(mut self) -> str | Unfit {
+        if self.next() != '"' { self.fail("this is not as expected"); return Unfit }
+        let from = self.at + 1
+        let n = plain_bytes(self.p, from, false)
+        if load8(self.p, from + n) != '"' { return self.escaped_text(from) }
+        self.at = from + n + 1
+        return self.slice(from, from + n)
+    }
+
+    trusted fn value(mut self) -> Value | Unfit {
+        let c = self.next()
+        if c == '"' { return Text(self.text()?) }
+        if c == '{' {
+            let (names, values) = (Vec<str>.with_cap(4), Vec<Value>.with_cap(4))
+            self.start_record()
+            while self.field() {
+                names.push(self.own_name())
+                values.push(self.value()?)
+            }
+            return if self.fits() { Record(names, values) } else { Unfit }
+        }
+        if c == '[' {
+            let items: Vec<Value> = []
+            self.start_list()
+            while self.item() { items.push(self.value()?) }
+            return if self.fits() { List(items) } else { Unfit }
+        }
+        if c == '-' || (c >= '0' && c <= '9') {
+            let from = self.at
+            return if self.skip_number() { Number(self.slice(from, self.at)) } else { Unfit }
+        }
+        if self.take_word("null") { return Null }
+        if self.take_word("true") { return Bool(true) }
+        if self.take_word("false") { return Bool(false) }
+        self.fail(if c == 0 { "the text ends where a value should be" } else { "this is not a JSON value" })
+        return Unfit
+    }
+
+    trusted fn skip(mut self) {
+        let c = self.next()
+        if c == '"' { self.take_name() }
+        else if c == '{' { self.start_record(); while self.field() { self.skip() } }
+        else if c == '[' { self.start_list(); while self.item() { self.skip() } }
+        else if c == '-' || (c >= '0' && c <= '9') { self.skip_number() }
+        else if !self.take_word("null") && !self.take_word("true") && !self.take_word("false") { self.fail("this is not a JSON value") }
+    }
+
+    trusted fn start_list(mut self) { self.open('[') }
+    trusted fn item(mut self) -> bool = self.goes_on(']', "expected `,` or `]`")
+
+    trusted fn start_record(mut self) { self.open('{') }
+    trusted fn field(mut self) -> bool {
+        if !self.goes_on('}', "expected `,` or `}`") { return false }
+        if self.next() != '"' { self.fail("expected a name in double quotes"); return false }
+        self.take_name()
+        if self.fails { return false }
+        if self.next() != ':' { self.fail("expected `:`"); return false }
+        self.at += 1
+        return true
+    }
+
+    trusted fn next_field(mut self, name: str) -> bool {
+        let (p, back) = (self.p, self.at)
+        mut c = self.next()
+        if !self.is_new {
+            if c != ',' { return false } // `field` says what is wrong
+            self.at += 1
+            c = self.next()
+        }
+        if c != '"' { self.at = back; return false }
+        let at = self.at + 1
+        mut i = 0
+        mut want = load8(name, 0)
+        while want != 0 && load8(p, at + i) == want { i += 1; want = load8(name, i) }
+        if want != 0 || load8(p, at + i) != '"' { self.at = back; return false }
+        self.at = at + i + 1
+        if self.next() != ':' { self.at = back; return false }
+        self.at += 1
+        self.is_new = false
+        return true
+    }
+
+    trusted fn is_name(self, name: str) -> bool {
+        if self.name_size < 0 { return self.name_text == name }
+        let at = self.p + self.name
+        for i in 0..self.name_size { if load8(at, i) != load8(name, i) { return false } } // the 0 at its end differs from every byte here
+        return load8(name, self.name_size) == 0
+    }
+
+    trusted fn start_variant(mut self) -> bool {
+        if self.next() == '{' { self.start_record(); if !self.field() { self.fail("this is not as expected") }; return true }
+        if self.next() == '"' { self.take_name() } else { self.fail("this is not as expected") }
+        return false
+    }
+
+    trusted fn fits(self) -> bool = !self.fails
+}
+
+impl TextReader {
+    trusted fn own_name(self) -> str = if self.name_size < 0 { self.name_text } else { self.slice(self.name, self.name + self.name_size) }
+}
+
+fn divided(n: i64, places: i64) -> f64 {
+    mut pow = 1.0
+    for _ in 0..places { pow = pow * 10.0 }
+    return to_f64(n) / pow
 }
 
 fn push_rune(mut out: Vec<u8>, c: i64) {
-    if c < 0 { return }
     if c < 128 { out.push(c) }
     else if c < 2048 { out.push(192 | (c >> 6)).push(128 | (c & 63)) }
     else if c < 65536 { out.push(224 | (c >> 12)).push(128 | ((c >> 6) & 63)).push(128 | (c & 63)) }
@@ -525,9 +889,27 @@ pub comptime fn ext_version() -> str = "0.1.0"
 
 pub comptime fn ext_dsl_name() -> str = "json, jq"
 
+/// Where the reader of a block is, and the first problem it found
+// `bytes` is `text` again: a list knows its length, while every `text.len()` and `text[i]` walks the whole text.
+struct CodeReader { text: str, bytes: Vec<u8>, at: i64, problem: str, is_many: bool }
+
+fn fail(mut r: CodeReader, problem: str) { if r.problem == "" { r.problem = problem } }
+
+fn peek(r: CodeReader) -> i64 = if r.at < r.bytes.len() { r.bytes[r.at] } else { -1 }
+
+fn skip_space(mut r: CodeReader) { while " \n\t\r".find_byte(max(peek(r), 0)) >= 0 { r.at += 1 } }
+
+/// Skips spaces and then `c`, if it is there.
+fn take(mut r: CodeReader, c: i64) -> bool {
+    skip_space(mut r)
+    if peek(r) != c { return false }
+    r.at += 1
+    return true
+}
+
 /// Turns `json!` and `jq!` into calls of the functions above.
 pub comptime fn ext_dsl(name: str, body: str) -> str {
-    mut r = Reader { text: body, bytes: body.to_bytes() }
+    mut r = CodeReader { text: body, bytes: body.to_bytes(), at: 0, problem: "", is_many: false }
     let code = if name == "json" { json_code(mut r) } else { jq_code(mut r) }
     skip_space(mut r)
     if r.problem.len() == 0 && r.at < body.len() { fail(mut r, "there is more text after the value") }
@@ -538,7 +920,16 @@ pub comptime fn ext_dsl(name: str, body: str) -> str {
     return f"ERR:{name}!: {r.problem}{here}\n"
 }
 
-fn json_code(mut r: Reader) -> str {
+/// Reads a text in double quotes, which starts here.
+fn read_text(mut r: CodeReader) -> str {
+    let from = r.at
+    r.at = min(str_skip_quoted(r.text, from), r.bytes.len())
+    let v = parse(r.text[from..r.at])
+    if v is_a DataError { fail(mut r, v.problem); return "" }
+    return match v { Text(t) => t, _ => "" }
+}
+
+fn json_code(mut r: CodeReader) -> str {
     skip_space(mut r)
     if peek(r) < 0 { return "__ext.Record([], [])" }
     if peek(r) != '"' { return value_code(mut r) }
@@ -550,7 +941,7 @@ fn json_code(mut r: Reader) -> str {
 }
 
 // The fields of a record up to the byte `end`, or the end of the text
-fn fields_code(mut r: Reader, end: i64) -> str {
+fn fields_code(mut r: CodeReader, end: i64) -> str {
     let names = Vec<u8>.with_cap(64)
     let values = Vec<u8>.with_cap(256)
     while r.problem.len() == 0 {
@@ -571,7 +962,7 @@ fn fields_code(mut r: Reader, end: i64) -> str {
 
 fn quoted(text: str) -> str = f"\"{str_escape_rama(text)}\""
 
-fn value_code(mut r: Reader) -> str {
+fn value_code(mut r: CodeReader) -> str {
     skip_space(mut r)
     let c = peek(r)
     if c == '{' { r.at += 1; return fields_code(mut r, '}') }
@@ -603,7 +994,7 @@ fn value_code(mut r: Reader) -> str {
 }
 
 // Where the expression at the reader ends: before `,`, `|`, or a closing bracket that belongs to the outside
-fn expr_end(r: Reader) -> i64 {
+fn expr_end(r: CodeReader) -> i64 {
     let (s, n) = (r.text, r.text.len())
     mut i = r.at
     while i < n {
@@ -619,7 +1010,7 @@ fn expr_end(r: Reader) -> i64 {
 }
 
 // `(doc) | .huts[] | select(.price < 30) | .name`: the compiler puts the value in front of the filter.
-fn jq_code(mut r: Reader) -> str {
+fn jq_code(mut r: CodeReader) -> str {
     skip_space(mut r)
     if peek(r) != '(' { fail(mut r, "write the value in parentheses, as in `jq!(doc) { .name }`,"); return "" }
     let end = str_find_matching(r.text, r.at, '(', ')')
@@ -633,7 +1024,7 @@ fn jq_code(mut r: Reader) -> str {
     return code
 }
 
-fn stage_code(mut r: Reader, input: str) -> str {
+fn stage_code(mut r: CodeReader, input: str) -> str {
     skip_space(mut r)
     if peek(r) != '.' {
         let word = read_word(mut r)
@@ -666,9 +1057,9 @@ fn stage_code(mut r: Reader, input: str) -> str {
     }
 }
 
-fn step_code(r: Reader, input: str, s: str) -> str = f"__ext.step({input}, {r.is_many}, __ext.{s})"
+fn step_code(r: CodeReader, input: str, s: str) -> str = f"__ext.step({input}, {r.is_many}, __ext.{s})"
 
-fn read_word(mut r: Reader) -> str {
+fn read_word(mut r: CodeReader) -> str {
     let from = r.at
     while is_word(peek(r)) { r.at += 1 }
     return r.text[from..r.at]
@@ -677,7 +1068,7 @@ fn read_word(mut r: Reader) -> str {
 fn is_word(c: i64) -> bool = (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') || c == '_'
 
 // The rest of `select(.price < limit)`. `select(.is_open)` stands for `select(.is_open == true)`.
-fn select_code(mut r: Reader, input: str) -> str {
+fn select_code(mut r: CodeReader, input: str) -> str {
     skip_space(mut r)
     let path = Vec<u8>.with_cap(32)
     while peek(r) == '.' {

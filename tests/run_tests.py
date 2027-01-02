@@ -10273,6 +10273,14 @@ fn main() -> i64 {
         assert rexp.returncode == 0 and "Exported" in rexp.stdout, f"m46j export: {rexp.stdout} {rexp.stderr}"
         for must_f in ["index.html", ".nojekyll", "404.html", "search-index.json", "llms.txt", "assets/book.css", "assets/book.js", "art/rama_wordmark.svg", "tutorials/database-access/index.html", "extensions/html/index.html", "extensions/xml/index.html", "print/index.html"]:
             assert os.path.isfile(os.path.join(site_dist, must_f)), f"m46j missing exported file {must_f}"
+        answers = 0
+        for folder, _, names in os.walk(site_dist):
+            for page in names:
+                if not page.endswith(".html"): continue
+                with open(os.path.join(folder, page)) as f: text = f.read()
+                answers += text.count('<details class="answer')
+                assert not re.search(r"<summary>\s*</summary>", text), f"an empty answer in {folder}/{page}"
+        assert answers >= 14, answers
         with open(os.path.join(site_dist, "index.html")) as f:
             idx_html = f.read()
         assert 'data-base-path="/rama"' in idx_html and 'data-static-site="1"' in idx_html and 'href="/rama/assets/book.css"' in idx_html

@@ -16,7 +16,7 @@
                     h.classList.remove("sidebar-visible");
                 }
             })();
-            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.6</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
+            </script></head><body><a class="skip-link" href="#main-content">Skip to content</a><div id="sidebar-backdrop" class="sidebar-backdrop" aria-hidden="true"></div><nav id="sidebar" class="sidebar" aria-label="Table of contents"><div class="sidebar-brand"><a href="/rama/"><img src="/rama/art/rama_mark.svg" alt="Rama mark"><span>The Rama Book</span></a><a class="version" href="/rama/whats-new/" title="What is new">0.1.7</a></div><div class="sidebar-scrollbox"><ol class="chapter"><li class="chapter-item"><a href="/rama/">The Rama Programming Language</a></li>
 <li class="chapter-item"><a href="/rama/whats-new/">What is new</a></li>
 <li class="chapter-item"><a href="/rama/book/ch00-00-introduction/">Introduction</a></li>
 <li class="chapter-item"><a href="/rama/tutorials/">Tutorials</a></li>
@@ -117,6 +117,15 @@ mkdir -p ~/.local/bin &amp;&amp; ln -s ~/.rama/stage1/rama ~/.local/bin/rama</co
 <hr>
 <h1 id="whats-new-what-is-new"><a class="header" href="#whats-new-what-is-new">What is new</a></h1>
 <p>Rama is an alpha project: every version can change the language. Updates count up the last number: 0.1.1, 0.1.2, and so on. Each version below lists what is new and, under &quot;Upgrade&quot;, what to change in your code. <code>rama --version</code> prints the version you have.</p>
+<h2 id="whats-new-0-1-7"><a class="header" href="#whats-new-0-1-7">0.1.7</a></h2>
+<ul><li><strong>Files inside of a program:</strong> <code>#embed(&quot;ui/page.html&quot;)</code> puts a file of the project into the program, so that an app with a web page is one file. <code>.text()</code> and <code>.bytes()</code> of <code>std/deflate</code> give it back.</li>
+<li><strong>Smaller GPU programs:</strong> with <code>-O2</code>, embedded files and GPU code are packed. <code>llama.rama</code> went from 10.2 MB to 3.0 MB with its web page inside. Kernels are also compiled only once for each build, which then takes 0.4 seconds instead of 0.7.</li>
+<li><strong><code>std/deflate</code>:</strong> <code>deflate</code> and <code>inflate</code>, the compression of gzip, zlib, and PNG, written in Rama. Packing runs at about 75 MB/s, unpacking at 400 MB/s.</li>
+<li><strong>Book:</strong> code in headings has the font and size of the heading, and only its own color.</li>
+</ul>
+<h3 id="whats-new-upgrade"><a class="header" href="#whats-new-upgrade">Upgrade</a></h3>
+<ul><li><code>#gpu_code()</code> gives a <code>PackedFile</code> instead of a text. <code>gpu.load(#gpu_code())</code> stays as it is. To see the text, add <code>use std/deflate</code> and write <code>#gpu_code().text()</code>.</li>
+</ul>
 <h2 id="whats-new-0-1-6"><a class="header" href="#whats-new-0-1-6">0.1.6</a></h2>
 <ul><li><strong>Long texts decode fast:</strong> <code>base64_decode</code>, <code>hex_decode</code>, <code>pct_encode</code>, and <code>pct_decode</code> of <code>std/encoding</code>, and <code>url_decode</code> of <code>apps/web</code>, took time with the square of the length. A base64 text of 530 KB needs 2 milliseconds instead of 27 seconds.</li>
 </ul>
@@ -610,7 +619,7 @@ rama run
 <p>The file holds a few constants:</p>
 <div class="code-block"><div class="code-toolbar"><span class="code-lang">rama</span><button class="copy-btn" type="button" aria-label="Copy code">Copy</button></div><pre><code class="language-rama"><span class="tok-kw">const</span> <span class="tok-ty">NAME</span> = <span class="tok-str">&quot;huts&quot;</span>
 <span class="tok-kw">const</span> <span class="tok-ty">VERSION</span> = <span class="tok-str">&quot;0.1.0&quot;</span>
-<span class="tok-kw">const</span> <span class="tok-ty">RAMA</span> = <span class="tok-str">&quot;0.1.6&quot;</span>
+<span class="tok-kw">const</span> <span class="tok-ty">RAMA</span> = <span class="tok-str">&quot;0.1.7&quot;</span>
 </code></pre></div>
 <div class="table-wrapper"><table><thead><tr><th>Constant</th><th>Meaning</th></tr></thead><tbody><tr><td><code>NAME</code></td><td>The name of the program in <code>build/</code>. Without it, the name of the folder</td></tr>
 <tr><td><code>VERSION</code></td><td>The version of your program</td></tr>
@@ -2657,12 +2666,13 @@ rama build --static huts.rama -o huts
 <div class="table-wrapper"><table><thead><tr><th>Primitive</th><th>What it does</th><th>In <code>@safe</code> code</th></tr></thead><tbody><tr><td><code>#cpu_dispatch(kernel, n, in0, in1, out)</code></td><td>Runs the kernel for <code>n</code> elements on the CPU</td><td>Yes</td></tr>
 <tr><td><code>#gpu_dispatch(kernel, n, in0, in1, out)</code></td><td>Runs it on the GPU through Vulkan. Returns <code>0</code> when no GPU is available</td><td>Yes</td></tr>
 <tr><td><code>#gpu_device_name()</code></td><td>Returns the name of the GPU</td><td>Yes</td></tr>
-<tr><td><code>#gpu_code()</code></td><td>Returns the compiled text of every <code>@gpu fn</code> kernel in the program, for <code>std/gpu</code></td><td>Yes</td></tr>
+<tr><td><code>#gpu_code()</code></td><td>The compiled text of every <code>@gpu fn</code> kernel in the program as a <code>PackedFile</code>, for <code>std/gpu</code></td><td>Yes</td></tr>
+<tr><td><code>#embed(&quot;ui/page.html&quot;)</code></td><td>A file of the project inside of the program, as a <code>PackedFile</code> of <code>std/deflate</code>: <code>.text()</code> and <code>.bytes()</code> give it back. The path starts at the folder of the project</td><td>Yes</td></tr>
 <tr><td><code>#wait_change(address, old)</code></td><td>Lets the processor rest until the number at this address changes, for 0.1 ms at most, and returns it; <code>sync_wait_change</code> of <code>std/sync</code> uses it</td><td>Yes</td></tr>
 <tr><td><code>#probe(what, a, b)</code></td><td>Tells <code>rama profile</code> about an event with two values, such as a new piece of GPU memory. Other builds leave it out</td><td>Yes</td></tr>
 <tr><td><code>#traced(call)</code></td><td>A call that only programs watched by <code>rama profile</code> make, when the library that measures the GPU is there</td><td>Yes</td></tr>
 </tbody></table></div>
-<p><code>#gpu_dispatch</code> and <code>#gpu_device_name</code> currently work only in the bootstrap compiler, <code>stage0</code>. <code>#gpu_code</code> works only in the main compiler.</p>
+<p><code>#gpu_dispatch</code> and <code>#gpu_device_name</code> currently work only in the bootstrap compiler, <code>stage0</code>. <code>#gpu_code</code> and <code>#embed</code> work only in the main compiler.</p>
 <h2 id="appendix-at-reference-annotations"><a class="header" href="#appendix-at-reference-annotations">Annotations</a></h2>
 <p>Write annotations on their own line above the function.</p>
 <div class="table-wrapper"><table><thead><tr><th>Annotation</th><th>What it promises or changes</th></tr></thead><tbody><tr><td><code>@safe</code></td><td>Slices cannot outlive their vector or survive a resize. See <a href="/rama/book/ch03-02-safe-and-trusted/">Safe slices</a></td></tr>

@@ -16,8 +16,8 @@ fn sf_tmp_path() -> str {
 }
 
 fn sf_has_ident(text: str, ident: str) -> bool {
-    let n = str_len(text)
-    let m = str_len(ident)
+    let n = text.len()
+    let m = ident.len()
     if m == 0 || n < m { return false }
     mut i = 0
     while i + m <= n {
@@ -34,8 +34,8 @@ fn sf_find_rama_bin() -> str {
 }
 
 /// Collect all `total fn <name>` spans `(name, body_start, body_end)` in `src`.
-fn sf_collect_total_fns(src: str, out_names: ptr, out_lo: ptr, out_hi: ptr) -> i64 {
-    let n = str_len(src)
+fn sf_collect_total_fns(src: str, out_names: Vec<str>, out_lo: Vec<i64>, out_hi: Vec<i64>) -> i64 {
+    let n = src.len()
     mut i = 0
     while i < n {
         let sk = str_skip_ws_and_comments(src, i)
@@ -46,13 +46,13 @@ fn sf_collect_total_fns(src: str, out_names: ptr, out_lo: ptr, out_hi: ptr) -> i
             if str_match_word_at(src, p1, "fn") {
                 let p2 = str_skip_ws(src, p1 + 2)
                 let fname = str_read_ident(src, p2)
-                let ob = str_find_unquoted(src, p2 + str_len(fname), "{")
-                if str_len(fname) > 0 && ob >= 0 {
+                let ob = str_find_unquoted(src, p2 + fname.len(), "{")
+                if fname.len() > 0 && ob >= 0 {
                     let cb = str_find_matching(src, ob, '{', '}')
                     if cb > ob {
-                        vec_push(out_names, fname)
-                        vec_push(out_lo, ob)
-                        vec_push(out_hi, cb - 1)
+                        out_names.push(fname)
+                        out_lo.push(ob)
+                        out_hi.push(cb - 1)
                         i = cb
                         continue
                     }
@@ -61,12 +61,12 @@ fn sf_collect_total_fns(src: str, out_names: ptr, out_lo: ptr, out_hi: ptr) -> i
         }
         i += 1
     }
-    return vec_len(out_names)
+    return out_names.len()
 }
 
 /// Collect all `proof <name>(...) : <goal> { ... }` headers for coverage and tautology checks.
-fn sf_collect_proofs(src: str, out_names: ptr, out_hdrs: ptr, out_goals: ptr, out_bodies: ptr) -> i64 {
-    let n = str_len(src)
+fn sf_collect_proofs(src: str, out_names: Vec<str>, out_hdrs: Vec<str>, out_goals: Vec<str>, out_bodies: Vec<str>) -> i64 {
+    let n = src.len()
     mut i = 0
     while i < n {
         let sk = str_skip_ws_and_comments(src, i)
@@ -75,19 +75,19 @@ fn sf_collect_proofs(src: str, out_names: ptr, out_hdrs: ptr, out_goals: ptr, ou
         if str_match_word_at(src, i, "proof") {
             let p1 = str_skip_ws(src, i + 5)
             let pname = str_read_ident(src, p1)
-            let ob = str_find_unquoted(src, p1 + str_len(pname), "{")
-            if str_len(pname) > 0 && ob >= 0 {
+            let ob = str_find_unquoted(src, p1 + pname.len(), "{")
+            if pname.len() > 0 && ob >= 0 {
                 let cb = str_find_matching(src, ob, '{', '}')
                 if cb > ob {
-                    let hdr = str_slice(src, p1, ob - p1)
+                    let hdr = src[p1..ob]
                     let lp = str_find_byte(hdr, 0, '(')
                     let search_from = if lp >= 0 { str_find_matching(hdr, lp, '(', ')') } else { 0 }
                     let col = str_find_byte(hdr, search_from, ':')
-                    let goal = if col >= 0 { str_trim(str_slice(hdr, col + 1, str_len(hdr) - col - 1)) } else { "" }
-                    vec_push(out_names, pname)
-                    vec_push(out_hdrs, hdr)
-                    vec_push(out_goals, goal)
-                    vec_push(out_bodies, str_slice(src, ob, cb - ob))
+                    let goal = if col >= 0 { str_trim(hdr[col + 1..col + 1 + hdr.len() - col - 1]) } else { "" }
+                    out_names.push(pname)
+                    out_hdrs.push(hdr)
+                    out_goals.push(goal)
+                    out_bodies.push(src[ob..cb])
                     i = cb
                     continue
                 }
@@ -95,15 +95,15 @@ fn sf_collect_proofs(src: str, out_names: ptr, out_hdrs: ptr, out_goals: ptr, ou
         }
         i += 1
     }
-    return vec_len(out_names)
+    return out_names.len()
 }
 
 /// Check if a goal like `Eq(A, B)` has syntactically identical LHS and RHS (vacuous tautology).
 fn sf_is_syntactic_tautology(goal: str) -> bool {
     let g = str_trim(goal)
-    if !str_starts_with(g, "Eq(") || !str_ends_with(g, ")") { return false }
-    let inner = str_slice(g, 3, str_len(g) - 4)
-    let n = str_len(inner)
+    if !g.starts_with("Eq(") || !g.ends_with(")") { return false }
+    let inner = g[3..3 + g.len() - 4]
+    let n = inner.len()
     mut depth = 0
     mut i = 0
     while i < n {
@@ -111,9 +111,9 @@ fn sf_is_syntactic_tautology(goal: str) -> bool {
         if c == '(' { depth += 1 }
         else if c == ')' { depth -= 1 }
         else if c == ',' && depth == 0 {
-            let lhs = str_trim(str_slice(inner, 0, i))
-            let rhs = str_trim(str_slice(inner, i + 1, n - i - 1))
-            return str_len(lhs) > 0 && str_eq(lhs, rhs)
+            let lhs = str_trim(inner[..i])
+            let rhs = str_trim(inner[i + 1..i + 1 + n - i - 1])
+            return lhs.len() > 0 && lhs == rhs
         }
         i += 1
     }
@@ -121,9 +121,9 @@ fn sf_is_syntactic_tautology(goal: str) -> bool {
 }
 
 /// Run static spec quality lint over `src`. Returns number of warnings found.
-fn sf_lint_spec(path: str, src: str, tf_names: ptr, tf_lo: ptr, tf_hi: ptr, p_names: ptr, p_hdrs: ptr, p_goals: ptr, p_bodies: ptr) -> i64 {
+fn sf_lint_spec(path: str, src: str, tf_names: Vec<str>, tf_lo: Vec<i64>, tf_hi: Vec<i64>, p_names: Vec<str>, p_hdrs: Vec<str>, p_goals: Vec<str>, p_bodies: Vec<str>) -> i64 {
     mut warns = 0
-    let n = str_len(src)
+    let n = src.len()
     mut i = 0
     while i < n {
         let sk = str_skip_ws_and_comments(src, i)
@@ -137,12 +137,12 @@ fn sf_lint_spec(path: str, src: str, tf_names: ptr, tf_lo: ptr, tf_hi: ptr, p_na
         }
         if str_match_word_at(src, i, "requires") || str_match_word_at(src, i, "ensures") {
             let kw = str_read_ident(src, i)
-            let p1 = str_skip_ws(src, i + str_len(kw))
+            let p1 = str_skip_ws(src, i + kw.len())
             if str_match_word_at(src, p1, "true") {
                 println(f"  [lint] {path}:{str_line_at(src, i)}: vacuous '{kw} true' contract")
                 warns += 1
             }
-            i += str_len(kw)
+            i += kw.len()
             continue
         }
         i += 1
@@ -150,9 +150,9 @@ fn sf_lint_spec(path: str, src: str, tf_names: ptr, tf_lo: ptr, tf_hi: ptr, p_na
 
     // Check every proof goal for syntactic tautology `Eq(x, x)`
     mut pi = 0
-    while pi < vec_len(p_names) {
-        let pn: str = vec_get(p_names, pi)
-        let pg: str = vec_get(p_goals, pi)
+    while pi < p_names.len() {
+        let pn: str = p_names[pi]
+        let pg: str = p_goals[pi]
         if sf_is_syntactic_tautology(pg) {
             println(f"  [lint] {path}: proof '{pn}' has trivial syntactic tautology goal '{pg}'")
             warns += 1
@@ -163,22 +163,22 @@ fn sf_lint_spec(path: str, src: str, tf_names: ptr, tf_lo: ptr, tf_hi: ptr, p_na
     // Transitive coverage: mark total fns reachable from any proof (header hypotheses, goal, body, or via covered total fn)
     let all_proof_txt = bytes_new(512)
     pi = 0
-    while pi < vec_len(p_names) {
-        let ph: str = vec_get(p_hdrs, pi)
-        let pb: str = vec_get(p_bodies, pi)
+    while pi < p_names.len() {
+        let ph: str = p_hdrs[pi]
+        let pb: str = p_bodies[pi]
         bytes_push_str(all_proof_txt, ph)
         bytes_push(all_proof_txt, '\n')
         bytes_push_str(all_proof_txt, pb)
         bytes_push(all_proof_txt, '\n')
         pi += 1
     }
-    let pt_s = bytes_to_str(all_proof_txt)
-    let nt = vec_len(tf_names)
-    let covered = vec_new()
+    let pt_s = all_proof_txt.to_str()
+    let nt = tf_names.len()
+    let covered: Vec<i64> = []
     mut ti = 0
     while ti < nt {
-        let tfn: str = vec_get(tf_names, ti)
-        vec_push(covered, if sf_has_ident(pt_s, tfn) { 1 } else { 0 })
+        let tfn: str = tf_names[ti]
+        covered.push(if sf_has_ident(pt_s, tfn) { 1 } else { 0 })
         ti += 1
     }
     mut changed = 1
@@ -186,12 +186,12 @@ fn sf_lint_spec(path: str, src: str, tf_names: ptr, tf_lo: ptr, tf_hi: ptr, p_na
         changed = 0
         ti = 0
         while ti < nt {
-            if vec_get(covered, ti) != 0 {
-                let body = str_slice(src, vec_get(tf_lo, ti), vec_get(tf_hi, ti) - vec_get(tf_lo, ti))
+            if covered[ti] != 0 {
+                let body = src[tf_lo[ti]..tf_hi[ti]]
                 mut tj = 0
                 while tj < nt {
-                    if vec_get(covered, tj) == 0 && sf_has_ident(body, vec_get(tf_names, tj)) {
-                        vec_set(covered, tj, 1)
+                    if covered[tj] == 0 && sf_has_ident(body, tf_names[tj]) {
+                        covered[tj] = 1
                         changed = 1
                     }
                     tj += 1
@@ -202,8 +202,8 @@ fn sf_lint_spec(path: str, src: str, tf_names: ptr, tf_lo: ptr, tf_hi: ptr, p_na
     }
     ti = 0
     while ti < nt {
-        if vec_get(covered, ti) == 0 && vec_len(p_names) > 0 {
-            let tfn: str = vec_get(tf_names, ti)
+        if covered[ti] == 0 && p_names.len() > 0 {
+            let tfn: str = tf_names[ti]
             println(f"  [lint] {path}: total fn '{tfn}' is not exercised by any proof")
             warns += 1
         }
@@ -212,16 +212,16 @@ fn sf_lint_spec(path: str, src: str, tf_names: ptr, tf_lo: ptr, tf_hi: ptr, p_na
     return warns
 }
 
-fn sf_add_mutant(m_off: ptr, m_len: ptr, m_rep: ptr, m_desc: ptr, off: i64, old_len: i64, rep: str, desc: str) -> i64 {
-    vec_push(m_off, off)
-    vec_push(m_len, old_len)
-    vec_push(m_rep, rep)
-    vec_push(m_desc, desc)
+fn sf_add_mutant(m_off: Vec<i64>, m_len: Vec<i64>, m_rep: Vec<str>, m_desc: Vec<str>, off: i64, old_len: i64, rep: str, desc: str) -> i64 {
+    m_off.push(off)
+    m_len.push(old_len)
+    m_rep.push(rep)
+    m_desc.push(desc)
     return 0
 }
 
 /// Collect semantic operator/literal mutation sites inside a single proved `total fn` body.
-fn sf_collect_mutants_in_span(src: str, fname: str, lo: i64, hi: i64, m_off: ptr, m_len: ptr, m_rep: ptr, m_desc: ptr) -> i64 {
+fn sf_collect_mutants_in_span(src: str, fname: str, lo: i64, hi: i64, m_off: Vec<i64>, m_len: Vec<i64>, m_rep: Vec<str>, m_desc: Vec<str>) -> i64 {
     mut i = lo + 1
     while i < hi {
         let sk = str_skip_ws_and_comments(src, i)
@@ -299,21 +299,21 @@ fn sf_collect_mutants_in_span(src: str, fname: str, lo: i64, hi: i64, m_off: ptr
 }
 
 fn sf_apply_mutant(src: str, off: i64, old_len: i64, rep: str) -> str {
-    let n = str_len(src)
+    let n = src.len()
     let out = bytes_new(n + 16)
-    bytes_push_str(out, str_slice(src, 0, off))
+    bytes_push_str(out, src[..off])
     bytes_push_str(out, rep)
-    bytes_push_str(out, str_slice(src, off + old_len, n - off - old_len))
-    return bytes_to_str(out)
+    bytes_push_str(out, src[off + old_len..off + old_len + n - off - old_len])
+    return out.to_str()
 }
 
 fn sf_audit_file(rama_bin: str, path: str, run_fuzz: bool, strict_lint: bool) -> i64 {
-    let fb = read_file(path)
+    let fb: Vec<u8> = read_file(path)
     if fb == 0 {
         eprintln(f"[spec_fuzz] error: cannot read {path}")
         return 1
     }
-    let src = bytes_to_str(fb)
+    let src = fb.to_str()
 
     // 1. Witness seal: strict `rama prove <path>` must pass with 0 axioms, 0 holes
     let witness_rc = exec_status(rama_bin, "prove", path, "")
@@ -323,15 +323,15 @@ fn sf_audit_file(rama_bin: str, path: str, run_fuzz: bool, strict_lint: bool) ->
     }
 
     // 2. Static spec lint
-    let tf_names = vec_new()
-    let tf_lo = vec_new()
-    let tf_hi = vec_new()
+    let tf_names: Vec<str> = []
+    let tf_lo: Vec<i64> = []
+    let tf_hi: Vec<i64> = []
     sf_collect_total_fns(src, tf_names, tf_lo, tf_hi)
 
-    let p_names = vec_new()
-    let p_hdrs = vec_new()
-    let p_goals = vec_new()
-    let p_bodies = vec_new()
+    let p_names: Vec<str> = []
+    let p_hdrs: Vec<str> = []
+    let p_goals: Vec<str> = []
+    let p_bodies: Vec<str> = []
     sf_collect_proofs(src, p_names, p_hdrs, p_goals, p_bodies)
 
     let warns = sf_lint_spec(path, src, tf_names, tf_lo, tf_hi, p_names, p_hdrs, p_goals, p_bodies)
@@ -339,16 +339,16 @@ fn sf_audit_file(rama_bin: str, path: str, run_fuzz: bool, strict_lint: bool) ->
     // Build combined proof text so we only fuzz total fns actually exercised by proofs
     let pt_buf = bytes_new(512)
     mut pi = 0
-    while pi < vec_len(p_names) {
-        let ph: str = vec_get(p_hdrs, pi)
-        let pb: str = vec_get(p_bodies, pi)
+    while pi < p_names.len() {
+        let ph: str = p_hdrs[pi]
+        let pb: str = p_bodies[pi]
         bytes_push_str(pt_buf, ph)
         bytes_push(pt_buf, '\n')
         bytes_push_str(pt_buf, pb)
         bytes_push(pt_buf, '\n')
         pi += 1
     }
-    let proof_txt = bytes_to_str(pt_buf)
+    let proof_txt = pt_buf.to_str()
 
     // 3. Mutation fuzzing
     mut total_m = 0
@@ -356,27 +356,27 @@ fn sf_audit_file(rama_bin: str, path: str, run_fuzz: bool, strict_lint: bool) ->
     mut survived_m = 0
 
     if run_fuzz {
-        let m_off = vec_new()
-        let m_len = vec_new()
-        let m_rep = vec_new()
-        let m_desc = vec_new()
+        let m_off: Vec<i64> = []
+        let m_len: Vec<i64> = []
+        let m_rep: Vec<str> = []
+        let m_desc: Vec<str> = []
 
         mut ti = 0
-        while ti < vec_len(tf_names) {
-            let tfn: str = vec_get(tf_names, ti)
+        while ti < tf_names.len() {
+            let tfn: str = tf_names[ti]
             if sf_has_ident(proof_txt, tfn) {
-                sf_collect_mutants_in_span(src, tfn, vec_get(tf_lo, ti), vec_get(tf_hi, ti), m_off, m_len, m_rep, m_desc)
+                sf_collect_mutants_in_span(src, tfn, tf_lo[ti], tf_hi[ti], m_off, m_len, m_rep, m_desc)
             }
             ti += 1
         }
 
-        total_m = vec_len(m_off)
+        total_m = m_off.len()
         let tmp = sf_tmp_path()
         mut mi = 0
         while mi < total_m {
-            let rep: str = vec_get(m_rep, mi)
-            let desc: str = vec_get(m_desc, mi)
-            let mutated = sf_apply_mutant(src, vec_get(m_off, mi), vec_get(m_len, mi), rep)
+            let rep: str = m_rep[mi]
+            let desc: str = m_desc[mi]
+            let mutated = sf_apply_mutant(src, m_off[mi], m_len[mi], rep)
             write_file(tmp, str_to_bytes(mutated))
             let mrc = exec_status(rama_bin, "prove", tmp, "")
             if mrc != 0 {
@@ -401,33 +401,33 @@ fn main(args: Vec<str>) -> i64 {
     mut rama_bin = sf_find_rama_bin()
     mut run_fuzz = true
     mut strict_lint = false
-    let files = vec_new()
+    let files: Vec<str> = []
 
     mut i = 0
     while i < args.len() {
         let a = args[i]
-        if str_eq(a, "--rama") && i + 1 < args.len() {
+        if a == "--rama" && i + 1 < args.len() {
             i += 1
             rama_bin = args[i]
-        } else if str_eq(a, "--no-fuzz") {
+        } else if a == "--no-fuzz" {
             run_fuzz = false
-        } else if str_eq(a, "--strict-lint") {
+        } else if a == "--strict-lint" {
             strict_lint = true
-        } else if str_len(a) > 0 && str_byte(a, 0) != '-' {
-            vec_push(files, a)
+        } else if a.len() > 0 && str_byte(a, 0) != '-' {
+            files.push(a)
         }
         i += 1
     }
 
-    if vec_len(files) == 0 {
+    if files.len() == 0 {
         eprintln("Usage: rama tools/spec_fuzz.rama [--rama <bin>] [--no-fuzz] [--strict-lint] <spec.rama> [...]")
         return 2
     }
 
     mut fail = 0
     mut fi = 0
-    while fi < vec_len(files) {
-        let fp: str = vec_get(files, fi)
+    while fi < files.len() {
+        let fp: str = files[fi]
         if sf_audit_file(rama_bin, fp, run_fuzz, strict_lint) != 0 { fail += 1 }
         fi += 1
     }

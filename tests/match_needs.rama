@@ -1,0 +1,24 @@
+//! A method called on a value from a pattern passes on what it needs.
+
+proto Out { fn put(text: str) }
+
+impl Out for Plain { fn put(text: str) { println(text) } }
+
+struct Cat { name: str }
+struct Dog { age: i64 }
+enum Pet { Tame(Cat), Loud(Dog) }
+
+impl Cat { fn greet(self) needs { Out } { Out.put(f"{self.name} purrs") } }
+impl Dog { fn greet(self) needs { Out } { Out.put(f"a dog of {self.age} barks") } }
+
+fn greet(p: Pet) { match p { Tame(c) => { c.greet() } Loud(d) => { d.greet() } } }
+fn greet_any(x: Cat | Dog) { match x { Cat as c => { c.greet() } Dog as d => { d.greet() } } }
+
+fn main() {
+    with Out = Plain {
+        greet(Tame(Cat { name: "Mia" }))
+        greet(Loud(Dog { age: 3 }))
+        greet_any(Cat { name: "Tom" })
+        greet_any(Dog { age: 5 })
+    }
+}

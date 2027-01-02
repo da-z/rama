@@ -3826,6 +3826,12 @@ def run_version_tests(s1_bin, td):
     ok(f"the version is {want} and in CHANGES.md")
 
 
+def run_match_needs_tests(s1_bin, td):
+    r = run([s1_bin, "run", "tests/match_needs.rama"])
+    assert (r.returncode, r.stdout) == (0, "Mia purrs\na dog of 3 barks\nTom purrs\na dog of 5 barks\n"), r.stdout + r.stderr
+    ok("what methods need, when they are called on values from patterns")
+
+
 def run_for_items_tests(s1_bin, td):
     """`for x in list` with lists that grow, change, or get another name in the loop, and names that hide others."""
     want = ("1964 132 1651\n313 2 -1 3\n330625380 1 8.015625\n339180 7 412\n123 1234 115 3\n"
@@ -6131,6 +6137,7 @@ def main():
         run_version_tests(s1_bin, td)
         run_skill_tests(s1_bin, td)
         run_for_items_tests(s1_bin, td)
+        run_match_needs_tests(s1_bin, td)
         run_trusted_and_move_tests(s1_bin, td)
         run_null_list_in_loop_tests(s1_bin, td)
         run_name_and_type_review_tests(s1_bin, td)

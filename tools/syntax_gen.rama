@@ -25,9 +25,9 @@ fn sg_join_words(words_str: str, sep: str, quote_l: str, quote_r: str) -> str {
     let out = bytes_new(256)
     mut first = true
     mut i = 0
-    while i < vec_len(parts) {
-        let w = str_trim(vec_get(parts, i))
-        if str_len(w) > 0 {
+    while i < parts.len() {
+        let w = str_trim(parts[i])
+        if w.len() > 0 {
             if !first { bytes_push_str(out, sep) }
             bytes_push_str(out, quote_l)
             bytes_push_str(out, w)
@@ -36,7 +36,7 @@ fn sg_join_words(words_str: str, sep: str, quote_l: str, quote_r: str) -> str {
         }
         i += 1
     }
-    return bytes_to_str(out)
+    return out.to_str()
 }
 
 fn sg_filter_out(words_str: str, exclude_csv: str) -> str {
@@ -45,13 +45,13 @@ fn sg_filter_out(words_str: str, exclude_csv: str) -> str {
     let out = bytes_new(128)
     mut first = true
     mut i = 0
-    while i < vec_len(parts) {
-        let w = str_trim(vec_get(parts, i))
-        if str_len(w) > 0 {
+    while i < parts.len() {
+        let w = str_trim(parts[i])
+        if w.len() > 0 {
             mut skip = false
             mut j = 0
-            while j < vec_len(excl) {
-                if str_eq(w, str_trim(vec_get(excl, j))) { skip = true; break }
+            while j < excl.len() {
+                if w == str_trim(excl[j]) { skip = true; break }
                 j += 1
             }
             if !skip {
@@ -62,7 +62,7 @@ fn sg_filter_out(words_str: str, exclude_csv: str) -> str {
         }
         i += 1
     }
-    return bytes_to_str(out)
+    return out.to_str()
 }
 
 fn sg_regex_alt(words_str: str) -> str {
@@ -148,7 +148,7 @@ fn sg_emit_highlights_scm() -> str {
 ["(" ")" "[" "]" "{" "}"] @punctuation.bracket
 ["." "," ":" ";" "?"] @punctuation.delimiter
 "#)
-    return bytes_to_str(out)
+    return out.to_str()
 }
 
 fn sg_emit_brackets_scm() -> str {
@@ -189,7 +189,7 @@ fn sg_emit_raw_string_js(max_hashes: i64) -> str {
         let hs = bytes_new(16)
         mut k = 0
         while k < h { bytes_push(hs, '#'); k += 1 }
-        let hstr = bytes_to_str(hs)
+        let hstr = hs.to_str()
         if h == 1 {
             bytes_push_str(out, "      /r#\"([^\"]|\"+[^\"#])*\"+#/,\n")
         } else {
@@ -197,15 +197,15 @@ fn sg_emit_raw_string_js(max_hashes: i64) -> str {
             mut p = 1
             while p < h {
                 if p > 1 { bytes_push(sub_b, '|') }
-                bytes_push_str(sub_b, str_slice(hstr, 0, p))
+                bytes_push_str(sub_b, hstr[..p])
                 p += 1
             }
-            let sub = bytes_to_str(sub_b)
+            let sub = sub_b.to_str()
             bytes_push_str(out, f"      /r{hstr}\"([^\"]|\"+(({sub})\"+)*({sub})?[^\"#])*\"+(({sub})\"+)*{hstr}/,\n")
         }
         h += 1
     }
-    return bytes_to_str(out)
+    return out.to_str()
 }
 
 // --- Tree-sitter Grammar Emitter (`editors/tree-sitter/grammar.js`) ---
@@ -399,7 +399,7 @@ module.exports = grammar({
   },
 });
 "###)
-    return bytes_to_str(out)
+    return out.to_str()
 }
 
 fn sg_emit_raw_string_tm(max_hashes: i64) -> str {
@@ -409,11 +409,11 @@ fn sg_emit_raw_string_tm(max_hashes: i64) -> str {
         let hs = bytes_new(16)
         mut k = 0
         while k < h { bytes_push(hs, '#'); k += 1 }
-        let hstr = bytes_to_str(hs)
+        let hstr = hs.to_str()
         bytes_push_str(out, f"        {{ \"name\": \"string.quoted.double.raw.rama\", \"begin\": \"r{hstr}\\\"\", \"end\": \"\\\"{hstr}\" }},\n")
         h -= 1
     }
-    return bytes_to_str(out)
+    return out.to_str()
 }
 
 // --- TextMate / VS Code Grammar Emitter (`editors/textmate/rama.tmLanguage.json`) ---
@@ -595,7 +595,7 @@ fn sg_emit_textmate_json() -> str {
   }
 }
 "###)
-    return bytes_to_str(out)
+    return out.to_str()
 }
 
 // --- Emacs Major Mode Emitter (`editors/emacs/rama-mode.el`) ---

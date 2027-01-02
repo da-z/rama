@@ -314,7 +314,7 @@ fn rc_i128_floor_div(a: Wide, d: Wide, out: Wide) -> bool {
 }
 
 fn rc_i128_parse(s: str, out: Wide) -> bool {
-    let n = str_len(s)
+    let n = s.len()
     if n == 0 { return false }
     mut i = 0
     mut neg = false
@@ -369,50 +369,50 @@ const RC_SX_ATOM = 0
 const RC_SX_LIST = 1
 
 struct RcSexp {
-    kind: ptr,
-    text: ptr,
-    kids: ptr
+    kind: Vec<i64>,
+    text: Vec<str>,
+    kids: Vec<Vec<i64>>
 }
 
 fn rc_sx_new() -> RcSexp {
-    return RcSexp { kind: vec_new(), text: vec_new(), kids: vec_new() }
+    return RcSexp { kind: [], text: [], kids: [] }
 }
 
 fn rc_sx_add_atom(sx: RcSexp, tok: str) -> i64 {
-    let id = vec_len(sx.kind)
-    vec_push(sx.kind, RC_SX_ATOM)
-    vec_push(sx.text, tok)
-    vec_push(sx.kids, 0)
+    let id = sx.kind.len()
+    sx.kind.push(RC_SX_ATOM)
+    sx.text.push(tok)
+    sx.kids.push([])
     return id
 }
 
-fn rc_sx_add_list(sx: RcSexp, ks: ptr) -> i64 {
-    let id = vec_len(sx.kind)
-    vec_push(sx.kind, RC_SX_LIST)
-    vec_push(sx.text, "")
-    vec_push(sx.kids, ks)
+fn rc_sx_add_list(sx: RcSexp, ks: Vec<i64>) -> i64 {
+    let id = sx.kind.len()
+    sx.kind.push(RC_SX_LIST)
+    sx.text.push("")
+    sx.kids.push(ks)
     return id
 }
 
 fn rc_sx_is_atom(sx: RcSexp, id: i64) -> bool {
-    return id >= 0 && vec_get(sx.kind, id) == RC_SX_ATOM
+    return id >= 0 && sx.kind[id] == RC_SX_ATOM
 }
 
 fn rc_sx_is_list(sx: RcSexp, id: i64) -> bool {
-    return id >= 0 && vec_get(sx.kind, id) == RC_SX_LIST
+    return id >= 0 && sx.kind[id] == RC_SX_LIST
 }
 
 fn rc_sx_atom(sx: RcSexp, id: i64) -> str {
-    return vec_get(sx.text, id)
+    return sx.text[id]
 }
 
 fn rc_sx_len(sx: RcSexp, id: i64) -> i64 {
     if !rc_sx_is_list(sx, id) { return 0 }
-    return vec_len(vec_get(sx.kids, id))
+    return sx.kids[id].len()
 }
 
 fn rc_sx_at(sx: RcSexp, id: i64, idx: i64) -> i64 {
-    return vec_get(vec_get(sx.kids, id), idx)
+    return sx.kids[id][idx]
 }
 
 fn rc_sx_head(sx: RcSexp, id: i64) -> str {
@@ -426,44 +426,44 @@ fn rc_is_ws(ch: i64) -> bool {
     return ch == 32 || ch == 9 || ch == 10 || ch == 13
 }
 
-fn rc_skip_ws(src: str, pos: i64) -> i64 {
-    let n = str_len(src)
+fn rc_skip_ws(src: Vec<u8>, pos: i64) -> i64 {
+    let n = src.len()
     mut i = pos
-    while i < n && rc_is_ws(str_byte(src, i)) { i += 1 }
+    while i < n && rc_is_ws(src[i]) { i += 1 }
     return i
 }
 
-fn rc_parse_sexp(src: str, pos_box: Vec<i64>, sx: RcSexp) -> i64 {
-    let n = str_len(src)
+fn rc_parse_sexp(src: Vec<u8>, pos_box: Vec<i64>, sx: RcSexp) -> i64 {
+    let n = src.len()
     let i = rc_skip_ws(src, pos_box[0])
     if i >= n { return -1 }
-    let ch = str_byte(src, i)
+    let ch = src[i]
     if ch == 41 { return -1 }
     if ch == 40 {
         pos_box[0] = i + 1
-        let ks = vec_new()
+        let ks: Vec<i64> = []
         while true {
             let p = rc_skip_ws(src, pos_box[0])
             if p >= n { return -1 }
-            if str_byte(src, p) == 41 {
+            if src[p] == 41 {
                 pos_box[0] = p + 1
                 return rc_sx_add_list(sx, ks)
             }
             pos_box[0] = p
             let sub = rc_parse_sexp(src, pos_box, sx)
             if sub < 0 { return -1 }
-            vec_push(ks, sub)
+            ks.push(sub)
         }
         return -1
     }
     mut j = i
     while j < n {
-        let c = str_byte(src, j)
+        let c = src[j]
         if rc_is_ws(c) || c == 40 || c == 41 { break }
         j += 1
     }
     pos_box[0] = j
-    return rc_sx_add_atom(sx, str_slice(src, i, j - i))
+    return rc_sx_add_atom(sx, src[i..j].to_str())
 }
 
 // =============================================================================
@@ -494,49 +494,49 @@ const PT_LAM = 19
 struct RcKernel {
     sx: RcSexp,
     // Term pool
-    pt_k: ptr,
-    pt_name: ptr,
-    pt_op: ptr,
-    pt_ty: ptr,
-    pt_ival: ptr,
-    pt_args: ptr,
+    pt_k: Vec<i64>,
+    pt_name: Vec<str>,
+    pt_op: Vec<str>,
+    pt_ty: Vec<str>,
+    pt_ival: Vec<i64>,
+    pt_args: Vec<Vec<i64>>,
     // Inductives & indexed inductive families
-    ind_name: ptr,
-    ind_univ: ptr,
-    ind_idx_tys: ptr,
-    ind_ctors: ptr,
-    ind_arities: ptr,
-    ind_pnames: ptr,
-    ind_ftys: ptr,
-    ind_fhyps: ptr,
-    ind_rets: ptr,
+    ind_name: Vec<str>,
+    ind_univ: Vec<i64>,
+    ind_idx_tys: Vec<Vec<str>>,
+    ind_ctors: Vec<Vec<str>>,
+    ind_arities: Vec<Vec<i64>>,
+    ind_pnames: Vec<Vec<Vec<str>>>,
+    ind_ftys: Vec<Vec<Vec<str>>>,
+    ind_fhyps: Vec<Vec<Vec<i64>>>,
+    ind_rets: Vec<Vec<Vec<i64>>>,
     // Total functions
-    tf_name: ptr,
-    tf_opaque: ptr,
-    tf_ret: ptr,
-    tf_pnames: ptr,
-    tf_ptys: ptr,
-    tf_body: ptr,
-    tf_dec_idx: ptr,
-    tf_ok: ptr,
+    tf_name: Vec<str>,
+    tf_opaque: Vec<i64>,
+    tf_ret: Vec<str>,
+    tf_pnames: Vec<Vec<str>>,
+    tf_ptys: Vec<Vec<str>>,
+    tf_body: Vec<i64>,
+    tf_dec_idx: Vec<i64>,
+    tf_ok: Vec<i64>,
     // Theorems & axioms
-    th_name: ptr,
-    th_axiom: ptr,
-    th_pnames: ptr,
-    th_ptys: ptr,
-    th_phyps: ptr,
-    th_goal: ptr,
+    th_name: Vec<str>,
+    th_axiom: Vec<i64>,
+    th_pnames: Vec<Vec<str>>,
+    th_ptys: Vec<Vec<str>>,
+    th_phyps: Vec<Vec<i64>>,
+    th_goal: Vec<i64>,
     // Active theorem context
-    ctx_var: ptr,
-    ctx_ty: ptr,
-    ctx_hyp: ptr,
-    ctx_small: ptr,
-    unfolded: ptr,
-    pos_vars: ptr,
-    sx_ty: ptr,
-    sx_dom: ptr,
+    ctx_var: Vec<str>,
+    ctx_ty: Vec<str>,
+    ctx_hyp: Vec<i64>,
+    ctx_small: Vec<str>,
+    unfolded: Vec<str>,
+    pos_vars: Vec<str>,
+    sx_ty: Vec<str>,
+    sx_dom: Vec<str>,
     cur_thm_name: str,
-    cur_thm_pnames: ptr,
+    cur_thm_pnames: Vec<str>,
     cur_thm_dec_idx: i64,
     alpha_seq: i64,
     n_inds: i64,
@@ -552,45 +552,45 @@ struct RcKernel {
 fn rc_kernel_new() -> RcKernel {
     return RcKernel {
         sx: rc_sx_new(),
-        pt_k: vec_new(),
-        pt_name: vec_new(),
-        pt_op: vec_new(),
-        pt_ty: vec_new(),
-        pt_ival: vec_new(),
-        pt_args: vec_new(),
-        ind_name: vec_new(),
-        ind_univ: vec_new(),
-        ind_idx_tys: vec_new(),
-        ind_ctors: vec_new(),
-        ind_arities: vec_new(),
-        ind_pnames: vec_new(),
-        ind_ftys: vec_new(),
-        ind_fhyps: vec_new(),
-        ind_rets: vec_new(),
-        tf_name: vec_new(),
-        tf_opaque: vec_new(),
-        tf_ret: vec_new(),
-        tf_pnames: vec_new(),
-        tf_ptys: vec_new(),
-        tf_body: vec_new(),
-        tf_dec_idx: vec_new(),
-        tf_ok: vec_new(),
-        th_name: vec_new(),
-        th_axiom: vec_new(),
-        th_pnames: vec_new(),
-        th_ptys: vec_new(),
-        th_phyps: vec_new(),
-        th_goal: vec_new(),
-        ctx_var: vec_new(),
-        ctx_ty: vec_new(),
-        ctx_hyp: vec_new(),
-        ctx_small: vec_new(),
-        unfolded: vec_new(),
-        pos_vars: vec_new(),
-        sx_ty: vec_new(),
-        sx_dom: vec_new(),
+        pt_k: [],
+        pt_name: [],
+        pt_op: [],
+        pt_ty: [],
+        pt_ival: [],
+        pt_args: [],
+        ind_name: [],
+        ind_univ: [],
+        ind_idx_tys: [],
+        ind_ctors: [],
+        ind_arities: [],
+        ind_pnames: [],
+        ind_ftys: [],
+        ind_fhyps: [],
+        ind_rets: [],
+        tf_name: [],
+        tf_opaque: [],
+        tf_ret: [],
+        tf_pnames: [],
+        tf_ptys: [],
+        tf_body: [],
+        tf_dec_idx: [],
+        tf_ok: [],
+        th_name: [],
+        th_axiom: [],
+        th_pnames: [],
+        th_ptys: [],
+        th_phyps: [],
+        th_goal: [],
+        ctx_var: [],
+        ctx_ty: [],
+        ctx_hyp: [],
+        ctx_small: [],
+        unfolded: [],
+        pos_vars: [],
+        sx_ty: [],
+        sx_dom: [],
         cur_thm_name: "",
-        cur_thm_pnames: vec_new(),
+        cur_thm_pnames: [],
         cur_thm_dec_idx: -1,
         alpha_seq: 0,
         n_inds: 0,
@@ -604,100 +604,98 @@ fn rc_kernel_new() -> RcKernel {
     }
 }
 
-fn rc_str(v: ptr, i: i64) -> str { return vec_get(v, i) }
-
 fn rc_sx_set_ty(k: RcKernel, eid: i64, ty: str) {
-    if eid < 0 || str_len(ty) == 0 || ty == "#num" { return }
-    while vec_len(k.sx_ty) <= eid { vec_push(k.sx_ty, "") }
-    vec_set(k.sx_ty, eid, ty)
+    if eid < 0 || ty.len() == 0 || ty == "#num" { return }
+    while k.sx_ty.len() <= eid { k.sx_ty.push("") }
+    k.sx_ty[eid] = ty
 }
 
 fn rc_sx_get_ty(k: RcKernel, eid: i64) -> str {
-    if eid < 0 || eid >= vec_len(k.sx_ty) { return "" }
-    return rc_str(k.sx_ty, eid)
+    if eid < 0 || eid >= k.sx_ty.len() { return "" }
+    return k.sx_ty[eid]
 }
 
 fn rc_sx_set_dom(k: RcKernel, eid: i64, dom: str) {
     if eid < 0 || (dom != "i64" && dom != "Int") { return }
-    while vec_len(k.sx_dom) <= eid { vec_push(k.sx_dom, "") }
-    vec_set(k.sx_dom, eid, dom)
+    while k.sx_dom.len() <= eid { k.sx_dom.push("") }
+    k.sx_dom[eid] = dom
 }
 
 fn rc_sx_get_dom(k: RcKernel, eid: i64) -> str {
-    if eid < 0 || eid >= vec_len(k.sx_dom) { return "" }
-    return rc_str(k.sx_dom, eid)
+    if eid < 0 || eid >= k.sx_dom.len() { return "" }
+    return k.sx_dom[eid]
 }
 
 fn rc_fail(k: RcKernel, msg: str) -> bool {
-    if str_len(k.err_msg) == 0 { k.err_msg = msg }
+    if k.err_msg.len() == 0 { k.err_msg = msg }
     return false
 }
 
-fn rc_pt_new(k: RcKernel, kind: i64, name: str, op: str, ty: str, ival: i64, args: ptr) -> i64 {
-    let id = vec_len(k.pt_k)
-    vec_push(k.pt_k, kind)
-    vec_push(k.pt_name, name)
-    vec_push(k.pt_op, op)
-    vec_push(k.pt_ty, ty)
-    vec_push(k.pt_ival, ival)
-    vec_push(k.pt_args, args)
+fn rc_pt_new(k: RcKernel, kind: i64, name: str, op: str, ty: str, ival: i64, args: Vec<i64>) -> i64 {
+    let id = k.pt_k.len()
+    k.pt_k.push(kind)
+    k.pt_name.push(name)
+    k.pt_op.push(op)
+    k.pt_ty.push(ty)
+    k.pt_ival.push(ival)
+    k.pt_args.push(args)
     return id
 }
 
-fn rc_pt_var(k: RcKernel, name: str) -> i64 { return rc_pt_new(k, PT_VAR, name, "", "", 0, vec_new()) }
-fn rc_pt_int_ty(k: RcKernel, v: i64, ty: str) -> i64 { return rc_pt_new(k, PT_INT, "", "", ty, v, vec_new()) }
+fn rc_pt_var(k: RcKernel, name: str) -> i64 { return rc_pt_new(k, PT_VAR, name, "", "", 0, []) }
+fn rc_pt_int_ty(k: RcKernel, v: i64, ty: str) -> i64 { return rc_pt_new(k, PT_INT, "", "", ty, v, []) }
 fn rc_pt_int(k: RcKernel, v: i64) -> i64 { return rc_pt_int_ty(k, v, "") }
-fn rc_pt_bool(k: RcKernel, v: i64) -> i64 { return rc_pt_new(k, PT_BOOL, "", "", "", v, vec_new()) }
-fn rc_pt_true(k: RcKernel) -> i64 { return rc_pt_new(k, PT_TRUE, "", "", "", 0, vec_new()) }
-fn rc_pt_false(k: RcKernel) -> i64 { return rc_pt_new(k, PT_FALSE, "", "", "", 0, vec_new()) }
+fn rc_pt_bool(k: RcKernel, v: i64) -> i64 { return rc_pt_new(k, PT_BOOL, "", "", "", v, []) }
+fn rc_pt_true(k: RcKernel) -> i64 { return rc_pt_new(k, PT_TRUE, "", "", "", 0, []) }
+fn rc_pt_false(k: RcKernel) -> i64 { return rc_pt_new(k, PT_FALSE, "", "", "", 0, []) }
 
 fn rc_pt_bin(k: RcKernel, kind: i64, op: str, a: i64, b: i64) -> i64 {
-    let args = vec_new()
-    vec_push(args, a)
-    vec_push(args, b)
+    let args: Vec<i64> = []
+    args.push(a)
+    args.push(b)
     return rc_pt_new(k, kind, "", op, "", 0, args)
 }
 
 fn rc_pt_un(k: RcKernel, kind: i64, a: i64) -> i64 {
-    let args = vec_new()
-    vec_push(args, a)
+    let args: Vec<i64> = []
+    args.push(a)
     return rc_pt_new(k, kind, "", "", "", 0, args)
 }
 
 fn rc_pt_quant(k: RcKernel, kind: i64, vname: str, ty: str, body: i64) -> i64 {
-    let args = vec_new()
-    vec_push(args, body)
+    let args: Vec<i64> = []
+    args.push(body)
     return rc_pt_new(k, kind, vname, "", ty, 0, args)
 }
 
-fn rc_pt_k(k: RcKernel, id: i64) -> i64 { return vec_get(k.pt_k, id) }
-fn rc_pt_name(k: RcKernel, id: i64) -> str { return vec_get(k.pt_name, id) }
-fn rc_pt_op(k: RcKernel, id: i64) -> str { return vec_get(k.pt_op, id) }
-fn rc_pt_ty(k: RcKernel, id: i64) -> str { return vec_get(k.pt_ty, id) }
-fn rc_pt_ival(k: RcKernel, id: i64) -> i64 { return vec_get(k.pt_ival, id) }
-fn rc_pt_args(k: RcKernel, id: i64) -> ptr { return vec_get(k.pt_args, id) }
-fn rc_pt_arg(k: RcKernel, id: i64, i: i64) -> i64 { return vec_get(vec_get(k.pt_args, id), i) }
-fn rc_pt_nargs(k: RcKernel, id: i64) -> i64 { return vec_len(vec_get(k.pt_args, id)) }
+fn rc_pt_k(k: RcKernel, id: i64) -> i64 { return k.pt_k[id] }
+fn rc_pt_name(k: RcKernel, id: i64) -> str { return k.pt_name[id] }
+fn rc_pt_op(k: RcKernel, id: i64) -> str { return k.pt_op[id] }
+fn rc_pt_ty(k: RcKernel, id: i64) -> str { return k.pt_ty[id] }
+fn rc_pt_ival(k: RcKernel, id: i64) -> i64 { return k.pt_ival[id] }
+fn rc_pt_args(k: RcKernel, id: i64) -> Vec<i64> { return k.pt_args[id] }
+fn rc_pt_arg(k: RcKernel, id: i64, i: i64) -> i64 { return k.pt_args[id][i] }
+fn rc_pt_nargs(k: RcKernel, id: i64) -> i64 { return k.pt_args[id].len() }
 
 fn rc_find_ind(k: RcKernel, name: str) -> i64 {
-    let n = vec_len(k.ind_name)
+    let n = k.ind_name.len()
     mut i = 0
     while i < n {
-        if rc_str(k.ind_name, i) == name { return i }
+        if k.ind_name[i] == name { return i }
         i += 1
     }
     return -1
 }
 
 fn rc_find_ctor(k: RcKernel, cname: str, out_ind: Vec<i64>, out_vidx: Vec<i64>) -> bool {
-    let ni = vec_len(k.ind_name)
+    let ni = k.ind_name.len()
     mut i = 0
     while i < ni {
-        let cs = vec_get(k.ind_ctors, i)
-        let nc = vec_len(cs)
+        let cs = k.ind_ctors[i]
+        let nc = cs.len()
         mut v = 0
         while v < nc {
-            if rc_str(cs, v) == cname {
+            if cs[v] == cname {
                 out_ind[0] = i
                 out_vidx[0] = v
                 return true
@@ -716,48 +714,48 @@ fn rc_is_ctor(k: RcKernel, cname: str) -> bool {
 }
 
 fn rc_find_tfn(k: RcKernel, name: str) -> i64 {
-    let n = vec_len(k.tf_name)
+    let n = k.tf_name.len()
     mut i = 0
     while i < n {
-        if rc_str(k.tf_name, i) == name { return i }
+        if k.tf_name[i] == name { return i }
         i += 1
     }
     return -1
 }
 
 fn rc_find_thm(k: RcKernel, name: str) -> i64 {
-    let n = vec_len(k.th_name)
+    let n = k.th_name.len()
     mut i = 0
     while i < n {
-        if rc_str(k.th_name, i) == name { return i }
+        if k.th_name[i] == name { return i }
         i += 1
     }
     return -1
 }
 
 fn rc_ctx_has_var(k: RcKernel, v: str) -> bool {
-    let n = vec_len(k.ctx_var)
+    let n = k.ctx_var.len()
     mut i = 0
     while i < n {
-        if rc_str(k.ctx_var, i) == v { return true }
+        if k.ctx_var[i] == v { return true }
         i += 1
     }
     return false
 }
 
 fn rc_ctx_push(k: RcKernel, v: str, ty: str, hyp: i64, small: str) {
-    vec_push(k.ctx_var, v)
-    vec_push(k.ctx_ty, ty)
-    vec_push(k.ctx_hyp, hyp)
-    vec_push(k.ctx_small, small)
+    k.ctx_var.push(v)
+    k.ctx_ty.push(ty)
+    k.ctx_hyp.push(hyp)
+    k.ctx_small.push(small)
 }
 
 fn rc_ctx_truncate(k: RcKernel, sz: i64) {
-    while vec_len(k.ctx_var) > sz {
-        vec_pop(k.ctx_var)
-        vec_pop(k.ctx_ty)
-        vec_pop(k.ctx_hyp)
-        vec_pop(k.ctx_small)
+    while k.ctx_var.len() > sz {
+        k.ctx_var.pop()
+        k.ctx_ty.pop()
+        k.ctx_hyp.pop()
+        k.ctx_small.pop()
     }
 }
 
@@ -766,7 +764,7 @@ fn rc_is_numeric_ty(ty: str) -> bool {
 }
 
 fn rc_unify_ty(a: str, b: str) -> str {
-    if str_len(a) == 0 || str_len(b) == 0 { return "" }
+    if a.len() == 0 || b.len() == 0 { return "" }
     if a == b { return a }
     if a == "#num" && (b == "i64" || b == "Int") { return b }
     if b == "#num" && (a == "i64" || a == "Int") { return a }
@@ -782,8 +780,8 @@ fn rc_univ_level(ty: str) -> i64 {
 }
 
 fn rc_split_fn_ty(ty: str, out_dom: Vec<str>, out_cod: Vec<str>) -> bool {
-    let n = str_len(ty)
-    if n < 6 || str_slice(ty, 0, 3) != "Fn<" || str_byte(ty, n - 1) != 62 { return false }
+    let n = ty.len()
+    if n < 6 || ty[..3] != "Fn<" || str_byte(ty, n - 1) != 62 { return false }
     mut depth = 0
     mut comma = 0
     mut i = 3
@@ -795,30 +793,30 @@ fn rc_split_fn_ty(ty: str, out_dom: Vec<str>, out_cod: Vec<str>) -> bool {
         i += 1
     }
     if comma == 0 { return false }
-    let dom = str_slice(ty, 3, comma - 3)
-    let cod = str_slice(ty, comma + 1, (n - 1) - (comma + 1))
-    if str_len(dom) == 0 || str_len(cod) == 0 { return false }
+    let dom = ty[3..comma]
+    let cod = ty[comma + 1..n - 1]
+    if dom.len() == 0 || cod.len() == 0 { return false }
     out_dom[0] = dom
     out_cod[0] = cod
     return true
 }
 
 fn rc_ctx_is_ty_var(k: RcKernel, ty: str) -> bool {
-    mut i = vec_len(k.ctx_var) - 1
+    mut i = k.ctx_var.len() - 1
     while i >= 0 {
-        if rc_str(k.ctx_var, i) == ty && rc_univ_level(vec_get(k.ctx_ty, i)) >= 1 { return true }
+        if k.ctx_var[i] == ty && rc_univ_level(k.ctx_ty[i]) >= 1 { return true }
         i -= 1
     }
     return false
 }
 
 fn rc_is_valid_value_ty(k: RcKernel, ty: str) -> bool {
-    if str_len(ty) == 0 { return false }
+    if ty.len() == 0 { return false }
     if ty == "i64" || ty == "Int" || ty == "bool" { return true }
     if rc_univ_level(ty) >= 0 { return true }
     if rc_ctx_is_ty_var(k, ty) { return true }
     let ii = rc_find_ind(k, ty)
-    if ii >= 0 && vec_len(vec_get(k.ind_idx_tys, ii)) == 0 { return true }
+    if ii >= 0 && k.ind_idx_tys[ii].len() == 0 { return true }
     let db = [""]
     let cb = [""]
     if rc_split_fn_ty(ty, db, cb) {
@@ -830,7 +828,7 @@ fn rc_is_valid_value_ty(k: RcKernel, ty: str) -> bool {
 }
 
 fn rc_check_strict_pos_ty(ind_nm: str, ty: str, in_neg: bool) -> bool {
-    if str_len(ty) == 0 { return true }
+    if ty.len() == 0 { return true }
     if ty == ind_nm { return !in_neg }
     let db = [""]
     let cb = [""]
@@ -865,11 +863,11 @@ fn rc_check_strict_pos_prop(k: RcKernel, ind_nm: str, p: i64, in_neg: bool) -> b
 }
 
 fn rc_check_univ_ty(k: RcKernel, target_lvl: i64, ty: str) -> bool {
-    if str_len(ty) == 0 { return true }
+    if ty.len() == 0 { return true }
     let ul = rc_univ_level(ty)
     if ul >= 0 { return ul < target_lvl }
     let oi = rc_find_ind(k, ty)
-    if oi >= 0 && vec_get(k.ind_univ, oi) > target_lvl && target_lvl > 0 { return false }
+    if oi >= 0 && k.ind_univ[oi] > target_lvl && target_lvl > 0 { return false }
     let db = [""]
     let cb = [""]
     if rc_split_fn_ty(ty, db, cb) {
@@ -883,11 +881,11 @@ fn rc_check_univ_ty(k: RcKernel, target_lvl: i64, ty: str) -> bool {
 fn rc_is_fn_unfolded(k: RcKernel, fname: str) -> bool {
     let fi = rc_find_tfn(k, fname)
     if fi < 0 { return false }
-    if vec_get(k.tf_opaque, fi) == 0 { return true }
-    let nu = vec_len(k.unfolded)
+    if k.tf_opaque[fi] == 0 { return true }
+    let nu = k.unfolded.len()
     mut i = 0
     while i < nu {
-        if rc_str(k.unfolded, i) == fname { return true }
+        if k.unfolded[i] == fname { return true }
         i += 1
     }
     return false
@@ -920,12 +918,12 @@ fn rc_sexp_to_pt(k: RcKernel, sid: i64) -> i64 {
     if hd == "FALSE" && ln == 1 { return rc_pt_false(k) }
     if (hd == "C" || hd == "A") && ln >= 2 && rc_sx_is_atom(sx, rc_sx_at(sx, sid, 1)) {
         let nm = rc_sx_atom(sx, rc_sx_at(sx, sid, 1))
-        let args = vec_new()
+        let args: Vec<i64> = []
         mut i = 2
         while i < ln {
             let a = rc_sexp_to_pt(k, rc_sx_at(sx, sid, i))
             if a < 0 { return -1 }
-            vec_push(args, a)
+            args.push(a)
             i += 1
         }
         return rc_pt_new(k, if hd == "C" { PT_CTOR } else { PT_APP }, nm, "", "", 0, args)
@@ -966,12 +964,12 @@ fn rc_sexp_to_pt(k: RcKernel, sid: i64) -> i64 {
     }
     if hd == "FAM" && ln >= 2 && rc_sx_is_atom(sx, rc_sx_at(sx, sid, 1)) {
         let nm = rc_sx_atom(sx, rc_sx_at(sx, sid, 1))
-        let args = vec_new()
+        let args: Vec<i64> = []
         mut i = 2
         while i < ln {
             let a = rc_sexp_to_pt(k, rc_sx_at(sx, sid, i))
             if a < 0 { return -1 }
-            vec_push(args, a)
+            args.push(a)
             i += 1
         }
         return rc_pt_new(k, PT_FAM, nm, "", "", 0, args)
@@ -1005,7 +1003,7 @@ fn rc_pt_eq(k: RcKernel, a: i64, b: i64) -> bool {
 }
 
 fn rc_is_internal_name(s: str) -> bool {
-    let n = str_len(s)
+    let n = s.len()
     if n == 0 { return false }
     if str_byte(s, 0) == '#' { return true }
     if n >= 3 && str_byte(s, 0) == '_' && str_byte(s, 1) == '_' && str_byte(s, 2) == 'a' { return true }
@@ -1013,7 +1011,7 @@ fn rc_is_internal_name(s: str) -> bool {
 }
 
 fn rc_is_reserved_type_name(s: str) -> bool {
-    let n = str_len(s)
+    let n = s.len()
     if n == 0 || rc_is_internal_name(s) { return true }
     mut i = 0
     while i < n {
@@ -1033,7 +1031,7 @@ fn rc_is_bad_binder(k: RcKernel, s: str) -> bool {
 }
 
 fn rc_ty_has_var(ty: str, vname: str) -> bool {
-    if str_len(ty) == 0 || str_len(vname) == 0 { return false }
+    if ty.len() == 0 || vname.len() == 0 { return false }
     if ty == vname { return true }
     let db = [""]
     let cb = [""]
@@ -1046,7 +1044,7 @@ fn rc_ty_has_var(ty: str, vname: str) -> bool {
 }
 
 fn rc_ty_subst(ty: str, vname: str, rep: str) -> str {
-    if str_len(ty) == 0 || str_len(vname) == 0 || str_len(rep) == 0 { return ty }
+    if ty.len() == 0 || vname.len() == 0 || rep.len() == 0 { return ty }
     if ty == vname { return rep }
     let db = [""]
     let cb = [""]
@@ -1056,19 +1054,19 @@ fn rc_ty_subst(ty: str, vname: str, rep: str) -> str {
         let nd = rc_ty_subst(dom, vname, rep)
         let nc = rc_ty_subst(cod, vname, rep)
         if nd == dom && nc == cod { return ty }
-        return str_concat("Fn<", str_concat(nd, str_concat(",", str_concat(nc, ">"))))
+        return f"Fn<{nd},{nc}>"
     }
     return ty
 }
 
-fn rc_ty_subst_all(k: RcKernel, ty: str, vars: ptr, reps: ptr, is_ty: ptr) -> str {
-    if str_len(ty) == 0 { return ty }
-    let n = vec_len(vars)
+fn rc_ty_subst_all(k: RcKernel, ty: str, vars: Vec<str>, reps: Vec<i64>, is_ty: Vec<i64>) -> str {
+    if ty.len() == 0 { return ty }
+    let n = vars.len()
     if n == 0 { return ty }
     mut i = 0
     while i < n {
-        if vec_get(is_ty, i) != 0 && rc_str(vars, i) == ty {
-            let rv = vec_get(reps, i)
+        if is_ty[i] != 0 && vars[i] == ty {
+            let rv = reps[i]
             if rv >= 0 && rc_pt_k(k, rv) == PT_VAR { return rc_pt_name(k, rv) }
             return "" // Fail closed: non-symbolic type replacement
         }
@@ -1081,9 +1079,9 @@ fn rc_ty_subst_all(k: RcKernel, ty: str, vars: ptr, reps: ptr, is_ty: ptr) -> st
         let cod: str = cb[0]
         let nd = rc_ty_subst_all(k, dom, vars, reps, is_ty)
         let nc = rc_ty_subst_all(k, cod, vars, reps, is_ty)
-        if str_len(nd) == 0 || str_len(nc) == 0 { return "" }
+        if nd.len() == 0 || nc.len() == 0 { return "" }
         if nd == dom && nc == cod { return ty }
-        return str_concat("Fn<", str_concat(nd, str_concat(",", str_concat(nc, ">"))))
+        return f"Fn<{nd},{nc}>"
     }
     return ty
 }
@@ -1119,7 +1117,7 @@ fn rc_pt_subst_ex(k: RcKernel, t: i64, vname: str, rep: i64, is_ty: bool) -> i64
         if is_ty && rc_ty_has_var(oty, vname) {
             if rep < 0 || rc_pt_k(k, rep) != PT_VAR { return -1 }
             nty = rc_ty_subst(oty, vname, rc_pt_name(k, rep))
-            if str_len(nty) == 0 { return -1 }
+            if nty.len() == 0 { return -1 }
         }
         if bv == vname {
             return if nty == oty { t } else { rc_pt_quant(k, tk, bv, nty, rc_pt_arg(k, t, 0)) }
@@ -1128,7 +1126,7 @@ fn rc_pt_subst_ex(k: RcKernel, t: i64, vname: str, rep: i64, is_ty: bool) -> i64
         mut nbv = bv
         if rc_pt_has_free(k, rep, bv) {
             k.alpha_seq += 1
-            nbv = str_concat("#a", int_to_str(k.alpha_seq))
+            nbv = f"#a{k.alpha_seq}"
             body = rc_pt_subst_ex(k, body, bv, rc_pt_var(k, nbv), rc_univ_level(oty) >= 1)
             if body < 0 { return -1 }
         }
@@ -1138,7 +1136,7 @@ fn rc_pt_subst_ex(k: RcKernel, t: i64, vname: str, rep: i64, is_ty: bool) -> i64
     }
     let na = rc_pt_nargs(k, t)
     if na == 0 { return t }
-    let args = vec_new()
+    let args: Vec<i64> = []
     mut chg = false
     mut i = 0
     while i < na {
@@ -1146,7 +1144,7 @@ fn rc_pt_subst_ex(k: RcKernel, t: i64, vname: str, rep: i64, is_ty: bool) -> i64
         let na_v = rc_pt_subst_ex(k, oa, vname, rep, is_ty)
         if na_v < 0 { return -1 }
         if na_v != oa { chg = true }
-        vec_push(args, na_v)
+        args.push(na_v)
         i += 1
     }
     if !chg { return t }
@@ -1157,16 +1155,16 @@ fn rc_pt_subst(k: RcKernel, t: i64, vname: str, rep: i64) -> i64 {
     return rc_pt_subst_ex(k, t, vname, rep, false)
 }
 
-fn rc_pt_subst_all_ex(k: RcKernel, t: i64, vars: ptr, reps: ptr, is_ty: ptr) -> i64 {
+fn rc_pt_subst_all_ex(k: RcKernel, t: i64, vars: Vec<str>, reps: Vec<i64>, is_ty: Vec<i64>) -> i64 {
     if t < 0 { return t }
-    let n = vec_len(vars)
+    let n = vars.len()
     if n == 0 { return t }
     let tk = rc_pt_k(k, t)
     if tk == PT_VAR {
         let vn = rc_pt_name(k, t)
         mut i = 0
         while i < n {
-            if rc_str(vars, i) == vn { return vec_get(reps, i) }
+            if vars[i] == vn { return reps[i] }
             i += 1
         }
         return t
@@ -1175,18 +1173,18 @@ fn rc_pt_subst_all_ex(k: RcKernel, t: i64, vars: ptr, reps: ptr, is_ty: ptr) -> 
         let bv = rc_pt_name(k, t)
         let oty = rc_pt_ty(k, t)
         let nty = rc_ty_subst_all(k, oty, vars, reps, is_ty)
-        if str_len(oty) > 0 && str_len(nty) == 0 { return -1 }
-        let fvars = vec_new()
-        let freps = vec_new()
-        let fisty = vec_new()
+        if oty.len() > 0 && nty.len() == 0 { return -1 }
+        let fvars: Vec<str> = []
+        let freps: Vec<i64> = []
+        let fisty: Vec<i64> = []
         mut need_ren = false
         mut i = 0
         while i < n {
-            let rv = vec_get(reps, i)
-            if rc_str(vars, i) != bv {
-                vec_push(fvars, vec_get(vars, i))
-                vec_push(freps, rv)
-                vec_push(fisty, vec_get(is_ty, i))
+            let rv = reps[i]
+            if vars[i] != bv {
+                fvars.push(vars[i])
+                freps.push(rv)
+                fisty.push(is_ty[i])
                 if rc_pt_has_free(k, rv, bv) { need_ren = true }
             }
             i += 1
@@ -1195,7 +1193,7 @@ fn rc_pt_subst_all_ex(k: RcKernel, t: i64, vars: ptr, reps: ptr, is_ty: ptr) -> 
         mut nbv = bv
         if need_ren {
             k.alpha_seq += 1
-            nbv = str_concat("#a", int_to_str(k.alpha_seq))
+            nbv = f"#a{k.alpha_seq}"
             body = rc_pt_subst_ex(k, body, bv, rc_pt_var(k, nbv), rc_univ_level(oty) >= 1)
             if body < 0 { return -1 }
         }
@@ -1205,12 +1203,12 @@ fn rc_pt_subst_all_ex(k: RcKernel, t: i64, vars: ptr, reps: ptr, is_ty: ptr) -> 
     }
     let na = rc_pt_nargs(k, t)
     if na == 0 { return t }
-    let args = vec_new()
+    let args: Vec<i64> = []
     mut i = 0
     while i < na {
         let sv = rc_pt_subst_all_ex(k, rc_pt_arg(k, t, i), vars, reps, is_ty)
         if sv < 0 { return -1 }
-        vec_push(args, sv)
+        args.push(sv)
         i += 1
     }
     return rc_pt_new(k, tk, rc_pt_name(k, t), rc_pt_op(k, t), rc_pt_ty(k, t), rc_pt_ival(k, t), args)
@@ -1224,19 +1222,19 @@ fn rc_pt_str(k: RcKernel, t: i64) -> str {
     if tk == PT_BOOL { return if rc_pt_ival(k, t) != 0 { "true" } else { "false" } }
     if tk == PT_TRUE { return "True" }
     if tk == PT_FALSE { return "False" }
-    if tk == PT_EQ { return str_concat("Eq(", str_concat(rc_pt_str(k, rc_pt_arg(k, t, 0)), str_concat(", ", str_concat(rc_pt_str(k, rc_pt_arg(k, t, 1)), ")")))) }
+    if tk == PT_EQ { return f"Eq({rc_pt_str(k, rc_pt_arg(k, t, 0))}, {rc_pt_str(k, rc_pt_arg(k, t, 1))})" }
     if tk == PT_CTOR || tk == PT_APP {
-        mut s = str_concat(if tk == PT_CTOR { "C:" } else { "A:" }, str_concat(rc_pt_name(k, t), "("))
+        mut s = f"{if tk == PT_CTOR { "C:" } else { "A:" }}{rc_pt_name(k, t)}("
         let na = rc_pt_nargs(k, t)
         mut i = 0
         while i < na {
-            if i > 0 { s = str_concat(s, ", ") }
-            s = str_concat(s, rc_pt_str(k, rc_pt_arg(k, t, i)))
+            if i > 0 { s = f"{s}, " }
+            s = f"{s}{rc_pt_str(k, rc_pt_arg(k, t, i))}"
             i += 1
         }
-        return str_concat(s, ")")
+        return f"{s})"
     }
-    return str_concat("K", int_to_str(tk))
+    return f"K{tk}"
 }
 
 fn rc_pt_alpha_eq(k: RcKernel, a: i64, b: i64) -> bool {
@@ -1247,7 +1245,7 @@ fn rc_pt_alpha_eq(k: RcKernel, a: i64, b: i64) -> bool {
     if ka == PT_FORALL || ka == PT_EXISTS || ka == PT_LAM {
         if rc_pt_ty(k, a) != rc_pt_ty(k, b) { return false }
         k.alpha_seq += 1
-        let fv = rc_pt_var(k, str_concat("#q", int_to_str(k.alpha_seq)))
+        let fv = rc_pt_var(k, f"#q{k.alpha_seq}")
         let is_ty = rc_univ_level(rc_pt_ty(k, a)) >= 1
         let sa = rc_pt_subst_ex(k, rc_pt_arg(k, a, 0), rc_pt_name(k, a), fv, is_ty)
         let sb = rc_pt_subst_ex(k, rc_pt_arg(k, b, 0), rc_pt_name(k, b), fv, is_ty)
@@ -1277,14 +1275,14 @@ fn rc_pt_rewrite(k: RcKernel, t: i64, from_t: i64, to_t: i64) -> i64 {
     }
     let na = rc_pt_nargs(k, t)
     if na == 0 { return t }
-    let args = vec_new()
+    let args: Vec<i64> = []
     mut chg = false
     mut i = 0
     while i < na {
         let oa = rc_pt_arg(k, t, i)
         let na_v = rc_pt_rewrite(k, oa, from_t, to_t)
         if na_v != oa { chg = true }
-        vec_push(args, na_v)
+        args.push(na_v)
         i += 1
     }
     if !chg { return t }
@@ -1323,14 +1321,14 @@ fn rc_infer_term_ty(k: RcKernel, t: i64) -> str {
     let tk = rc_pt_k(k, t)
     if tk == PT_INT {
         let ity = rc_pt_ty(k, t)
-        return if str_len(ity) > 0 { ity } else { "#num" }
+        return if ity.len() > 0 { ity } else { "#num" }
     }
     if tk == PT_BOOL { return "bool" }
     if tk == PT_VAR {
         let vn = rc_pt_name(k, t)
-        mut i = vec_len(k.ctx_var) - 1
+        mut i = k.ctx_var.len() - 1
         while i >= 0 {
-            if rc_str(k.ctx_var, i) == vn { return vec_get(k.ctx_ty, i) }
+            if k.ctx_var[i] == vn { return k.ctx_ty[i] }
             i -= 1
         }
         return ""
@@ -1340,32 +1338,32 @@ fn rc_infer_term_ty(k: RcKernel, t: i64) -> str {
         let bv = [0]
         if !rc_find_ctor(k, rc_pt_name(k, t), bi, bv) { return "" }
         let ind_i = bi[0]
-        if vec_len(vec_get(k.ind_idx_tys, ind_i)) > 0 { return "" }
+        if k.ind_idx_tys[ind_i].len() > 0 { return "" }
         let vidx = bv[0]
-        let ar = vec_get(vec_get(k.ind_arities, ind_i), vidx)
+        let ar = k.ind_arities[ind_i][vidx]
         if rc_pt_nargs(k, t) != ar { return "" }
-        let ftys = vec_get(vec_get(k.ind_ftys, ind_i), vidx)
+        let ftys = k.ind_ftys[ind_i][vidx]
         mut f = 0
         while f < ar {
             let at = rc_infer_term_ty(k, rc_pt_arg(k, t, f))
-            if str_len(rc_unify_ty(at, vec_get(ftys, f))) == 0 { return "" }
+            if rc_unify_ty(at, ftys[f]).len() == 0 { return "" }
             f += 1
         }
-        return vec_get(k.ind_name, ind_i)
+        return k.ind_name[ind_i]
     }
     if tk == PT_APP {
         let fi = rc_find_tfn(k, rc_pt_name(k, t))
-        if fi < 0 || vec_get(k.tf_ok, fi) == 0 { return "" }
-        let ptys = vec_get(k.tf_ptys, fi)
-        let np = vec_len(ptys)
+        if fi < 0 || k.tf_ok[fi] == 0 { return "" }
+        let ptys = k.tf_ptys[fi]
+        let np = ptys.len()
         if rc_pt_nargs(k, t) != np { return "" }
         mut p = 0
         while p < np {
             let at = rc_infer_term_ty(k, rc_pt_arg(k, t, p))
-            if str_len(rc_unify_ty(at, vec_get(ptys, p))) == 0 { return "" }
+            if rc_unify_ty(at, ptys[p]).len() == 0 { return "" }
             p += 1
         }
-        return vec_get(k.tf_ret, fi)
+        return k.tf_ret[fi]
     }
     if tk == PT_HAPP {
         let fty = rc_infer_term_ty(k, rc_pt_arg(k, t, 0))
@@ -1374,7 +1372,7 @@ fn rc_infer_term_ty(k: RcKernel, t: i64) -> str {
         if !rc_split_fn_ty(fty, db, cb) { return "" }
         let dom: str = db[0]
         let cod: str = cb[0]
-        if str_len(rc_unify_ty(rc_infer_term_ty(k, rc_pt_arg(k, t, 1)), dom)) == 0 { return "" }
+        if rc_unify_ty(rc_infer_term_ty(k, rc_pt_arg(k, t, 1)), dom).len() == 0 { return "" }
         return cod
     }
     if tk == PT_LAM {
@@ -1386,21 +1384,21 @@ fn rc_infer_term_ty(k: RcKernel, t: i64) -> str {
             mut fnm = ""
             while true {
                 k.alpha_seq += 1
-                fnm = str_concat("#l", int_to_str(k.alpha_seq))
+                fnm = f"#l{k.alpha_seq}"
                 if !rc_ctx_has_var(k, fnm) && !rc_pt_has_free(k, body, fnm) { break }
             }
             body = rc_pt_subst_ex(k, body, bnm, rc_pt_var(k, fnm), rc_univ_level(ty) >= 1)
             if body < 0 { return "" }
             bnm = fnm
         }
-        let saved = vec_len(k.ctx_var)
+        let saved = k.ctx_var.len()
         rc_ctx_push(k, bnm, ty, -1, "")
         mut rty = rc_infer_term_ty(k, body)
         rc_ctx_truncate(k, saved)
-        if str_len(rty) == 0 { return "" }
+        if rty.len() == 0 { return "" }
         if rty == "#num" { rty = "Int" }
         if rc_ty_has_var(rty, bnm) { return "" } // non-dependent Fn<dom,cod> cannot bind bnm in cod
-        return str_concat("Fn<", str_concat(ty, str_concat(",", str_concat(rty, ">"))))
+        return f"Fn<{ty},{rty}>"
     }
     if tk == PT_BINOP {
         let op = rc_pt_op(k, t)
@@ -1419,7 +1417,7 @@ fn rc_infer_term_ty(k: RcKernel, t: i64) -> str {
             return if rc_is_numeric_ty(ut) { "bool" } else { "" }
         }
         if op == "==" || op == "!=" {
-            return if str_len(rc_unify_ty(lt, rt)) > 0 { "bool" } else { "" }
+            return if rc_unify_ty(lt, rt).len() > 0 { "bool" } else { "" }
         }
         if op == "&&" || op == "||" {
             return if lt == "bool" && rt == "bool" { "bool" } else { "" }
@@ -1439,7 +1437,7 @@ fn rc_check_prop(k: RcKernel, p: i64) -> bool {
     if pk == PT_EQ {
         let lt = rc_infer_term_ty(k, rc_pt_arg(k, p, 0))
         let rt = rc_infer_term_ty(k, rc_pt_arg(k, p, 1))
-        if str_len(rc_unify_ty(lt, rt)) == 0 {
+        if rc_unify_ty(lt, rt).len() == 0 {
             return rc_fail(k, "proposition Eq sides have incompatible or unknown types")
         }
         return true
@@ -1469,14 +1467,14 @@ fn rc_check_prop(k: RcKernel, p: i64) -> bool {
             mut fnm = ""
             while true {
                 k.alpha_seq += 1
-                fnm = str_concat("#l", int_to_str(k.alpha_seq))
+                fnm = f"#l{k.alpha_seq}"
                 if !rc_ctx_has_var(k, fnm) && !rc_pt_has_free(k, body, fnm) { break }
             }
             body = rc_pt_subst_ex(k, body, vn, rc_pt_var(k, fnm), rc_univ_level(ty) >= 1)
             if body < 0 { return rc_fail(k, "quantifier binder alpha-renaming failed") }
             vn = fnm
         }
-        let saved = vec_len(k.ctx_var)
+        let saved = k.ctx_var.len()
         rc_ctx_push(k, vn, ty, -1, "")
         let ok = rc_check_prop(k, body)
         rc_ctx_truncate(k, saved)
@@ -1485,13 +1483,13 @@ fn rc_check_prop(k: RcKernel, p: i64) -> bool {
     if pk == PT_FAM {
         let ii = rc_find_ind(k, rc_pt_name(k, p))
         if ii < 0 { return rc_fail(k, "unknown indexed family in proposition") }
-        let itys = vec_get(k.ind_idx_tys, ii)
-        let ni = vec_len(itys)
+        let itys = k.ind_idx_tys[ii]
+        let ni = itys.len()
         if ni == 0 || rc_pt_nargs(k, p) != ni { return rc_fail(k, "indexed family arity mismatch") }
         mut i = 0
         while i < ni {
             let at = rc_infer_term_ty(k, rc_pt_arg(k, p, i))
-            if str_len(rc_unify_ty(at, vec_get(itys, i))) == 0 { return rc_fail(k, "indexed family index type mismatch") }
+            if rc_unify_ty(at, itys[i]).len() == 0 { return rc_fail(k, "indexed family index type mismatch") }
             i += 1
         }
         return true
@@ -1504,25 +1502,25 @@ fn rc_check_prop(k: RcKernel, p: i64) -> bool {
 //    and WHNF Evaluator
 // =============================================================================
 
-fn rc_pos_clone(v: ptr) -> ptr {
-    let out = vec_new()
+fn rc_pos_clone(v: Vec<str>) -> Vec<str> {
+    let out: Vec<str> = []
     mut i = 0
-    while i < vec_len(v) { vec_push(out, vec_get(v, i)); i += 1 }
+    while i < v.len() { out.push(v[i]); i += 1 }
     return out
 }
 
-fn rc_pos_remove(v: ptr, nm: str) -> ptr {
-    let out = vec_new()
+fn rc_pos_remove(v: Vec<str>, nm: str) -> Vec<str> {
+    let out: Vec<str> = []
     mut i = 0
-    while i < vec_len(v) {
-        let cur = rc_str(v, i)
-        if cur != nm { vec_push(out, cur) }
+    while i < v.len() {
+        let cur = v[i]
+        if cur != nm { out.push(cur) }
         i += 1
     }
     return out
 }
 
-fn rc_pos_from_cond(sx: RcSexp, cid: i64, want_true: bool, dst: ptr) {
+fn rc_pos_from_cond(sx: RcSexp, cid: i64, want_true: bool, dst: Vec<str>) {
     if !rc_sx_is_list(sx, cid) || rc_sx_len(sx, cid) == 0 { return }
     let hd = rc_sx_head(sx, cid)
     let ln = rc_sx_len(sx, cid)
@@ -1549,7 +1547,7 @@ fn rc_pos_from_cond(sx: RcSexp, cid: i64, want_true: bool, dst: ptr) {
             let iv = bx[0]
             if (want_true && ((op == ">" && iv >= 0) || (op == ">=" && iv >= 1) || (op == "==" && iv > 0))) ||
             (!want_true && ((op == "<=" && iv >= 0) || (op == "<" && iv >= 1))) {
-                if !rc_vec_has_str(dst, vn) { vec_push(dst, vn) }
+                if !rc_vec_has_str(dst, vn) { dst.push(vn) }
             }
         } else if rc_sx_head(sx, r) == "V" && rc_sx_len(sx, r) == 2 && rc_sx_head(sx, l) == "I" && rc_sx_len(sx, l) == 2 &&
         rc_i64_parse(rc_sx_atom(sx, rc_sx_at(sx, l, 1)), bx) {
@@ -1557,24 +1555,24 @@ fn rc_pos_from_cond(sx: RcSexp, cid: i64, want_true: bool, dst: ptr) {
             let iv = bx[0]
             if (want_true && ((op == "<" && iv >= 0) || (op == "<=" && iv >= 1) || (op == "==" && iv > 0))) ||
             (!want_true && ((op == ">=" && iv >= 0) || (op == ">" && iv >= 1))) {
-                if !rc_vec_has_str(dst, vn) { vec_push(dst, vn) }
+                if !rc_vec_has_str(dst, vn) { dst.push(vn) }
             }
         }
     }
 }
 
-fn rc_vec_has_str(v: ptr, s: str) -> bool {
-    let n = vec_len(v)
+fn rc_vec_has_str(v: Vec<str>, s: str) -> bool {
+    let n = v.len()
     mut i = 0
     while i < n {
-        if rc_str(v, i) == s { return true }
+        if v[i] == s { return true }
         i += 1
     }
     return false
 }
 
 fn rc_check_tfn_expr(k: RcKernel, tf_idx: i64, dec_param: str, dec_ty: str, allowed_fns: i64,
-sub_vars: ptr, loc_names: ptr, loc_tys: ptr, eid: i64, expect_ty: str) -> str {
+sub_vars: Vec<str>, loc_names: Vec<str>, loc_tys: Vec<str>, eid: i64, expect_ty: str) -> str {
     let sx = k.sx
     if !rc_sx_is_list(sx, eid) || rc_sx_len(sx, eid) == 0 {
         rc_fail(k, "malformed total fn body expression")
@@ -1588,20 +1586,20 @@ sub_vars: ptr, loc_names: ptr, loc_tys: ptr, eid: i64, expect_ty: str) -> str {
         let vid = rc_sx_at(sx, eid, 1)
         if !rc_sx_is_atom(sx, vid) { rc_fail(k, "malformed variable in total fn"); return "" }
         let nm = rc_sx_atom(sx, vid)
-        if str_len(nm) == 0 { rc_fail(k, "empty variable name in total fn"); return "" }
-        mut i = vec_len(loc_names) - 1
+        if nm.len() == 0 { rc_fail(k, "empty variable name in total fn"); return "" }
+        mut i = loc_names.len() - 1
         while i >= 0 {
-            if rc_str(loc_names, i) == nm { return vec_get(loc_tys, i) }
+            if loc_names[i] == nm { return loc_tys[i] }
             i -= 1
         }
         let bi = [0]
         let bv = [0]
         if rc_find_ctor(k, nm, bi, bv) {
             let ind_i = bi[0]
-            let ar = vec_get(vec_get(k.ind_arities, ind_i), bv[0])
-            if vec_len(vec_get(k.ind_idx_tys, ind_i)) == 0 && ar == 0 { return vec_get(k.ind_name, ind_i) }
+            let ar = k.ind_arities[ind_i][bv[0]]
+            if k.ind_idx_tys[ind_i].len() == 0 && ar == 0 { return k.ind_name[ind_i] }
         }
-        rc_fail(k, str_concat("unbound variable in total fn: ", nm))
+        rc_fail(k, f"unbound variable in total fn: {nm}")
         return ""
     }
     if hd == "UNOP" && ln == 3 {
@@ -1658,7 +1656,7 @@ sub_vars: ptr, loc_names: ptr, loc_tys: ptr, eid: i64, expect_ty: str) -> str {
         }
         if op == "==" || op == "!=" {
             let ut = rc_unify_ty(lt, rt)
-            if str_len(ut) == 0 { return "" }
+            if ut.len() == 0 { return "" }
             rc_sx_set_dom(k, eid, ut)
             return "bool"
         }
@@ -1672,7 +1670,7 @@ sub_vars: ptr, loc_names: ptr, loc_tys: ptr, eid: i64, expect_ty: str) -> str {
         let vid = rc_sx_at(sx, eid, 1)
         if !rc_sx_is_atom(sx, vid) { rc_fail(k, "total fn let binder must be an atom"); return "" }
         let vn = rc_sx_atom(sx, vid)
-        if str_len(vn) == 0 || vn == "_" || rc_is_ctor(k, vn) || rc_is_internal_name(vn) {
+        if vn.len() == 0 || vn == "_" || rc_is_ctor(k, vn) || rc_is_internal_name(vn) {
             rc_fail(k, "total fn let binder is empty, wildcard, shadows constructor, or uses reserved internal prefix")
             return ""
         }
@@ -1686,22 +1684,22 @@ sub_vars: ptr, loc_names: ptr, loc_tys: ptr, eid: i64, expect_ty: str) -> str {
         let rhs_id = rc_sx_at(sx, eid, if is_ty { 3 } else { 2 })
         let body_id = rc_sx_at(sx, eid, if is_ty { 4 } else { 3 })
         let vt = rc_check_tfn_expr(k, tf_idx, dec_param, dec_ty, allowed_fns, sub_vars, loc_names, loc_tys, rhs_id, ann_ty)
-        if str_len(vt) == 0 { return "" }
+        if vt.len() == 0 { return "" }
         let bty = if is_ty { rc_unify_ty(vt, ann_ty) } else { vt }
-        if str_len(bty) == 0 { rc_fail(k, "total fn let type mismatch"); return "" }
+        if bty.len() == 0 { rc_fail(k, "total fn let type mismatch"); return "" }
         rc_sx_set_ty(k, eid, bty)
-        let saved = vec_len(loc_names)
+        let saved = loc_names.len()
         let saved_pos = k.pos_vars
         k.pos_vars = rc_pos_remove(saved_pos, vn)
         let next_sub = rc_pos_remove(sub_vars, vn)
         let next_dec = if vn == dec_param { "" } else { dec_param }
-        vec_push(loc_names, vn)
-        vec_push(loc_tys, bty)
+        loc_names.push(vn)
+        loc_tys.push(bty)
         let rt = rc_check_tfn_expr(k, tf_idx, next_dec, dec_ty, allowed_fns, next_sub, loc_names, loc_tys, body_id, expect_ty)
         k.pos_vars = saved_pos
-        while vec_len(loc_names) > saved {
-            vec_pop(loc_names)
-            vec_pop(loc_tys)
+        while loc_names.len() > saved {
+            loc_names.pop()
+            loc_tys.pop()
         }
         return rt
     }
@@ -1728,19 +1726,19 @@ sub_vars: ptr, loc_names: ptr, loc_tys: ptr, eid: i64, expect_ty: str) -> str {
         let fid = rc_sx_at(sx, eid, 1)
         if !rc_sx_is_atom(sx, fid) { rc_fail(k, "malformed callee in total fn"); return "" }
         let fnm = rc_sx_atom(sx, fid)
-        if str_len(fnm) == 0 { rc_fail(k, "empty callee name in total fn"); return "" }
+        if fnm.len() == 0 { rc_fail(k, "empty callee name in total fn"); return "" }
         let na = ln - 2
         // Lexical scoping FIRST: local Fn<A,B> bindings ALWAYS shadow app, constructors, and recursive/global functions
-        mut li = vec_len(loc_names) - 1
+        mut li = loc_names.len() - 1
         while li >= 0 {
-            if rc_str(loc_names, li) == fnm {
+            if loc_names[li] == fnm {
                 let db = [""]
                 let cb = [""]
-                if na == 1 && rc_split_fn_ty(vec_get(loc_tys, li), db, cb) {
+                if na == 1 && rc_split_fn_ty(loc_tys[li], db, cb) {
                     let dom: str = db[0]
                     let cod: str = cb[0]
                     let at = rc_check_tfn_expr(k, tf_idx, dec_param, dec_ty, allowed_fns, sub_vars, loc_names, loc_tys, rc_sx_at(sx, eid, 2), dom)
-                    if str_len(rc_unify_ty(at, dom)) == 0 { return "" }
+                    if rc_unify_ty(at, dom).len() == 0 { return "" }
                     return cod
                 }
                 rc_fail(k, "local variable is not a 1-argument Fn<A,B>")
@@ -1756,34 +1754,34 @@ sub_vars: ptr, loc_names: ptr, loc_tys: ptr, eid: i64, expect_ty: str) -> str {
             let dom: str = db[0]
             let cod: str = cb[0]
             let at = rc_check_tfn_expr(k, tf_idx, dec_param, dec_ty, allowed_fns, sub_vars, loc_names, loc_tys, rc_sx_at(sx, eid, 3), dom)
-            if str_len(rc_unify_ty(at, dom)) == 0 { return "" }
+            if rc_unify_ty(at, dom).len() == 0 { return "" }
             return cod
         }
         let bi = [0]
         let bv = [0]
-        if rc_find_ctor(k, fnm, bi, bv) && vec_len(vec_get(k.ind_idx_tys, bi[0])) == 0 {
+        if rc_find_ctor(k, fnm, bi, bv) && k.ind_idx_tys[bi[0]].len() == 0 {
             let ind_i = bi[0]
             let vidx = bv[0]
-            let ar = vec_get(vec_get(k.ind_arities, ind_i), vidx)
+            let ar = k.ind_arities[ind_i][vidx]
             if na != ar { return "" }
-            let ftys = vec_get(vec_get(k.ind_ftys, ind_i), vidx)
+            let ftys = k.ind_ftys[ind_i][vidx]
             mut a = 0
             while a < na {
-                let at = rc_check_tfn_expr(k, tf_idx, dec_param, dec_ty, allowed_fns, sub_vars, loc_names, loc_tys, rc_sx_at(sx, eid, 2 + a), vec_get(ftys, a))
-                if str_len(rc_unify_ty(at, vec_get(ftys, a))) == 0 { return "" }
+                let at = rc_check_tfn_expr(k, tf_idx, dec_param, dec_ty, allowed_fns, sub_vars, loc_names, loc_tys, rc_sx_at(sx, eid, 2 + a), ftys[a])
+                if rc_unify_ty(at, ftys[a]).len() == 0 { return "" }
                 a += 1
             }
-            return vec_get(k.ind_name, ind_i)
+            return k.ind_name[ind_i]
         }
-        let self_nm = rc_str(k.tf_name, tf_idx)
+        let self_nm = k.tf_name[tf_idx]
         if fnm == self_nm {
-            let di = vec_get(k.tf_dec_idx, tf_idx)
+            let di = k.tf_dec_idx[tf_idx]
             if di < 0 || rc_find_ind(k, dec_ty) < 0 {
                 rc_fail(k, "recursive total fn requires inductive decreasing parameter")
                 return ""
             }
-            let ptys = vec_get(k.tf_ptys, tf_idx)
-            if na != vec_len(ptys) || di >= na { return "" }
+            let ptys = k.tf_ptys[tf_idx]
+            if na != ptys.len() || di >= na { return "" }
             let adec = rc_sx_at(sx, eid, 2 + di)
             if rc_sx_head(sx, adec) != "V" || rc_sx_len(sx, adec) != 2 || !rc_sx_is_atom(sx, rc_sx_at(sx, adec, 1)) ||
             !rc_vec_has_str(sub_vars, rc_sx_atom(sx, rc_sx_at(sx, adec, 1))) {
@@ -1792,46 +1790,46 @@ sub_vars: ptr, loc_names: ptr, loc_tys: ptr, eid: i64, expect_ty: str) -> str {
             }
             mut a = 0
             while a < na {
-                let at = rc_check_tfn_expr(k, tf_idx, dec_param, dec_ty, allowed_fns, sub_vars, loc_names, loc_tys, rc_sx_at(sx, eid, 2 + a), vec_get(ptys, a))
-                if str_len(rc_unify_ty(at, vec_get(ptys, a))) == 0 { return "" }
+                let at = rc_check_tfn_expr(k, tf_idx, dec_param, dec_ty, allowed_fns, sub_vars, loc_names, loc_tys, rc_sx_at(sx, eid, 2 + a), ptys[a])
+                if rc_unify_ty(at, ptys[a]).len() == 0 { return "" }
                 a += 1
             }
-            return vec_get(k.tf_ret, tf_idx)
+            return k.tf_ret[tf_idx]
         }
         let ci = rc_find_tfn(k, fnm)
-        if ci < 0 || ci >= allowed_fns || vec_get(k.tf_ok, ci) == 0 {
-            rc_fail(k, str_concat("total fn calls non-total or forward function: ", fnm))
+        if ci < 0 || ci >= allowed_fns || k.tf_ok[ci] == 0 {
+            rc_fail(k, f"total fn calls non-total or forward function: {fnm}")
             return ""
         }
-        let ptys = vec_get(k.tf_ptys, ci)
-        if na != vec_len(ptys) { return "" }
+        let ptys = k.tf_ptys[ci]
+        if na != ptys.len() { return "" }
         mut a = 0
         while a < na {
-            let at = rc_check_tfn_expr(k, tf_idx, dec_param, dec_ty, allowed_fns, sub_vars, loc_names, loc_tys, rc_sx_at(sx, eid, 2 + a), vec_get(ptys, a))
-            if str_len(rc_unify_ty(at, vec_get(ptys, a))) == 0 { return "" }
+            let at = rc_check_tfn_expr(k, tf_idx, dec_param, dec_ty, allowed_fns, sub_vars, loc_names, loc_tys, rc_sx_at(sx, eid, 2 + a), ptys[a])
+            if rc_unify_ty(at, ptys[a]).len() == 0 { return "" }
             a += 1
         }
-        return vec_get(k.tf_ret, ci)
+        return k.tf_ret[ci]
     }
     if hd == "EMATCH" && ln >= 2 {
         let sc = rc_sx_at(sx, eid, 1)
         let sct = rc_check_tfn_expr(k, tf_idx, dec_param, dec_ty, allowed_fns, sub_vars, loc_names, loc_tys, sc, "")
-        if str_len(sct) == 0 { return "" }
+        if sct.len() == 0 { return "" }
         let sc_nm = if rc_sx_head(sx, sc) == "V" && rc_sx_len(sx, sc) == 2 && rc_sx_is_atom(sx, rc_sx_at(sx, sc, 1)) {
             rc_sx_atom(sx, rc_sx_at(sx, sc, 1))
         } else { "" }
-        let sc_is_dec = str_len(sc_nm) > 0 && sct == dec_ty &&
-        ((str_len(dec_param) > 0 && sc_nm == dec_param) || rc_vec_has_str(sub_vars, sc_nm))
+        let sc_is_dec = sc_nm.len() > 0 && sct == dec_ty &&
+        ((dec_param.len() > 0 && sc_nm == dec_param) || rc_vec_has_str(sub_vars, sc_nm))
         let ind_i = rc_find_ind(k, sct)
-        if ind_i >= 0 && vec_get(k.ind_univ, ind_i) == 0 {
+        if ind_i >= 0 && k.ind_univ[ind_i] == 0 {
             rc_fail(k, "cannot eliminate Prop inductive inside computational total fn")
             return ""
         }
-        let cov = vec_new()
+        let cov: Vec<i64> = []
         if ind_i >= 0 {
-            let nc = vec_len(vec_get(k.ind_ctors, ind_i))
+            let nc = k.ind_ctors[ind_i].len()
             mut c = 0
-            while c < nc { vec_push(cov, 0); c += 1 }
+            while c < nc { cov.push(0); c += 1 }
         }
         mut has_wild = false
         mut cov_true = false
@@ -1842,7 +1840,7 @@ sub_vars: ptr, loc_names: ptr, loc_tys: ptr, eid: i64, expect_ty: str) -> str {
             let arm = rc_sx_at(sx, eid, ai)
             if rc_sx_head(sx, arm) != "ARM" || rc_sx_len(sx, arm) < 3 { return "" }
             let ak = rc_sx_atom(sx, rc_sx_at(sx, arm, 1))
-            let saved_loc = vec_len(loc_names)
+            let saved_loc = loc_names.len()
             let saved_pos = k.pos_vars
             mut arm_pos = rc_pos_clone(saved_pos)
             mut arm_sub = rc_pos_clone(sub_vars)
@@ -1853,32 +1851,32 @@ sub_vars: ptr, loc_names: ptr, loc_tys: ptr, eid: i64, expect_ty: str) -> str {
                 let cnm = rc_sx_atom(sx, rc_sx_at(sx, arm, 2))
                 let binds = rc_sx_at(sx, arm, 3)
                 body_id = rc_sx_at(sx, arm, 4)
-                let cs = vec_get(k.ind_ctors, ind_i)
+                let cs = k.ind_ctors[ind_i]
                 mut vidx = -1
                 mut v = 0
-                while v < vec_len(cs) {
-                    if rc_str(cs, v) == cnm { vidx = v; break }
+                while v < cs.len() {
+                    if cs[v] == cnm { vidx = v; break }
                     v += 1
                 }
                 if vidx < 0 { rc_fail(k, "unknown ctor in total fn match"); return "" }
-                let ar = vec_get(vec_get(k.ind_arities, ind_i), vidx)
+                let ar = k.ind_arities[ind_i][vidx]
                 if rc_sx_len(sx, binds) != ar { rc_fail(k, "ctor arity mismatch in total fn match"); return "" }
-                vec_set(cov, vidx, 1)
-                let ftys = vec_get(vec_get(k.ind_ftys, ind_i), vidx)
+                cov[vidx] = 1
+                let ftys = k.ind_ftys[ind_i][vidx]
                 mut b = 0
                 while b < ar {
                     let bid = rc_sx_at(sx, binds, b)
                     if !rc_sx_is_atom(sx, bid) { rc_fail(k, "pattern binder must be an atom"); return "" }
                     let bn = rc_sx_atom(sx, bid)
-                    if str_len(bn) == 0 || rc_is_ctor(k, bn) || rc_is_internal_name(bn) { rc_fail(k, "pattern binder is empty, shadows ctor, or uses reserved prefix"); return "" }
-                    let fty = rc_str(ftys, b)
+                    if bn.len() == 0 || rc_is_ctor(k, bn) || rc_is_internal_name(bn) { rc_fail(k, "pattern binder is empty, shadows ctor, or uses reserved prefix"); return "" }
+                    let fty = ftys[b]
                     if bn != "_" {
                         arm_pos = rc_pos_remove(arm_pos, bn)
                         arm_sub = rc_pos_remove(arm_sub, bn)
                         if bn == arm_dec { arm_dec = "" }
-                        vec_push(loc_names, bn)
-                        vec_push(loc_tys, fty)
-                        if sc_is_dec && fty == dec_ty { vec_push(arm_sub, bn) }
+                        loc_names.push(bn)
+                        loc_tys.push(fty)
+                        if sc_is_dec && fty == dec_ty { arm_sub.push(bn) }
                     }
                     b += 1
                 }
@@ -1900,24 +1898,24 @@ sub_vars: ptr, loc_names: ptr, loc_tys: ptr, eid: i64, expect_ty: str) -> str {
             k.pos_vars = arm_pos
             let at = rc_check_tfn_expr(k, tf_idx, arm_dec, dec_ty, allowed_fns, arm_sub, loc_names, loc_tys, body_id, expect_ty)
             k.pos_vars = saved_pos
-            while vec_len(loc_names) > saved_loc { vec_pop(loc_names); vec_pop(loc_tys) }
-            if str_len(at) == 0 { return "" }
-            if str_len(res_ty) == 0 { res_ty = at }
+            while loc_names.len() > saved_loc { loc_names.pop(); loc_tys.pop() }
+            if at.len() == 0 { return "" }
+            if res_ty.len() == 0 { res_ty = at }
             else {
                 res_ty = rc_unify_ty(res_ty, at)
-                if str_len(res_ty) == 0 { rc_fail(k, "match arm types disagree in total fn"); return "" }
+                if res_ty.len() == 0 { rc_fail(k, "match arm types disagree in total fn"); return "" }
             }
             ai += 1
         }
         if !has_wild {
             if ind_i >= 0 {
                 mut c = 0
-                while c < vec_len(cov) {
-                    if vec_get(cov, c) == 0 { rc_fail(k, "non-exhaustive inductive match in total fn"); return "" }
+                while c < cov.len() {
+                    if cov[c] == 0 { rc_fail(k, "non-exhaustive inductive match in total fn"); return "" }
                     c += 1
                 }
-                if vec_len(cov) == 0 {
-                    return if str_len(expect_ty) > 0 { expect_ty } else { vec_get(k.tf_ret, tf_idx) }
+                if cov.len() == 0 {
+                    return if expect_ty.len() > 0 { expect_ty } else { k.tf_ret[tf_idx] }
                 }
             } else if sct == "bool" {
                 if !cov_true || !cov_false { rc_fail(k, "non-exhaustive bool match in total fn"); return "" }
@@ -1929,7 +1927,7 @@ sub_vars: ptr, loc_names: ptr, loc_tys: ptr, eid: i64, expect_ty: str) -> str {
         rc_sx_set_ty(k, eid, res_ty)
         return res_ty
     }
-    rc_fail(k, str_concat("unsupported expression in total fn: ", hd))
+    rc_fail(k, f"unsupported expression in total fn: {hd}")
     return ""
 }
 
@@ -1937,7 +1935,7 @@ fn rc_pt_elab_domain(k: RcKernel, t: i64, expect_ty: str) -> i64 {
     if t < 0 { return t }
     let tk = rc_pt_k(k, t)
     if tk == PT_INT {
-        if str_len(rc_pt_ty(k, t)) > 0 { return t }
+        if rc_pt_ty(k, t).len() > 0 { return t }
         if expect_ty == "i64" { return rc_pt_int_ty(k, rc_pt_ival(k, t), "i64") }
         if expect_ty == "Int" { return rc_pt_int_ty(k, rc_pt_ival(k, t), "Int") }
         return t
@@ -1976,15 +1974,15 @@ fn rc_pt_elab_domain(k: RcKernel, t: i64, expect_ty: str) -> i64 {
     if tk == PT_APP {
         let fi = rc_find_tfn(k, rc_pt_name(k, t))
         let na = rc_pt_nargs(k, t)
-        let args = vec_new()
+        let args: Vec<i64> = []
         mut i = 0
         while i < na {
             mut exp = ""
             if fi >= 0 {
-                let ptys = vec_get(k.tf_ptys, fi)
-                if i < vec_len(ptys) { exp = vec_get(ptys, i) }
+                let ptys = k.tf_ptys[fi]
+                if i < ptys.len() { exp = ptys[i] }
             }
-            vec_push(args, rc_pt_elab_domain(k, rc_pt_arg(k, t, i), exp))
+            args.push(rc_pt_elab_domain(k, rc_pt_arg(k, t, i), exp))
             i += 1
         }
         return rc_pt_new(k, PT_APP, rc_pt_name(k, t), "", "", 0, args)
@@ -1994,18 +1992,18 @@ fn rc_pt_elab_domain(k: RcKernel, t: i64, expect_ty: str) -> i64 {
         let bv = [0]
         let okc = rc_find_ctor(k, rc_pt_name(k, t), bi, bv)
         let na = rc_pt_nargs(k, t)
-        let args = vec_new()
+        let args: Vec<i64> = []
         mut i = 0
         while i < na {
             mut exp = ""
             if okc {
                 let ind_i = bi[0]
-                if vec_len(vec_get(k.ind_idx_tys, ind_i)) == 0 {
-                    let ftys = vec_get(vec_get(k.ind_ftys, ind_i), bv[0])
-                    if i < vec_len(ftys) { exp = vec_get(ftys, i) }
+                if k.ind_idx_tys[ind_i].len() == 0 {
+                    let ftys = k.ind_ftys[ind_i][bv[0]]
+                    if i < ftys.len() { exp = ftys[i] }
                 }
             }
-            vec_push(args, rc_pt_elab_domain(k, rc_pt_arg(k, t, i), exp))
+            args.push(rc_pt_elab_domain(k, rc_pt_arg(k, t, i), exp))
             i += 1
         }
         return rc_pt_new(k, PT_CTOR, rc_pt_name(k, t), "", "", 0, args)
@@ -2013,15 +2011,15 @@ fn rc_pt_elab_domain(k: RcKernel, t: i64, expect_ty: str) -> i64 {
     if tk == PT_FAM {
         let fi = rc_find_ind(k, rc_pt_name(k, t))
         let na = rc_pt_nargs(k, t)
-        let args = vec_new()
+        let args: Vec<i64> = []
         mut i = 0
         while i < na {
             mut exp = ""
             if fi >= 0 {
-                let itys = vec_get(k.ind_idx_tys, fi)
-                if i < vec_len(itys) { exp = vec_get(itys, i) }
+                let itys = k.ind_idx_tys[fi]
+                if i < itys.len() { exp = itys[i] }
             }
-            vec_push(args, rc_pt_elab_domain(k, rc_pt_arg(k, t, i), exp))
+            args.push(rc_pt_elab_domain(k, rc_pt_arg(k, t, i), exp))
             i += 1
         }
         return rc_pt_new(k, PT_FAM, rc_pt_name(k, t), "", "", 0, args)
@@ -2041,14 +2039,14 @@ fn rc_pt_elab_domain(k: RcKernel, t: i64, expect_ty: str) -> i64 {
     }
     if tk == PT_LAM || tk == PT_FORALL || tk == PT_EXISTS {
         mut cod = ""
-        if tk == PT_LAM && str_len(expect_ty) > 0 {
+        if tk == PT_LAM && expect_ty.len() > 0 {
             let db = [""]
             let cb = [""]
             if rc_split_fn_ty(expect_ty, db, cb) { cod = cb[0] }
         }
-        let saved = vec_len(k.ctx_var)
+        let saved = k.ctx_var.len()
         rc_ctx_push(k, rc_pt_name(k, t), rc_pt_ty(k, t), -1, "")
-        if tk == PT_LAM && str_len(cod) == 0 {
+        if tk == PT_LAM && cod.len() == 0 {
             let rty = rc_infer_term_ty(k, rc_pt_arg(k, t, 0))
             if rty == "i64" { cod = "i64" }
             else if rty == "Int" || rty == "#num" { cod = "Int" }
@@ -2066,7 +2064,7 @@ fn rc_pt_elab_domain(k: RcKernel, t: i64, expect_ty: str) -> i64 {
     return t
 }
 
-fn rc_eval_tfn_expr(k: RcKernel, eid: i64, env_n: ptr, env_v: ptr, expect_ty: str, fuel: i64) -> i64 {
+fn rc_eval_tfn_expr(k: RcKernel, eid: i64, env_n: Vec<str>, env_v: Vec<i64>, expect_ty: str, fuel: i64) -> i64 {
     if fuel <= 0 { return -1 }
     let sx = k.sx
     let hd = rc_sx_head(sx, eid)
@@ -2082,9 +2080,9 @@ fn rc_eval_tfn_expr(k: RcKernel, eid: i64, env_n: ptr, env_v: ptr, expect_ty: st
     }
     if hd == "V" && ln == 2 {
         let nm = rc_sx_atom(sx, rc_sx_at(sx, eid, 1))
-        mut i = vec_len(env_n) - 1
+        mut i = env_n.len() - 1
         while i >= 0 {
-            if rc_str(env_n, i) == nm { return vec_get(env_v, i) }
+            if env_n[i] == nm { return env_v[i] }
             i -= 1
         }
         let bi = [0]
@@ -2092,8 +2090,8 @@ fn rc_eval_tfn_expr(k: RcKernel, eid: i64, env_n: ptr, env_v: ptr, expect_ty: st
         if rc_find_ctor(k, nm, bi, bv) {
             let ind_i = bi[0]
             let vidx = bv[0]
-            if vec_len(vec_get(k.ind_idx_tys, ind_i)) == 0 && vec_get(vec_get(k.ind_arities, ind_i), vidx) == 0 {
-                return rc_pt_new(k, PT_CTOR, nm, "", "", 0, vec_new())
+            if k.ind_idx_tys[ind_i].len() == 0 && k.ind_arities[ind_i][vidx] == 0 {
+                return rc_pt_new(k, PT_CTOR, nm, "", "", 0, [])
             }
         }
         return -1
@@ -2106,7 +2104,7 @@ fn rc_eval_tfn_expr(k: RcKernel, eid: i64, env_n: ptr, env_v: ptr, expect_ty: st
         let av0 = rc_eval_tfn_expr(k, rc_sx_at(sx, eid, 2), env_n, env_v, uexp, fuel - 1)
         if av0 < 0 { return -1 }
         if op == "-" {
-            let av = if str_len(uexp) > 0 { rc_pt_elab_domain(k, av0, uexp) } else { av0 }
+            let av = if uexp.len() > 0 { rc_pt_elab_domain(k, av0, uexp) } else { av0 }
             let zty = if uexp == "i64" || uexp == "Int" { uexp } else { "" }
             return rc_norm(k, rc_pt_bin(k, PT_BINOP, "-", rc_pt_int_ty(k, 0, zty), av), fuel - 1)
         }
@@ -2118,15 +2116,15 @@ fn rc_eval_tfn_expr(k: RcKernel, eid: i64, env_n: ptr, env_v: ptr, expect_ty: st
     if hd == "OP" && ln == 4 {
         let op = rc_sx_atom(sx, rc_sx_at(sx, eid, 1))
         mut oexp = rc_sx_get_dom(k, eid)
-        if str_len(oexp) == 0 {
+        if oexp.len() == 0 {
             if op == "&" || op == "|" || op == "^" || op == "<<" || op == ">>" { oexp = "i64" }
             else if op == "+" || op == "-" || op == "*" || op == "/" || op == "%" { oexp = expect_ty }
         }
         let av0 = rc_eval_tfn_expr(k, rc_sx_at(sx, eid, 2), env_n, env_v, oexp, fuel - 1)
         let bv0 = rc_eval_tfn_expr(k, rc_sx_at(sx, eid, 3), env_n, env_v, oexp, fuel - 1)
         if av0 < 0 || bv0 < 0 { return -1 }
-        let av = if str_len(oexp) > 0 { rc_pt_elab_domain(k, av0, oexp) } else { av0 }
-        let bv = if str_len(oexp) > 0 { rc_pt_elab_domain(k, bv0, oexp) } else { bv0 }
+        let av = if oexp.len() > 0 { rc_pt_elab_domain(k, av0, oexp) } else { av0 }
+        let bv = if oexp.len() > 0 { rc_pt_elab_domain(k, bv0, oexp) } else { bv0 }
         let bin = rc_pt_elab_domain(k, rc_pt_bin(k, PT_BINOP, op, av, bv), expect_ty)
         return rc_norm(k, bin, fuel - 1)
     }
@@ -2136,12 +2134,12 @@ fn rc_eval_tfn_expr(k: RcKernel, eid: i64, env_n: ptr, env_v: ptr, expect_ty: st
         let vty = if is_ty { rc_sx_atom(sx, rc_sx_at(sx, eid, 2)) } else { rc_sx_get_ty(k, eid) }
         let vv0 = rc_eval_tfn_expr(k, rc_sx_at(sx, eid, if is_ty { 3 } else { 2 }), env_n, env_v, vty, fuel - 1)
         if vv0 < 0 { return -1 }
-        let vv = if str_len(vty) > 0 { rc_pt_elab_domain(k, vv0, vty) } else { vv0 }
-        let saved = vec_len(env_n)
-        vec_push(env_n, vn)
-        vec_push(env_v, vv)
+        let vv = if vty.len() > 0 { rc_pt_elab_domain(k, vv0, vty) } else { vv0 }
+        let saved = env_n.len()
+        env_n.push(vn)
+        env_v.push(vv)
         let r = rc_eval_tfn_expr(k, rc_sx_at(sx, eid, if is_ty { 4 } else { 3 }), env_n, env_v, expect_ty, fuel - 1)
-        while vec_len(env_n) > saved { vec_pop(env_n); vec_pop(env_v) }
+        while env_n.len() > saved { env_n.pop(); env_v.pop() }
         return r
     }
     if hd == "IF" && ln == 4 {
@@ -2151,18 +2149,18 @@ fn rc_eval_tfn_expr(k: RcKernel, eid: i64, env_n: ptr, env_v: ptr, expect_ty: st
         if rc_pt_k(k, cn) == PT_BOOL {
             let ity = if expect_ty == "i64" || expect_ty == "Int" { expect_ty } else { rc_sx_get_ty(k, eid) }
             let res = rc_eval_tfn_expr(k, rc_sx_at(sx, eid, if rc_pt_ival(k, cn) != 0 { 2 } else { 3 }), env_n, env_v, ity, fuel - 1)
-            return if res >= 0 && str_len(ity) > 0 { rc_pt_elab_domain(k, res, ity) } else { res }
+            return if res >= 0 && ity.len() > 0 { rc_pt_elab_domain(k, res, ity) } else { res }
         }
         return -1
     }
     if hd == "CALL" && ln >= 2 {
         let fnm = rc_sx_atom(sx, rc_sx_at(sx, eid, 1))
         // Lexical scoping FIRST: local Fn<A,B> bindings ALWAYS take precedence over app, constructors & global total fns!
-        mut ei = vec_len(env_n) - 1
+        mut ei = env_n.len() - 1
         while ei >= 0 {
-            if rc_str(env_n, ei) == fnm {
+            if env_n[ei] == fnm {
                 if ln != 3 { return -1 }
-                let fv = vec_get(env_v, ei)
+                let fv = env_v[ei]
                 mut dom = ""
                 if rc_pt_k(k, fv) == PT_LAM {
                     dom = rc_pt_ty(k, fv)
@@ -2196,27 +2194,27 @@ fn rc_eval_tfn_expr(k: RcKernel, eid: i64, env_n: ptr, env_v: ptr, expect_ty: st
         }
         let bi = [0]
         let bv = [0]
-        let is_c = rc_find_ctor(k, fnm, bi, bv) && vec_len(vec_get(k.ind_idx_tys, bi[0])) == 0
+        let is_c = rc_find_ctor(k, fnm, bi, bv) && k.ind_idx_tys[bi[0]].len() == 0
         let cfi = if is_c { -1 } else { rc_find_tfn(k, fnm) }
         if !is_c && cfi < 0 { return -1 }
-        let args = vec_new()
+        let args: Vec<i64> = []
         mut i = 2
         while i < ln {
             let aidx = i - 2
             mut aexp = ""
             if is_c {
                 let ind_i = bi[0]
-                if vec_len(vec_get(k.ind_idx_tys, ind_i)) == 0 {
-                    let ftys = vec_get(vec_get(k.ind_ftys, ind_i), bv[0])
-                    if aidx < vec_len(ftys) { aexp = vec_get(ftys, aidx) }
+                if k.ind_idx_tys[ind_i].len() == 0 {
+                    let ftys = k.ind_ftys[ind_i][bv[0]]
+                    if aidx < ftys.len() { aexp = ftys[aidx] }
                 }
             } else if cfi >= 0 {
-                let ptys = vec_get(k.tf_ptys, cfi)
-                if aidx < vec_len(ptys) { aexp = vec_get(ptys, aidx) }
+                let ptys = k.tf_ptys[cfi]
+                if aidx < ptys.len() { aexp = ptys[aidx] }
             }
             let av0 = rc_eval_tfn_expr(k, rc_sx_at(sx, eid, i), env_n, env_v, aexp, fuel - 1)
             if av0 < 0 { return -1 }
-            vec_push(args, rc_pt_elab_domain(k, av0, aexp))
+            args.push(rc_pt_elab_domain(k, av0, aexp))
             i += 1
         }
         let tk = if is_c { PT_CTOR } else { PT_APP }
@@ -2236,35 +2234,35 @@ fn rc_eval_tfn_expr(k: RcKernel, eid: i64, env_n: ptr, env_v: ptr, expect_ty: st
                 let cnm = rc_sx_atom(sx, rc_sx_at(sx, arm, 2))
                 let binds = rc_sx_at(sx, arm, 3)
                 if cnm == rc_pt_name(k, sn) && rc_sx_len(sx, binds) == rc_pt_nargs(k, sn) {
-                    let saved = vec_len(env_n)
+                    let saved = env_n.len()
                     mut b = 0
                     while b < rc_pt_nargs(k, sn) {
                         let bn = rc_sx_atom(sx, rc_sx_at(sx, binds, b))
                         if bn != "_" {
-                            vec_push(env_n, bn)
-                            vec_push(env_v, rc_pt_arg(k, sn, b))
+                            env_n.push(bn)
+                            env_v.push(rc_pt_arg(k, sn, b))
                         }
                         b += 1
                     }
                     let r = rc_eval_tfn_expr(k, rc_sx_at(sx, arm, 4), env_n, env_v, mty, fuel - 1)
-                    while vec_len(env_n) > saved { vec_pop(env_n); vec_pop(env_v) }
-                    return if r >= 0 && str_len(mty) > 0 { rc_pt_elab_domain(k, r, mty) } else { r }
+                    while env_n.len() > saved { env_n.pop(); env_v.pop() }
+                    return if r >= 0 && mty.len() > 0 { rc_pt_elab_domain(k, r, mty) } else { r }
                 }
             } else if ak == "BOOL" && sk == PT_BOOL {
                 let bv = if rc_sx_atom(sx, rc_sx_at(sx, arm, 2)) == "1" { 1 } else { 0 }
                 if bv == rc_pt_ival(k, sn) {
                     let r = rc_eval_tfn_expr(k, rc_sx_at(sx, arm, 3), env_n, env_v, mty, fuel - 1)
-                    return if r >= 0 && str_len(mty) > 0 { rc_pt_elab_domain(k, r, mty) } else { r }
+                    return if r >= 0 && mty.len() > 0 { rc_pt_elab_domain(k, r, mty) } else { r }
                 }
             } else if ak == "INT" && sk == PT_INT {
                 let bx = [0]
                 if rc_i64_parse(rc_sx_atom(sx, rc_sx_at(sx, arm, 2)), bx) && bx[0] == rc_pt_ival(k, sn) {
                     let r = rc_eval_tfn_expr(k, rc_sx_at(sx, arm, 3), env_n, env_v, mty, fuel - 1)
-                    return if r >= 0 && str_len(mty) > 0 { rc_pt_elab_domain(k, r, mty) } else { r }
+                    return if r >= 0 && mty.len() > 0 { rc_pt_elab_domain(k, r, mty) } else { r }
                 }
             } else if ak == "WILD" && (sk == PT_CTOR || sk == PT_INT || sk == PT_BOOL) {
                 let r = rc_eval_tfn_expr(k, rc_sx_at(sx, arm, 2), env_n, env_v, mty, fuel - 1)
-                return if r >= 0 && str_len(mty) > 0 { rc_pt_elab_domain(k, r, mty) } else { r }
+                return if r >= 0 && mty.len() > 0 { rc_pt_elab_domain(k, r, mty) } else { r }
             }
             ai += 1
         }
@@ -2278,21 +2276,21 @@ fn rc_norm(k: RcKernel, t: i64, fuel: i64) -> i64 {
     let tk = rc_pt_k(k, t)
     if tk == PT_VAR || tk == PT_INT || tk == PT_BOOL || tk == PT_TRUE || tk == PT_FALSE || tk == PT_LAM { return t }
     if tk == PT_FORALL || tk == PT_EXISTS {
-        let saved = vec_len(k.ctx_var)
+        let saved = k.ctx_var.len()
         rc_ctx_push(k, rc_pt_name(k, t), rc_pt_ty(k, t), -1, "")
         let nb = rc_norm(k, rc_pt_arg(k, t, 0), fuel - 1)
         rc_ctx_truncate(k, saved)
         return rc_pt_quant(k, tk, rc_pt_name(k, t), rc_pt_ty(k, t), nb)
     }
     let na = rc_pt_nargs(k, t)
-    let args = vec_new()
+    let args: Vec<i64> = []
     mut i = 0
     while i < na {
-        vec_push(args, rc_norm(k, rc_pt_arg(k, t, i), fuel - 1))
+        args.push(rc_norm(k, rc_pt_arg(k, t, i), fuel - 1))
         i += 1
     }
     if tk == PT_NOT && na == 1 {
-        let a = vec_get(args, 0)
+        let a = args[0]
         if rc_pt_k(k, a) == PT_BOOL {
             return rc_pt_bool(k, if rc_pt_ival(k, a) == 0 { 1 } else { 0 })
         }
@@ -2300,15 +2298,15 @@ fn rc_norm(k: RcKernel, t: i64, fuel: i64) -> i64 {
     }
     if tk == PT_BINOP && na == 2 {
         let op = rc_pt_op(k, t)
-        let a = vec_get(args, 0)
-        let b = vec_get(args, 1)
+        let a = args[0]
+        let b = args[1]
         let ka = rc_pt_k(k, a)
         let kb = rc_pt_k(k, b)
         if ka == PT_INT && kb == PT_INT {
             let ta = rc_pt_ty(k, a)
             let tb = rc_pt_ty(k, b)
-            if ta == tb || str_len(ta) == 0 || str_len(tb) == 0 {
-                let rty = if str_len(ta) > 0 { ta } else { tb }
+            if ta == tb || ta.len() == 0 || tb.len() == 0 {
+                let rty = if ta.len() > 0 { ta } else { tb }
                 let va = rc_pt_ival(k, a)
                 let vb = rc_pt_ival(k, b)
                 if op == "+" || op == "-" || op == "*" {
@@ -2364,14 +2362,14 @@ fn rc_norm(k: RcKernel, t: i64, fuel: i64) -> i64 {
         if op == "*" && kb == PT_INT && rc_pt_ival(k, b) == 1 && rc_pt_is_div_free(k, a) { return a }
         if op == "*" && ka == PT_INT && rc_pt_ival(k, a) == 1 && rc_pt_is_div_free(k, b) { return b }
         if op == "*" && kb == PT_INT && rc_pt_ival(k, b) == 0 && rc_pt_is_div_free(k, a) {
-            if str_len(rc_pt_ty(k, b)) == 0 {
+            if rc_pt_ty(k, b).len() == 0 {
                 let aty = rc_infer_term_ty(k, a)
                 if aty == "i64" || aty == "Int" { return rc_pt_int_ty(k, 0, aty) }
             }
             return b
         }
         if op == "*" && ka == PT_INT && rc_pt_ival(k, a) == 0 && rc_pt_is_div_free(k, b) {
-            if str_len(rc_pt_ty(k, a)) == 0 {
+            if rc_pt_ty(k, a).len() == 0 {
                 let bty = rc_infer_term_ty(k, b)
                 if bty == "i64" || bty == "Int" { return rc_pt_int_ty(k, 0, bty) }
             }
@@ -2380,8 +2378,8 @@ fn rc_norm(k: RcKernel, t: i64, fuel: i64) -> i64 {
         return rc_pt_bin(k, PT_BINOP, op, a, b)
     }
     if tk == PT_HAPP && na == 2 {
-        let fnv = vec_get(args, 0)
-        let arg0 = vec_get(args, 1)
+        let fnv = args[0]
+        let arg0 = args[1]
         if rc_pt_k(k, fnv) == PT_LAM {
             let arg = rc_pt_elab_domain(k, arg0, rc_pt_ty(k, fnv))
             let lam_is_ty = rc_univ_level(rc_pt_ty(k, fnv)) >= 1
@@ -2394,20 +2392,20 @@ fn rc_norm(k: RcKernel, t: i64, fuel: i64) -> i64 {
     if tk == PT_APP {
         let fnm = rc_pt_name(k, t)
         let fi = rc_find_tfn(k, fnm)
-        if fi >= 0 && vec_get(k.tf_ok, fi) != 0 && rc_is_fn_unfolded(k, fnm) {
-            let pnames = vec_get(k.tf_pnames, fi)
-            let ptys = vec_get(k.tf_ptys, fi)
-            if vec_len(pnames) == na {
-                let env_n = vec_new()
-                let env_v = vec_new()
+        if fi >= 0 && k.tf_ok[fi] != 0 && rc_is_fn_unfolded(k, fnm) {
+            let pnames = k.tf_pnames[fi]
+            let ptys = k.tf_ptys[fi]
+            if pnames.len() == na {
+                let env_n: Vec<str> = []
+                let env_v: Vec<i64> = []
                 mut p = 0
                 while p < na {
-                    vec_push(env_n, vec_get(pnames, p))
-                    vec_push(env_v, rc_pt_elab_domain(k, vec_get(args, p), vec_get(ptys, p)))
+                    env_n.push(pnames[p])
+                    env_v.push(rc_pt_elab_domain(k, args[p], ptys[p]))
                     p += 1
                 }
-                let rty = rc_str(k.tf_ret, fi)
-                let ev = rc_eval_tfn_expr(k, vec_get(k.tf_body, fi), env_n, env_v, rty, fuel - 1)
+                let rty = k.tf_ret[fi]
+                let ev = rc_eval_tfn_expr(k, k.tf_body[fi], env_n, env_v, rty, fuel - 1)
                 if ev >= 0 { return rc_norm(k, rc_pt_elab_domain(k, ev, rty), fuel - 1) }
             }
         }
@@ -2514,23 +2512,23 @@ fn rc_lia_verify_cert(k: RcKernel, init_rows: Vec<Vec<Wide>>, n_init: i64, n_var
     return rc_i128_is_neg(rc_lia_cell(rows, contra, RC_LIA_MAX_VARS))
 }
 
-fn rc_lin_atom_id(k: RcKernel, atoms: ptr, atys: ptr, t: i64, ty: str) -> i64 {
-    let n = vec_len(atoms)
+fn rc_lin_atom_id(k: RcKernel, atoms: Vec<i64>, atys: Vec<str>, t: i64, ty: str) -> i64 {
+    let n = atoms.len()
     mut i = 0
     while i < n {
-        if rc_pt_eq(k, vec_get(atoms, i), t) {
-            if ty == "i64" { vec_set(atys, i, "i64") }
+        if rc_pt_eq(k, atoms[i], t) {
+            if ty == "i64" { atys[i] = "i64" }
             return i
         }
         i += 1
     }
     if n >= RC_LIA_MAX_VARS { return -1 }
-    vec_push(atoms, t)
-    vec_push(atys, ty)
+    atoms.push(t)
+    atys.push(ty)
     return n
 }
 
-fn rc_extract_lin(k: RcKernel, t: i64, atoms: ptr, atys: ptr, out_row: Vec<Wide>) -> bool {
+fn rc_extract_lin(k: RcKernel, t: i64, atoms: Vec<i64>, atys: Vec<str>, out_row: Vec<Wide>) -> bool {
     for c in 0..RC_LIA_MAX_VARS + 1 { rc_i128_set(out_row[c], 0, 0) }
     let tk = rc_pt_k(k, t)
     if tk == PT_INT {
@@ -2540,7 +2538,7 @@ fn rc_extract_lin(k: RcKernel, t: i64, atoms: ptr, atys: ptr, out_row: Vec<Wide>
     if tk == PT_BINOP {
         let op = rc_pt_op(k, t)
         if op == "+" || op == "-" || op == "*" {
-            if str_len(rc_infer_term_ty(k, t)) == 0 { return false }
+            if rc_infer_term_ty(k, t).len() == 0 { return false }
         }
         if op == "+" || op == "-" {
             let la = rc_lia_row()
@@ -2623,7 +2621,7 @@ fn rc_pt_has_arith(k: RcKernel, t: i64) -> bool {
     return false
 }
 
-fn rc_collect_i64_subs(k: RcKernel, t: i64, out: ptr) {
+fn rc_collect_i64_subs(k: RcKernel, t: i64, out: Vec<i64>) {
     if t < 0 { return }
     if rc_pt_k(k, t) == PT_BINOP {
         let op = rc_pt_op(k, t)
@@ -2635,7 +2633,7 @@ fn rc_collect_i64_subs(k: RcKernel, t: i64, out: ptr) {
                 return
             }
             let ty = rc_infer_term_ty(k, t)
-            if ty != "Int" { vec_push(out, t) }
+            if ty != "Int" { out.push(t) }
             return
         }
     }
@@ -2654,40 +2652,40 @@ fn rc_prop_uses_i64(k: RcKernel, p: i64) -> bool {
         let lt = rc_infer_term_ty(k, rc_pt_arg(k, p, 0))
         let rt = rc_infer_term_ty(k, rc_pt_arg(k, p, 1))
         let ut = rc_unify_ty(lt, rt)
-        return ut == "i64" || str_len(ut) == 0
+        return ut == "i64" || ut.len() == 0
     }
     return false
 }
 
-fn rc_verify_sub_no_ov(k: RcKernel, sub: i64, atoms: ptr, atys: ptr, rows: Vec<Vec<Wide>>, n_rows: i64, hi_oc: i64, lo_oc: i64) -> bool {
+fn rc_verify_sub_no_ov(k: RcKernel, sub: i64, atoms: Vec<i64>, atys: Vec<str>, rows: Vec<Vec<Wide>>, n_rows: i64, hi_oc: i64, lo_oc: i64) -> bool {
     let e = rc_lia_row()
     if !rc_extract_lin(k, sub, atoms, atys, e) { return false }
     if n_rows + 1 >= RC_LIA_MAX_ROWS { return false }
     let hi_e = rc_lia_row()
     rc_i128_from_i64(rc_i64_max(), hi_e[RC_LIA_MAX_VARS])
     if !rc_lin_make_le(hi_e, e, 1, rows, n_rows) { return false }
-    if !rc_lia_verify_cert(k, rows, n_rows + 1, vec_len(atoms), hi_oc) { return false }
+    if !rc_lia_verify_cert(k, rows, n_rows + 1, atoms.len(), hi_oc) { return false }
     let lo_e = rc_lia_row()
     rc_i128_from_i64(rc_i64_min(), lo_e[RC_LIA_MAX_VARS])
     if !rc_lin_make_le(e, lo_e, 1, rows, n_rows) { return false }
-    return rc_lia_verify_cert(k, rows, n_rows + 1, vec_len(atoms), lo_oc)
+    return rc_lia_verify_cert(k, rows, n_rows + 1, atoms.len(), lo_oc)
 }
 
 fn rc_check_omega(k: RcKernel, sid: i64, goal_in: i64, is_absurd: bool) -> bool {
     let sx = k.sx
     let goal = rc_norm(k, goal_in, 32)
-    let atoms = vec_new()
-    let atys = vec_new()
+    let atoms: Vec<i64> = []
+    let atys: Vec<str> = []
     let rows: Vec<Vec<Wide>> = []
     mut n_rows = 0
 
-    let hyps = vec_new()
-    let h_cidx = vec_new()
+    let hyps: Vec<i64> = []
+    let h_cidx: Vec<i64> = []
     mut any_i64 = rc_prop_uses_i64(k, goal)
-    let nc = vec_len(k.ctx_hyp)
+    let nc = k.ctx_hyp.len()
     mut ci = 0
-    while ci < nc && vec_len(hyps) < 128 {
-        let h0 = vec_get(k.ctx_hyp, ci)
+    while ci < nc && hyps.len() < 128 {
+        let h0 = k.ctx_hyp[ci]
         if h0 >= 0 {
             let h = rc_norm(k, h0, 32)
             let hk = rc_pt_k(k, h)
@@ -2697,8 +2695,8 @@ fn rc_check_omega(k: RcKernel, sid: i64, goal_in: i64, is_absurd: bool) -> bool 
                 let ut = rc_unify_ty(lt, rt)
                 if rc_is_numeric_ty(ut) {
                     if ut == "i64" { any_i64 = true }
-                    vec_push(hyps, h)
-                    vec_push(h_cidx, ci)
+                    hyps.push(h)
+                    h_cidx.push(ci)
                 }
             }
         }
@@ -2716,32 +2714,32 @@ fn rc_check_omega(k: RcKernel, sid: i64, goal_in: i64, is_absurd: bool) -> bool 
         return false
     }
 
-    let nh = vec_len(hyps)
+    let nh = hyps.len()
     let hls: Vec<Vec<Wide>> = []
     let hrs: Vec<Vec<Wide>> = []
-    let h_ok = vec_new()
-    let h_act = vec_new()
-    let h_i64 = vec_new()
+    let h_ok: Vec<i64> = []
+    let h_act: Vec<i64> = []
+    let h_i64: Vec<i64> = []
     mut hi = 0
     while hi < nh {
-        let h = vec_get(hyps, hi)
+        let h = hyps[hi]
         let lbuf = rc_lia_row()
         let rbuf = rc_lia_row()
         let ok = rc_extract_lin(k, rc_pt_arg(k, h, 0), atoms, atys, lbuf) &&
         rc_extract_lin(k, rc_pt_arg(k, h, 1), atoms, atys, rbuf)
-        vec_push(hls, lbuf)
-        vec_push(hrs, rbuf)
-        vec_push(h_ok, if ok { 1 } else { 0 })
-        vec_push(h_act, 0)
-        vec_push(h_i64, if rc_prop_uses_i64(k, h) { 1 } else { 0 })
+        hls.push(lbuf)
+        hrs.push(rbuf)
+        h_ok.push(if ok { 1 } else { 0 })
+        h_act.push(0)
+        h_i64.push(if rc_prop_uses_i64(k, h) { 1 } else { 0 })
         hi += 1
     }
 
     if any_i64 {
-        let nv = vec_len(atoms)
+        let nv = atoms.len()
         mut v = 0
         while v < nv {
-            if rc_str(atys, v) == "i64" && n_rows + 2 < RC_LIA_MAX_ROWS {
+            if atys[v] == "i64" && n_rows + 2 < RC_LIA_MAX_ROWS {
                 rc_lia_zero_row(rows, n_rows)
                 rc_i128_from_i64(1, rc_lia_cell(rows, n_rows, v))
                 rc_i128_from_i64(rc_i64_max(), rc_lia_cell(rows, n_rows, RC_LIA_MAX_VARS))
@@ -2761,11 +2759,11 @@ fn rc_check_omega(k: RcKernel, sid: i64, goal_in: i64, is_absurd: bool) -> bool 
 
     hi = 0
     while hi < nh {
-        if vec_get(h_ok, hi) != 0 {
-            let h = vec_get(hyps, hi)
-            let needs_ov = vec_get(h_i64, hi) != 0 && (rc_pt_has_arith(k, rc_pt_arg(k, h, 0)) || rc_pt_has_arith(k, rc_pt_arg(k, h, 1)))
+        if h_ok[hi] != 0 {
+            let h = hyps[hi]
+            let needs_ov = h_i64[hi] != 0 && (rc_pt_has_arith(k, rc_pt_arg(k, h, 0)) || rc_pt_has_arith(k, rc_pt_arg(k, h, 1)))
             if !needs_ov {
-                vec_set(h_act, hi, 1)
+                h_act[hi] = 1
                 let hk = rc_pt_k(k, h)
                 if hk == PT_LE && n_rows < RC_LIA_MAX_ROWS {
                     if rc_lin_make_le(hls[hi], hrs[hi], 0, rows, n_rows) { n_rows += 1 }
@@ -2793,54 +2791,54 @@ fn rc_check_omega(k: RcKernel, sid: i64, goal_in: i64, is_absurd: bool) -> bool 
         mut found = -1
         mut j = 0
         while j < nh {
-            if vec_get(h_cidx, j) == target_cidx { found = j; break }
+            if h_cidx[j] == target_cidx { found = j; break }
             j += 1
         }
-        if found < 0 || vec_get(h_ok, found) == 0 || vec_get(h_act, found) != 0 || vec_get(h_i64, found) == 0 {
+        if found < 0 || h_ok[found] == 0 || h_act[found] != 0 || h_i64[found] == 0 {
             return false
         }
-        let h = vec_get(hyps, found)
-        let subs = vec_new()
+        let h = hyps[found]
+        let subs: Vec<i64> = []
         rc_collect_i64_subs(k, rc_pt_arg(k, h, 0), subs)
         rc_collect_i64_subs(k, rc_pt_arg(k, h, 1), subs)
-        if rc_sx_len(sx, ent) != 1 + vec_len(subs) * 2 { return false }
+        if rc_sx_len(sx, ent) != 1 + subs.len() * 2 { return false }
         mut s = 0
-        while s < vec_len(subs) {
-            if !rc_verify_sub_no_ov(k, vec_get(subs, s), atoms, atys, rows, n_rows,
+        while s < subs.len() {
+            if !rc_verify_sub_no_ov(k, subs[s], atoms, atys, rows, n_rows,
             rc_sx_at(sx, ent, 1 + s * 2), rc_sx_at(sx, ent, 2 + s * 2)) { return false }
             s += 1
         }
-        vec_set(h_act, found, 1)
+        h_act[found] = 1
         let hk = rc_pt_k(k, h)
         if hk == PT_LE && n_rows < RC_LIA_MAX_ROWS {
-            if rc_lin_make_le(vec_get(hls, found), vec_get(hrs, found), 0, rows, n_rows) { n_rows += 1 }
+            if rc_lin_make_le(hls[found], hrs[found], 0, rows, n_rows) { n_rows += 1 }
         } else if hk == PT_LT && n_rows < RC_LIA_MAX_ROWS {
-            if rc_lin_make_le(vec_get(hls, found), vec_get(hrs, found), 1, rows, n_rows) { n_rows += 1 }
+            if rc_lin_make_le(hls[found], hrs[found], 1, rows, n_rows) { n_rows += 1 }
         } else if hk == PT_EQ && n_rows + 1 < RC_LIA_MAX_ROWS {
-            if rc_lin_make_le(vec_get(hls, found), vec_get(hrs, found), 0, rows, n_rows) { n_rows += 1 }
-            if rc_lin_make_le(vec_get(hrs, found), vec_get(hls, found), 0, rows, n_rows) { n_rows += 1 }
+            if rc_lin_make_le(hls[found], hrs[found], 0, rows, n_rows) { n_rows += 1 }
+            if rc_lin_make_le(hrs[found], hls[found], 0, rows, n_rows) { n_rows += 1 }
         }
         oi += 1
     }
 
     if is_absurd {
         if rc_sx_len(sx, sid) != 3 { return false }
-        return rc_lia_verify_cert(k, rows, n_rows, vec_len(atoms), rc_sx_at(sx, sid, 2))
+        return rc_lia_verify_cert(k, rows, n_rows, atoms.len(), rc_sx_at(sx, sid, 2))
     }
 
     // Verify OV_GOAL for every i64 arithmetic subexpression in goal
     let ov_goal = rc_sx_at(sx, sid, 2)
     if rc_sx_head(sx, ov_goal) != "OV_GOAL" { return false }
     if any_i64 && g_is_bin && rc_prop_uses_i64(k, goal) {
-        let gsubs = vec_new()
+        let gsubs: Vec<i64> = []
         rc_collect_i64_subs(k, rc_pt_arg(k, goal, 0), gsubs)
         rc_collect_i64_subs(k, rc_pt_arg(k, goal, 1), gsubs)
-        if rc_sx_len(sx, ov_goal) != 1 + vec_len(gsubs) { return false }
+        if rc_sx_len(sx, ov_goal) != 1 + gsubs.len() { return false }
         mut s = 0
-        while s < vec_len(gsubs) {
+        while s < gsubs.len() {
             let pair_id = rc_sx_at(sx, ov_goal, 1 + s)
             if !rc_sx_is_list(sx, pair_id) || rc_sx_len(sx, pair_id) != 2 { return false }
-            if !rc_verify_sub_no_ov(k, vec_get(gsubs, s), atoms, atys, rows, n_rows,
+            if !rc_verify_sub_no_ov(k, gsubs[s], atoms, atys, rows, n_rows,
             rc_sx_at(sx, pair_id, 0), rc_sx_at(sx, pair_id, 1)) { return false }
             s += 1
         }
@@ -2849,23 +2847,23 @@ fn rc_check_omega(k: RcKernel, sid: i64, goal_in: i64, is_absurd: bool) -> bool 
     if gk == PT_LE {
         if rc_sx_len(sx, sid) != 4 || n_rows >= RC_LIA_MAX_ROWS { return false }
         if !rc_lin_make_le(gr, gl, 1, rows, n_rows) { return false }
-        return rc_lia_verify_cert(k, rows, n_rows + 1, vec_len(atoms), rc_sx_at(sx, sid, 3))
+        return rc_lia_verify_cert(k, rows, n_rows + 1, atoms.len(), rc_sx_at(sx, sid, 3))
     }
     if gk == PT_LT {
         if rc_sx_len(sx, sid) != 4 || n_rows >= RC_LIA_MAX_ROWS { return false }
         if !rc_lin_make_le(gr, gl, 0, rows, n_rows) { return false }
-        return rc_lia_verify_cert(k, rows, n_rows + 1, vec_len(atoms), rc_sx_at(sx, sid, 3))
+        return rc_lia_verify_cert(k, rows, n_rows + 1, atoms.len(), rc_sx_at(sx, sid, 3))
     }
     if gk == PT_EQ {
         if rc_sx_len(sx, sid) != 5 || n_rows >= RC_LIA_MAX_ROWS { return false }
         if !rc_lin_make_le(gr, gl, 1, rows, n_rows) { return false }
-        if !rc_lia_verify_cert(k, rows, n_rows + 1, vec_len(atoms), rc_sx_at(sx, sid, 3)) { return false }
+        if !rc_lia_verify_cert(k, rows, n_rows + 1, atoms.len(), rc_sx_at(sx, sid, 3)) { return false }
         if !rc_lin_make_le(gl, gr, 1, rows, n_rows) { return false }
-        return rc_lia_verify_cert(k, rows, n_rows + 1, vec_len(atoms), rc_sx_at(sx, sid, 4))
+        return rc_lia_verify_cert(k, rows, n_rows + 1, atoms.len(), rc_sx_at(sx, sid, 4))
     }
     if gk == PT_FALSE {
         if rc_sx_len(sx, sid) != 4 { return false }
-        return rc_lia_verify_cert(k, rows, n_rows, vec_len(atoms), rc_sx_at(sx, sid, 3))
+        return rc_lia_verify_cert(k, rows, n_rows, atoms.len(), rc_sx_at(sx, sid, 3))
     }
     return false
 }
@@ -2951,19 +2949,19 @@ fn rc_poly_mul(a: Poly, b: Poly, out: Poly) -> bool {
     return true
 }
 
-fn rc_poly_atom_id(k: RcKernel, atoms: ptr, t: i64) -> i64 {
-    let n = vec_len(atoms)
+fn rc_poly_atom_id(k: RcKernel, atoms: Vec<i64>, t: i64) -> i64 {
+    let n = atoms.len()
     mut i = 0
     while i < n {
-        if rc_pt_eq(k, vec_get(atoms, i), t) { return i }
+        if rc_pt_eq(k, atoms[i], t) { return i }
         i += 1
     }
     if n >= RC_RING_VARS { return -1 }
-    vec_push(atoms, t)
+    atoms.push(t)
     return n
 }
 
-fn rc_poly_from_pt(k: RcKernel, t: i64, atoms: ptr, out: Poly) -> bool {
+fn rc_poly_from_pt(k: RcKernel, t: i64, atoms: Vec<i64>, out: Poly) -> bool {
     out.terms = []
     let tk = rc_pt_k(k, t)
     let zexp = rc_exp_new()
@@ -3013,7 +3011,7 @@ fn rc_check_ring(k: RcKernel, sid: i64, goal_in: i64) -> bool {
     if !rc_is_numeric_ty(gty) { return false }
     if gty == "#num" { gty = "Int" }
 
-    let atoms = vec_new()
+    let atoms: Vec<i64> = []
     let lhs = rc_poly_new()
     let rhs = rc_poly_new()
     if !rc_poly_from_pt(k, rc_norm(k, rc_pt_arg(k, goal, 0), 64), atoms, lhs) { return false }
@@ -3025,23 +3023,23 @@ fn rc_check_ring(k: RcKernel, sid: i64, goal_in: i64) -> bool {
 
     // Pre-register all context equality hypotheses in the same order as the compiler
     let h_polys: Vec<Poly> = []
-    let h_cidxs = vec_new()
-    let nc = vec_len(k.ctx_hyp)
+    let h_cidxs: Vec<i64> = []
+    let nc = k.ctx_hyp.len()
     mut ci = 0
-    while ci < nc && vec_len(h_polys) < 32 {
-        let h0 = vec_get(k.ctx_hyp, ci)
+    while ci < nc && h_polys.len() < 32 {
+        let h0 = k.ctx_hyp[ci]
         if h0 >= 0 {
             let h = rc_norm(k, h0, 32)
             if rc_pt_k(k, h) == PT_EQ {
                 let hty = rc_unify_ty(rc_infer_term_ty(k, rc_pt_arg(k, h, 0)), rc_infer_term_ty(k, rc_pt_arg(k, h, 1)))
-                if str_len(rc_unify_ty(hty, gty)) > 0 {
+                if rc_unify_ty(hty, gty).len() > 0 {
                     let hl = rc_poly_new()
                     let hr = rc_poly_new()
                     if rc_poly_from_pt(k, rc_norm(k, rc_pt_arg(k, h, 0), 32), atoms, hl) &&
                     rc_poly_from_pt(k, rc_norm(k, rc_pt_arg(k, h, 1), 32), atoms, hr) {
                         if rc_poly_add_scaled_mono(hl, hr, m1, zexp) && hl.terms.len() > 0 {
-                            vec_push(h_polys, hl)
-                            vec_push(h_cidxs, ci)
+                            h_polys.push(hl)
+                            h_cidxs.push(ci)
                         }
                     }
                 }
@@ -3073,8 +3071,8 @@ fn rc_check_ring(k: RcKernel, sid: i64, goal_in: i64) -> bool {
         }
         mut hi = -1
         mut j = 0
-        while j < vec_len(h_cidxs) {
-            if vec_get(h_cidxs, j) == hc { hi = j; break }
+        while j < h_cidxs.len() {
+            if h_cidxs[j] == hc { hi = j; break }
             j += 1
         }
         if hi < 0 { return false }
@@ -3090,14 +3088,14 @@ fn rc_check_ring(k: RcKernel, sid: i64, goal_in: i64) -> bool {
 
 struct RcSat {
     n_vars: i64,
-    cl_off: ptr,
-    cl_len: ptr,
-    lits: ptr,
+    cl_off: Vec<i64>,
+    cl_len: Vec<i64>,
+    lits: Vec<i64>,
     oom: bool
 }
 
 fn rc_sat_new() -> RcSat {
-    let s = RcSat { n_vars: 1, cl_off: vec_new(), cl_len: vec_new(), lits: vec_new(), oom: false }
+    let s = RcSat { n_vars: 1, cl_off: [], cl_len: [], lits: [], oom: false }
     rc_sat_add1(s, 1)
     return s
 }
@@ -3109,33 +3107,33 @@ fn rc_sat_new_var(s: RcSat) -> i64 {
 }
 
 fn rc_sat_add1(s: RcSat, a: i64) {
-    vec_push(s.cl_off, vec_len(s.lits))
-    vec_push(s.cl_len, 1)
-    vec_push(s.lits, a)
+    s.cl_off.push(s.lits.len())
+    s.cl_len.push(1)
+    s.lits.push(a)
 }
 
 fn rc_sat_add2(s: RcSat, a: i64, b: i64) {
-    vec_push(s.cl_off, vec_len(s.lits))
-    vec_push(s.cl_len, 2)
-    vec_push(s.lits, a)
-    vec_push(s.lits, b)
+    s.cl_off.push(s.lits.len())
+    s.cl_len.push(2)
+    s.lits.push(a)
+    s.lits.push(b)
 }
 
 fn rc_sat_add3(s: RcSat, a: i64, b: i64, c: i64) {
-    vec_push(s.cl_off, vec_len(s.lits))
-    vec_push(s.cl_len, 3)
-    vec_push(s.lits, a)
-    vec_push(s.lits, b)
-    vec_push(s.lits, c)
+    s.cl_off.push(s.lits.len())
+    s.cl_len.push(3)
+    s.lits.push(a)
+    s.lits.push(b)
+    s.lits.push(c)
 }
 
 fn rc_sat_add4(s: RcSat, a: i64, b: i64, c: i64, d: i64) {
-    vec_push(s.cl_off, vec_len(s.lits))
-    vec_push(s.cl_len, 4)
-    vec_push(s.lits, a)
-    vec_push(s.lits, b)
-    vec_push(s.lits, c)
-    vec_push(s.lits, d)
+    s.cl_off.push(s.lits.len())
+    s.cl_len.push(4)
+    s.lits.push(a)
+    s.lits.push(b)
+    s.lits.push(c)
+    s.lits.push(d)
 }
 
 fn rc_sat_and(s: RcSat, a: i64, b: i64) -> i64 {
@@ -3194,7 +3192,7 @@ fn rc_bv_add64(s: RcSat, a: Vec<i64>, b: Vec<i64>, cin_in: i64, out: Vec<i64>) {
     }
 }
 
-fn rc_bv_sub64(s: RcSat, a: ptr, b: Vec<i64>, out: ptr) {
+fn rc_bv_sub64(s: RcSat, a: Vec<i64>, b: Vec<i64>, out: Vec<i64>) {
     let nb = Vec.fill(64, 0)
     mut i = 0
     while i < 64 { nb[i] = 0 - b[i]; i += 1 }
@@ -3219,7 +3217,7 @@ fn rc_bv_shr64(a: Vec<i64>, sh_in: i64, out: Vec<i64>) {
     }
 }
 
-fn rc_bv_mul_const64(s: RcSat, a: ptr, c: i64, out: Vec<i64>) {
+fn rc_bv_mul_const64(s: RcSat, a: Vec<i64>, c: i64, out: Vec<i64>) {
     let acc = Vec.fill(64, 0)
     let sh = Vec.fill(64, 0)
     let nxt = Vec.fill(64, 0)
@@ -3267,11 +3265,11 @@ fn rc_bv_slt64(s: RcSat, a: Vec<i64>, b: Vec<i64>) -> i64 {
     return rc_sat_or(s, s_lt, rc_sat_and(s, s_eq, lt))
 }
 
-fn rc_bv_sle64(s: RcSat, a: ptr, b: ptr) -> i64 {
+fn rc_bv_sle64(s: RcSat, a: Vec<i64>, b: Vec<i64>) -> i64 {
     return 0 - rc_bv_slt64(s, b, a)
 }
 
-fn rc_bv_blast_term(k: RcKernel, s: RcSat, atoms: ptr, abits: ptr, t: i64, out: Vec<i64>) -> bool {
+fn rc_bv_blast_term(k: RcKernel, s: RcSat, atoms: Vec<i64>, abits: Vec<Vec<i64>>, t: i64, out: Vec<i64>) -> bool {
     let tk = rc_pt_k(k, t)
     if tk == PT_INT {
         if rc_pt_ty(k, t) != "i64" { return false }
@@ -3329,11 +3327,11 @@ fn rc_bv_blast_term(k: RcKernel, s: RcSat, atoms: ptr, abits: ptr, t: i64, out: 
     if tk == PT_VAR || tk == PT_APP || tk == PT_HAPP || tk == PT_CTOR {
         let ty = rc_infer_term_ty(k, t)
         if ty != "i64" { return false }
-        let na = vec_len(atoms)
+        let na = atoms.len()
         mut i = 0
         while i < na {
-            if rc_pt_eq(k, vec_get(atoms, i), t) {
-                let bp = vec_get(abits, i)
+            if rc_pt_eq(k, atoms[i], t) {
+                let bp = abits[i]
                 mut b = 0
                 while b < 64 { out[b] = bp[b]; b += 1 }
                 return true
@@ -3349,14 +3347,14 @@ fn rc_bv_blast_term(k: RcKernel, s: RcSat, atoms: ptr, abits: ptr, t: i64, out: 
             out[b] = v
             b += 1
         }
-        vec_push(atoms, t)
-        vec_push(abits, bp)
+        atoms.push(t)
+        abits.push(bp)
         return true
     }
     return false
 }
 
-fn rc_bv_blast_prop(k: RcKernel, s: RcSat, atoms: ptr, abits: ptr, p: i64, out_lit: Vec<i64>) -> bool {
+fn rc_bv_blast_prop(k: RcKernel, s: RcSat, atoms: Vec<i64>, abits: Vec<Vec<i64>>, p: i64, out_lit: Vec<i64>) -> bool {
     let pk = rc_pt_k(k, p)
     if pk == PT_TRUE { out_lit[0] = 1; return true }
     if pk == PT_FALSE { out_lit[0] = -1; return true }
@@ -3411,12 +3409,12 @@ fn rc_check_bv(k: RcKernel, sid: i64, goal_in: i64) -> bool {
     // Independently bit-blast ctx /\ ~goal (zero SAT solver!)
     let goal = rc_norm(k, goal_in, 32)
     let s = rc_sat_new()
-    let atoms = vec_new()
-    let abits = vec_new()
-    let nc = vec_len(k.ctx_hyp)
+    let atoms: Vec<i64> = []
+    let abits: Vec<Vec<i64>> = []
+    let nc = k.ctx_hyp.len()
     mut ci = 0
     while ci < nc {
-        let h0 = vec_get(k.ctx_hyp, ci)
+        let h0 = k.ctx_hyp[ci]
         if h0 >= 0 {
             let h = rc_norm(k, h0, 32)
             let hl = [0]
@@ -3429,7 +3427,7 @@ fn rc_check_bv(k: RcKernel, sid: i64, goal_in: i64) -> bool {
     let gl = [0]
     if !rc_bv_blast_prop(k, s, atoms, abits, goal, gl) { return false }
     rc_sat_add1(s, 0 - gl[0])
-    if s.oom || s.n_vars != cert_nv || vec_len(s.cl_off) != cert_noc { return false }
+    if s.oom || s.n_vars != cert_nv || s.cl_off.len() != cert_noc { return false }
 
     // Zero-trust RUP verification: pure linear unit propagation over active clauses
     let nv = s.n_vars
@@ -3444,7 +3442,7 @@ fn rc_check_bv(k: RcKernel, sid: i64, goal_in: i64) -> bool {
         let cl_sx = rc_sx_at(sx, rup_list, 1 + r)
         if !rc_sx_is_list(sx, cl_sx) { return false }
         let rlen = rc_sx_len(sx, cl_sx)
-        let r_lits = vec_new()
+        let r_lits: Vec<i64> = []
         mut tsz = 0
         mut conflict = false
         mut j = 0
@@ -3453,7 +3451,7 @@ fn rc_check_bv(k: RcKernel, sid: i64, goal_in: i64) -> bool {
             let lit = bx[0]
             let v = if lit > 0 { lit } else { 0 - lit }
             if v <= 0 || v > nv { return false }
-            vec_push(r_lits, lit)
+            r_lits.push(lit)
             let want = if lit > 0 { -1 } else { 1 }
             let cur = val[v]
             if cur == (0 - want) { conflict = true }
@@ -3464,19 +3462,19 @@ fn rc_check_bv(k: RcKernel, sid: i64, goal_in: i64) -> bool {
             }
             j += 1
         }
-        let n_active = vec_len(s.cl_off)
+        let n_active = s.cl_off.len()
         while !conflict {
             mut progress = false
             mut c_idx = 0
             while c_idx < n_active {
-                let off = vec_get(s.cl_off, c_idx)
-                let len = vec_get(s.cl_len, c_idx)
+                let off = s.cl_off[c_idx]
+                let len = s.cl_len[c_idx]
                 mut sat = false
                 mut n_un = 0
                 mut u_lit = 0
                 mut k_i = 0
                 while k_i < len {
-                    let lit = vec_get(s.lits, off + k_i)
+                    let lit = s.lits[off + k_i]
                     let v = if lit > 0 { lit } else { 0 - lit }
                     let sgn = if lit > 0 { 1 } else { -1 }
                     let cv = val[v]
@@ -3502,10 +3500,10 @@ fn rc_check_bv(k: RcKernel, sid: i64, goal_in: i64) -> bool {
         while ti < tsz { val[trail[ti]] = 0; ti += 1 }
         if !conflict { return false }
         // Append verified RUP clause to active clause DB
-        vec_push(s.cl_off, vec_len(s.lits))
-        vec_push(s.cl_len, rlen)
+        s.cl_off.push(s.lits.len())
+        s.cl_len.push(rlen)
         j = 0
-        while j < rlen { vec_push(s.lits, vec_get(r_lits, j)); j += 1 }
+        while j < rlen { s.lits.push(r_lits[j]); j += 1 }
         if rlen == 0 { derived_empty = true; break }
         r += 1
     }
@@ -3521,11 +3519,11 @@ fn rc_is_strict_subterm(k: RcKernel, v: str, target: str) -> bool {
     mut depth = 0
     while depth < 16 {
         mut found = false
-        mut i = vec_len(k.ctx_var) - 1
+        mut i = k.ctx_var.len() - 1
         while i >= 0 {
-            if rc_str(k.ctx_var, i) == cur {
-                let sm = rc_str(k.ctx_small, i)
-                if str_len(sm) == 0 { return false }
+            if k.ctx_var[i] == cur {
+                let sm = k.ctx_small[i]
+                if sm.len() == 0 { return false }
                 if sm == target { return true }
                 cur = sm
                 found = true
@@ -3570,9 +3568,9 @@ fn rc_infer_proof(k: RcKernel, sid: i64) -> i64 {
     let ln = rc_sx_len(sx, sid)
     if hd == "VAR" && ln == 2 {
         let vn = rc_sx_atom(sx, rc_sx_at(sx, sid, 1))
-        mut i = vec_len(k.ctx_var) - 1
+        mut i = k.ctx_var.len() - 1
         while i >= 0 {
-            if rc_str(k.ctx_var, i) == vn { return vec_get(k.ctx_hyp, i) }
+            if k.ctx_var[i] == vn { return k.ctx_hyp[i] }
             i -= 1
         }
         return -1
@@ -3583,7 +3581,7 @@ fn rc_infer_proof(k: RcKernel, sid: i64) -> i64 {
         let sn = rc_norm(k, sub, 32)
         if rc_pt_k(k, sn) == PT_EQ {
             let res = rc_pt_bin(k, PT_EQ, "", rc_pt_arg(k, sn, 1), rc_pt_arg(k, sn, 0))
-            if str_len(rc_unify_ty(rc_infer_term_ty(k, rc_pt_arg(k, res, 0)), rc_infer_term_ty(k, rc_pt_arg(k, res, 1)))) == 0 { return -1 }
+            if rc_unify_ty(rc_infer_term_ty(k, rc_pt_arg(k, res, 0)), rc_infer_term_ty(k, rc_pt_arg(k, res, 1))).len() == 0 { return -1 }
             return res
         }
         return -1
@@ -3597,7 +3595,7 @@ fn rc_infer_proof(k: RcKernel, sid: i64) -> i64 {
         if rc_pt_k(k, pn) == PT_EQ && rc_pt_k(k, qn) == PT_EQ &&
         rc_pt_alpha_eq(k, rc_pt_arg(k, pn, 1), rc_pt_arg(k, qn, 0)) {
             let res = rc_pt_bin(k, PT_EQ, "", rc_pt_arg(k, pn, 0), rc_pt_arg(k, qn, 1))
-            if str_len(rc_unify_ty(rc_infer_term_ty(k, rc_pt_arg(k, res, 0)), rc_infer_term_ty(k, rc_pt_arg(k, res, 1)))) == 0 { return -1 }
+            if rc_unify_ty(rc_infer_term_ty(k, rc_pt_arg(k, res, 0)), rc_infer_term_ty(k, rc_pt_arg(k, res, 1))).len() == 0 { return -1 }
             return res
         }
         return -1
@@ -3612,7 +3610,7 @@ fn rc_infer_proof(k: RcKernel, sid: i64) -> i64 {
         let a1 = rc_pt_arg(k, pn, 1)
         let lty = rc_infer_term_ty(k, a0)
         let rty = rc_infer_term_ty(k, a1)
-        if str_len(rc_unify_ty(lty, rty)) == 0 { return -1 }
+        if rc_unify_ty(lty, rty).len() == 0 { return -1 }
         let bi = [0]
         let bv = [0]
         mut tk = PT_APP
@@ -3620,22 +3618,22 @@ fn rc_infer_proof(k: RcKernel, sid: i64) -> i64 {
         if rc_find_ctor(k, fnm, bi, bv) {
             let ind_i = bi[0]
             let vidx = bv[0]
-            if vec_len(vec_get(k.ind_idx_tys, ind_i)) != 0 || vec_get(vec_get(k.ind_arities, ind_i), vidx) != 1 { return -1 }
-            pty = rc_str(vec_get(vec_get(k.ind_ftys, ind_i), vidx), 0)
+            if k.ind_idx_tys[ind_i].len() != 0 || k.ind_arities[ind_i][vidx] != 1 { return -1 }
+            pty = k.ind_ftys[ind_i][vidx][0]
             tk = PT_CTOR
         } else {
             let fi = rc_find_tfn(k, fnm)
-            if fi < 0 || vec_get(k.tf_ok, fi) == 0 { return -1 }
-            let ptys = vec_get(k.tf_ptys, fi)
-            if vec_len(ptys) != 1 { return -1 }
-            pty = vec_get(ptys, 0)
+            if fi < 0 || k.tf_ok[fi] == 0 { return -1 }
+            let ptys = k.tf_ptys[fi]
+            if ptys.len() != 1 { return -1 }
+            pty = ptys[0]
         }
-        if str_len(rc_unify_ty(lty, pty)) == 0 || str_len(rc_unify_ty(rty, pty)) == 0 { return -1 }
-        let al = vec_new(); vec_push(al, a0)
-        let ar = vec_new(); vec_push(ar, a1)
+        if rc_unify_ty(lty, pty).len() == 0 || rc_unify_ty(rty, pty).len() == 0 { return -1 }
+        let al: Vec<i64> = []; al.push(a0)
+        let ar: Vec<i64> = []; ar.push(a1)
         let l = rc_pt_new(k, tk, fnm, "", "", 0, al)
         let r = rc_pt_new(k, tk, fnm, "", "", 0, ar)
-        if str_len(rc_unify_ty(rc_infer_term_ty(k, l), rc_infer_term_ty(k, r))) == 0 { return -1 }
+        if rc_unify_ty(rc_infer_term_ty(k, l), rc_infer_term_ty(k, r)).len() == 0 { return -1 }
         return rc_pt_bin(k, PT_EQ, "", l, r)
     }
     if hd == "FST" && ln == 2 {
@@ -3662,7 +3660,7 @@ fn rc_infer_proof(k: RcKernel, sid: i64) -> i64 {
             idx >= 0 && idx < rc_pt_nargs(k, a) {
                 let il = rc_pt_arg(k, a, idx)
                 let ir = rc_pt_arg(k, b, idx)
-                if str_len(rc_unify_ty(rc_infer_term_ty(k, il), rc_infer_term_ty(k, ir))) == 0 { return -1 }
+                if rc_unify_ty(rc_infer_term_ty(k, il), rc_infer_term_ty(k, ir)).len() == 0 { return -1 }
                 return rc_pt_bin(k, PT_EQ, "", il, ir)
             }
         }
@@ -3691,7 +3689,7 @@ fn rc_infer_proof(k: RcKernel, sid: i64) -> i64 {
         if rc_pt_k(k, fn_p) != PT_FORALL { return -1 }
         let av = rc_sexp_to_pt(k, rc_sx_at(sx, sid, 2))
         if av < 0 { return -1 }
-        if str_len(rc_unify_ty(rc_infer_term_ty(k, av), rc_pt_ty(k, fn_p))) == 0 { return -1 }
+        if rc_unify_ty(rc_infer_term_ty(k, av), rc_pt_ty(k, fn_p)).len() == 0 { return -1 }
         let is_ty = rc_univ_level(rc_pt_ty(k, fn_p)) >= 1
         let av_sub = if is_ty { rc_norm(k, av, 64) } else { av }
         let inst = rc_pt_subst_ex(k, rc_pt_arg(k, fn_p, 0), rc_pt_name(k, fn_p), av_sub, is_ty)
@@ -3718,69 +3716,69 @@ fn rc_infer_proof(k: RcKernel, sid: i64) -> i64 {
         if !rc_find_ctor(k, cnm, bi, bv) { return -1 }
         let ind_i = bi[0]
         let vidx = bv[0]
-        let idx_tys = vec_get(k.ind_idx_tys, ind_i)
-        if vec_len(idx_tys) == 0 { return -1 }
-        let ar = vec_get(vec_get(k.ind_arities, ind_i), vidx)
+        let idx_tys = k.ind_idx_tys[ind_i]
+        if idx_tys.len() == 0 { return -1 }
+        let ar = k.ind_arities[ind_i][vidx]
         if ln != 2 + ar { return -1 }
-        let pnames = vec_get(vec_get(k.ind_pnames, ind_i), vidx)
-        let ftys = vec_get(vec_get(k.ind_ftys, ind_i), vidx)
-        let fhyps = vec_get(vec_get(k.ind_fhyps, ind_i), vidx)
-        let v_vars = vec_new()
-        let v_reps = vec_new()
-        let v_is_ty = vec_new()
+        let pnames = k.ind_pnames[ind_i][vidx]
+        let ftys = k.ind_ftys[ind_i][vidx]
+        let fhyps = k.ind_fhyps[ind_i][vidx]
+        let v_vars: Vec<str> = []
+        let v_reps: Vec<i64> = []
+        let v_is_ty: Vec<i64> = []
         mut p = 0
         while p < ar {
-            if vec_get(fhyps, p) < 0 {
+            if fhyps[p] < 0 {
                 let av = rc_sexp_to_pt(k, rc_sx_at(sx, sid, 2 + p))
                 if av < 0 { return -1 }
-                let exp = rc_ty_subst_all(k, vec_get(ftys, p), v_vars, v_reps, v_is_ty)
-                if str_len(exp) == 0 || str_len(rc_unify_ty(rc_infer_term_ty(k, av), exp)) == 0 { return -1 }
+                let exp = rc_ty_subst_all(k, ftys[p], v_vars, v_reps, v_is_ty)
+                if exp.len() == 0 || rc_unify_ty(rc_infer_term_ty(k, av), exp).len() == 0 { return -1 }
                 let is_ty = rc_univ_level(exp) >= 1
-                vec_push(v_vars, vec_get(pnames, p))
-                vec_push(v_reps, if is_ty { rc_norm(k, av, 64) } else { av })
-                vec_push(v_is_ty, if is_ty { 1 } else { 0 })
+                v_vars.push(pnames[p])
+                v_reps.push(if is_ty { rc_norm(k, av, 64) } else { av })
+                v_is_ty.push(if is_ty { 1 } else { 0 })
             }
             p += 1
         }
         p = 0
         while p < ar {
-            let fh = vec_get(fhyps, p)
+            let fh = fhyps[p]
             if fh >= 0 {
                 let req = rc_pt_subst_all_ex(k, fh, v_vars, v_reps, v_is_ty)
                 if req < 0 || !rc_check_proof(k, rc_sx_at(sx, sid, 2 + p), req) { return -1 }
             }
             p += 1
         }
-        let rets = vec_get(vec_get(k.ind_rets, ind_i), vidx)
-        let rargs = vec_new()
+        let rets = k.ind_rets[ind_i][vidx]
+        let rargs: Vec<i64> = []
         mut r = 0
-        while r < vec_len(rets) {
-            let ra = rc_pt_subst_all_ex(k, vec_get(rets, r), v_vars, v_reps, v_is_ty)
+        while r < rets.len() {
+            let ra = rc_pt_subst_all_ex(k, rets[r], v_vars, v_reps, v_is_ty)
             if ra < 0 { return -1 }
-            vec_push(rargs, ra)
+            rargs.push(ra)
             r += 1
         }
-        return rc_norm(k, rc_pt_new(k, PT_FAM, vec_get(k.ind_name, ind_i), "", "", 0, rargs), 64)
+        return rc_norm(k, rc_pt_new(k, PT_FAM, k.ind_name[ind_i], "", "", 0, rargs), 64)
     }
     if hd == "THM" && ln >= 2 {
         let tnm = rc_sx_atom(sx, rc_sx_at(sx, sid, 1))
         let ti = rc_find_thm(k, tnm)
         if ti < 0 { return -1 }
-        let pnames = vec_get(k.th_pnames, ti)
-        let ptys = vec_get(k.th_ptys, ti)
-        let phyps = vec_get(k.th_phyps, ti)
-        let np = vec_len(pnames)
+        let pnames = k.th_pnames[ti]
+        let ptys = k.th_ptys[ti]
+        let phyps = k.th_phyps[ti]
+        let np = pnames.len()
         if ln != 2 + np { return -1 }
         if tnm == k.cur_thm_name {
             mut dec = false
-            let ncp = vec_len(k.cur_thm_pnames)
+            let ncp = k.cur_thm_pnames.len()
             if k.cur_thm_dec_idx >= 0 {
                 let di = k.cur_thm_dec_idx
                 if di < np && di < ncp {
                     let arg_sx = rc_sx_at(sx, sid, 2 + di)
                     let ah = rc_sx_head(sx, arg_sx)
                     if (ah == "V" || ah == "VAR") && rc_sx_len(sx, arg_sx) == 2 &&
-                    rc_is_strict_subterm(k, rc_sx_atom(sx, rc_sx_at(sx, arg_sx, 1)), vec_get(k.cur_thm_pnames, di)) {
+                    rc_is_strict_subterm(k, rc_sx_atom(sx, rc_sx_at(sx, arg_sx, 1)), k.cur_thm_pnames[di]) {
                         dec = true
                     }
                 }
@@ -3790,7 +3788,7 @@ fn rc_infer_proof(k: RcKernel, sid: i64) -> i64 {
                     let arg_sx = rc_sx_at(sx, sid, 2 + i)
                     let ah = rc_sx_head(sx, arg_sx)
                     if (ah == "V" || ah == "VAR") && rc_sx_len(sx, arg_sx) == 2 &&
-                    rc_is_strict_subterm(k, rc_sx_atom(sx, rc_sx_at(sx, arg_sx, 1)), vec_get(k.cur_thm_pnames, i)) {
+                    rc_is_strict_subterm(k, rc_sx_atom(sx, rc_sx_at(sx, arg_sx, 1)), k.cur_thm_pnames[i]) {
                         k.cur_thm_dec_idx = i
                         dec = true
                         break
@@ -3803,33 +3801,33 @@ fn rc_infer_proof(k: RcKernel, sid: i64) -> i64 {
                 return -1
             }
         }
-        let v_vars = vec_new()
-        let v_reps = vec_new()
-        let v_is_ty = vec_new()
+        let v_vars: Vec<str> = []
+        let v_reps: Vec<i64> = []
+        let v_is_ty: Vec<i64> = []
         mut p = 0
         while p < np {
-            if vec_get(phyps, p) < 0 {
+            if phyps[p] < 0 {
                 let av = rc_sexp_to_pt(k, rc_sx_at(sx, sid, 2 + p))
                 if av < 0 { return -1 }
-                let exp = rc_ty_subst_all(k, vec_get(ptys, p), v_vars, v_reps, v_is_ty)
-                if str_len(exp) == 0 || str_len(rc_unify_ty(rc_infer_term_ty(k, av), exp)) == 0 { return -1 }
+                let exp = rc_ty_subst_all(k, ptys[p], v_vars, v_reps, v_is_ty)
+                if exp.len() == 0 || rc_unify_ty(rc_infer_term_ty(k, av), exp).len() == 0 { return -1 }
                 let is_ty = rc_univ_level(exp) >= 1
-                vec_push(v_vars, vec_get(pnames, p))
-                vec_push(v_reps, if is_ty { rc_norm(k, av, 64) } else { av })
-                vec_push(v_is_ty, if is_ty { 1 } else { 0 })
+                v_vars.push(pnames[p])
+                v_reps.push(if is_ty { rc_norm(k, av, 64) } else { av })
+                v_is_ty.push(if is_ty { 1 } else { 0 })
             }
             p += 1
         }
         p = 0
         while p < np {
-            let ph = vec_get(phyps, p)
+            let ph = phyps[p]
             if ph >= 0 {
                 let req = rc_pt_subst_all_ex(k, ph, v_vars, v_reps, v_is_ty)
                 if req < 0 || !rc_check_proof(k, rc_sx_at(sx, sid, 2 + p), req) { return -1 }
             }
             p += 1
         }
-        let ginst = rc_pt_subst_all_ex(k, vec_get(k.th_goal, ti), v_vars, v_reps, v_is_ty)
+        let ginst = rc_pt_subst_all_ex(k, k.th_goal[ti], v_vars, v_reps, v_is_ty)
         if ginst < 0 { return -1 }
         return rc_norm(k, ginst, 64)
     }
@@ -3851,20 +3849,20 @@ fn rc_is_rigid_ctor_ancestor(k: RcKernel, t: i64, vname: str, under_ctor: bool) 
     return false
 }
 
-fn rc_binder_is_ty(binders: ptr, binder_is_ty: ptr, nm: str) -> bool {
+fn rc_binder_is_ty(binders: Vec<str>, binder_is_ty: Vec<i64>, nm: str) -> bool {
     mut i = 0
-    while i < vec_len(binders) {
-        if rc_str(binders, i) == nm && vec_get(binder_is_ty, i) != 0 { return true }
+    while i < binders.len() {
+        if binders[i] == nm && binder_is_ty[i] != 0 { return true }
         i += 1
     }
     return false
 }
 
-fn rc_unify_one(k: RcKernel, a_in: i64, b_in: i64, binders: ptr, binder_is_ty: ptr, iu_vars: ptr, iu_vals: ptr, iu_is_ty: ptr, iu_reml: ptr, iu_remr: ptr) -> i64 {
+fn rc_unify_one(k: RcKernel, a_in: i64, b_in: i64, binders: Vec<str>, binder_is_ty: Vec<i64>, iu_vars: Vec<str>, iu_vals: Vec<i64>, iu_is_ty: Vec<i64>, iu_reml: Vec<i64>, iu_remr: Vec<i64>) -> i64 {
     let sa = rc_pt_subst_all_ex(k, a_in, iu_vars, iu_vals, iu_is_ty)
     let sb = rc_pt_subst_all_ex(k, b_in, iu_vars, iu_vals, iu_is_ty)
     if sa < 0 || sb < 0 {
-        if vec_len(iu_reml) < 32 { vec_push(iu_reml, a_in); vec_push(iu_remr, b_in) }
+        if iu_reml.len() < 32 { iu_reml.push(a_in); iu_remr.push(b_in) }
         return 1
     }
     let a = rc_norm(k, sa, 32)
@@ -3875,22 +3873,22 @@ fn rc_unify_one(k: RcKernel, a_in: i64, b_in: i64, binders: ptr, binder_is_ty: p
     if ka == PT_VAR && rc_vec_has_str(binders, rc_pt_name(k, a)) {
         let anm = rc_pt_name(k, a)
         if rc_is_rigid_ctor_ancestor(k, b, anm, false) { return -1 }
-        if !rc_pt_has_free(k, b, anm) && vec_len(iu_vars) < 64 {
+        if !rc_pt_has_free(k, b, anm) && iu_vars.len() < 64 {
             let is_t = rc_ctx_is_ty_var(k, anm) || rc_binder_is_ty(binders, binder_is_ty, anm)
-            vec_push(iu_vars, anm)
-            vec_push(iu_vals, if is_t { rc_norm(k, b, 32) } else { b })
-            vec_push(iu_is_ty, if is_t { 1 } else { 0 })
+            iu_vars.push(anm)
+            iu_vals.push(if is_t { rc_norm(k, b, 32) } else { b })
+            iu_is_ty.push(if is_t { 1 } else { 0 })
             return 1
         }
     }
     if kb == PT_VAR && rc_vec_has_str(binders, rc_pt_name(k, b)) {
         let bnm = rc_pt_name(k, b)
         if rc_is_rigid_ctor_ancestor(k, a, bnm, false) { return -1 }
-        if !rc_pt_has_free(k, a, bnm) && vec_len(iu_vars) < 64 {
+        if !rc_pt_has_free(k, a, bnm) && iu_vars.len() < 64 {
             let is_t = rc_ctx_is_ty_var(k, bnm) || rc_binder_is_ty(binders, binder_is_ty, bnm)
-            vec_push(iu_vars, bnm)
-            vec_push(iu_vals, if is_t { rc_norm(k, a, 32) } else { a })
-            vec_push(iu_is_ty, if is_t { 1 } else { 0 })
+            iu_vars.push(bnm)
+            iu_vals.push(if is_t { rc_norm(k, a, 32) } else { a })
+            iu_is_ty.push(if is_t { 1 } else { 0 })
             return 1
         }
     }
@@ -3910,42 +3908,42 @@ fn rc_unify_one(k: RcKernel, a_in: i64, b_in: i64, binders: ptr, binder_is_ty: p
     if ka == PT_VAR {
         let anm = rc_pt_name(k, a)
         if rc_is_rigid_ctor_ancestor(k, b, anm, false) { return -1 }
-        if !rc_pt_has_free(k, b, anm) && vec_len(iu_vars) < 64 {
+        if !rc_pt_has_free(k, b, anm) && iu_vars.len() < 64 {
             let is_t = rc_ctx_is_ty_var(k, anm) || rc_binder_is_ty(binders, binder_is_ty, anm)
-            vec_push(iu_vars, anm)
-            vec_push(iu_vals, if is_t { rc_norm(k, b, 32) } else { b })
-            vec_push(iu_is_ty, if is_t { 1 } else { 0 })
+            iu_vars.push(anm)
+            iu_vals.push(if is_t { rc_norm(k, b, 32) } else { b })
+            iu_is_ty.push(if is_t { 1 } else { 0 })
             return 1
         }
     }
     if kb == PT_VAR {
         let bnm = rc_pt_name(k, b)
         if rc_is_rigid_ctor_ancestor(k, a, bnm, false) { return -1 }
-        if !rc_pt_has_free(k, a, bnm) && vec_len(iu_vars) < 64 {
+        if !rc_pt_has_free(k, a, bnm) && iu_vars.len() < 64 {
             let is_t = rc_ctx_is_ty_var(k, bnm) || rc_binder_is_ty(binders, binder_is_ty, bnm)
-            vec_push(iu_vars, bnm)
-            vec_push(iu_vals, if is_t { rc_norm(k, a, 32) } else { a })
-            vec_push(iu_is_ty, if is_t { 1 } else { 0 })
+            iu_vars.push(bnm)
+            iu_vals.push(if is_t { rc_norm(k, a, 32) } else { a })
+            iu_is_ty.push(if is_t { 1 } else { 0 })
             return 1
         }
     }
-    if vec_len(iu_reml) < 32 { vec_push(iu_reml, a); vec_push(iu_remr, b) }
+    if iu_reml.len() < 32 { iu_reml.push(a); iu_remr.push(b) }
     return 1
 }
 
-fn rc_unify_indices(k: RcKernel, lhs: ptr, rhs: ptr, nidx: i64, binders: ptr, binder_is_ty: ptr, iu_vars: ptr, iu_vals: ptr, iu_is_ty: ptr, iu_reml: ptr, iu_remr: ptr) -> i64 {
+fn rc_unify_indices(k: RcKernel, lhs: Vec<i64>, rhs: Vec<i64>, nidx: i64, binders: Vec<str>, binder_is_ty: Vec<i64>, iu_vars: Vec<str>, iu_vals: Vec<i64>, iu_is_ty: Vec<i64>, iu_reml: Vec<i64>, iu_remr: Vec<i64>) -> i64 {
     mut pass = 0
     while pass < 4 {
-        let prev_n = vec_len(iu_vars)
-        while vec_len(iu_reml) > 0 { vec_pop(iu_reml); vec_pop(iu_remr) }
+        let prev_n = iu_vars.len()
+        while iu_reml.len() > 0 { iu_reml.pop(); iu_remr.pop() }
         mut i = 0
         while i < nidx {
-            if rc_unify_one(k, vec_get(lhs, i), vec_get(rhs, i), binders, binder_is_ty, iu_vars, iu_vals, iu_is_ty, iu_reml, iu_remr) < 0 {
+            if rc_unify_one(k, lhs[i], rhs[i], binders, binder_is_ty, iu_vars, iu_vals, iu_is_ty, iu_reml, iu_remr) < 0 {
                 return -1
             }
             i += 1
         }
-        if vec_len(iu_vars) == prev_n { break }
+        if iu_vars.len() == prev_n { break }
         pass += 1
     }
     mut converged = false
@@ -3953,22 +3951,22 @@ fn rc_unify_indices(k: RcKernel, lhs: ptr, rhs: ptr, nidx: i64, binders: ptr, bi
     while pass < 64 {
         mut changed = false
         mut i = 0
-        while i < vec_len(iu_vars) {
-            let sv = rc_pt_subst_all_ex(k, vec_get(iu_vals, i), iu_vars, iu_vals, iu_is_ty)
+        while i < iu_vars.len() {
+            let sv = rc_pt_subst_all_ex(k, iu_vals[i], iu_vars, iu_vals, iu_is_ty)
             if sv < 0 {
-                while vec_len(iu_vars) > 0 { vec_pop(iu_vars); vec_pop(iu_vals); vec_pop(iu_is_ty) }
-                while vec_len(iu_reml) > 0 { vec_pop(iu_reml); vec_pop(iu_remr) }
+                while iu_vars.len() > 0 { iu_vars.pop(); iu_vals.pop(); iu_is_ty.pop() }
+                while iu_reml.len() > 0 { iu_reml.pop(); iu_remr.pop() }
                 mut r = 0
                 while r < nidx && r < 32 {
-                    vec_push(iu_reml, vec_get(lhs, r))
-                    vec_push(iu_remr, vec_get(rhs, r))
+                    iu_reml.push(lhs[r])
+                    iu_remr.push(rhs[r])
                     r += 1
                 }
                 return 1
             }
             let nv = rc_norm(k, sv, 32)
-            if !rc_pt_eq(k, nv, vec_get(iu_vals, i)) {
-                vec_set(iu_vals, i, nv)
+            if !rc_pt_eq(k, nv, iu_vals[i]) {
+                iu_vals[i] = nv
                 changed = true
             }
             i += 1
@@ -3977,12 +3975,12 @@ fn rc_unify_indices(k: RcKernel, lhs: ptr, rhs: ptr, nidx: i64, binders: ptr, bi
         pass += 1
     }
     if !converged {
-        while vec_len(iu_vars) > 0 { vec_pop(iu_vars); vec_pop(iu_vals); vec_pop(iu_is_ty) }
-        while vec_len(iu_reml) > 0 { vec_pop(iu_reml); vec_pop(iu_remr) }
+        while iu_vars.len() > 0 { iu_vars.pop(); iu_vals.pop(); iu_is_ty.pop() }
+        while iu_reml.len() > 0 { iu_reml.pop(); iu_remr.pop() }
         mut r = 0
         while r < nidx && r < 32 {
-            vec_push(iu_reml, vec_get(lhs, r))
-            vec_push(iu_remr, vec_get(rhs, r))
+            iu_reml.push(lhs[r])
+            iu_remr.push(rhs[r])
             r += 1
         }
     }
@@ -4003,7 +4001,7 @@ fn rc_check_proof(k: RcKernel, sid: i64, goal_in: i64) -> bool {
         }
         let inf = rc_infer_proof(k, rc_sx_at(sx, sid, 2))
         if inf < 0 { return rc_fail(k, "LET sub-proof failed to infer") }
-        let saved = vec_len(k.ctx_var)
+        let saved = k.ctx_var.len()
         rc_ctx_push(k, if vn == "_" { "" } else { vn }, "", inf, "")
         let ok = rc_check_proof(k, rc_sx_at(sx, sid, 3), goal)
         rc_ctx_truncate(k, saved)
@@ -4012,14 +4010,14 @@ fn rc_check_proof(k: RcKernel, sid: i64, goal_in: i64) -> bool {
     if hd == "UNFOLD" && ln == 3 {
         let flist = rc_sx_at(sx, sid, 1)
         if !rc_sx_is_list(sx, flist) { return false }
-        let saved = vec_len(k.unfolded)
+        let saved = k.unfolded.len()
         mut i = 0
         while i < rc_sx_len(sx, flist) {
-            vec_push(k.unfolded, rc_sx_atom(sx, rc_sx_at(sx, flist, i)))
+            k.unfolded.push(rc_sx_atom(sx, rc_sx_at(sx, flist, i)))
             i += 1
         }
         let ok = rc_check_proof(k, rc_sx_at(sx, sid, 2), rc_norm(k, goal, 64))
-        while vec_len(k.unfolded) > saved { vec_pop(k.unfolded) }
+        while k.unfolded.len() > saved { k.unfolded.pop() }
         return ok
     }
     if hd == "IMP_INTRO" && ln == 3 {
@@ -4028,7 +4026,7 @@ fn rc_check_proof(k: RcKernel, sid: i64, goal_in: i64) -> bool {
         if vn != "_" && (rc_is_bad_binder(k, vn) || rc_ctx_has_var(k, vn)) {
             return rc_fail(k, "IMP_INTRO binder shadows outer variable/type/ctor or uses reserved name")
         }
-        let saved = vec_len(k.ctx_var)
+        let saved = k.ctx_var.len()
         rc_ctx_push(k, if vn == "_" { "" } else { vn }, "", rc_pt_arg(k, goal, 0), "")
         let ok = rc_check_proof(k, rc_sx_at(sx, sid, 2), rc_pt_arg(k, goal, 1))
         rc_ctx_truncate(k, saved)
@@ -4040,7 +4038,7 @@ fn rc_check_proof(k: RcKernel, sid: i64, goal_in: i64) -> bool {
         if vn != "_" && (rc_is_bad_binder(k, vn) || rc_ctx_has_var(k, vn)) {
             return rc_fail(k, "NOT_INTRO binder shadows outer variable/type/ctor or uses reserved name")
         }
-        let saved = vec_len(k.ctx_var)
+        let saved = k.ctx_var.len()
         rc_ctx_push(k, if vn == "_" { "" } else { vn }, "", rc_pt_arg(k, goal, 0), "")
         let ok = rc_check_proof(k, rc_sx_at(sx, sid, 2), rc_pt_false(k))
         rc_ctx_truncate(k, saved)
@@ -4052,7 +4050,7 @@ fn rc_check_proof(k: RcKernel, sid: i64, goal_in: i64) -> bool {
         let ty = rc_sx_atom(sx, rc_sx_at(sx, sid, 2))
         if ty != rc_pt_ty(k, goal) { return rc_fail(k, "FORALL_INTRO type mismatch") }
         if vn == "_" || rc_is_bad_binder(k, vn) || rc_ctx_has_var(k, vn) { return rc_fail(k, "FORALL_INTRO variable capture") }
-        let saved = vec_len(k.ctx_var)
+        let saved = k.ctx_var.len()
         rc_ctx_push(k, vn, ty, -1, "")
         let sub_g = rc_pt_subst_ex(k, rc_pt_arg(k, goal, 0), rc_pt_name(k, goal), rc_pt_var(k, vn), rc_univ_level(ty) >= 1)
         let ok = rc_check_proof(k, rc_sx_at(sx, sid, 3), sub_g)
@@ -4138,7 +4136,7 @@ fn rc_check_proof(k: RcKernel, sid: i64, goal_in: i64) -> bool {
         (v2 != "_" && (rc_is_bad_binder(k, v2) || rc_ctx_has_var(k, v2))) {
             return rc_fail(k, "OR_ELIM binder shadows outer variable/type/ctor or uses reserved name")
         }
-        let saved = vec_len(k.ctx_var)
+        let saved = k.ctx_var.len()
         rc_ctx_push(k, if v1 == "_" { "" } else { v1 }, "", rc_pt_arg(k, orp, 0), "")
         let ok1 = rc_check_proof(k, rc_sx_at(sx, sid, 3), goal)
         rc_ctx_truncate(k, saved)
@@ -4150,7 +4148,7 @@ fn rc_check_proof(k: RcKernel, sid: i64, goal_in: i64) -> bool {
     if hd == "EXISTS_INTRO" && ln == 3 && rc_pt_k(k, goal) == PT_EXISTS {
         let w = rc_sexp_to_pt(k, rc_sx_at(sx, sid, 1))
         if w < 0 { return false }
-        if str_len(rc_unify_ty(rc_infer_term_ty(k, w), rc_pt_ty(k, goal))) == 0 {
+        if rc_unify_ty(rc_infer_term_ty(k, w), rc_pt_ty(k, goal)).len() == 0 {
             return rc_fail(k, "EXISTS_INTRO witness type mismatch")
         }
         let ex_ty = rc_univ_level(rc_pt_ty(k, goal)) >= 1
@@ -4168,7 +4166,7 @@ fn rc_check_proof(k: RcKernel, sid: i64, goal_in: i64) -> bool {
         (vh != "_" && (rc_is_bad_binder(k, vh) || rc_ctx_has_var(k, vh))) {
             return rc_fail(k, "EXISTS_ELIM witness capture, shadow, or escape")
         }
-        let saved = vec_len(k.ctx_var)
+        let saved = k.ctx_var.len()
         rc_ctx_push(k, vw, rc_pt_ty(k, ep), -1, "")
         let h_inst = rc_pt_subst_ex(k, rc_pt_arg(k, ep, 0), rc_pt_name(k, ep), rc_pt_var(k, vw), rc_univ_level(rc_pt_ty(k, ep)) >= 1)
         rc_ctx_push(k, if vh == "_" { "" } else { vh }, "", h_inst, "")
@@ -4179,9 +4177,9 @@ fn rc_check_proof(k: RcKernel, sid: i64, goal_in: i64) -> bool {
     if hd == "IMATCH" && ln >= 2 {
         let sc_var = rc_sx_atom(sx, rc_sx_at(sx, sid, 1))
         mut sc_hyp = -1
-        mut ci = vec_len(k.ctx_var) - 1
+        mut ci = k.ctx_var.len() - 1
         while ci >= 0 {
-            if rc_str(k.ctx_var, ci) == sc_var { sc_hyp = vec_get(k.ctx_hyp, ci); break }
+            if k.ctx_var[ci] == sc_var { sc_hyp = k.ctx_hyp[ci]; break }
             ci -= 1
         }
         if sc_hyp < 0 { return rc_fail(k, "IMATCH scrutinee is not a hypothesis") }
@@ -4190,14 +4188,14 @@ fn rc_check_proof(k: RcKernel, sid: i64, goal_in: i64) -> bool {
         let fam_nm = rc_pt_name(k, sh)
         let fam_i = rc_find_ind(k, fam_nm)
         if fam_i < 0 { return rc_fail(k, "IMATCH unknown inductive family") }
-        let idx_tys = vec_get(k.ind_idx_tys, fam_i)
-        let nidx = vec_len(idx_tys)
+        let idx_tys = k.ind_idx_tys[fam_i]
+        let nidx = idx_tys.len()
         if nidx == 0 || rc_pt_nargs(k, sh) != nidx { return rc_fail(k, "IMATCH family index arity mismatch") }
-        let cs = vec_get(k.ind_ctors, fam_i)
-        let nc = vec_len(cs)
-        let cov = vec_new()
+        let cs = k.ind_ctors[fam_i]
+        let nc = cs.len()
+        let cov: Vec<i64> = []
         mut c = 0
-        while c < nc { vec_push(cov, 0); c += 1 }
+        while c < nc { cov.push(0); c += 1 }
         mut ai = 2
         while ai < ln {
             let arm = rc_sx_at(sx, sid, ai)
@@ -4207,29 +4205,29 @@ fn rc_check_proof(k: RcKernel, sid: i64, goal_in: i64) -> bool {
             let body = rc_sx_at(sx, arm, 3)
             mut vidx = -1
             mut v = 0
-            while v < nc { if rc_str(cs, v) == cnm { vidx = v; break }; v += 1 }
+            while v < nc { if cs[v] == cnm { vidx = v; break }; v += 1 }
             if vidx < 0 { return rc_fail(k, "unknown constructor in IMATCH") }
-            let ar = vec_get(vec_get(k.ind_arities, fam_i), vidx)
+            let ar = k.ind_arities[fam_i][vidx]
             if !rc_sx_is_list(sx, binds) || rc_sx_len(sx, binds) != ar { return rc_fail(k, "IMATCH arm arity mismatch") }
-            vec_set(cov, vidx, 1)
-            let saved = vec_len(k.ctx_var)
-            let saved_hyps = vec_new()
-            let saved_tys = vec_new()
+            cov[vidx] = 1
+            let saved = k.ctx_var.len()
+            let saved_hyps: Vec<i64> = []
+            let saved_tys: Vec<str> = []
             mut j = 0
             while j < saved {
-                vec_push(saved_hyps, vec_get(k.ctx_hyp, j))
-                vec_push(saved_tys, vec_get(k.ctx_ty, j))
+                saved_hyps.push(k.ctx_hyp[j])
+                saved_tys.push(k.ctx_ty[j])
                 j += 1
             }
-            let pnames = vec_get(vec_get(k.ind_pnames, fam_i), vidx)
-            let ftys = vec_get(vec_get(k.ind_ftys, fam_i), vidx)
-            let fhyps = vec_get(vec_get(k.ind_fhyps, fam_i), vidx)
-            let rets = vec_get(vec_get(k.ind_rets, fam_i), vidx)
-            let bsyms = vec_new()
-            let val_p = vec_new()
-            let val_b = vec_new()
-            let val_is_ty = vec_new()
-            let fresh_fb = vec_new()
+            let pnames = k.ind_pnames[fam_i][vidx]
+            let ftys = k.ind_ftys[fam_i][vidx]
+            let fhyps = k.ind_fhyps[fam_i][vidx]
+            let rets = k.ind_rets[fam_i][vidx]
+            let bsyms: Vec<str> = []
+            let val_p: Vec<str> = []
+            let val_b: Vec<i64> = []
+            let val_is_ty: Vec<i64> = []
+            let fresh_fb: Vec<str> = []
             mut b = 0
             while b < ar {
                 let bn = rc_sx_atom(sx, rc_sx_at(sx, binds, b))
@@ -4237,57 +4235,57 @@ fn rc_check_proof(k: RcKernel, sid: i64, goal_in: i64) -> bool {
                     rc_ctx_truncate(k, saved)
                     return rc_fail(k, "IMATCH binder shadows outer var, type, ctor, uses reserved name, or duplicates binder")
                 }
-                vec_push(bsyms, bn)
-                if vec_get(fhyps, b) < 0 {
-                    vec_push(val_p, vec_get(pnames, b))
-                    vec_push(val_b, rc_pt_var(k, bn))
-                    vec_push(val_is_ty, if rc_univ_level(vec_get(ftys, b)) >= 1 { 1 } else { 0 })
-                    vec_push(fresh_fb, bn)
+                bsyms.push(bn)
+                if fhyps[b] < 0 {
+                    val_p.push(pnames[b])
+                    val_b.push(rc_pt_var(k, bn))
+                    val_is_ty.push(if rc_univ_level(ftys[b]) >= 1 { 1 } else { 0 })
+                    fresh_fb.push(bn)
                 }
                 b += 1
             }
-            let ret_inst = vec_new()
+            let ret_inst: Vec<i64> = []
             mut r = 0
             while r < nidx {
-                vec_push(ret_inst, rc_pt_subst_all_ex(k, vec_get(rets, r), val_p, val_b, val_is_ty))
+                ret_inst.push(rc_pt_subst_all_ex(k, rets[r], val_p, val_b, val_is_ty))
                 r += 1
             }
             // Push arm value binders onto k.ctx BEFORE unifying indices so normalization sees exact static types!
             mut ub = 0
             while ub < ar {
-                if vec_get(fhyps, ub) < 0 {
-                    let fty_u = rc_ty_subst_all(k, vec_get(ftys, ub), val_p, val_b, val_is_ty)
-                    if str_len(fty_u) == 0 { rc_ctx_truncate(k, saved); return false }
-                    rc_ctx_push(k, rc_str(bsyms, ub), fty_u, -1, "")
+                if fhyps[ub] < 0 {
+                    let fty_u = rc_ty_subst_all(k, ftys[ub], val_p, val_b, val_is_ty)
+                    if fty_u.len() == 0 { rc_ctx_truncate(k, saved); return false }
+                    rc_ctx_push(k, bsyms[ub], fty_u, -1, "")
                 }
                 ub += 1
             }
-            let iu_vars = vec_new()
-            let iu_vals = vec_new()
-            let iu_is_ty = vec_new()
-            let iu_reml = vec_new()
-            let iu_remr = vec_new()
+            let iu_vars: Vec<str> = []
+            let iu_vals: Vec<i64> = []
+            let iu_is_ty: Vec<i64> = []
+            let iu_reml: Vec<i64> = []
+            let iu_remr: Vec<i64> = []
             let ures = rc_unify_indices(k, rc_pt_args(k, sh), ret_inst, nidx, fresh_fb, val_is_ty, iu_vars, iu_vals, iu_is_ty, iu_reml, iu_remr)
             mut ui = 0
-            while ui < vec_len(iu_vars) {
-                if vec_get(iu_is_ty, ui) != 0 { vec_set(iu_vals, ui, rc_norm(k, vec_get(iu_vals, ui), 64)) }
+            while ui < iu_vars.len() {
+                if iu_is_ty[ui] != 0 { iu_vals[ui] = rc_norm(k, iu_vals[ui], 64) }
                 ui += 1
             }
             rc_ctx_truncate(k, saved)
             b = 0
             while b < ar {
-                let bn = rc_str(bsyms, b)
-                let fhyp = vec_get(fhyps, b)
+                let bn = bsyms[b]
+                let fhyp = fhyps[b]
                 if fhyp < 0 {
-                    mut fty = rc_ty_subst_all(k, vec_get(ftys, b), val_p, val_b, val_is_ty)
-                    if str_len(fty) > 0 && ures > 0 && vec_len(iu_vars) > 0 {
+                    mut fty = rc_ty_subst_all(k, ftys[b], val_p, val_b, val_is_ty)
+                    if fty.len() > 0 && ures > 0 && iu_vars.len() > 0 {
                         fty = rc_ty_subst_all(k, fty, iu_vars, iu_vals, iu_is_ty)
                     }
-                    if str_len(fty) == 0 { rc_ctx_truncate(k, saved); return false }
+                    if fty.len() == 0 { rc_ctx_truncate(k, saved); return false }
                     rc_ctx_push(k, bn, fty, -1, "")
                 } else {
                     mut fh = rc_pt_subst_all_ex(k, fhyp, val_p, val_b, val_is_ty)
-                    if fh >= 0 && ures > 0 && vec_len(iu_vars) > 0 { fh = rc_pt_subst_all_ex(k, fh, iu_vars, iu_vals, iu_is_ty) }
+                    if fh >= 0 && ures > 0 && iu_vars.len() > 0 { fh = rc_pt_subst_all_ex(k, fh, iu_vars, iu_vals, iu_is_ty) }
                     if fh < 0 { rc_ctx_truncate(k, saved); return false }
                     fh = rc_norm(k, fh, 64)
                     let sm = if rc_pt_k(k, fh) == PT_FAM && rc_pt_name(k, fh) == fam_nm { sc_var } else { "" }
@@ -4297,38 +4295,38 @@ fn rc_check_proof(k: RcKernel, sid: i64, goal_in: i64) -> bool {
             }
             mut bg = goal
             if ures > 0 {
-                if vec_len(iu_vars) > 0 {
+                if iu_vars.len() > 0 {
                     j = 0
                     while j < saved {
-                        let oty = rc_str(saved_tys, j)
-                        if str_len(oty) > 0 {
+                        let oty = saved_tys[j]
+                        if oty.len() > 0 {
                             let nty = rc_ty_subst_all(k, oty, iu_vars, iu_vals, iu_is_ty)
-                            if str_len(nty) == 0 {
+                            if nty.len() == 0 {
                                 mut rj = 0
                                 while rj < saved {
-                                    vec_set(k.ctx_hyp, rj, vec_get(saved_hyps, rj))
-                                    vec_set(k.ctx_ty, rj, vec_get(saved_tys, rj))
+                                    k.ctx_hyp[rj] = saved_hyps[rj]
+                                    k.ctx_ty[rj] = saved_tys[rj]
                                     rj += 1
                                 }
                                 rc_ctx_truncate(k, saved)
                                 return false
                             }
-                            vec_set(k.ctx_ty, j, nty)
+                            k.ctx_ty[j] = nty
                         }
-                        let oh = vec_get(saved_hyps, j)
+                        let oh = saved_hyps[j]
                         if oh >= 0 {
                             let sh = rc_pt_subst_all_ex(k, oh, iu_vars, iu_vals, iu_is_ty)
                             if sh < 0 {
                                 mut rj = 0
                                 while rj < saved {
-                                    vec_set(k.ctx_hyp, rj, vec_get(saved_hyps, rj))
-                                    vec_set(k.ctx_ty, rj, vec_get(saved_tys, rj))
+                                    k.ctx_hyp[rj] = saved_hyps[rj]
+                                    k.ctx_ty[rj] = saved_tys[rj]
                                     rj += 1
                                 }
                                 rc_ctx_truncate(k, saved)
                                 return false
                             }
-                            vec_set(k.ctx_hyp, j, rc_norm(k, sh, 64))
+                            k.ctx_hyp[j] = rc_norm(k, sh, 64)
                         }
                         j += 1
                     }
@@ -4336,8 +4334,8 @@ fn rc_check_proof(k: RcKernel, sid: i64, goal_in: i64) -> bool {
                     if sg < 0 {
                         j = 0
                         while j < saved {
-                            vec_set(k.ctx_hyp, j, vec_get(saved_hyps, j))
-                            vec_set(k.ctx_ty, j, vec_get(saved_tys, j))
+                            k.ctx_hyp[j] = saved_hyps[j]
+                            k.ctx_ty[j] = saved_tys[j]
                             j += 1
                         }
                         rc_ctx_truncate(k, saved)
@@ -4346,8 +4344,8 @@ fn rc_check_proof(k: RcKernel, sid: i64, goal_in: i64) -> bool {
                     bg = rc_norm(k, sg, 64)
                 }
                 r = 0
-                while r < vec_len(iu_reml) {
-                    rc_ctx_push(k, "", "", rc_pt_bin(k, PT_EQ, "", vec_get(iu_reml, r), vec_get(iu_remr, r)), "")
+                while r < iu_reml.len() {
+                    rc_ctx_push(k, "", "", rc_pt_bin(k, PT_EQ, "", iu_reml[r], iu_remr[r]), "")
                     r += 1
                 }
             } else {
@@ -4356,8 +4354,8 @@ fn rc_check_proof(k: RcKernel, sid: i64, goal_in: i64) -> bool {
             let ok = rc_check_proof(k, body, bg)
             j = 0
             while j < saved {
-                vec_set(k.ctx_hyp, j, vec_get(saved_hyps, j))
-                vec_set(k.ctx_ty, j, vec_get(saved_tys, j))
+                k.ctx_hyp[j] = saved_hyps[j]
+                k.ctx_ty[j] = saved_tys[j]
                 j += 1
             }
             rc_ctx_truncate(k, saved)
@@ -4366,54 +4364,54 @@ fn rc_check_proof(k: RcKernel, sid: i64, goal_in: i64) -> bool {
         }
         c = 0
         while c < nc {
-            if vec_get(cov, c) == 0 {
-                let pnames = vec_get(vec_get(k.ind_pnames, fam_i), c)
-                let ftys = vec_get(vec_get(k.ind_ftys, fam_i), c)
-                let fhyps = vec_get(vec_get(k.ind_fhyps, fam_i), c)
-                let rets = vec_get(vec_get(k.ind_rets, fam_i), c)
-                let ar = vec_get(vec_get(k.ind_arities, fam_i), c)
-                let vp = vec_new()
-                let vb = vec_new()
-                let vp_ty = vec_new()
-                let fb = vec_new()
-                let vft = vec_new()
+            if cov[c] == 0 {
+                let pnames = k.ind_pnames[fam_i][c]
+                let ftys = k.ind_ftys[fam_i][c]
+                let fhyps = k.ind_fhyps[fam_i][c]
+                let rets = k.ind_rets[fam_i][c]
+                let ar = k.ind_arities[fam_i][c]
+                let vp: Vec<str> = []
+                let vb: Vec<i64> = []
+                let vp_ty: Vec<i64> = []
+                let fb: Vec<str> = []
+                let vft: Vec<str> = []
                 mut b = 0
                 while b < ar {
-                    if vec_get(fhyps, b) < 0 {
+                    if fhyps[b] < 0 {
                         k.alpha_seq += 1
-                        let fnm = str_concat("#u", int_to_str(k.alpha_seq))
-                        vec_push(vp, vec_get(pnames, b))
-                        vec_push(vb, rc_pt_var(k, fnm))
-                        vec_push(vft, vec_get(ftys, b))
-                        vec_push(vp_ty, if rc_univ_level(vec_get(ftys, b)) >= 1 { 1 } else { 0 })
-                        vec_push(fb, fnm)
+                        let fnm = f"#u{k.alpha_seq}"
+                        vp.push(pnames[b])
+                        vb.push(rc_pt_var(k, fnm))
+                        vft.push(ftys[b])
+                        vp_ty.push(if rc_univ_level(ftys[b]) >= 1 { 1 } else { 0 })
+                        fb.push(fnm)
                     }
                     b += 1
                 }
-                let ret_inst = vec_new()
+                let ret_inst: Vec<i64> = []
                 mut r = 0
                 while r < nidx {
-                    vec_push(ret_inst, rc_pt_subst_all_ex(k, vec_get(rets, r), vp, vb, vp_ty))
+                    ret_inst.push(rc_pt_subst_all_ex(k, rets[r], vp, vb, vp_ty))
                     r += 1
                 }
-                let saved_u_ctx = vec_len(k.ctx_var)
+                let saved_u_ctx = k.ctx_var.len()
                 mut u_ctx_ok = true
                 mut uk = 0
-                while uk < vec_len(fb) {
-                    let fty_u = rc_ty_subst_all(k, vec_get(vft, uk), vp, vb, vp_ty)
-                    if str_len(fty_u) == 0 { u_ctx_ok = false; break }
-                    rc_ctx_push(k, rc_str(fb, uk), fty_u, -1, "")
+                while uk < fb.len() {
+                    let fty_u = rc_ty_subst_all(k, vft[uk], vp, vb, vp_ty)
+                    if fty_u.len() == 0 { u_ctx_ok = false; break }
+                    rc_ctx_push(k, fb[uk], fty_u, -1, "")
                     uk += 1
                 }
-                let iu_vars = vec_new()
-                let iu_vals = vec_new()
-                let iu_is_ty = vec_new()
-                let iu_reml = vec_new()
-                let iu_remr = vec_new()
+                let iu_vars: Vec<str> = []
+                let iu_vals: Vec<i64> = []
+                let iu_is_ty: Vec<i64> = []
+                let iu_reml: Vec<i64> = []
+                let iu_remr: Vec<i64> = []
                 let miss_res = if u_ctx_ok { rc_unify_indices(k, rc_pt_args(k, sh), ret_inst, nidx, fb, vp_ty, iu_vars, iu_vals, iu_is_ty, iu_reml, iu_remr) } else { 0 }
                 rc_ctx_truncate(k, saved_u_ctx)
                 if miss_res >= 0 {
-                    return rc_fail(k, str_concat("non-exhaustive IMATCH in proof: missing ", vec_get(cs, c)))
+                    return rc_fail(k, f"non-exhaustive IMATCH in proof: missing {cs[c]}")
                 }
             }
             c += 1
@@ -4423,18 +4421,18 @@ fn rc_check_proof(k: RcKernel, sid: i64, goal_in: i64) -> bool {
     if hd == "MATCH" && ln >= 2 {
         let sc_var = rc_sx_atom(sx, rc_sx_at(sx, sid, 1))
         mut sc_ty = ""
-        mut ci = vec_len(k.ctx_var) - 1
+        mut ci = k.ctx_var.len() - 1
         while ci >= 0 {
-            if rc_str(k.ctx_var, ci) == sc_var { sc_ty = vec_get(k.ctx_ty, ci); break }
+            if k.ctx_var[ci] == sc_var { sc_ty = k.ctx_ty[ci]; break }
             ci -= 1
         }
         let ind_i = if rc_ctx_is_ty_var(k, sc_ty) { -1 } else { rc_find_ind(k, sc_ty) }
         if ind_i < 0 { return rc_fail(k, "MATCH scrutinee is not a known inductive") }
-        let cs = vec_get(k.ind_ctors, ind_i)
-        let nc = vec_len(cs)
-        let cov = vec_new()
+        let cs = k.ind_ctors[ind_i]
+        let nc = cs.len()
+        let cov: Vec<i64> = []
         mut c = 0
-        while c < nc { vec_push(cov, 0); c += 1 }
+        while c < nc { cov.push(0); c += 1 }
         mut ai = 2
         while ai < ln {
             let arm = rc_sx_at(sx, sid, ai)
@@ -4444,17 +4442,17 @@ fn rc_check_proof(k: RcKernel, sid: i64, goal_in: i64) -> bool {
             let body = rc_sx_at(sx, arm, 3)
             mut vidx = -1
             mut v = 0
-            while v < nc { if rc_str(cs, v) == cnm { vidx = v; break }; v += 1 }
+            while v < nc { if cs[v] == cnm { vidx = v; break }; v += 1 }
             if vidx < 0 { return rc_fail(k, "unknown constructor in MATCH") }
-            let ar = vec_get(vec_get(k.ind_arities, ind_i), vidx)
+            let ar = k.ind_arities[ind_i][vidx]
             if !rc_sx_is_list(sx, binds) || rc_sx_len(sx, binds) != ar { return rc_fail(k, "MATCH arm arity mismatch") }
-            vec_set(cov, vidx, 1)
-            let saved = vec_len(k.ctx_var)
-            let saved_hyps = vec_new()
+            cov[vidx] = 1
+            let saved = k.ctx_var.len()
+            let saved_hyps: Vec<i64> = []
             mut j = 0
-            while j < saved { vec_push(saved_hyps, vec_get(k.ctx_hyp, j)); j += 1 }
-            let bargs = vec_new()
-            let ftys = vec_get(vec_get(k.ind_ftys, ind_i), vidx)
+            while j < saved { saved_hyps.push(k.ctx_hyp[j]); j += 1 }
+            let bargs: Vec<i64> = []
+            let ftys = k.ind_ftys[ind_i][vidx]
             mut b = 0
             while b < ar {
                 let bn = rc_sx_atom(sx, rc_sx_at(sx, binds, b))
@@ -4462,31 +4460,31 @@ fn rc_check_proof(k: RcKernel, sid: i64, goal_in: i64) -> bool {
                     rc_ctx_truncate(k, saved)
                     return rc_fail(k, "MATCH binder shadows outer var/type/ctor or uses reserved name")
                 }
-                let fty = rc_str(ftys, b)
+                let fty = ftys[b]
                 rc_ctx_push(k, bn, fty, -1, if fty == sc_ty { sc_var } else { "" })
-                vec_push(bargs, rc_pt_var(k, bn))
+                bargs.push(rc_pt_var(k, bn))
                 b += 1
             }
             let pat = rc_pt_new(k, PT_CTOR, cnm, "", "", 0, bargs)
             j = 0
             while j < saved {
-                let oh = vec_get(saved_hyps, j)
+                let oh = saved_hyps[j]
                 if oh >= 0 {
-                    vec_set(k.ctx_hyp, j, rc_norm(k, rc_pt_subst(k, oh, sc_var, pat), 64))
+                    k.ctx_hyp[j] = rc_norm(k, rc_pt_subst(k, oh, sc_var, pat), 64)
                 }
                 j += 1
             }
             let bg = rc_norm(k, rc_pt_subst(k, goal, sc_var, pat), 64)
             let ok = rc_check_proof(k, body, bg)
             j = 0
-            while j < saved { vec_set(k.ctx_hyp, j, vec_get(saved_hyps, j)); j += 1 }
+            while j < saved { k.ctx_hyp[j] = saved_hyps[j]; j += 1 }
             rc_ctx_truncate(k, saved)
             if !ok { return false }
             ai += 1
         }
         c = 0
         while c < nc {
-            if vec_get(cov, c) == 0 { return rc_fail(k, "non-exhaustive MATCH in proof") }
+            if cov[c] == 0 { return rc_fail(k, "non-exhaustive MATCH in proof") }
             c += 1
         }
         return true
@@ -4494,28 +4492,28 @@ fn rc_check_proof(k: RcKernel, sid: i64, goal_in: i64) -> bool {
 
     // Fallback: synthesize proof and check alpha-equality with normalized goal
     let inf = rc_infer_proof(k, sid)
-    if inf < 0 { return rc_fail(k, str_concat("cannot infer proof term: ", hd)) }
+    if inf < 0 { return rc_fail(k, f"cannot infer proof term: {hd}") }
     let ni = rc_norm(k, inf, 64)
     if rc_pt_alpha_eq(k, ni, goal) { return true }
-    return rc_fail(k, str_concat("proof term conclusion does not match goal: got ", str_concat(rc_pt_str(k, ni), str_concat(" vs ", rc_pt_str(k, goal)))))
+    return rc_fail(k, f"proof term conclusion does not match goal: got {rc_pt_str(k, ni)} vs {rc_pt_str(k, goal)}")
 }
 
 // =============================================================================
 // 10. Top-Level `.ramacert` Stream Parser & Verifier
 // =============================================================================
 
-fn rc_next_word(src: str, pos_box: Vec<i64>) -> str {
-    let n = str_len(src)
+fn rc_next_word(src: Vec<u8>, pos_box: Vec<i64>) -> str {
+    let n = src.len()
     let i = rc_skip_ws(src, pos_box[0])
     if i >= n { pos_box[0] = i; return "" }
     mut j = i
-    while j < n && !rc_is_ws(str_byte(src, j)) { j += 1 }
+    while j < n && !rc_is_ws(src[j]) { j += 1 }
     pos_box[0] = j
-    return str_slice(src, i, j - i)
+    return src[i..j].to_str()
 }
 
 fn rc_hash_mix(h: i64, s: str) -> i64 {
-    let n = str_len(s)
+    let n = s.len()
     mut r = (h ^ 10) * 1099511628211
     mut i = 0
     while i < n {
@@ -4531,13 +4529,13 @@ fn rc_hex48(v: i64) -> str {
     mut shift = 44
     while shift >= 0 {
         let nib = (v >> shift) & 15
-        out = str_concat(out, str_slice(hex, nib, 1))
+        out = f"{out}{hex[nib..nib + 1]}"
         shift -= 4
     }
     return out
 }
 
-fn rc_verify_cert_text(src: str, allow_ax: bool, out_stats: Vec<i64>) -> bool {
+fn rc_verify_cert_text(src: Vec<u8>, allow_ax: bool, out_stats: Vec<i64>) -> bool {
     let k = rc_kernel_new()
     let pb = [0]
     pb[0] = 0
@@ -4554,10 +4552,10 @@ fn rc_verify_cert_text(src: str, allow_ax: bool, out_stats: Vec<i64>) -> bool {
         // so type variables from an earlier THM/AXIOM can never leak into IND/FAM/TFN checking!
         rc_ctx_truncate(k, 0)
         let tag = rc_next_word(src, pb)
-        if str_len(tag) == 0 { break }
+        if tag.len() == 0 { break }
         if tag == "END" {
             let extra = rc_next_word(src, pb)
-            if str_len(extra) > 0 {
+            if extra.len() > 0 {
                 eprintln(f"[rama-core] REJECT: trailing token '{extra}' after END")
                 return false
             }
@@ -4581,22 +4579,22 @@ fn rc_verify_cert_text(src: str, allow_ax: bool, out_stats: Vec<i64>) -> bool {
             let nc = bx[0]
             if nc < 0 || nc > 64 { return false }
             k.spec_hash = rc_hash_mix(rc_hash_mix(rc_hash_mix(k.spec_hash, "IND"), nm), int_to_str(ulvl))
-            let cnames = vec_new()
-            let carities = vec_new()
-            let cpnames = vec_new()
-            let cftys = vec_new()
-            let cfhyps = vec_new()
-            let crets = vec_new()
-            let ind_idx = vec_len(k.ind_name)
-            vec_push(k.ind_name, nm)
-            vec_push(k.ind_univ, ulvl)
-            vec_push(k.ind_idx_tys, vec_new())
-            vec_push(k.ind_ctors, cnames)
-            vec_push(k.ind_arities, carities)
-            vec_push(k.ind_pnames, cpnames)
-            vec_push(k.ind_ftys, cftys)
-            vec_push(k.ind_fhyps, cfhyps)
-            vec_push(k.ind_rets, crets)
+            let cnames: Vec<str> = []
+            let carities: Vec<i64> = []
+            let cpnames: Vec<Vec<str>> = []
+            let cftys: Vec<Vec<str>> = []
+            let cfhyps: Vec<Vec<i64>> = []
+            let crets: Vec<Vec<i64>> = []
+            let ind_idx = k.ind_name.len()
+            k.ind_name.push(nm)
+            k.ind_univ.push(ulvl)
+            k.ind_idx_tys.push([])
+            k.ind_ctors.push(cnames)
+            k.ind_arities.push(carities)
+            k.ind_pnames.push(cpnames)
+            k.ind_ftys.push(cftys)
+            k.ind_fhyps.push(cfhyps)
+            k.ind_rets.push(crets)
             mut c = 0
             while c < nc {
                 if rc_next_word(src, pb) != "CTOR" { return false }
@@ -4613,13 +4611,13 @@ fn rc_verify_cert_text(src: str, allow_ax: bool, out_stats: Vec<i64>) -> bool {
                 let ar = bx[0]
                 if ar < 0 || ar > 24 { return false }
                 k.spec_hash = rc_hash_mix(rc_hash_mix(k.spec_hash, "CTOR"), cn)
-                let ftys = vec_new()
-                let fhyps = vec_new()
-                let pnames = vec_new()
+                let ftys: Vec<str> = []
+                let fhyps: Vec<i64> = []
+                let pnames: Vec<str> = []
                 mut f = 0
                 while f < ar {
                     let ft = rc_next_word(src, pb)
-                    if str_len(ft) == 0 || !rc_is_valid_value_ty(k, ft) {
+                    if ft.len() == 0 || !rc_is_valid_value_ty(k, ft) {
                         eprintln(f"[rama-core] REJECT IND {nm}: unknown or forward field type {ft}")
                         return false
                     }
@@ -4632,17 +4630,17 @@ fn rc_verify_cert_text(src: str, allow_ax: bool, out_stats: Vec<i64>) -> bool {
                         return false
                     }
                     k.spec_hash = rc_hash_mix(k.spec_hash, ft)
-                    vec_push(ftys, ft)
-                    vec_push(fhyps, -1)
-                    vec_push(pnames, "")
+                    ftys.push(ft)
+                    fhyps.push(-1)
+                    pnames.push("")
                     f += 1
                 }
-                vec_push(cnames, cn)
-                vec_push(carities, ar)
-                vec_push(cpnames, pnames)
-                vec_push(cftys, ftys)
-                vec_push(cfhyps, fhyps)
-                vec_push(crets, vec_new())
+                cnames.push(cn)
+                carities.push(ar)
+                cpnames.push(pnames)
+                cftys.push(ftys)
+                cfhyps.push(fhyps)
+                crets.push([])
                 c += 1
             }
             if ind_idx < 0 { return false }
@@ -4664,7 +4662,7 @@ fn rc_verify_cert_text(src: str, allow_ax: bool, out_stats: Vec<i64>) -> bool {
             let nidx = bx[0]
             if nidx <= 0 || nidx > 8 { eprintln(f"[rama-core] REJECT: bad index count for FAM {nm}"); return false }
             k.spec_hash = rc_hash_mix(rc_hash_mix(k.spec_hash, "FAM"), nm)
-            let idx_tys = vec_new()
+            let idx_tys: Vec<str> = []
             mut r = 0
             while r < nidx {
                 let it = rc_next_word(src, pb)
@@ -4673,27 +4671,27 @@ fn rc_verify_cert_text(src: str, allow_ax: bool, out_stats: Vec<i64>) -> bool {
                     return false
                 }
                 k.spec_hash = rc_hash_mix(k.spec_hash, it)
-                vec_push(idx_tys, it)
+                idx_tys.push(it)
                 r += 1
             }
             if !rc_i64_parse(rc_next_word(src, pb), bx) { return false }
             let nc = bx[0]
             if nc < 0 || nc > 64 { return false }
-            let cnames = vec_new()
-            let carities = vec_new()
-            let cpnames = vec_new()
-            let cftys = vec_new()
-            let cfhyps = vec_new()
-            let crets = vec_new()
-            vec_push(k.ind_name, nm)
-            vec_push(k.ind_univ, ulvl)
-            vec_push(k.ind_idx_tys, idx_tys)
-            vec_push(k.ind_ctors, cnames)
-            vec_push(k.ind_arities, carities)
-            vec_push(k.ind_pnames, cpnames)
-            vec_push(k.ind_ftys, cftys)
-            vec_push(k.ind_fhyps, cfhyps)
-            vec_push(k.ind_rets, crets)
+            let cnames: Vec<str> = []
+            let carities: Vec<i64> = []
+            let cpnames: Vec<Vec<str>> = []
+            let cftys: Vec<Vec<str>> = []
+            let cfhyps: Vec<Vec<i64>> = []
+            let crets: Vec<Vec<i64>> = []
+            k.ind_name.push(nm)
+            k.ind_univ.push(ulvl)
+            k.ind_idx_tys.push(idx_tys)
+            k.ind_ctors.push(cnames)
+            k.ind_arities.push(carities)
+            k.ind_pnames.push(cpnames)
+            k.ind_ftys.push(cftys)
+            k.ind_fhyps.push(cfhyps)
+            k.ind_rets.push(crets)
             mut c = 0
             while c < nc {
                 if rc_next_word(src, pb) != "FCTOR" { return false }
@@ -4711,9 +4709,9 @@ fn rc_verify_cert_text(src: str, allow_ax: bool, out_stats: Vec<i64>) -> bool {
                 if ar < 0 || ar > 24 { return false }
                 k.spec_hash = rc_hash_mix(rc_hash_mix(k.spec_hash, "FCTOR"), cn)
                 rc_ctx_truncate(k, 0)
-                let pnames = vec_new()
-                let ftys = vec_new()
-                let fhyps = vec_new()
+                let pnames: Vec<str> = []
+                let ftys: Vec<str> = []
+                let fhyps: Vec<i64> = []
                 mut f = 0
                 while f < ar {
                     let ftag = rc_next_word(src, pb)
@@ -4722,7 +4720,7 @@ fn rc_verify_cert_text(src: str, allow_ax: bool, out_stats: Vec<i64>) -> bool {
                         eprintln(f"[rama-core] REJECT FAM {nm}: invalid or dup param {pn}")
                         return false
                     }
-                    vec_push(pnames, pn)
+                    pnames.push(pn)
                     if ftag == "PARAM" {
                         let pt = rc_next_word(src, pb)
                         if !rc_is_valid_value_ty(k, pt) || !rc_check_strict_pos_ty(nm, pt, false) || (ulvl > 0 && !rc_check_univ_ty(k, ulvl, pt)) {
@@ -4730,8 +4728,8 @@ fn rc_verify_cert_text(src: str, allow_ax: bool, out_stats: Vec<i64>) -> bool {
                             return false
                         }
                         k.spec_hash = rc_hash_mix(rc_hash_mix(k.spec_hash, pn), pt)
-                        vec_push(ftys, pt)
-                        vec_push(fhyps, -1)
+                        ftys.push(pt)
+                        fhyps.push(-1)
                         rc_ctx_push(k, pn, pt, -1, "")
                     } else if ftag == "HYP" {
                         let hstart = pb[0]
@@ -4742,9 +4740,9 @@ fn rc_verify_cert_text(src: str, allow_ax: bool, out_stats: Vec<i64>) -> bool {
                             eprintln(f"[rama-core] REJECT FAM {nm} ctor {cn}: invalid/non-positive hyp {pn}")
                             return false
                         }
-                        k.spec_hash = rc_hash_mix(k.spec_hash, str_slice(src, hstart, hend - hstart))
-                        vec_push(ftys, "")
-                        vec_push(fhyps, hpt)
+                        k.spec_hash = rc_hash_mix(k.spec_hash, src[hstart..hend].to_str())
+                        ftys.push("")
+                        fhyps.push(hpt)
                         rc_ctx_push(k, pn, "", hpt, "")
                     } else {
                         return false
@@ -4752,7 +4750,7 @@ fn rc_verify_cert_text(src: str, allow_ax: bool, out_stats: Vec<i64>) -> bool {
                     f += 1
                 }
                 if rc_next_word(src, pb) != "RET" { return false }
-                let rets = vec_new()
+                let rets: Vec<i64> = []
                 r = 0
                 while r < nidx {
                     let rstart = pb[0]
@@ -4760,8 +4758,8 @@ fn rc_verify_cert_text(src: str, allow_ax: bool, out_stats: Vec<i64>) -> bool {
                     let rend = pb[0]
                     let rpt = rc_sexp_to_pt(k, rsx)
                     if rpt < 0 { eprintln(f"[rama-core] REJECT FAM {nm} ctor {cn}: malformed RET index"); return false }
-                    k.spec_hash = rc_hash_mix(k.spec_hash, str_slice(src, rstart, rend - rstart))
-                    vec_push(rets, rpt)
+                    k.spec_hash = rc_hash_mix(k.spec_hash, src[rstart..rend].to_str())
+                    rets.push(rpt)
                     r += 1
                 }
                 let rfam = rc_pt_new(k, PT_FAM, nm, "", "", 0, rets)
@@ -4770,12 +4768,12 @@ fn rc_verify_cert_text(src: str, allow_ax: bool, out_stats: Vec<i64>) -> bool {
                     return false
                 }
                 rc_ctx_truncate(k, 0)
-                vec_push(cnames, cn)
-                vec_push(carities, ar)
-                vec_push(cpnames, pnames)
-                vec_push(cftys, ftys)
-                vec_push(cfhyps, fhyps)
-                vec_push(crets, rets)
+                cnames.push(cn)
+                carities.push(ar)
+                cpnames.push(pnames)
+                cftys.push(ftys)
+                cfhyps.push(fhyps)
+                crets.push(rets)
                 c += 1
             }
             k.n_fams += 1
@@ -4795,8 +4793,8 @@ fn rc_verify_cert_text(src: str, allow_ax: bool, out_stats: Vec<i64>) -> bool {
             let np = bx[0]
             if np < 0 || np > 16 || !rc_is_valid_value_ty(k, ret_ty) { return false }
             k.spec_hash = rc_hash_mix(rc_hash_mix(rc_hash_mix(k.spec_hash, "TFN"), nm), ret_ty)
-            let pnames = vec_new()
-            let ptys = vec_new()
+            let pnames: Vec<str> = []
+            let ptys: Vec<str> = []
             mut p = 0
             while p < np {
                 if rc_next_word(src, pb) != "PARAM" { return false }
@@ -4808,8 +4806,8 @@ fn rc_verify_cert_text(src: str, allow_ax: bool, out_stats: Vec<i64>) -> bool {
                 }
                 if !rc_is_valid_value_ty(k, pt) { return false }
                 k.spec_hash = rc_hash_mix(rc_hash_mix(k.spec_hash, pn), pt)
-                vec_push(pnames, pn)
-                vec_push(ptys, pt)
+                pnames.push(pn)
+                ptys.push(pt)
                 p += 1
             }
             if rc_next_word(src, pb) != "BODY" { return false }
@@ -4817,57 +4815,57 @@ fn rc_verify_cert_text(src: str, allow_ax: bool, out_stats: Vec<i64>) -> bool {
             let body_sx = rc_parse_sexp(src, pb, k.sx)
             let bend = pb[0]
             if body_sx < 0 { return false }
-            k.spec_hash = rc_hash_mix(k.spec_hash, str_slice(src, bstart, bend - bstart))
-            let allowed = vec_len(k.tf_name)
-            vec_push(k.tf_name, nm)
-            vec_push(k.tf_opaque, if opq_s == "1" { 1 } else { 0 })
-            vec_push(k.tf_ret, ret_ty)
-            vec_push(k.tf_pnames, pnames)
-            vec_push(k.tf_ptys, ptys)
-            vec_push(k.tf_body, body_sx)
-            vec_push(k.tf_dec_idx, -1)
-            vec_push(k.tf_ok, 0)
-            let cands = vec_new()
+            k.spec_hash = rc_hash_mix(k.spec_hash, src[bstart..bend].to_str())
+            let allowed = k.tf_name.len()
+            k.tf_name.push(nm)
+            k.tf_opaque.push(if opq_s == "1" { 1 } else { 0 })
+            k.tf_ret.push(ret_ty)
+            k.tf_pnames.push(pnames)
+            k.tf_ptys.push(ptys)
+            k.tf_body.push(body_sx)
+            k.tf_dec_idx.push(-1)
+            k.tf_ok.push(0)
+            let cands: Vec<i64> = []
             p = 0
             while p < np {
-                let ii = rc_find_ind(k, vec_get(ptys, p))
-                if ii >= 0 && vec_len(vec_get(k.ind_idx_tys, ii)) == 0 { vec_push(cands, p) }
+                let ii = rc_find_ind(k, ptys[p])
+                if ii >= 0 && k.ind_idx_tys[ii].len() == 0 { cands.push(p) }
                 p += 1
             }
-            if vec_len(cands) == 0 { vec_push(cands, if np > 0 { 0 } else { -1 }) }
+            if cands.len() == 0 { cands.push(if np > 0 { 0 } else { -1 }) }
             mut bty = ""
             mut chosen = -1
             mut ci = 0
-            while ci < vec_len(cands) {
-                let cidx = vec_get(cands, ci)
-                vec_set(k.tf_dec_idx, allowed, cidx)
+            while ci < cands.len() {
+                let cidx = cands[ci]
+                k.tf_dec_idx[allowed] = cidx
                 k.err_msg = ""
-                k.pos_vars = vec_new()
-                let loc_n = vec_new()
-                let loc_t = vec_new()
+                k.pos_vars = []
+                let loc_n: Vec<str> = []
+                let loc_t: Vec<str> = []
                 p = 0
-                while p < np { vec_push(loc_n, vec_get(pnames, p)); vec_push(loc_t, vec_get(ptys, p)); p += 1 }
-                let dp = if cidx >= 0 { vec_get(pnames, cidx) } else { "" }
-                let dt = if cidx >= 0 { vec_get(ptys, cidx) } else { "" }
+                while p < np { loc_n.push(pnames[p]); loc_t.push(ptys[p]); p += 1 }
+                let dp = if cidx >= 0 { pnames[cidx] } else { "" }
+                let dt = if cidx >= 0 { ptys[cidx] } else { "" }
                 let bt = rc_check_tfn_expr(k, allowed, dp, dt, allowed, vec_new(), loc_n, loc_t, body_sx, ret_ty)
-                if str_len(bt) > 0 && str_len(rc_unify_ty(bt, ret_ty)) > 0 {
+                if bt.len() > 0 && rc_unify_ty(bt, ret_ty).len() > 0 {
                     bty = bt
                     chosen = cidx
                     break
                 }
                 ci += 1
             }
-            vec_set(k.tf_dec_idx, allowed, chosen)
-            if str_len(bty) == 0 || str_len(rc_unify_ty(bty, ret_ty)) == 0 {
+            k.tf_dec_idx[allowed] = chosen
+            if bty.len() == 0 || rc_unify_ty(bty, ret_ty).len() == 0 {
                 eprintln(f"[rama-core] REJECT TFN {nm}: {k.err_msg}")
                 return false
             }
-            vec_set(k.tf_ok, allowed, 1)
+            k.tf_ok[allowed] = 1
             k.n_tfns += 1
         } else if tag == "THM" || tag == "AXIOM" {
             let is_ax = tag == "AXIOM"
             let nm = rc_next_word(src, pb)
-            if str_len(nm) == 0 || nm == "_" || rc_is_reserved_type_name(nm) || rc_is_internal_name(nm) {
+            if nm.len() == 0 || nm == "_" || rc_is_reserved_type_name(nm) || rc_is_internal_name(nm) {
                 eprintln(f"[rama-core] REJECT: reserved theorem/axiom name {nm}")
                 return false
             }
@@ -4877,12 +4875,12 @@ fn rc_verify_cert_text(src: str, allow_ax: bool, out_stats: Vec<i64>) -> bool {
             if np < 0 || np > 32 { return false }
             k.spec_hash = rc_hash_mix(rc_hash_mix(k.spec_hash, tag), nm)
             rc_ctx_truncate(k, 0)
-            while vec_len(k.unfolded) > 0 { vec_pop(k.unfolded) }
+            while k.unfolded.len() > 0 { k.unfolded.pop() }
             k.cur_thm_name = nm
             k.cur_thm_dec_idx = -1
-            let pnames = vec_new()
-            let ptys = vec_new()
-            let phyps = vec_new()
+            let pnames: Vec<str> = []
+            let ptys: Vec<str> = []
+            let phyps: Vec<i64> = []
             mut p = 0
             while p < np {
                 let ptag = rc_next_word(src, pb)
@@ -4891,13 +4889,13 @@ fn rc_verify_cert_text(src: str, allow_ax: bool, out_stats: Vec<i64>) -> bool {
                     eprintln(f"[rama-core] REJECT {nm}: invalid or dup param {pn}")
                     return false
                 }
-                vec_push(pnames, pn)
+                pnames.push(pn)
                 if ptag == "PARAM" {
                     let pt = rc_next_word(src, pb)
                     if !rc_is_valid_value_ty(k, pt) { eprintln(f"[rama-core] REJECT {nm}: bad param type {pt}"); return false }
                     k.spec_hash = rc_hash_mix(rc_hash_mix(k.spec_hash, pn), pt)
-                    vec_push(ptys, pt)
-                    vec_push(phyps, -1)
+                    ptys.push(pt)
+                    phyps.push(-1)
                     rc_ctx_push(k, pn, pt, -1, "")
                 } else if ptag == "HYP" {
                     let hstart = pb[0]
@@ -4905,9 +4903,9 @@ fn rc_verify_cert_text(src: str, allow_ax: bool, out_stats: Vec<i64>) -> bool {
                     let hend = pb[0]
                     let hpt = rc_sexp_to_pt(k, hsx)
                     if hpt < 0 { eprintln(f"[rama-core] REJECT {nm}: malformed hyp {pn}"); return false }
-                    k.spec_hash = rc_hash_mix(k.spec_hash, str_slice(src, hstart, hend - hstart))
-                    vec_push(ptys, "")
-                    vec_push(phyps, hpt)
+                    k.spec_hash = rc_hash_mix(k.spec_hash, src[hstart..hend].to_str())
+                    ptys.push("")
+                    phyps.push(hpt)
                     rc_ctx_push(k, pn, "", hpt, "")
                 } else {
                     return false
@@ -4917,7 +4915,7 @@ fn rc_verify_cert_text(src: str, allow_ax: bool, out_stats: Vec<i64>) -> bool {
             // Validate all parameter hypotheses now that all value params are in scope
             p = 0
             while p < np {
-                let ph = vec_get(phyps, p)
+                let ph = phyps[p]
                 if ph >= 0 && !rc_check_prop(k, ph) {
                     eprintln(f"[rama-core] REJECT {nm}: invalid hypothesis: {k.err_msg}")
                     return false
@@ -4933,14 +4931,14 @@ fn rc_verify_cert_text(src: str, allow_ax: bool, out_stats: Vec<i64>) -> bool {
                 eprintln(f"[rama-core] REJECT {nm}: invalid goal: {k.err_msg}")
                 return false
             }
-            k.spec_hash = rc_hash_mix(k.spec_hash, str_slice(src, gstart, gend - gstart))
+            k.spec_hash = rc_hash_mix(k.spec_hash, src[gstart..gend].to_str())
             k.cur_thm_pnames = pnames
-            vec_push(k.th_name, nm)
-            vec_push(k.th_axiom, if is_ax { 1 } else { 0 })
-            vec_push(k.th_pnames, pnames)
-            vec_push(k.th_ptys, ptys)
-            vec_push(k.th_phyps, phyps)
-            vec_push(k.th_goal, gpt)
+            k.th_name.push(nm)
+            k.th_axiom.push(if is_ax { 1 } else { 0 })
+            k.th_pnames.push(pnames)
+            k.th_ptys.push(ptys)
+            k.th_phyps.push(phyps)
+            k.th_goal.push(gpt)
             if is_ax {
                 k.n_axioms += 1
             } else {
@@ -4984,25 +4982,18 @@ fn rc_verify_cert_text(src: str, allow_ax: bool, out_stats: Vec<i64>) -> bool {
 // 11. CLI Driver (Direct `.ramacert` Zero-Subprocess + `.rama` Audit + `--receipt`)
 // =============================================================================
 
-fn rc_ends_with(s: str, suf: str) -> bool {
-    let sl = str_len(s)
-    let sufl = str_len(suf)
-    if sl < sufl { return false }
-    return str_slice(s, sl - sufl, sufl) == suf
-}
-
-fn rc_fnv64(src: str) -> i64 {
-    let n = str_len(src)
+fn rc_fnv64(src: Vec<u8>) -> i64 {
+    let n = src.len()
     mut h = 1469598103934665603
     for k in 0..n {
-        h = (h ^ str_byte(src, k)) * 1099511628211
+        h = (h ^ src[k]) * 1099511628211
     }
     return h & 281474976710655
 }
 
 // Anneal-style source trust-waiver scanner: detects any escape hatch outside comments/strings.
 fn rc_scan_source_waivers(src: str, out_counts: Vec<i64>) -> i64 {
-    let n = str_len(src)
+    let n = src.len()
     mut i = 0
     mut n_proofs = 0
     mut n_axioms = 0
@@ -5023,8 +5014,8 @@ fn rc_scan_source_waivers(src: str, out_counts: Vec<i64>) -> i64 {
         if str_match_word_at(src, i, str_concat("sor", "ry")) { n_holes += 1; n_waivers += 1; i += 5; continue }
         if str_match_word_at(src, i, "trusted") { n_waivers += 1; i += 7; continue }
         if str_match_word_at(src, i, "extern") { n_waivers += 1; i += 6; continue }
-        if str_byte(src, i) == 64 && i + 7 <= n && str_slice(src, i, 7) == "@unsafe" { n_waivers += 1; i += 7; continue }
-        if i + 8 <= n && str_slice(src, i, 7) == "syscall" && str_byte(src, i + 7) >= 48 && str_byte(src, i + 7) <= 54 {
+        if str_byte(src, i) == 64 && i + 7 <= n && src[i..i + 7] == "@unsafe" { n_waivers += 1; i += 7; continue }
+        if i + 8 <= n && src[i..i + 7] == "syscall" && str_byte(src, i + 7) >= 48 && str_byte(src, i + 7) <= 54 {
             n_waivers += 1; i += 8; continue
         }
         i += 1
@@ -5041,7 +5032,7 @@ fn core_audit_cert(path: str, allow_ax: bool, receipt: bool) -> i64 {
         eprintln(f"[rama-core] FAIL: file not found: {path}")
         return 1
     }
-    let cert_src = bytes_to_str(read_file(path))
+    let cert_src: Vec<u8> = read_file(path)
     let stats = [0, 0, 0, 0, 0, 0, 0]
     if !rc_verify_cert_text(cert_src, allow_ax, stats) {
         return 1
@@ -5064,14 +5055,15 @@ fn core_audit_cert(path: str, allow_ax: bool, receipt: bool) -> i64 {
 }
 
 fn core_audit_file(path: str, allow_ax: bool, receipt: bool) -> i64 {
-    if rc_ends_with(path, ".ramacert") {
+    if path.ends_with(".ramacert") {
         return core_audit_cert(path, allow_ax, receipt)
     }
     if !file_exists(path) {
         eprintln(f"[rama-core] FAIL: file not found: {path}")
         return 1
     }
-    let src = bytes_to_str(read_file(path))
+    let src_bytes: Vec<u8> = read_file(path)
+    let src = src_bytes.to_str()
     let sc = [0, 0, 0, 0]
     rc_scan_source_waivers(src, sc)
     let n_proofs = sc[0]
@@ -5085,13 +5077,13 @@ fn core_audit_file(path: str, allow_ax: bool, receipt: bool) -> i64 {
     // Use compiler ONLY as an untrusted certificate producer; independently re-verify every step!
     let cert_path = f"/tmp/rama_core_{getpid()}.ramacert"
     let bin = "./stage1/rama"
-    let (out, rc) = exec_capture_rc(bin, "prove", path, str_concat("--emit-cert=", cert_path))
+    let (out, rc) = exec_capture_rc(bin, "prove", path, f"--emit-cert={cert_path}")
     if rc != 0 || !file_exists(cert_path) {
         eprintln(f"[rama-core] REJECT {path}: certificate producer failed ({rc}): {out}")
         if file_exists(cert_path) { remove_file(cert_path) }
         return 1
     }
-    let cert_src = bytes_to_str(read_file(cert_path))
+    let cert_src: Vec<u8> = read_file(cert_path)
     remove_file(cert_path)
     let stats = [0, 0, 0, 0, 0, 0, 0]
     if !rc_verify_cert_text(cert_src, allow_ax, stats) {

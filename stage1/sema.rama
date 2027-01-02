@@ -4339,6 +4339,19 @@ fn s1_infer_needs_walk(s: S1Sema, fn_nv: ptr, nd: i64, pvs: ptr, pvi: ptr, lnms:
         vec_pop(lnms); vec_pop(ltys)
         return 0
     }
+    if k == ND1_ARM { // names of a pattern have the types that the enum says, or the one before `as`
+        let en = if nd_op(a, nd) != 0 { 0 } else if nd_sym2(a, nd) != 0 { s1_find_enum_by_name(s, nd_sym2(a, nd)) } else { s1_find_enum_by_var(s, nd_sym(a, nd)) }
+        mut variant = 0
+        if en != 0 { for v in 0..nd_klen(a, en) { if nd_sym(a, nd_kid(a, en, v)) == nd_sym(a, nd) { variant = nd_kid(a, en, v) } } }
+        for b in 0..nd_klen(a, nd) {
+            vec_push(lnms, nd_sym(a, nd_kid(a, nd, b)))
+            vec_push(ltys, if nd_op(a, nd) == ARM1_TYPE { nd_sym(a, nd) } else if variant != 0 && b < nd_klen(a, variant) { nd_sym2(a, nd_kid(a, variant, b)) } else { 0 })
+        }
+        if nd_b(a, nd) != 0 { s1_infer_needs_walk(s, fn_nv, nd_b(a, nd), pvs, pvi, lnms, ltys, ch_box) }
+        s1_infer_needs_walk(s, fn_nv, nd_a(a, nd), pvs, pvi, lnms, ltys, ch_box)
+        for _b in 0..nd_klen(a, nd) { vec_pop(lnms); vec_pop(ltys) }
+        return 0
+    }
     if k == ND1_CALL {
         if nd_op(a, nd) != 1 && nd_a(a, nd) != 0 {
             s1_infer_needs_walk(s, fn_nv, nd_a(a, nd), pvs, pvi, lnms, ltys, ch_box)
